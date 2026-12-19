@@ -156,7 +156,7 @@ impl CargoPipelineArguments {
     }
 }
 
-#[derive(Parser, Debug, Clone)]
+#[derive(Parser, Debug, Clone, Default)]
 pub struct PlatformTargetArguments {
     /// Build with debug profile (default)
     #[clap(
@@ -176,12 +176,7 @@ pub struct PlatformTargetArguments {
     pub release: bool,
 
     /// Target operating system: android, ios, linux, macos, windows, web
-    #[clap(
-        long,
-        short = 'p',
-        conflicts_with = "device",
-        help_heading = "Target Platform & Architecture"
-    )]
+    #[clap(long, short = 'p', help_heading = "Target Platform & Architecture")]
     pub platform: Option<TargetPlatform>,
 
     /// Target architecture: arm64, x64, arm, x86
@@ -269,6 +264,7 @@ pub enum BuildMode {
     Build,
     Run,
     Deploy,
+    Debug,
 }
 
 impl PlatformTargetArguments {
@@ -333,13 +329,21 @@ impl PlatformTargetArguments {
         store: Option<AppStore>,
     ) -> Result<Option<TargetDevice>> {
         if let Some(dev_spec) = self.device.as_deref() {
-            return Ok(Some(TargetDevice::parse_target_device(dev_spec)?));
+            let device = TargetDevice::parse_target_device(dev_spec)?;
+            if let Some(expected_platform) = self.platform {
+                let device_platform = device.platform()?;
+                anyhow::ensure!(
+                    device_platform == expected_platform,
+                    "Specified device `{dev_spec}` targets {device_platform}, which conflicts with `--platform {expected_platform}`"
+                );
+            }
+            return Ok(Some(device));
         }
         if self.first_device {
             return Ok(Some(TargetDevice::first_connected(self.platform)?));
         }
         match mode {
-            BuildMode::Run | BuildMode::Deploy => {
+            BuildMode::Run | BuildMode::Deploy | BuildMode::Debug => {
                 if self.platform == Some(TargetPlatform::Web) {
                     Ok(None)
                 } else {
@@ -443,8 +447,21 @@ impl PlatformTargetArguments {
         Ok(None)
     }
 
-    fn resolve_apple_environment(&self, platform: TargetPlatform) -> Option<AppleTargetEnv> {
-        if self.simulator || (platform == TargetPlatform::Ios && self.arch == Some(TargetArch::X64))
+    fn resolve_apple_environment(
+        &self,
+        platform: TargetPlatform,
+        device: Option<&TargetDevice>,
+        config: &ManifestConfig,
+    ) -> Option<AppleTargetEnv> {
+        let is_sim_device = matches!(
+            device,
+            Some(d) if matches!(d.backend, crate::devices::DeviceBackend::Simulator(_))
+        );
+        let manifest_sim = config.ios_platform_config().simulator.unwrap_or(false);
+        if self.simulator
+            || (platform == TargetPlatform::Ios && manifest_sim)
+            || is_sim_device
+            || (platform == TargetPlatform::Ios && self.arch == Some(TargetArch::X64))
         {
             Some(AppleTargetEnv::Simulator)
         } else if platform == TargetPlatform::Ios {
@@ -454,11 +471,20 @@ impl PlatformTargetArguments {
         }
     }
 
-    fn resolve_linux_standard_library(&self, platform: TargetPlatform) -> Option<LinuxLibcVariant> {
+    fn resolve_linux_standard_library(
+        &self,
+        platform: TargetPlatform,
+        config: &ManifestConfig,
+    ) -> Option<LinuxLibcVariant> {
         if self.musl {
             Some(LinuxLibcVariant::Musl)
         } else if platform == TargetPlatform::Linux {
-            Some(LinuxLibcVariant::Gnu)
+            Some(
+                config
+                    .linux_platform_config()
+                    .libc
+                    .unwrap_or(LinuxLibcVariant::Gnu),
+            )
         } else {
             None
         }
@@ -478,8 +504,8 @@ impl PlatformTargetArguments {
         let format = self.resolve_packaging_container(config, platform, opt, store);
         let android_gradle = self.gradle || config.android_platform_config().use_gradle();
         let provisioning_profile = self.resolve_apple_profile()?;
-        let apple_env = self.resolve_apple_environment(platform);
-        let linux_libc = self.resolve_linux_standard_library(platform);
+        let apple_env = self.resolve_apple_environment(platform, device.as_ref(), config);
+        let linux_libc = self.resolve_linux_standard_library(platform, config);
         let squashfs_backend = self
             .squashfs_backend
             .or(config.linux_platform_config().squashfs_backend);
@@ -500,5 +526,49 @@ impl PlatformTargetArguments {
             api_key,
             android_gradle,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_debug_mode_resolves_device_and_debug_opt() -> Result<()> {
+        let args = PlatformTargetArguments {
+            platform: Some(TargetPlatform::Linux),
+            device: Some("host".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(args.opt_for_mode(BuildMode::Debug), TargetOpt::Debug);
+        let config = ManifestConfig::default();
+        let target = args.build_target_with_mode(&config, BuildMode::Debug)?;
+        assert_eq!(target.optimization_profile(), TargetOpt::Debug);
+        assert!(
+            target.device.is_some(),
+            "BuildMode::Debug should resolve the specified target device"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_sim_device_spec_selects_ios_simulator_env() -> Result<()> {
+        let sim_device = crate::devices::TargetDevice {
+            id: "11111111-2222-3333-4444-555555555555".to_string(),
+            backend: crate::devices::DeviceBackend::Simulator(crate::devices::AppleSimulator {
+                udid: "11111111-2222-3333-4444-555555555555".to_string(),
+                name: "iPhone 16 Pro".to_string(),
+                state: "Booted".to_string(),
+            }),
+        };
+        let args = PlatformTargetArguments::default();
+        let config = ManifestConfig::default();
+        let platform = args.resolve_deployment_platform(None, Some(&sim_device))?;
+        assert_eq!(platform, TargetPlatform::Ios);
+        assert_eq!(
+            args.resolve_apple_environment(platform, Some(&sim_device), &config),
+            Some(AppleTargetEnv::Simulator)
+        );
+        Ok(())
     }
 }

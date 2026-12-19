@@ -1,5 +1,5 @@
 use anyhow::{ensure, Context, Result};
-use crorust_common::identity_keypair::IdentityKeypair;
+use crorust_common::identity_keypair::{verify_rsa_pkcs1_sha256, IdentityKeypair};
 use rasn::prelude::*;
 use rasn_cms::pkcs7_compat::{EncapsulatedContentInfo, SignedData};
 use rasn_cms::{
@@ -7,7 +7,6 @@ use rasn_cms::{
     SignerInfo, CONTENT_SIGNED_DATA,
 };
 use rasn_pkix::Attribute;
-use rsa::{PaddingScheme, PublicKey, RsaPublicKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -21,7 +20,7 @@ pub const SPC_SIPINFO_OID: ConstOid = ConstOid(&[1, 3, 6, 1, 4, 1, 311, 2, 1, 30
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AuthenticodeDigests {
-    pub axci: [u8; 32],
+    pub axci: Option<[u8; 32]>,
 
     pub axbm: [u8; 32],
 
@@ -38,38 +37,55 @@ impl AuthenticodeDigests {
         r.read_exact(&mut magic)?;
         ensure!(&magic == b"APPX", "Invalid SpcIndirectData payload magic");
 
-        let mut axpc = [0u8; 32];
-        let mut axcd = [0u8; 32];
-        let mut axct = [0u8; 32];
-        let mut axbm = [0u8; 32];
-        let mut axci = [0u8; 32];
+        let mut axpc: Option<[u8; 32]> = None;
+        let mut axcd: Option<[u8; 32]> = None;
+        let mut axct: Option<[u8; 32]> = None;
+        let mut axbm: Option<[u8; 32]> = None;
+        let mut axci: Option<[u8; 32]> = None;
 
         let mut tag = [0u8; 4];
         for _ in 0..5 {
             if r.read_exact(&mut tag).is_err() {
                 break;
             }
+            let mut buf = [0u8; 32];
             match &tag {
-                b"AXPC" => r.read_exact(&mut axpc)?,
-                b"AXCD" => r.read_exact(&mut axcd)?,
-                b"AXCT" => r.read_exact(&mut axct)?,
-                b"AXBM" => r.read_exact(&mut axbm)?,
-                b"AXCI" => r.read_exact(&mut axci)?,
-                _ => break,
+                b"AXPC" => {
+                    r.read_exact(&mut buf)?;
+                    axpc = Some(buf);
+                }
+                b"AXCD" => {
+                    r.read_exact(&mut buf)?;
+                    axcd = Some(buf);
+                }
+                b"AXCT" => {
+                    r.read_exact(&mut buf)?;
+                    axct = Some(buf);
+                }
+                b"AXBM" => {
+                    r.read_exact(&mut buf)?;
+                    axbm = Some(buf);
+                }
+                b"AXCI" => {
+                    r.read_exact(&mut buf)?;
+                    axci = Some(buf);
+                }
+                _ => anyhow::bail!("Unknown APPX digest tag in SpcIndirectData: {:?}", tag),
             }
         }
 
         Ok(Self {
             axci,
-            axbm,
-            axct,
-            axcd,
-            axpc,
+            axbm: axbm.context("Missing mandatory AXBM digest in SpcIndirectData")?,
+            axct: axct.context("Missing mandatory AXCT digest in SpcIndirectData")?,
+            axcd: axcd.context("Missing mandatory AXCD digest in SpcIndirectData")?,
+            axpc: axpc.context("Missing mandatory AXPC digest in SpcIndirectData")?,
         })
     }
 
     pub fn encode_spc_payload(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(184);
+        let cap = if self.axci.is_some() { 184 } else { 148 };
+        let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(b"APPX");
         out.extend_from_slice(b"AXPC");
         out.extend_from_slice(&self.axpc);
@@ -79,8 +95,11 @@ impl AuthenticodeDigests {
         out.extend_from_slice(&self.axct);
         out.extend_from_slice(b"AXBM");
         out.extend_from_slice(&self.axbm);
-        out.extend_from_slice(b"AXCI");
-        out.extend_from_slice(&self.axci);
+        // AXCI is only present when AppxMetadata/CodeIntegrity.cat is bundled.
+        if let Some(axci) = &self.axci {
+            out.extend_from_slice(b"AXCI");
+            out.extend_from_slice(axci);
+        }
         out
     }
 }
@@ -155,23 +174,56 @@ struct MsixIndirectDataEnvelope {
     content: MsixIndirectDataEnvelopeContent,
 }
 
-#[derive(AsnType, Clone, Debug, Eq, Decode, Encode, PartialEq)]
-struct MsixSignedPayload {
-    indirect_data: MsixIndirectDataEnvelope,
+/// Strips the single outer ASN.1 DER `SEQUENCE` (tag `0x30`) Tag-Length header from a
+/// DER-encoded TLV, returning the exact value octets while enforcing minimal DER length encoding.
+pub fn strip_der_tlv_header(der: &[u8]) -> Result<&[u8]> {
+    ensure!(
+        !der.is_empty() && der[0] == 0x30,
+        "Expected DER SEQUENCE tag 0x30, got 0x{:02x}",
+        der.first().copied().unwrap_or(0)
+    );
+    ensure!(der.len() >= 2, "DER TLV payload is too short");
+    let len_byte = der[1];
+    let (header_len, value_len) = if (len_byte & 0x80) == 0 {
+        (2usize, len_byte as usize)
+    } else {
+        let num_len_bytes = (len_byte & 0x7f) as usize;
+        ensure!(
+            num_len_bytes > 0 && num_len_bytes <= 4 && der.len() >= 2 + num_len_bytes,
+            "Invalid DER indefinite or oversized length"
+        );
+        ensure!(
+            der[2] != 0x00,
+            "Non-minimal DER length encoding (leading zero byte)"
+        );
+        let mut len = 0usize;
+        for &b in &der[2..2 + num_len_bytes] {
+            len = (len << 8) | (b as usize);
+        }
+        ensure!(
+            len >= 128,
+            "Non-minimal DER length encoding (length {len} fits in short form)"
+        );
+        (2 + num_len_bytes, len)
+    };
+    ensure!(
+        der.len() == header_len + value_len,
+        "DER TLV length mismatch: header={header_len} value={value_len} total={}",
+        der.len()
+    );
+    Ok(&der[header_len..])
 }
 
 pub fn compute_authenticode_envelope(
     signer: &IdentityKeypair,
     digests: &AuthenticodeDigests,
 ) -> Result<Vec<u8>> {
-    let appx_payload = MsixSignedPayload {
-        indirect_data: MsixIndirectDataEnvelope {
-            sip_info: Default::default(),
-            content: MsixIndirectDataEnvelopeContent::new(digests.encode_spc_payload()),
-        },
+    let indirect_data = MsixIndirectDataEnvelope {
+        sip_info: Default::default(),
+        content: MsixIndirectDataEnvelopeContent::new(digests.encode_spc_payload()),
     };
-    let payload_der = rasn::der::encode(&appx_payload)
-        .map_err(|e| anyhow::anyhow!("Failed encoding MsixSignedPayload: {e}"))?;
+    let payload_der = rasn::der::encode(&indirect_data)
+        .map_err(|e| anyhow::anyhow!("Failed encoding SpcIndirectDataContent: {e}"))?;
 
     let encapsulated_info = EncapsulatedContentInfo {
         content_type: SPC_INDIRECT_DATA_OID.into(),
@@ -197,12 +249,11 @@ pub fn compute_authenticode_envelope(
     Ok(output_p7x)
 }
 
-#[allow(clippy::mutable_key_type)]
 fn build_pkcs7_signed_data(
     signing_key: &IdentityKeypair,
     encapsulated_info: EncapsulatedContentInfo,
 ) -> Result<SignedData> {
-    let payload_slice = &encapsulated_info.content.as_bytes()[8..];
+    let payload_slice = strip_der_tlv_header(encapsulated_info.content.as_bytes())?;
     let content_digest = Sha256::digest(payload_slice);
     let signing_cert = signing_key.x509_certificate();
 
@@ -225,15 +276,19 @@ fn build_pkcs7_signed_data(
             |e| anyhow::anyhow!("Failed DER-encoding MessageDigest: {e}"),
         )?));
 
-    let mut signed_attrs = SetOf::default();
-    signed_attrs.insert(Attribute {
-        r#type: Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_CONTENT_TYPE.into(),
-        values: type_val_set,
-    });
-    signed_attrs.insert(Attribute {
-        r#type: Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_MESSAGE_DIGEST.into(),
-        values: digest_val_set,
-    });
+    #[allow(clippy::mutable_key_type)]
+    let signed_attrs = {
+        let mut set = SetOf::default();
+        set.insert(Attribute {
+            r#type: Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_CONTENT_TYPE.into(),
+            values: type_val_set,
+        });
+        set.insert(Attribute {
+            r#type: Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_MESSAGE_DIGEST.into(),
+            values: digest_val_set,
+        });
+        set
+    };
 
     let der_attrs = rasn::der::encode(&signed_attrs)
         .map_err(|e| anyhow::anyhow!("Failed DER-encoding signed_attrs: {e}"))?;
@@ -250,34 +305,41 @@ fn build_pkcs7_signed_data(
         digest_algorithm: sha256_alg.clone(),
         signed_attrs: Some(signed_attrs),
         signature_algorithm: AlgorithmIdentifier {
-            algorithm: Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS1.into(),
+            algorithm: Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS1_RSA.into(),
             parameters: Some(Any::new(vec![5, 0])),
         },
         signature: OctetString::from(rsa_sig.to_vec()),
         unsigned_attrs: None,
     };
 
+    #[allow(clippy::mutable_key_type)]
+    let digest_algorithms = {
+        let mut set = SetOf::default();
+        set.insert(sha256_alg);
+        set
+    };
+    #[allow(clippy::mutable_key_type)]
+    let certificates = {
+        let mut set = SetOf::default();
+        set.insert(CertificateChoices::Certificate(Box::new(
+            signing_cert.clone(),
+        )));
+        set
+    };
+    #[allow(clippy::mutable_key_type)]
+    let signer_infos = {
+        let mut set = SetOf::default();
+        set.insert(signer_record);
+        set
+    };
+
     Ok(SignedData {
         version: 1.into(),
-        digest_algorithms: {
-            let mut set = SetOf::default();
-            set.insert(sha256_alg);
-            set
-        },
+        digest_algorithms,
         encap_content_info: encapsulated_info,
-        certificates: Some({
-            let mut set = SetOf::default();
-            set.insert(CertificateChoices::Certificate(Box::new(
-                signing_cert.clone(),
-            )));
-            set
-        }),
+        certificates: Some(certificates),
         crls: None,
-        signer_infos: {
-            let mut set = SetOf::default();
-            set.insert(signer_record);
-            set
-        },
+        signer_infos,
     })
 }
 
@@ -289,8 +351,16 @@ pub fn parse_authenticode_signature(signature_data: &[u8]) -> Result<Authenticod
 
     let info: ContentInfo = rasn::der::decode(&signature_data[4..])
         .map_err(|e| anyhow::anyhow!("Failed decoding ContentInfo: {e}"))?;
+    ensure!(
+        CONTENT_SIGNED_DATA == info.content_type,
+        "Unexpected ContentInfo OID in AppxSignature.p7x"
+    );
     let data: SignedData = rasn::der::decode(info.content.as_bytes())
         .map_err(|e| anyhow::anyhow!("Failed decoding SignedData: {e}"))?;
+    ensure!(
+        SPC_INDIRECT_DATA_OID == data.encap_content_info.content_type,
+        "Unexpected EncapsulatedContentInfo OID in AppxSignature.p7x"
+    );
 
     let signer_info = data
         .signer_infos
@@ -298,35 +368,110 @@ pub fn parse_authenticode_signature(signature_data: &[u8]) -> Result<Authenticod
         .next()
         .context("AppxSignature.p7x contains no SignerInfo")?;
 
-    let indirect_body = &data.encap_content_info.content.as_bytes()[8..];
+    let rsa_oid = ObjectIdentifier::from(Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS1_RSA);
+    let sha256_rsa_oid = ObjectIdentifier::new_unchecked(vec![1, 2, 840, 113549, 1, 1, 11].into());
+    ensure!(
+        signer_info.signature_algorithm.algorithm == rsa_oid
+            || signer_info.signature_algorithm.algorithm == sha256_rsa_oid,
+        "Invalid SignerInfo signatureAlgorithm OID in AppxSignature.p7x: {:?}",
+        signer_info.signature_algorithm.algorithm
+    );
+
+    let indirect_body = strip_der_tlv_header(data.encap_content_info.content.as_bytes())?;
     let indirect_digest = Sha256::digest(indirect_body);
 
-    if let Some(ref certs) = data.certificates {
-        if let Some(CertificateChoices::Certificate(cert)) = certs.iter().next() {
-            let spki_der = rasn::der::encode(&cert.tbs_certificate.subject_public_key_info)
-                .map_err(|e| anyhow::anyhow!("Failed encoding SPKI: {e}"))?;
-            let pubkey: RsaPublicKey = rsa::pkcs8::DecodePublicKey::from_public_key_der(&spki_der)
-                .context("Failed decoding RSA public key from certificate")?;
+    let certs = data
+        .certificates
+        .as_ref()
+        .context("AppxSignature.p7x contains no embedded certificates")?;
+    let cert = match &signer_info.sid {
+        SignerIdentifier::IssuerAndSerialNumber(ias) => certs
+            .iter()
+            .find_map(|choice| match choice {
+                CertificateChoices::Certificate(c)
+                    if c.tbs_certificate.issuer == ias.issuer
+                        && c.tbs_certificate.serial_number == ias.serial_number =>
+                {
+                    Some(c)
+                }
+                _ => None,
+            })
+            .context(
+                "Signer certificate matching IssuerAndSerialNumber not found in AppxSignature.p7x",
+            )?,
+        _ => match certs
+            .iter()
+            .next()
+            .context("AppxSignature.p7x certificate set is empty")?
+        {
+            CertificateChoices::Certificate(c) => c,
+            _ => anyhow::bail!("Unsupported certificate choice in AppxSignature.p7x"),
+        },
+    };
 
-            let verify_digest = if let Some(ref attrs) = signer_info.signed_attrs {
-                let encoded_attrs = rasn::der::encode(attrs)
-                    .map_err(|e| anyhow::anyhow!("Failed encoding signed_attrs: {e}"))?;
-                Sha256::digest(&encoded_attrs)
-            } else {
-                indirect_digest
-            };
+    let pubkey_pkcs1 = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key
+        .as_raw_slice();
 
-            let padding = PaddingScheme::new_pkcs1v15_sign::<Sha256>();
-            pubkey
-                .verify(padding, &verify_digest, signer_info.signature.as_ref())
-                .context("AppxSignature.p7x RSA signature verification failed")?;
+    let message_to_verify: Vec<u8> = if let Some(ref attrs) = signer_info.signed_attrs {
+        let content_type_oid =
+            ObjectIdentifier::from(Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_CONTENT_TYPE);
+        let msg_digest_oid =
+            ObjectIdentifier::from(Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_MESSAGE_DIGEST);
+        let spc_oid = ObjectIdentifier::from(SPC_INDIRECT_DATA_OID);
+        let mut found_content_type = false;
+        let mut found_digest_match = false;
+        for attr in attrs.iter() {
+            if attr.r#type == content_type_oid {
+                if let Some(any_val) = attr.values.iter().next() {
+                    let oid: ObjectIdentifier = rasn::der::decode(any_val.as_bytes())
+                        .map_err(|e| anyhow::anyhow!("Invalid ContentType attribute DER: {e}"))?;
+                    ensure!(
+                        oid == spc_oid,
+                        "AppxSignature.p7x PKCS#9 ContentType does not match SPC_INDIRECT_DATA_OID"
+                    );
+                    found_content_type = true;
+                }
+            } else if attr.r#type == msg_digest_oid {
+                if let Some(any_val) = attr.values.iter().next() {
+                    let octet: OctetString = rasn::der::decode(any_val.as_bytes())
+                        .map_err(|e| anyhow::anyhow!("Invalid MessageDigest attribute DER: {e}"))?;
+                    ensure!(
+                        octet.as_ref() == indirect_digest.as_slice(),
+                        "AppxSignature.p7x PKCS#9 MessageDigest does not match SpcIndirectDataContent digest"
+                    );
+                    found_digest_match = true;
+                }
+            }
         }
-    }
+        ensure!(
+            found_content_type,
+            "AppxSignature.p7x signed_attrs missing PKCS#9 ContentType attribute"
+        );
+        ensure!(
+            found_digest_match,
+            "AppxSignature.p7x signed_attrs missing PKCS#9 MessageDigest attribute"
+        );
+        rasn::der::encode(attrs)
+            .map_err(|e| anyhow::anyhow!("Failed encoding signed_attrs: {e}"))?
+    } else {
+        indirect_body.to_vec()
+    };
 
-    let payload: MsixSignedPayload = rasn::der::decode(data.encap_content_info.content.as_bytes())
-        .map_err(|e| anyhow::anyhow!("Failed decoding MsixSignedPayload: {e}"))?;
+    verify_rsa_pkcs1_sha256(
+        pubkey_pkcs1,
+        &message_to_verify,
+        signer_info.signature.as_ref(),
+    )
+    .context("AppxSignature.p7x RSA signature verification failed")?;
 
-    let mut spc_slice = payload.indirect_data.content.payload.as_ref();
+    let payload: MsixIndirectDataEnvelope =
+        rasn::der::decode(data.encap_content_info.content.as_bytes())
+            .map_err(|e| anyhow::anyhow!("Failed decoding SpcIndirectDataContent: {e}"))?;
+
+    let mut spc_slice = payload.content.payload.as_ref();
     AuthenticodeDigests::read_from_spc(&mut spc_slice)
 }
 

@@ -1,0 +1,485 @@
+use super::env_builder::CargoCompilationEnvironment;
+use crate::{TargetArch, TargetCompilationUnit};
+use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+
+impl CargoCompilationEnvironment {
+    pub fn attach_android_ndk_sysroot(
+        &mut self,
+        ndk_sysroot: &Path,
+        minimum_sdk_level: u32,
+    ) -> Result<()> {
+        let canonical_sysroot = dunce::canonicalize(ndk_sysroot)?;
+        let ndk_abi_triple = self.target.android_ndk_triple();
+        assert_eq!(Some(ndk_abi_triple), self.target_triple);
+
+        let lib_dir = canonical_sysroot
+            .join("usr")
+            .join("lib")
+            .join(ndk_abi_triple);
+
+        let mut available_sdks = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&lib_dir) {
+            for entry in entries.flatten() {
+                if let Ok(sdk_num) = entry.file_name().to_string_lossy().parse::<u32>() {
+                    available_sdks.push(sdk_num);
+                }
+            }
+        }
+
+        let chosen_sdk_level = available_sdks
+            .iter()
+            .copied()
+            .filter(|&level| level <= minimum_sdk_level)
+            .max()
+            .or_else(|| available_sdks.iter().copied().min())
+            .with_context(|| {
+                format!(
+                    "Android NDK directory `{}` contains no API level libraries",
+                    lib_dir.display()
+                )
+            })?;
+
+        let versioned_ndk_target = format!("{ndk_abi_triple}{chosen_sdk_level}");
+        // The NDK ships its own llvm-ar next to clang: <ndk>/toolchains/llvm/prebuilt/<host>/bin
+        let ndk_bin: Vec<PathBuf> = canonical_sysroot
+            .parent()
+            .map(|p| vec![p.join("bin")])
+            .unwrap_or_default();
+        self.configure_llvm_toolchain(Some("lld"), &ndk_bin)?;
+        self.configure_sysroot_path(&canonical_sysroot);
+
+        self.append_c_compiler_flag(&format!("--target={versioned_ndk_target}"));
+        self.append_cxx_compiler_flag("-stdlib=libc++");
+
+        let api_lib_dir = lib_dir.join(chosen_sdk_level.to_string());
+        let clean_api_lib = crorust_common::sanitize_path(&api_lib_dir);
+        let clean_lib = crorust_common::sanitize_path(&lib_dir);
+
+        self.append_linker_arg(&format!("--target={versioned_ndk_target}"));
+        self.append_linker_arg(&format!("-B{clean_api_lib}"));
+        self.append_linker_arg(&format!("-L{clean_api_lib}"));
+        self.append_linker_arg(&format!("-L{clean_lib}"));
+
+        if let Some(runtime_lib_dir) =
+            find_ndk_clang_lib_dir(&canonical_sysroot, self.target.target_arch())
+        {
+            let clean_runtime = crorust_common::sanitize_path(&runtime_lib_dir);
+            self.append_linker_arg(&format!("-L{clean_runtime}"));
+        }
+
+        Ok(())
+    }
+
+    pub fn attach_windows_sdk_sysroot(
+        &mut self,
+        sdk_root: &Path,
+        target: TargetCompilationUnit,
+    ) -> Result<()> {
+        let canonical_root = dunce::canonicalize(sdk_root)?;
+        let arch_dir_name = match target.target_arch() {
+            TargetArch::X64 => "x86_64",
+            TargetArch::Arm64 => "arm64",
+        };
+
+        self.configure_msvc_toolchain()?;
+
+        // Suppress MSVC STL1000 static assertion ("Unexpected compiler version, expected Clang 19.0.0 or newer")
+        // when compiling C++ sources (e.g. libmimalloc-sys) with Clang 18 on Linux/macOS cross-compilation hosts.
+        self.define_macro_constant("_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "1");
+
+        let resolve_case_insensitive = |relative: &str| -> PathBuf {
+            crorust_common::case_fold_lookup(&canonical_root, Path::new(relative))
+                .unwrap_or_else(|| canonical_root.join(relative))
+        };
+
+        let include_crt = resolve_case_insensitive("crt/include");
+        let include_um = resolve_case_insensitive("sdk/include/um");
+        let include_ucrt = resolve_case_insensitive("sdk/include/ucrt");
+        let include_shared = resolve_case_insensitive("sdk/include/shared");
+
+        self.append_msvc_include_dir(&include_crt);
+        self.append_msvc_include_dir(&include_um);
+        self.append_msvc_include_dir(&include_ucrt);
+        self.append_msvc_include_dir(&include_shared);
+
+        let lib_crt = resolve_case_insensitive(&format!("crt/lib/{arch_dir_name}"));
+        let lib_um = resolve_case_insensitive(&format!("sdk/lib/um/{arch_dir_name}"));
+        let lib_ucrt = resolve_case_insensitive(&format!("sdk/lib/ucrt/{arch_dir_name}"));
+
+        self.append_library_search_dir(&lib_crt);
+        self.append_library_search_dir(&lib_um);
+        self.append_library_search_dir(&lib_ucrt);
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let overlay_yaml = canonical_root.join(".crorust_clang_vfs.yaml");
+            let include_tree = vec![include_crt, include_um, include_ucrt, include_shared];
+            if crorust_common::generate_clang_vfs_overlay(&overlay_yaml, &include_tree).is_ok() {
+                let overlay_arg = crorust_common::sanitize_path(&overlay_yaml);
+                // Note: c_compiler_flags is automatically prepended to CXXFLAGS in execute_compilation_task,
+                // so appending here applies the overlay cleanly to both C and C++ without duplicate flags.
+                self.append_c_compiler_flag("-vfsoverlay");
+                self.append_c_compiler_flag(&overlay_arg);
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn attach_macos_sdk_sysroot(
+        &mut self,
+        sdk_root: &Path,
+        target: TargetCompilationUnit,
+        min_os_release: &str,
+    ) -> Result<()> {
+        let canonical_sdk = dunce::canonicalize(sdk_root)?;
+        let triple_name = target.rust_target_triple()?;
+
+        #[cfg(not(target_os = "macos"))]
+        self.execution_command.env("SDKROOT", &canonical_sdk);
+
+        let linker_flavor = if cfg!(target_os = "macos") {
+            None
+        } else {
+            Some("lld")
+        };
+        self.configure_llvm_toolchain(linker_flavor, &[])?;
+        self.configure_sysroot_path(&canonical_sdk);
+
+        self.append_cxx_compiler_flag("-stdlib=libc++");
+        self.append_c_compiler_flag(&format!("-mmacosx-version-min={min_os_release}"));
+        self.append_c_compiler_flag(&format!("--target={triple_name}"));
+
+        self.append_linker_arg(&format!("--target={triple_name}"));
+        self.append_linker_arg(&format!("-mmacosx-version-min={min_os_release}"));
+        self.append_linker_arg("-rpath");
+        self.append_linker_arg("@executable_path/../Frameworks");
+
+        let resolve_path = |subpath: &str| -> PathBuf {
+            crorust_common::case_fold_lookup(&canonical_sdk, Path::new(subpath))
+                .unwrap_or_else(|| canonical_sdk.join(subpath))
+        };
+
+        let lib_system = resolve_path("usr/lib");
+        let lib_subsystem = resolve_path("usr/lib/system");
+        let sys_frameworks = resolve_path("System/Library/Frameworks");
+        let private_frameworks = resolve_path("System/Library/PrivateFrameworks");
+
+        self.append_library_search_dir(&lib_system);
+        self.append_library_search_dir(&lib_subsystem);
+        self.append_framework_search_dir(&sys_frameworks);
+        self.append_framework_search_dir(&private_frameworks);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let overlay_yaml = canonical_sdk.join(".crorust_clang_vfs.yaml");
+            let inc_dirs = vec![resolve_path("usr/include"), sys_frameworks];
+            if crorust_common::generate_clang_vfs_overlay(&overlay_yaml, &inc_dirs).is_ok() {
+                let vfs_clean = crorust_common::sanitize_path(&overlay_yaml);
+                self.append_c_compiler_flag("-ivfsoverlay");
+                self.append_c_compiler_flag(&vfs_clean);
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn attach_ios_sdk_sysroot(
+        &mut self,
+        sdk_root: &Path,
+        target: TargetCompilationUnit,
+        min_os_release: &str,
+    ) -> Result<()> {
+        let canonical_sdk = dunce::canonicalize(sdk_root)?;
+        let triple_name = target.rust_target_triple()?;
+
+        #[cfg(not(target_os = "macos"))]
+        self.execution_command.env("SDKROOT", &canonical_sdk);
+
+        let linker_flavor = if cfg!(target_os = "macos") {
+            None
+        } else {
+            Some("lld")
+        };
+        self.configure_llvm_toolchain(linker_flavor, &[])?;
+        self.configure_sysroot_path(&canonical_sdk);
+        self.append_cxx_compiler_flag("-stdlib=libc++");
+
+        let version_flag = target
+            .apple_version_min_flag(min_os_release)
+            .unwrap_or_else(|| format!("-miphoneos-version-min={min_os_release}"));
+
+        self.append_c_compiler_flag(&version_flag);
+        self.append_c_compiler_flag(&format!("--target={triple_name}"));
+
+        self.append_linker_arg(&format!("--target={triple_name}"));
+        self.append_linker_arg(&version_flag);
+        self.append_linker_arg("-rpath");
+        self.append_linker_arg("@executable_path/Frameworks");
+
+        let resolve_path = |subpath: &str| -> PathBuf {
+            crorust_common::case_fold_lookup(&canonical_sdk, Path::new(subpath))
+                .unwrap_or_else(|| canonical_sdk.join(subpath))
+        };
+
+        let sys_frameworks = resolve_path("System/Library/Frameworks");
+        self.append_library_search_dir(&resolve_path("usr/lib"));
+        self.append_framework_search_dir(&sys_frameworks);
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let overlay_yaml = canonical_sdk.join(".crorust_clang_vfs.yaml");
+            let inc_dirs = vec![resolve_path("usr/include"), sys_frameworks];
+            if crorust_common::generate_clang_vfs_overlay(&overlay_yaml, &inc_dirs).is_ok() {
+                let vfs_clean = crorust_common::sanitize_path(&overlay_yaml);
+                self.append_c_compiler_flag("-ivfsoverlay");
+                self.append_c_compiler_flag(&vfs_clean);
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn attach_linux_sysroot(
+        &mut self,
+        sysroot_path: &Path,
+        target: TargetCompilationUnit,
+    ) -> Result<()> {
+        let canonical_sysroot = dunce::canonicalize(sysroot_path)?;
+        let triple_name = target.rust_target_triple()?;
+
+        self.configure_llvm_toolchain(Some("lld"), &[])?;
+        self.configure_sysroot_path(&canonical_sysroot);
+
+        self.append_c_compiler_flag(&format!("--target={triple_name}"));
+        self.append_cxx_compiler_flag("-stdlib=libc++");
+
+        self.append_linker_arg(&format!("--target={triple_name}"));
+        self.append_linker_arg("-Wl,-rpath,$ORIGIN/lib");
+        self.append_linker_arg("-Wl,-z,origin");
+
+        let usr_lib = canonical_sysroot.join("usr").join("lib");
+        let base_lib = canonical_sysroot.join("lib");
+        self.append_library_search_dir(&usr_lib);
+        self.append_library_search_dir(&base_lib);
+
+        let multiarch_triplet = match target.target_arch() {
+            TargetArch::X64 => "x86_64-linux-gnu",
+            TargetArch::Arm64 => "aarch64-linux-gnu",
+        };
+        let multiarch_usr_lib = usr_lib.join(multiarch_triplet);
+        let multiarch_base_lib = base_lib.join(multiarch_triplet);
+        if multiarch_usr_lib.is_dir() {
+            self.append_library_search_dir(&multiarch_usr_lib);
+        }
+        if multiarch_base_lib.is_dir() {
+            self.append_library_search_dir(&multiarch_base_lib);
+        }
+
+        Ok(())
+    }
+}
+
+pub fn find_ndk_clang_lib_dir(ndk_sysroot: &Path, arch: TargetArch) -> Option<PathBuf> {
+    let toolchain_parent = ndk_sysroot.parent()?;
+    let abi_subfolder = match arch {
+        TargetArch::Arm64 => "aarch64",
+        TargetArch::X64 => "x86_64",
+    };
+
+    for candidate_lib in &["lib", "lib64"] {
+        let base_clang = toolchain_parent.join(candidate_lib).join("clang");
+        if base_clang.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&base_clang) {
+                for node in entries.flatten() {
+                    let runtime_path = node.path().join("lib").join("linux").join(abi_subfolder);
+                    if runtime_path.is_dir() {
+                        return Some(runtime_path);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::target::{TargetArch, TargetCompilationUnit, TargetOpt, TargetPlatform};
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn test_windows_sdk_sysroot_injects_stl_version_mismatch_guard() {
+        let _env_lock = crate::core::env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let fake_cl = temp.path().join("fake-clang-cl");
+        std::fs::write(&fake_cl, "").unwrap();
+        let fake_lib = temp.path().join("fake-llvm-lib");
+        std::fs::write(&fake_lib, "").unwrap();
+
+        let _cl_guard = EnvVarGuard::set("CRORUST_CLANG_CL", &fake_cl);
+        let _lib_guard = EnvVarGuard::set("CRORUST_LLVM_LIB", &fake_lib);
+
+        let sdk_root = temp.path().join("Windows.sdk").join("10.0.22621.0");
+        std::fs::create_dir_all(sdk_root.join("crt").join("include")).unwrap();
+        std::fs::create_dir_all(sdk_root.join("sdk").join("include").join("um")).unwrap();
+        std::fs::create_dir_all(sdk_root.join("sdk").join("include").join("ucrt")).unwrap();
+        std::fs::create_dir_all(sdk_root.join("sdk").join("include").join("shared")).unwrap();
+        std::fs::create_dir_all(sdk_root.join("crt").join("lib").join("x86_64")).unwrap();
+        std::fs::create_dir_all(sdk_root.join("sdk").join("lib").join("um").join("x86_64"))
+            .unwrap();
+        std::fs::create_dir_all(sdk_root.join("sdk").join("lib").join("ucrt").join("x86_64"))
+            .unwrap();
+
+        let dummy_target =
+            TargetCompilationUnit::new(TargetPlatform::Windows, TargetArch::X64, TargetOpt::Debug);
+
+        let mut env = CargoCompilationEnvironment::new(
+            dummy_target,
+            &[],
+            false,
+            temp.path(),
+            &temp.path().join("target"),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        env.attach_windows_sdk_sysroot(&sdk_root, dummy_target)
+            .unwrap();
+
+        let cflags = env.c_compiler_flags_for_test();
+        assert!(
+            cflags.contains("-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH=1"),
+            "Expected _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH macro definition in CFLAGS"
+        );
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let count = cflags.matches("-vfsoverlay").count();
+            assert_eq!(
+                count, 1,
+                "Expected exactly 1 -vfsoverlay flag in CFLAGS, found {}",
+                count
+            );
+        }
+    }
+
+    #[test]
+    fn test_macos_sdk_sysroot_vfs_overlay_on_non_macos() {
+        let temp = tempfile::tempdir().unwrap();
+        let sdk_root = temp.path().join("MacOSX.sdk");
+        std::fs::create_dir_all(sdk_root.join("usr/lib/system")).unwrap();
+        std::fs::create_dir_all(sdk_root.join("usr/include")).unwrap();
+        std::fs::create_dir_all(sdk_root.join("System/Library/Frameworks")).unwrap();
+        std::fs::create_dir_all(sdk_root.join("System/Library/PrivateFrameworks")).unwrap();
+
+        let dummy_target =
+            TargetCompilationUnit::new(TargetPlatform::Macos, TargetArch::Arm64, TargetOpt::Debug);
+
+        let mut env = CargoCompilationEnvironment::new(
+            dummy_target,
+            &[],
+            false,
+            temp.path(),
+            &temp.path().join("target"),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        env.attach_macos_sdk_sysroot(&sdk_root, dummy_target, "11.0")
+            .unwrap();
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let cflags = env.c_compiler_flags_for_test();
+            let cxxflags = env.cxx_compiler_flags_for_test();
+            assert!(
+                cflags.contains("-ivfsoverlay"),
+                "Expected -ivfsoverlay in CFLAGS for macOS cross-compilation on non-macOS hosts"
+            );
+            assert!(
+                !cxxflags.contains("-ivfsoverlay"),
+                "CXXFLAGS should not duplicate -ivfsoverlay since execute_compilation_task prepends CFLAGS"
+            );
+            assert!(
+                sdk_root.join(".crorust_clang_vfs.yaml").exists(),
+                "Expected .crorust_clang_vfs.yaml to be generated in SDK root"
+            );
+        }
+    }
+
+    #[test]
+    fn test_ios_sdk_sysroot_vfs_overlay_on_non_macos() {
+        let temp = tempfile::tempdir().unwrap();
+        let sdk_root = temp.path().join("iPhoneOS.sdk");
+        std::fs::create_dir_all(sdk_root.join("usr/lib")).unwrap();
+        std::fs::create_dir_all(sdk_root.join("usr/include")).unwrap();
+        std::fs::create_dir_all(sdk_root.join("System/Library/Frameworks")).unwrap();
+
+        let dummy_target =
+            TargetCompilationUnit::new(TargetPlatform::Ios, TargetArch::Arm64, TargetOpt::Debug);
+
+        let mut env = CargoCompilationEnvironment::new(
+            dummy_target,
+            &[],
+            false,
+            temp.path(),
+            &temp.path().join("target"),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        env.attach_ios_sdk_sysroot(&sdk_root, dummy_target, "14.0")
+            .unwrap();
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let cflags = env.c_compiler_flags_for_test();
+            let cxxflags = env.cxx_compiler_flags_for_test();
+            assert!(
+                cflags.contains("-ivfsoverlay"),
+                "Expected -ivfsoverlay in CFLAGS for iOS cross-compilation on non-macOS hosts"
+            );
+            assert!(
+                !cxxflags.contains("-ivfsoverlay"),
+                "CXXFLAGS should not duplicate -ivfsoverlay since execute_compilation_task prepends CFLAGS"
+            );
+            assert!(
+                sdk_root.join(".crorust_clang_vfs.yaml").exists(),
+                "Expected .crorust_clang_vfs.yaml to be generated in SDK root"
+            );
+        }
+    }
+}

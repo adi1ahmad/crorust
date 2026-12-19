@@ -92,7 +92,12 @@ pub fn well_known_llvm_dirs() -> Vec<PathBuf> {
     .collect()
 }
 
-/// Directory where symlink shims are created.
+/// Directory where symlink shims are created under a specific cache root.
+pub fn shim_dir_for_cache(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("shims")
+}
+
+/// Default global directory where symlink shims are created when no scoped cache is provided.
 pub fn default_shim_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -185,8 +190,23 @@ fn is_apple_clang(path: &Path) -> bool {
 }
 
 /// Checks for an executable file named `name` in the given directories.
+/// On Windows, checks `<name>.exe` first (when `name` does not already end with `.exe`)
+/// before falling back to the bare filename.
 fn lookup_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    dirs.iter().map(|d| d.join(name)).find(|p| p.is_file())
+    for dir in dirs {
+        #[cfg(windows)]
+        if !name.to_ascii_lowercase().ends_with(".exe") {
+            let with_exe = dir.join(format!("{name}.exe"));
+            if with_exe.is_file() {
+                return Some(with_exe);
+            }
+        }
+        let direct = dir.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    None
 }
 
 fn lookup(
@@ -479,5 +499,21 @@ mod tests {
             dirs.contains(&PathBuf::from("/opt/homebrew/opt/lld/bin")),
             "well_known_llvm_dirs must contain macOS Apple Silicon lld prefix"
         );
+    }
+
+    #[test]
+    fn test_lookup_in_dirs_resolves_host_executable() {
+        let t = tempfile::tempdir().unwrap();
+        let extra = t.path().join("llvm_bin");
+        std::fs::create_dir_all(&extra).unwrap();
+
+        #[cfg(windows)]
+        let expected = extra.join("clang.exe");
+        #[cfg(not(windows))]
+        let expected = extra.join("clang");
+
+        std::fs::write(&expected, b"stub").unwrap();
+        let found = lookup_in_dirs("clang", std::slice::from_ref(&extra));
+        assert_eq!(found, Some(expected));
     }
 }

@@ -44,28 +44,34 @@ impl PickedFile {
     }
 }
 
+const MAX_QUEUED_PICKED_FILES: usize = 64;
+
 #[derive(Default)]
 struct SharedDialogState {
     generation: u64,
-    file: Option<Arc<PickedFile>>,
+    queue: Vec<(u64, Arc<PickedFile>)>,
 }
 
 static SHARED_DIALOG_STATE: Mutex<SharedDialogState> = Mutex::new(SharedDialogState {
     generation: 0,
-    file: None,
+    queue: Vec::new(),
 });
 
 pub fn deliver_picked_file(file: PickedFile) {
     let mut state = SHARED_DIALOG_STATE.lock().unwrap();
     state.generation += 1;
-    state.file = Some(Arc::new(file));
+    let item_gen = state.generation;
+    if state.queue.len() >= MAX_QUEUED_PICKED_FILES {
+        state.queue.remove(0);
+    }
+    state.queue.push((item_gen, Arc::new(file)));
 }
 
-/// Explicitly clears the retained picked file from global static memory.
+/// Explicitly clears the retained picked files from global static memory.
 /// Call this once active views have ingested or copied the file content to prevent memory leaks.
 pub fn clear_picked_file() {
     let mut state = SHARED_DIALOG_STATE.lock().unwrap();
-    state.file = None;
+    state.queue.clear();
 }
 
 pub fn deliver_picked_path(path: Option<PathBuf>) {
@@ -79,13 +85,23 @@ pub fn deliver_picked_path(path: Option<PathBuf>) {
     }
 }
 
+pub fn deliver_picked_paths(paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        deliver_picked_path(None);
+        return;
+    }
+    for path in paths {
+        deliver_picked_path(Some(path));
+    }
+}
+
 pub fn poll_picked_file_subscriber(last_seen_gen: &mut u64) -> Option<Arc<PickedFile>> {
     let state = SHARED_DIALOG_STATE.lock().unwrap();
-    if state.generation > *last_seen_gen
-        && let Some(ref file) = state.file
-    {
-        *last_seen_gen = state.generation;
-        return Some(file.clone());
+    for (item_gen, file) in &state.queue {
+        if *item_gen > *last_seen_gen {
+            *last_seen_gen = *item_gen;
+            return Some(Arc::clone(file));
+        }
     }
     None
 }

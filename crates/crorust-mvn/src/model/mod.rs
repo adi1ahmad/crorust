@@ -1,9 +1,12 @@
 pub mod coordinate;
 pub mod dependency;
+pub mod gradle_module;
 pub mod pom;
-pub mod pom_streaming;
 
-pub use coordinate::{MavenCoordinates, RemoteArtifactRef, SemverVersion};
-pub use dependency::{DependencyRequirement, DependencyScopeKind};
-pub use pom::{DependencyContainer, ManagedDependencyCatalog, ProjectObjectModel};
-pub use pom_streaming::StreamingPomReader;
+pub use coordinate::{MavenCoordinates, MavenVersion, RemoteArtifactRef, SemverVersion};
+pub use dependency::{DependencyExclusion, DependencyRequirement, DependencyScopeKind};
+pub use gradle_module::GradleModuleMetadata;
+pub use pom::{
+    DependencyContainer, EffectivePom, ManagedDependencyCatalog, ParentReference,
+    ProjectObjectModel,
+};

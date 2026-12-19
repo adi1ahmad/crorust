@@ -13,7 +13,12 @@ use std::str::FromStr;
 
 #[derive(Clone, Debug, Default)]
 pub struct ResolvedArtifacts {
+    /// Runtime & compile JARs packaged into `classes.dex`.
     pub classpath_jars: Vec<PathBuf>,
+
+    /// Compile-only JARs (`provided` / `system` scope): passed to `kotlinc`/`javac` `-cp`
+    /// and D8 `--classpath`, but NOT dexed into the APK.
+    pub compile_only_jars: Vec<PathBuf>,
 
     pub native_libs: Vec<(AndroidAbi, PathBuf)>,
 
@@ -123,7 +128,8 @@ impl<'a> AndroidMvnResolver<'a> {
             anyhow::anyhow!("SessionExecutionContext required for network resolution")
         })?;
         let download_mgr = SdkToolchainFetcher::new(env)?;
-        let mut maven = RepositoryClient::new(self.maven_cache_dir.clone(), download_mgr)?;
+        let mut maven = RepositoryClient::new(self.maven_cache_dir.clone(), download_mgr)?
+            .with_offline(env.is_offline());
 
         maven.add_repository(GOOGLE_MAVEN);
         maven.add_repository(MAVEN_CENTRAL);
@@ -164,24 +170,84 @@ impl<'a> AndroidMvnResolver<'a> {
             }
         }
 
-        let root_deps = Self::build_root_dependencies(config)?;
+        let lockfile_path = env
+            .cargo_session()
+            .package_root_path()
+            .join(crorust_mvn::MAVEN_LOCKFILE_NAME);
+        let fingerprint = crorust_mvn::MavenLockfile::compute_root_fingerprint(
+            &config.dependencies,
+            maven.repositories(),
+            config.kotlin_version(),
+        );
 
-        let root_pkg = MavenCoordinates::new("crorust.internal", "root-application");
-        let root_ver = SemverVersion::from_str("1.0.0")?;
-        maven.add_package(root_pkg.clone(), root_ver.clone(), root_deps)?;
+        let resolved = if let Some(locked) = crorust_mvn::MavenLockfile::load(&lockfile_path)?
+            .filter(|l| l.root_fingerprint == fingerprint)
+        {
+            tracing::info!(
+                "Using deterministic Maven lockfile ({} artifacts)",
+                locked.artifacts.len()
+            );
+            maven
+                .materialize_locked(&locked)
+                .context("Failed materializing locked Android Maven dependencies")?
+        } else {
+            let root_deps = Self::build_root_dependencies(config)?;
+            let root_pkg = MavenCoordinates::new("crorust.internal", "root-application");
+            let root_ver = SemverVersion::from_str("1.0.0")?;
+            maven.add_package(root_pkg.clone(), root_ver.clone(), root_deps)?;
+            let freshly_resolved = maven
+                .resolve_detailed(root_pkg, root_ver)
+                .context("Failed to resolve Android Maven dependencies")?;
+            let mut new_lock =
+                crorust_mvn::MavenLockfile::from_resolved(fingerprint, &freshly_resolved);
+            if let Err(err) = new_lock.save(&lockfile_path) {
+                tracing::warn!("Could not persist {}: {err}", lockfile_path.display());
+            }
+            freshly_resolved
+        };
 
-        let resolved_files = maven
-            .resolve(root_pkg, root_ver)
-            .context("Failed to resolve Android Maven dependencies")?;
+        let mut runtime_files = Vec::new();
+        let mut compile_only_jars = Vec::new();
+        let mut compile_only_aars = Vec::new();
+        for art in resolved {
+            if art.scope.is_compile_only() {
+                if art.packaging == "jar" {
+                    compile_only_jars.push(art.path);
+                } else if art.packaging == "aar" {
+                    compile_only_aars.push(art.path);
+                }
+            } else {
+                runtime_files.push(art.path);
+            }
+        }
 
-        self.unpack_artifacts(&resolved_files)
+        let mut unpacked = self.unpack_artifacts(&runtime_files, &self.unpack_dir, true)?;
+        if !compile_only_aars.is_empty() {
+            let compile_only_dir = self
+                .unpack_dir
+                .parent()
+                .unwrap_or(&self.unpack_dir)
+                .join("unpacked_compile_only_aars");
+            std::fs::create_dir_all(&compile_only_dir)?;
+            let compile_only_unpacked =
+                self.unpack_artifacts(&compile_only_aars, &compile_only_dir, true)?;
+            compile_only_jars.extend(compile_only_unpacked.classpath_jars);
+        }
+        unpacked.compile_only_jars = compile_only_jars;
+        Ok(unpacked)
     }
 
-    fn unpack_artifacts(&self, files: &[PathBuf]) -> Result<ResolvedArtifacts> {
+    fn unpack_artifacts(
+        &self,
+        files: &[PathBuf],
+        dest_root: &Path,
+        prune_stale: bool,
+    ) -> Result<ResolvedArtifacts> {
         let mut artifacts = ResolvedArtifacts::default();
         let mut raw_jars = Vec::new();
         let mut aars_to_unpack = Vec::new();
         let mut aar_dest_folders = Vec::new();
+        let mut active_stems = std::collections::HashSet::new();
 
         for file in files {
             let file_name = file
@@ -193,7 +259,8 @@ impl<'a> AndroidMvnResolver<'a> {
                 raw_jars.push(file.clone());
             } else if file_name.ends_with(".aar") {
                 let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("aar");
-                let dest_folder = self.unpack_dir.join(stem);
+                active_stems.insert(stem.to_string());
+                let dest_folder = dest_root.join(stem);
                 let complete_marker = dest_folder.join(".complete");
 
                 if !complete_marker.exists() {
@@ -203,6 +270,20 @@ impl<'a> AndroidMvnResolver<'a> {
                     aars_to_unpack.push((file.clone(), dest_folder.clone()));
                 }
                 aar_dest_folders.push(dest_folder);
+            }
+        }
+
+        if prune_stale && dest_root.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(dest_root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if !active_stems.contains(&name) {
+                            let _ = std::fs::remove_dir_all(&path);
+                        }
+                    }
+                }
             }
         }
 
@@ -442,8 +523,11 @@ mod tests {
             zip.finish()?;
         }
 
-        let artifacts =
-            resolver.unpack_artifacts(&[aar_path, colliding_jar_path, unique_jar_path])?;
+        let artifacts = resolver.unpack_artifacts(
+            &[aar_path, colliding_jar_path, unique_jar_path],
+            &resolver.unpack_dir,
+            true,
+        )?;
 
         assert_eq!(artifacts.manifest_files.len(), 1);
         assert_eq!(artifacts.r_txt_files.len(), 1);

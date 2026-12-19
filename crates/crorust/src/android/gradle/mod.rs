@@ -98,10 +98,12 @@ where
                         let user = env_lookup(u_name).unwrap_or_default();
                         let pass = env_lookup(p_name).unwrap_or_default();
                         if !user.is_empty() || !pass.is_empty() {
-                            let esc_u = escape_groovy_string(&user);
-                            let esc_p = escape_groovy_string(&pass);
+                            // Never write plaintext secrets to settings.gradle on disk; emit
+                            // System.getenv(...) so Gradle reads credentials from the environment.
+                            let esc_u_env = escape_groovy_string(u_name);
+                            let esc_p_env = escape_groovy_string(p_name);
                             repos.push_str(&format!(
-                                "        maven {{\n            url '{sanitized_url}'\n            credentials {{\n                username = '{esc_u}'\n                password = '{esc_p}'\n            }}\n        }}\n"
+                                "        maven {{\n            url '{sanitized_url}'\n            credentials {{\n                username = System.getenv('{esc_u_env}') ?: ''\n                password = System.getenv('{esc_p_env}') ?: ''\n            }}\n        }}\n"
                             ));
                             continue;
                         }
@@ -136,7 +138,7 @@ where
 
 pub fn generate_gradle_properties(gradle: Option<&GradleConfig>) -> String {
     let jvm_opt = gradle
-        .map(|g| g.jvm_args.as_str())
+        .map(|g| g.resolved_jvm_args())
         .unwrap_or("-Xmx2048m -Dfile.encoding=UTF-8");
     let clean_jvm = escape_groovy_string(jvm_opt);
 
@@ -173,12 +175,8 @@ const ICON_DENSITIES: &[IconDensitySpec] = &[
         dimension: 144,
     },
     IconDensitySpec {
-        bucket: "xxhdpi",
-        dimension: 192,
-    },
-    IconDensitySpec {
         bucket: "xxxhdpi",
-        dimension: 256,
+        dimension: 192,
     },
 ];
 
@@ -366,7 +364,7 @@ pub fn build(
         for spec in ICON_DENSITIES {
             let target_dir = res_dest.join(format!("mipmap-{}", spec.bucket));
             std::fs::create_dir_all(&target_dir)?;
-            for variant_tag in ["foreground", "monochrome"] {
+            for variant_tag in ["background", "foreground", "monochrome"] {
                 let mut out_file = std::fs::File::create(
                     target_dir.join(format!("ic_launcher_{variant_tag}.png")),
                 )?;
@@ -387,9 +385,17 @@ pub fn build(
 
     let user_kt_dir = env.cargo_session().package_root_path().join("kotlin");
     if user_kt_dir.exists() {
-        if let Ok(entries) = std::fs::read_dir(user_kt_dir) {
-            for item in entries.flatten() {
-                let _ = std::fs::copy(item.path(), kt_dest.join(item.file_name()));
+        for entry in walkdir::WalkDir::new(&user_kt_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+        {
+            if let Ok(rel) = entry.path().strip_prefix(&user_kt_dir) {
+                let target = kt_dest.join(rel);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(entry.path(), &target)?;
             }
         }
     }
@@ -422,7 +428,51 @@ pub fn build(
         anyhow::bail!("Compatible Java Development Kit missing from environment");
     };
 
-    let (gradle_root, gradle_binary) = if let Ok(bin) = which::which("gradle") {
+    let gradle_cfg = env
+        .manifest_config()
+        .android_platform_config()
+        .gradle
+        .as_ref();
+    let gradle_version = gradle_cfg
+        .map(|g| g.resolved_version())
+        .unwrap_or(crate::config::DEFAULT_GRADLE_VERSION);
+    let custom_distribution_url = gradle_cfg.and_then(|g| g.distribution_url.as_deref());
+
+    let (gradle_root, gradle_binary) = if let Some(url) = custom_distribution_url {
+        let manager = crate::download::manager::ToolManager::new(env)?;
+        use sha2::{Digest, Sha256};
+        let url_hash = hex::encode(&Sha256::digest(url.as_bytes())[..4]);
+        let dest_dir = env
+            .cache_directory()
+            .join("tools")
+            .join("gradle")
+            .join(format!("custom-{}-{}", gradle_version, url_hash));
+        manager.ensure_dynamic_zip(&format!("gradle-{}", gradle_version), url, &dest_dir)?;
+        let bin_name = if cfg!(target_os = "windows") {
+            "gradle.bat"
+        } else {
+            "gradle"
+        };
+        let direct_bin = dest_dir.join("bin").join(bin_name);
+        if direct_bin.is_file() {
+            (dest_dir, direct_bin)
+        } else {
+            let nested = std::fs::read_dir(&dest_dir)?
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.is_dir() && p.join("bin").join(bin_name).is_file())
+                .with_context(|| {
+                    format!(
+                        "Custom Gradle distribution from `{}` did not contain `bin/{}` under {}",
+                        url,
+                        bin_name,
+                        dest_dir.display()
+                    )
+                })?;
+            let bin_path = nested.join("bin").join(bin_name);
+            (nested, bin_path)
+        }
+    } else if let Ok(bin) = which::which("gradle") {
         let real = std::fs::canonicalize(&bin).unwrap_or(bin);
         let root = real
             .parent()
@@ -431,8 +481,14 @@ pub fn build(
             .unwrap_or_else(|| real.clone());
         (root, real)
     } else {
-        let gradle_desc = crate::download::catalog::ToolCatalog::get_gradle("8.7")
-            .context("Gradle distribution entry not located")?;
+        let gradle_desc = crate::download::catalog::ToolCatalog::get_gradle(gradle_version)
+            .with_context(|| {
+                format!(
+                    "Gradle version `{}` is not in the built-in catalog (supported: 8.7, 8.8). \
+                     Set `[android.gradle] distribution_url` to use a custom Gradle archive.",
+                    gradle_version
+                )
+            })?;
         let manager = crate::download::manager::ToolManager::new(env)?;
         let extracted = manager.ensure_tool(&gradle_desc)?;
         let bin_path = if cfg!(target_os = "windows") {
@@ -444,6 +500,9 @@ pub fn build(
     };
 
     let mut execution = crorust_common::create_platform_command(&gradle_binary);
+    if env.is_offline() {
+        execution.arg("--offline");
+    }
     execution.arg(runner_task);
 
     let mut synthesizer = crate::download::env::EnvSynthesizer::new();

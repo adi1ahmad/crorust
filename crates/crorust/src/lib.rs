@@ -1,7 +1,19 @@
 //! # crorust: Universal Cross-Compilation & Packaging Orchestrator
 //!
+//! [![Crates.io](https://img.shields.io/crates/v/crorust.svg)](https://crates.io/crates/crorust)
+//! [![Documentation](https://docs.rs/crorust/badge.svg)](https://docs.rs/crorust/0.0.2/crorust/)
+//! [![Website](https://img.shields.io/badge/website-crorust.com-blue)](https://crorust.com)
+//! [![Source](https://img.shields.io/badge/github-adi1ahmad%2Fcrorust-blue)](https://github.com/adi1ahmad/crorust)
+//!
 //! `crorust` orchestrates the complete cross-compilation, packaging, cryptographic signing,
 //! and device deployment pipeline for multi-platform Rust applications.
+//!
+//! ## Official Ecosystem Links
+//! - **Website & Interactive Guide:** <https://crorust.com>
+//! - **Crates.io Package:** <https://crates.io/crates/crorust>
+//! - **API Documentation (v0.0.2):** <https://docs.rs/crorust/0.0.2/crorust/>
+//! - **Canonical API Docs:** <https://docs.rs/crorust>
+//! - **GitHub Repository:** <https://github.com/adi1ahmad/crorust>
 //!
 //! ```mermaid
 //! flowchart LR
@@ -22,8 +34,6 @@
 //! - [`packaging`]: Dispatch layer invoking format bundlers (`crorust-android`, `crorust-apple`, `crorust-windows`, `crorust-linux`).
 //! - [`task`]: Terminal progress bars and spinners powered by `indicatif`.
 //! - [`docs`]: Comprehensive architectural guides and operational manuals.
-//!
-//! Official Website: [crorust.com](https://crorust.com)
 
 pub mod android;
 pub mod cargo;
@@ -39,16 +49,11 @@ pub mod packaging_cache;
 pub mod task;
 
 pub use cargo::{
-    CargoCompilationEnvironment, CargoEnvironmentSynthesizer, CargoWorkspaceSession,
-    CompilationArtifact, CompilationCrateKind,
+    CargoCompilationEnvironment, CargoWorkspaceSession, CompilationArtifact, CompilationCrateKind,
 };
 pub use commands::i::{run_system_i_check, IArgs, SystemIEngine};
 pub use core::args::{
     BuildMode, CargoPipelineArguments, PlatformTargetArguments, ProjectBuildArguments,
-};
-pub use core::contracts::{
-    BuildEnvironmentSynthesizer, PackageAssembler, PackagingInput, SynthesizedBuildEnvironment,
-    ToolchainProvider,
 };
 pub use core::env::{
     resolve_ndk_sysroot, sanitize_path, AndroidNdkRoot, AndroidSdkRoot, AppleSdkSysroot,

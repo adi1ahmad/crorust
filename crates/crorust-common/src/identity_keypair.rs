@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
 use rasn_pkix::Certificate;
-use rsa::pkcs8::DecodePrivateKey;
-use rsa::{PaddingScheme, RsaPrivateKey, RsaPublicKey};
-use sha2::{Digest, Sha256};
+use ring::rand::SystemRandom;
+use ring::signature::{
+    RsaKeyPair, UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256,
+};
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct IdentityKeypair {
@@ -11,8 +13,10 @@ pub struct IdentityKeypair {
     pub serial_number: u64,
     pub certificate_chain_der: Vec<u8>,
     pub subject_distinguished_name: String,
-    key: RsaPrivateKey,
-    pubkey: RsaPublicKey,
+    key: Arc<RsaKeyPair>,
+    private_key_pkcs8_der: Vec<u8>,
+    spki_der: Vec<u8>,
+    rsa_pubkey_pkcs1_der: Vec<u8>,
     cert: Certificate,
 }
 
@@ -21,13 +25,23 @@ impl IdentityKeypair {
         let pem_blocks =
             pem::parse_many(pem).context("failed to parse PEM blocks for identity keypair")?;
 
-        let key = if let Some(key_pem) = pem_blocks
+        let (key, private_key_pkcs8_der) = if let Some(key_pem) = pem_blocks
             .iter()
             .find(|p| p.tag == "PRIVATE KEY" || p.tag == "RSA PRIVATE KEY")
         {
-            RsaPrivateKey::from_pkcs8_der(&key_pem.contents)
-                .or_else(|_| rsa::pkcs1::DecodeRsaPrivateKey::from_pkcs1_der(&key_pem.contents))
-                .context("failed to decode private key from PKCS#8 or PKCS#1 DER")?
+            let (parsed_key, pkcs8_der) = match RsaKeyPair::from_pkcs8(&key_pem.contents) {
+                Ok(kp) => (kp, key_pem.contents.clone()),
+                Err(_) => {
+                    let kp = RsaKeyPair::from_der(&key_pem.contents).map_err(|err| {
+                        anyhow::anyhow!(
+                            "failed to decode private key from PKCS#8 or PKCS#1 DER: {err}"
+                        )
+                    })?;
+                    let wrapped = wrap_pkcs1_rsa_in_pkcs8_der(&key_pem.contents);
+                    (kp, wrapped)
+                }
+            };
+            (parsed_key, pkcs8_der)
         } else {
             anyhow::bail!("no private key found in PEM payload");
         };
@@ -42,7 +56,14 @@ impl IdentityKeypair {
             anyhow::bail!("no certificate found in PEM payload");
         };
 
-        let pubkey = RsaPublicKey::from(&key);
+        let spki_der = rasn::der::encode(&cert.tbs_certificate.subject_public_key_info)
+            .map_err(|err| anyhow::anyhow!("failed to encode certificate SPKI DER: {err}"))?;
+        let rsa_pubkey_pkcs1_der = cert
+            .tbs_certificate
+            .subject_public_key_info
+            .subject_public_key
+            .as_raw_slice()
+            .to_vec();
         let subject_distinguished_name = format!("{:?}", cert.tbs_certificate.subject);
 
         Ok(Self {
@@ -50,8 +71,10 @@ impl IdentityKeypair {
             serial_number: 1,
             certificate_chain_der: cert_der,
             subject_distinguished_name,
-            key,
-            pubkey,
+            key: Arc::new(key),
+            private_key_pkcs8_der,
+            spki_der,
+            rsa_pubkey_pkcs1_der,
             cert,
         })
     }
@@ -83,28 +106,87 @@ impl IdentityKeypair {
     }
 
     pub fn sign_payload_digest(&self, bytes: &[u8]) -> Result<Vec<u8>> {
-        let digest = Sha256::digest(bytes);
-        let padding = PaddingScheme::new_pkcs1v15_sign::<sha2::Sha256>();
+        let rng = SystemRandom::new();
+        let mut sig = vec![0u8; self.key.public().modulus_len()];
         self.key
-            .sign(padding, &digest)
-            .context("RSA PKCS#1 v1.5 signing failed")
+            .sign(&RSA_PKCS1_SHA256, &rng, bytes, &mut sig)
+            .map_err(|_| anyhow::anyhow!("RSA PKCS#1 v1.5 SHA-256 signing failed"))?;
+        Ok(sig)
     }
 
-    pub fn public_key_der(&self) -> &RsaPublicKey {
-        &self.pubkey
+    pub fn verify_payload_signature(&self, bytes: &[u8], signature: &[u8]) -> Result<()> {
+        verify_rsa_pkcs1_sha256(&self.rsa_pubkey_pkcs1_der, bytes, signature)
     }
 
-    pub fn public_key(&self) -> &RsaPublicKey {
-        &self.pubkey
+    pub fn spki_der(&self) -> &[u8] {
+        &self.spki_der
     }
 
-    pub fn private_key(&self) -> &RsaPrivateKey {
-        &self.key
+    pub fn private_key_pkcs8_der(&self) -> &[u8] {
+        &self.private_key_pkcs8_der
+    }
+
+    pub fn rsa_pubkey_pkcs1_der(&self) -> &[u8] {
+        &self.rsa_pubkey_pkcs1_der
     }
 
     pub fn x509_certificate(&self) -> &Certificate {
         &self.cert
     }
+}
+
+/// Verifies an RSASSA-PKCS1-v1_5 SHA-256 signature using raw PKCS#1 RSAPublicKey DER bytes
+/// (such as `cert.tbs_certificate.subject_public_key_info.subject_public_key.as_raw_slice()`).
+pub fn verify_rsa_pkcs1_sha256(
+    rsa_pubkey_pkcs1_der: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<()> {
+    let verifier = UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, rsa_pubkey_pkcs1_der);
+    verifier
+        .verify(message, signature)
+        .map_err(|_| anyhow::anyhow!("RSA PKCS#1 v1.5 SHA-256 signature verification failed"))
+}
+
+fn encode_der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len() + 6);
+    out.push(tag);
+    let len = value.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else if len <= 0xffff {
+        out.push(0x82);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else if len <= 0xff_ffff {
+        out.push(0x83);
+        let bytes = (len as u32).to_be_bytes();
+        out.extend_from_slice(&bytes[1..4]);
+    } else {
+        out.push(0x84);
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+    out.extend_from_slice(value);
+    out
+}
+
+/// Wraps a PKCS#1 `RSAPrivateKey` DER blob in a PKCS#8 `PrivateKeyInfo` ASN.1 SEQUENCE
+/// (`version = 0`, `rsaEncryption` OID `1.2.840.113549.1.1.1` + `NULL`, `OCTET STRING`).
+fn wrap_pkcs1_rsa_in_pkcs8_der(pkcs1_der: &[u8]) -> Vec<u8> {
+    // INTEGER 0
+    let version = [0x02u8, 0x01, 0x00];
+    // SEQUENCE { OID 1.2.840.113549.1.1.1, NULL }
+    let alg_id = [
+        0x30u8, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+    ];
+    let key_octet = encode_der_tlv(0x04, pkcs1_der);
+    let mut inner = Vec::with_capacity(version.len() + alg_id.len() + key_octet.len());
+    inner.extend_from_slice(&version);
+    inner.extend_from_slice(&alg_id);
+    inner.extend_from_slice(&key_octet);
+    encode_der_tlv(0x30, &inner)
 }
 
 impl std::fmt::Debug for IdentityKeypair {
@@ -166,3 +248,64 @@ LGQtIl5hQKRyYNHMxINWOM1xCUzwfO6r4kfNqiU8uY/xmKyKxhazNeT1XL++Kkdk
 gubxDfSt3tMzvhbKR8cI5Fo=
 -----END PRIVATE KEY-----
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pkcs1_rsa_private_key_wraps_to_pkcs8_and_signs() -> Result<()> {
+        let blocks = pem::parse_many(DEFAULT_DEBUG_PEM)?;
+        let cert_pem = blocks
+            .iter()
+            .find(|p| p.tag == "CERTIFICATE")
+            .expect("debug cert");
+        let pkcs8_pem = blocks
+            .iter()
+            .find(|p| p.tag == "PRIVATE KEY")
+            .expect("debug pkcs8 key");
+
+        // Extract inner PKCS#1 RSAPrivateKey bytes from PKCS#8 PrivateKeyInfo OCTET STRING.
+        // Locate the rsaEncryption AlgorithmIdentifier sequence (15 bytes) followed by OCTET STRING (0x04).
+        let alg_id: [u8; 15] = [
+            0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05,
+            0x00,
+        ];
+        let alg_pos = pkcs8_pem
+            .contents
+            .windows(alg_id.len())
+            .position(|w| w == alg_id)
+            .expect("rsaEncryption alg_id in PKCS#8");
+        let octet_pos = alg_pos + alg_id.len();
+        assert_eq!(pkcs8_pem.contents[octet_pos], 0x04);
+        let len_byte = pkcs8_pem.contents[octet_pos + 1];
+        let (pkcs1_start, pkcs1_len) = if len_byte < 0x80 {
+            (octet_pos + 2, len_byte as usize)
+        } else {
+            let num_len_bytes = (len_byte & 0x7f) as usize;
+            let mut len = 0usize;
+            for b in &pkcs8_pem.contents[octet_pos + 2..octet_pos + 2 + num_len_bytes] {
+                len = (len << 8) | (*b as usize);
+            }
+            (octet_pos + 2 + num_len_bytes, len)
+        };
+        let pkcs1_der = &pkcs8_pem.contents[pkcs1_start..pkcs1_start + pkcs1_len];
+
+        let pkcs1_bundle = format!(
+            "{}\n{}",
+            pem::encode(cert_pem),
+            pem::encode(&pem::Pem {
+                tag: "RSA PRIVATE KEY".to_string(),
+                contents: pkcs1_der.to_vec(),
+            })
+        );
+
+        let kp = IdentityKeypair::new(&pkcs1_bundle)?;
+        assert_eq!(kp.private_key_pkcs8_der(), pkcs8_pem.contents.as_slice());
+
+        let msg = b"crorust pkcs1 signing test payload";
+        let sig = kp.sign_payload_digest(msg)?;
+        kp.verify_payload_signature(msg, &sig)?;
+        Ok(())
+    }
+}

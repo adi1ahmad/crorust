@@ -1,5 +1,7 @@
 # Crate: `crorust` (CLI & Workflow Orchestrator)
 
+> **Ecosystem Links:** [Official Website (crorust.com)](https://crorust.com) | [Crates.io: crorust](https://crates.io/crates/crorust) | [Docs.rs: crorust API v0.0.2](https://docs.rs/crorust/0.0.2/crorust/) | [GitHub Repository](https://github.com/adi1ahmad/crorust)
+
 ## 1. Overview & Architectural Role
 
 `crates/crorust` serves as the user-facing CLI binary and top-level pipeline coordinator. It interprets command-line flags, parses `manifest.toml`, queries device backends, provisions hermetic SDKs, synthesizes LLVM compiler environments, drives Cargo, and invokes platform bundlers.
@@ -32,7 +34,7 @@ flowchart TB
 
     subgraph Drivers["Engine Drivers"]
         C_Bld & C_Run & C_Dep --> ToolMgr["download::ToolManager"]
-        C_Bld & C_Run & C_Dep --> Synth["cargo::CargoEnvironmentSynthesizer"]
+        C_Bld & C_Run & C_Dep --> Synth["cargo::CargoCompilationEnvironment"]
         C_Bld & C_Run & C_Dep --> Exec["cargo::CargoWorkspaceSession"]
         C_Run & C_Dbg --> DevBridge["devices::TargetDevice"]
     end
@@ -66,8 +68,7 @@ flowchart TB
 ### 2. `core/`
 Encapsulates domain models:
 - `target.rs`: Defines `SessionBuildTarget`, `TargetPlatform`, `TargetArch`, and `LinuxLibcVariant`.
-- `env.rs`: `SessionExecutionContext` containing immutable session settings.
-- `contracts.rs`: Defines the foundational interfaces (`ToolchainProvider`, `BuildEnvironmentSynthesizer`, `PackageAssembler`).
+- `env/`: `SessionExecutionContext` containing immutable session settings and SDK resolvers.
 
 ### 3. `download/`
 Handles hermetic toolchain acquisition:

@@ -90,12 +90,27 @@ impl ApplePkgExtractor {
         Ok(())
     }
 
+    fn is_security_error(err: &anyhow::Error) -> bool {
+        err.chain().any(|cause| {
+            let s = cause.to_string();
+            s.contains("Security violation")
+                || s.contains("Zip slip")
+                || s.contains("escapes destination")
+                || s.contains("exceeds safety limit")
+                || s.contains("exceeds maximum allowed")
+                || s.contains("offset overflow")
+                || s.contains("Symlink")
+        })
+    }
+
     fn extract_pkg_internal(pkg_path: &Path, staging: &Path) -> Result<()> {
         // Primary cross-platform path: Parse XAR TOC, decompress pbzx payload chunks via xz2,
-        // and inflate via in-tree Pure-Rust CpioExtractor.
-        if let Ok(()) = Self::extract_xar_pbzx(pkg_path, staging) {
-            return Ok(());
-        }
+        // and inflate via in-tree Pure-Rust CpioExtractor or YaaExtractor.
+        let primary_err = match Self::extract_xar_pbzx(pkg_path, staging) {
+            Ok(()) => return Ok(()),
+            Err(e) if Self::is_security_error(&e) => return Err(e),
+            Err(e) => e,
+        };
 
         // Fallback: bsdtar (supports XAR and CPIO out-of-the-box on macOS / some Linux distros)
         if which::which("bsdtar").is_ok() {
@@ -110,7 +125,11 @@ impl ApplePkgExtractor {
                 .status()
             {
                 if status.success() {
-                    let payload = xar_dir.join("Payload");
+                    let payload = if xar_dir.join("Payload").exists() {
+                        xar_dir.join("Payload")
+                    } else {
+                        xar_dir.join("Content")
+                    };
                     if payload.exists() {
                         let unpacked = staging.join("unpacked");
                         let _ = std::fs::create_dir_all(&unpacked);
@@ -130,7 +149,7 @@ impl ApplePkgExtractor {
             }
         }
 
-        Self::extract_xar_pbzx(pkg_path, staging)
+        Err(primary_err)
     }
 
     fn extract_xar_pbzx(pkg_path: &Path, staging: &Path) -> Result<()> {
@@ -142,33 +161,54 @@ impl ApplePkgExtractor {
             bail!("Invalid Apple package format: missing 'xar!' magic bytes");
         }
 
+        const MAX_XAR_TOC_COMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+        const MAX_XAR_TOC_UNCOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+
         let mut header_buf = [0u8; 24];
         file.read_exact(&mut header_buf)?;
         let header_size = u16::from_be_bytes([header_buf[0], header_buf[1]]) as u64;
         let toc_compressed_len = u64::from_be_bytes(header_buf[4..12].try_into().unwrap());
+        anyhow::ensure!(
+            toc_compressed_len <= MAX_XAR_TOC_COMPRESSED_BYTES,
+            "XAR TOC compressed size ({toc_compressed_len} bytes) exceeds safety limit"
+        );
 
         file.seek(SeekFrom::Start(header_size))?;
         let mut toc_compressed = vec![0u8; toc_compressed_len as usize];
         file.read_exact(&mut toc_compressed)?;
 
-        let mut decoder = ZlibDecoder::new(&toc_compressed[..]);
+        let decoder = ZlibDecoder::new(&toc_compressed[..]);
         let mut toc_xml = String::new();
         decoder
+            .take(MAX_XAR_TOC_UNCOMPRESSED_BYTES + 1)
             .read_to_string(&mut toc_xml)
             .context("Failed to decompress XAR Table of Contents")?;
+        anyhow::ensure!(
+            (toc_xml.len() as u64) <= MAX_XAR_TOC_UNCOMPRESSED_BYTES,
+            "Decompressed XAR TOC exceeds safety limit"
+        );
 
-        let heap_offset = header_size + toc_compressed_len;
+        let heap_offset = header_size
+            .checked_add(toc_compressed_len)
+            .context("XAR header + TOC offset overflow")?;
         let payload_info = Self::parse_payload_location_from_toc(&toc_xml)
             .context("Failed to locate Payload metadata in XAR TOC")?;
 
-        file.seek(SeekFrom::Start(heap_offset + payload_info.offset))?;
+        let payload_seek = heap_offset
+            .checked_add(payload_info.offset)
+            .context("XAR heap + payload offset overflow")?;
+        file.seek(SeekFrom::Start(payload_seek))?;
 
         let unpacked = staging.join("unpacked");
         std::fs::create_dir_all(&unpacked)?;
 
+        // Bound all reads strictly to `payload_info.length` so trailing XAR heap entries
+        // (such as `Metadata` XML in `.xip` archives) are never misinterpreted as pbzx chunks.
+        let mut payload_reader = (&mut file).take(payload_info.length);
+
         // Check if payload starts with pbzx stream
         let mut p_magic = [0u8; 4];
-        file.read_exact(&mut p_magic)?;
+        payload_reader.read_exact(&mut p_magic)?;
 
         if &p_magic == b"pbzx" {
             // pbzx stream format:
@@ -178,50 +218,124 @@ impl ApplePkgExtractor {
             //   8 bytes: uncompressed length (be u64)
             //   8 bytes: compressed length (be u64)
             //   compressed bytes
+            const MAX_PBZX_CHUNK_BYTES: u64 = 256 * 1024 * 1024;
+            const MAX_PBZX_UNCOMPRESSED_CHUNK_BYTES: u64 = 512 * 1024 * 1024;
+            const MAX_PBZX_TOTAL_UNCOMPRESSED_BYTES: u64 = 48 * 1024 * 1024 * 1024;
             let mut flags_buf = [0u8; 8];
-            file.read_exact(&mut flags_buf)?;
+            payload_reader.read_exact(&mut flags_buf)?;
 
             let cpio_path = staging.join("payload.cpio");
             {
                 let mut cpio_out = std::io::BufWriter::new(File::create(&cpio_path)?);
                 let mut chunk_hdr = [0u8; 16];
+                let mut total_uncompressed: u64 = 0;
 
-                while file.read_exact(&mut chunk_hdr).is_ok() {
-                    let _uncompressed_len = u64::from_be_bytes(chunk_hdr[0..8].try_into().unwrap());
+                while payload_reader.read_exact(&mut chunk_hdr).is_ok() {
+                    let uncompressed_len = u64::from_be_bytes(chunk_hdr[0..8].try_into().unwrap());
                     let compressed_len = u64::from_be_bytes(chunk_hdr[8..16].try_into().unwrap());
+                    anyhow::ensure!(
+                        compressed_len <= MAX_PBZX_CHUNK_BYTES,
+                        "Security violation: pbzx chunk compressed length ({compressed_len} bytes) exceeds maximum allowed ({MAX_PBZX_CHUNK_BYTES} bytes)"
+                    );
+                    anyhow::ensure!(
+                        uncompressed_len <= MAX_PBZX_UNCOMPRESSED_CHUNK_BYTES,
+                        "Security violation: pbzx chunk uncompressed length ({uncompressed_len} bytes) exceeds maximum allowed ({MAX_PBZX_UNCOMPRESSED_CHUNK_BYTES} bytes)"
+                    );
 
                     let mut chunk_buf = vec![0u8; compressed_len as usize];
-                    file.read_exact(&mut chunk_buf)?;
+                    payload_reader.read_exact(&mut chunk_buf)?;
 
                     // Check if chunk is XZ compressed
-                    if chunk_buf.starts_with(b"\xfd7zX") {
-                        let mut decompressor = xz2::read::XzDecoder::new(&chunk_buf[..]);
-                        std::io::copy(&mut decompressor, &mut cpio_out)
+                    let written = if chunk_buf.starts_with(b"\xfd7zX") {
+                        let chunk_cap = if uncompressed_len > 0 {
+                            uncompressed_len
+                        } else {
+                            MAX_PBZX_UNCOMPRESSED_CHUNK_BYTES
+                        };
+                        let decompressor = xz2::read::XzDecoder::new(&chunk_buf[..]);
+                        let mut limited = decompressor.take(chunk_cap.saturating_add(1));
+                        let n = std::io::copy(&mut limited, &mut cpio_out)
                             .context("Failed decompressing XZ chunk in pbzx payload")?;
+                        anyhow::ensure!(
+                            n <= chunk_cap,
+                            "Security violation: pbzx XZ chunk decompressed size exceeds limit ({chunk_cap} bytes)"
+                        );
+                        n
                     } else {
                         use std::io::Write;
                         cpio_out.write_all(&chunk_buf)?;
-                    }
+                        chunk_buf.len() as u64
+                    };
+
+                    total_uncompressed =
+                        total_uncompressed.checked_add(written).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Security violation: pbzx total decompressed size overflow"
+                            )
+                        })?;
+                    anyhow::ensure!(
+                        total_uncompressed <= MAX_PBZX_TOTAL_UNCOMPRESSED_BYTES,
+                        "Security violation: pbzx total decompressed size exceeds limit ({MAX_PBZX_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+                    );
                 }
             }
 
-            // Inflate CPIO archive into `unpacked` directory
-            Self::unpack_cpio_archive(&cpio_path, &unpacked)?;
+            // Inflate CPIO or Apple Archive (YAA1/AA01) into `unpacked` directory
+            Self::unpack_payload_archive(&cpio_path, &unpacked)?;
             let _ = std::fs::remove_file(&cpio_path);
             Ok(())
         } else {
             // Raw uncompressed or gzip-compressed payload
-            file.seek(SeekFrom::Start(heap_offset + payload_info.offset))?;
+            let _ = payload_reader;
+            let payload_seek = heap_offset
+                .checked_add(payload_info.offset)
+                .context("XAR heap + payload offset overflow")?;
+            file.seek(SeekFrom::Start(payload_seek))?;
             let raw_path = staging.join("payload.raw");
             {
                 let mut raw_out = std::io::BufWriter::new(File::create(&raw_path)?);
                 let mut take_reader = (&mut file).take(payload_info.length);
                 std::io::copy(&mut take_reader, &mut raw_out)?;
             }
-            Self::unpack_cpio_archive(&raw_path, &unpacked)?;
+            Self::unpack_payload_archive(&raw_path, &unpacked)?;
             let _ = std::fs::remove_file(&raw_path);
             Ok(())
         }
+    }
+
+    fn unpack_payload_archive(payload_path: &Path, destination: &Path) -> Result<()> {
+        let mut magic = [0u8; 4];
+        if let Ok(mut f) = File::open(payload_path) {
+            if f.read_exact(&mut magic).is_ok() && (&magic == b"YAA1" || &magic == b"AA01") {
+                return Self::unpack_yaa_archive(payload_path, destination);
+            }
+        }
+        Self::unpack_cpio_archive(payload_path, destination)
+    }
+
+    /// Extracts Apple Archive (`YAA1` / `AA01`) payloads found inside modern Xcode `.xip` files.
+    /// Prefers macOS `/usr/bin/aa` when present, with a cross-platform pure-Rust `YAA1` reader
+    /// fallback that extracts SDK entries safely on Linux and Windows.
+    fn unpack_yaa_archive(yaa_path: &Path, destination: &Path) -> Result<()> {
+        std::fs::create_dir_all(destination)?;
+        #[cfg(target_os = "macos")]
+        if let Ok(aa_bin) = which::which("aa") {
+            if let Ok(status) = Command::new(aa_bin)
+                .args([
+                    "extract",
+                    "-i",
+                    &yaa_path.to_string_lossy(),
+                    "-d",
+                    &destination.to_string_lossy(),
+                ])
+                .status()
+            {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+        }
+        YaaExtractor::extract(yaa_path, destination)
     }
 
     fn unpack_cpio_archive(cpio_path: &Path, destination: &Path) -> Result<()> {
@@ -235,6 +349,10 @@ impl ApplePkgExtractor {
                             return Ok(());
                         }
                     }
+                }
+                Err(e) if Self::is_security_error(&e) => {
+                    let _ = std::fs::remove_dir_all(destination);
+                    return Err(e);
                 }
                 Err(e) => {
                     eprintln!(
@@ -419,12 +537,20 @@ impl ApplePkgExtractor {
                 ("MacOSX", "MacOSX.sdk"),
             ] {
                 if let Some(sdk_src) = Self::find_named_sdk_directory(&staging, prefix) {
+                    let canonical_staging = dunce::canonicalize(&staging)?;
+                    let real_sdk_src = dunce::canonicalize(&sdk_src)?;
+                    anyhow::ensure!(
+                        real_sdk_src.starts_with(&canonical_staging),
+                        "Security violation: extracted SDK `{}` resolves outside staging root `{}`",
+                        real_sdk_src.display(),
+                        canonical_staging.display()
+                    );
                     let dest = sysroots_cache_dir.join(target_name);
                     if dest.exists() {
                         let _ = std::fs::remove_dir_all(&dest);
                     }
-                    std::fs::rename(&sdk_src, &dest)
-                        .or_else(|_| crorust_common::copy_dir_all(&sdk_src, &dest))?;
+                    std::fs::rename(&real_sdk_src, &dest)
+                        .or_else(|_| crorust_common::copy_dir_all(&real_sdk_src, &dest))?;
                     std::fs::write(dest.join(".complete"), b"ok\n")?;
                     imported.push((target_name.to_string(), dest));
                 }
@@ -442,15 +568,47 @@ impl ApplePkgExtractor {
     }
 
     fn parse_payload_location_from_toc(xml: &str) -> Option<PayloadLocation> {
-        for file_block in xml.split("<file") {
-            if file_block.contains("<name>Payload</name>") {
-                let offset_start = file_block.find("<offset>")? + "<offset>".len();
-                let offset_end = file_block[offset_start..].find("</offset>")? + offset_start;
-                let offset: u64 = file_block[offset_start..offset_end].trim().parse().ok()?;
+        // Apple .pkg installers store `<name>Payload</name>`; Xcode .xip archives store `<name>Content</name>`.
+        for target_name in ["<name>Payload</name>", "<name>Content</name>"] {
+            for file_block in xml.split("<file") {
+                if !file_block.contains(target_name) {
+                    continue;
+                }
+                let Some(data_start) = file_block.find("<data>") else {
+                    continue;
+                };
+                let Some(data_rel_end) = file_block[data_start..].find("</data>") else {
+                    continue;
+                };
+                let data_block = &file_block[data_start..data_start + data_rel_end];
 
-                let len_start = file_block.find("<length>")? + "<length>".len();
-                let len_end = file_block[len_start..].find("</length>")? + len_start;
-                let length: u64 = file_block[len_start..len_end].trim().parse().ok()?;
+                let Some(offset_rel) = data_block.find("<offset>") else {
+                    continue;
+                };
+                let offset_start = offset_rel + "<offset>".len();
+                let Some(offset_end_rel) = data_block[offset_start..].find("</offset>") else {
+                    continue;
+                };
+                let Ok(offset) = data_block[offset_start..offset_start + offset_end_rel]
+                    .trim()
+                    .parse::<u64>()
+                else {
+                    continue;
+                };
+
+                let Some(len_rel) = data_block.find("<length>") else {
+                    continue;
+                };
+                let len_start = len_rel + "<length>".len();
+                let Some(len_end_rel) = data_block[len_start..].find("</length>") else {
+                    continue;
+                };
+                let Ok(length) = data_block[len_start..len_start + len_end_rel]
+                    .trim()
+                    .parse::<u64>()
+                else {
+                    continue;
+                };
 
                 return Some(PayloadLocation { offset, length });
             }
@@ -567,6 +725,12 @@ impl CpioExtractor {
                 bail!("Invalid CPIO magic: {:?}", String::from_utf8_lossy(&magic));
             };
 
+            const MAX_CPIO_NAME_BYTES: usize = 65_536;
+            anyhow::ensure!(
+                meta.namesize <= MAX_CPIO_NAME_BYTES,
+                "CPIO entry name length ({}) exceeds safety limit",
+                meta.namesize
+            );
             let mut name_buf = vec![0u8; meta.namesize];
             reader.read_exact(&mut name_buf)?;
 
@@ -635,6 +799,12 @@ impl CpioExtractor {
                     Self::skip_payload_padding(&mut reader, meta.filesize)?;
                 }
             } else if file_type == 0o120000 {
+                const MAX_CPIO_SYMLINK_BYTES: u64 = 65_536;
+                anyhow::ensure!(
+                    meta.filesize <= MAX_CPIO_SYMLINK_BYTES,
+                    "CPIO symlink target length ({}) exceeds safety limit",
+                    meta.filesize
+                );
                 let mut link_target_buf = vec![0u8; meta.filesize as usize];
                 reader.read_exact(&mut link_target_buf)?;
                 if meta.pad_data {
@@ -691,7 +861,7 @@ impl CpioExtractor {
             }
         }
 
-        Self::resolve_symlinks(deferred_symlinks)?;
+        Self::resolve_symlinks(&canonical_dest, deferred_symlinks)?;
         Ok(())
     }
 
@@ -753,7 +923,11 @@ impl CpioExtractor {
         Ok(())
     }
 
-    fn resolve_symlinks(mut deferred: Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    fn resolve_symlinks(
+        canonical_dest: &Path,
+        mut deferred: Vec<(PathBuf, PathBuf)>,
+    ) -> Result<()> {
+        let mut created_links: Vec<(PathBuf, PathBuf)> = Vec::new();
         let max_passes = 12;
         for _ in 0..max_passes {
             if deferred.is_empty() {
@@ -763,6 +937,13 @@ impl CpioExtractor {
 
             let prev_len = deferred.len();
             for (link_path, target_rel) in deferred {
+                let validated_src =
+                    crorust_common::boundary_archive::validate_contained_symlink_target(
+                        canonical_dest,
+                        &link_path,
+                        &target_rel,
+                    )?;
+
                 if let Some(parent) = link_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -772,14 +953,15 @@ impl CpioExtractor {
                 let target_clean = PathBuf::from(target_rel.to_string_lossy().replace('/', "\\"));
                 #[cfg(not(windows))]
                 let target_clean = PathBuf::from(target_rel.to_string_lossy().replace('\\', "/"));
-                let direct = base_parent.join(&target_clean);
 
-                let resolved = if direct.exists() {
-                    Some(direct)
-                } else if let Ok(canon) = dunce::canonicalize(&direct) {
-                    Some(canon)
+                let resolved = if validated_src.exists() {
+                    Some(validated_src.clone())
                 } else {
-                    crorust_common::case_fold_lookup(base_parent, &target_clean)
+                    crorust_common::case_fold_lookup(base_parent, &target_clean).filter(|p| {
+                        dunce::canonicalize(p)
+                            .map(|c| c.starts_with(canonical_dest))
+                            .unwrap_or(false)
+                    })
                 };
 
                 let native_ok = {
@@ -817,6 +999,7 @@ impl CpioExtractor {
                 };
 
                 if native_ok {
+                    created_links.push((target_rel, link_path));
                     continue;
                 }
 
@@ -881,6 +1064,814 @@ impl CpioExtractor {
             deferred = remaining;
         }
 
+        crorust_common::boundary_archive::verify_extracted_symlinks_contained(
+            canonical_dest,
+            &created_links,
+        )?;
+        Ok(())
+    }
+}
+
+/// Minimal pure-Rust reader for Apple Archive (`YAA1` / `AA01`) payloads found inside
+/// Xcode `.xip` archives. Parses 6-byte header (`magic[4] + header_size: u16 LE`) and
+/// field tags (`TYP1`, `PATP`, `LNKP`, `DATA`/`DATB`, `MOD1`/`MOD2`) while enforcing
+/// destination path containment.
+struct YaaExtractor;
+
+impl YaaExtractor {
+    fn extract(yaa_path: &Path, destination: &Path) -> Result<()> {
+        std::fs::create_dir_all(destination)?;
+        let canonical_dest = dunce::canonicalize(destination)?;
+        let mut reader = std::io::BufReader::new(File::open(yaa_path)?);
+        let mut hdr_prefix = [0u8; 6];
+        let mut pending_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+        loop {
+            match reader.read_exact(&mut hdr_prefix) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+            if &hdr_prefix[0..4] != b"YAA1" && &hdr_prefix[0..4] != b"AA01" {
+                break;
+            }
+            let total_hdr_len = u16::from_le_bytes([hdr_prefix[4], hdr_prefix[5]]) as usize;
+            if total_hdr_len < 6 {
+                bail!("Invalid Apple Archive header length: {total_hdr_len}");
+            }
+            let mut body = vec![0u8; total_hdr_len - 6];
+            reader.read_exact(&mut body)?;
+
+            let mut entry_type: u8 = b'F';
+            let mut rel_path: Option<String> = None;
+            let mut link_target: Option<String> = None;
+            let mut file_mode: Option<u32> = None;
+            let mut data_blobs: Vec<([u8; 3], u64)> = Vec::new();
+
+            let mut pos = 0usize;
+            while pos + 4 <= body.len() {
+                let tag = &body[pos..pos + 4];
+                pos += 4;
+                let key: [u8; 3] = [tag[0], tag[1], tag[2]];
+                let kind = tag[3];
+
+                match kind {
+                    b'Z' => {
+                        // Zero-length flag field; no value bytes follow.
+                    }
+                    b'1' => {
+                        if pos + 1 > body.len() {
+                            bail!(
+                                "Truncated YAA1 '1' field for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let v = body[pos];
+                        pos += 1;
+                        if &key == b"TYP" {
+                            entry_type = v;
+                        } else if &key == b"MOD" {
+                            file_mode = Some(v as u32);
+                        }
+                    }
+                    b'2' => {
+                        if pos + 2 > body.len() {
+                            bail!(
+                                "Truncated YAA1 '2' field for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let v = u16::from_le_bytes([body[pos], body[pos + 1]]);
+                        pos += 2;
+                        if &key == b"MOD" {
+                            file_mode = Some(v as u32);
+                        }
+                    }
+                    b'4' => {
+                        if pos + 4 > body.len() {
+                            bail!(
+                                "Truncated YAA1 '4' field for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let v = u32::from_le_bytes([
+                            body[pos],
+                            body[pos + 1],
+                            body[pos + 2],
+                            body[pos + 3],
+                        ]);
+                        pos += 4;
+                        if &key == b"MOD" {
+                            file_mode = Some(v);
+                        }
+                    }
+                    b'8' => {
+                        if pos + 8 > body.len() {
+                            bail!(
+                                "Truncated YAA1 '8' field for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        pos += 8;
+                    }
+                    b'P' => {
+                        if pos + 2 > body.len() {
+                            bail!(
+                                "Truncated YAA1 'P' length for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let slen = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
+                        pos += 2;
+                        if pos + slen > body.len() {
+                            bail!(
+                                "Truncated YAA1 'P' string for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let s = String::from_utf8_lossy(&body[pos..pos + slen]).to_string();
+                        pos += slen;
+                        if &key == b"PAT" {
+                            rel_path = Some(s);
+                        } else if &key == b"LNK" {
+                            link_target = Some(s);
+                        }
+                    }
+                    b'A' => {
+                        if pos + 2 > body.len() {
+                            bail!(
+                                "Truncated YAA1 'A' blob length for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let blen = u16::from_le_bytes([body[pos], body[pos + 1]]) as u64;
+                        pos += 2;
+                        data_blobs.push((key, blen));
+                    }
+                    b'B' => {
+                        if pos + 4 > body.len() {
+                            bail!(
+                                "Truncated YAA1 'B' blob length for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let blen = u32::from_le_bytes([
+                            body[pos],
+                            body[pos + 1],
+                            body[pos + 2],
+                            body[pos + 3],
+                        ]) as u64;
+                        pos += 4;
+                        data_blobs.push((key, blen));
+                    }
+                    b'C' => {
+                        if pos + 8 > body.len() {
+                            bail!(
+                                "Truncated YAA1 'C' blob length for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let blen = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
+                        pos += 8;
+                        data_blobs.push((key, blen));
+                    }
+                    b'F' | b'G' | b'H' | b'I' | b'J' => {
+                        let skip = match kind {
+                            b'F' => 4,
+                            b'G' => 8,
+                            b'H' => 16,
+                            b'I' => 32,
+                            b'J' => 64,
+                            _ => 0,
+                        };
+                        if pos + skip > body.len() {
+                            bail!(
+                                "Truncated YAA1 '{}' hash field for key {:?}",
+                                kind as char,
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        pos += skip;
+                    }
+                    b'S' | b'T' => {
+                        let skip = if kind == b'S' { 8 } else { 12 };
+                        if pos + skip > body.len() {
+                            bail!(
+                                "Truncated YAA1 '{}' timestamp field for key {:?}",
+                                kind as char,
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        pos += skip;
+                    }
+                    _ => {
+                        bail!(
+                            "Unsupported YAA1 field kind '{}' for key {:?}",
+                            kind as char,
+                            std::str::from_utf8(&key)
+                        );
+                    }
+                }
+            }
+
+            let sanitized_target = rel_path.as_deref().and_then(|raw| {
+                let clean = raw.trim_start_matches("./").trim_start_matches('/');
+                if clean.is_empty()
+                    || Path::new(clean)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return None;
+                }
+                let full = canonical_dest.join(clean);
+                if full.starts_with(&canonical_dest) {
+                    Some(full)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(target_path) = sanitized_target {
+                match entry_type {
+                    b'D' => {
+                        let _ = std::fs::create_dir_all(&target_path);
+                        for (_, blen) in data_blobs {
+                            std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                        }
+                    }
+                    b'F' => {
+                        if let Some(parent) = target_path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                            let canon_parent = dunce::canonicalize(parent)?;
+                            anyhow::ensure!(
+                                canon_parent.starts_with(&canonical_dest),
+                                "Security violation: YAA1 entry escapes extraction root via parent `{}`",
+                                canon_parent.display()
+                            );
+                        }
+                        if let Ok(meta) = std::fs::symlink_metadata(&target_path) {
+                            if meta.file_type().is_symlink() {
+                                bail!(
+                                    "Security violation: YAA1 file destination `{}` is a symlink",
+                                    target_path.display()
+                                );
+                            }
+                        }
+                        {
+                            let mut out = File::create(&target_path)?;
+                            for (blob_key, blen) in data_blobs {
+                                if blob_key == *b"DAT" {
+                                    std::io::copy(&mut (&mut reader).take(blen), &mut out)?;
+                                } else {
+                                    std::io::copy(
+                                        &mut (&mut reader).take(blen),
+                                        &mut std::io::sink(),
+                                    )?;
+                                }
+                            }
+                        }
+                        #[cfg(unix)]
+                        if let Some(mode) = file_mode {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(
+                                &target_path,
+                                std::fs::Permissions::from_mode(mode & 0o777),
+                            );
+                        }
+                        #[cfg(not(unix))]
+                        let _ = file_mode;
+                    }
+                    b'L' => {
+                        if let Some(lnk) = link_target {
+                            pending_symlinks.push((target_path, PathBuf::from(lnk)));
+                        }
+                        for (_, blen) in data_blobs {
+                            std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                        }
+                    }
+                    _ => {
+                        for (_, blen) in data_blobs {
+                            std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                        }
+                    }
+                }
+            } else {
+                for (_, blen) in data_blobs {
+                    std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                }
+            }
+        }
+
+        let mut created_links: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut remaining: Vec<(PathBuf, PathBuf)> = pending_symlinks;
+        for _pass in 0..12 {
+            if remaining.is_empty() {
+                break;
+            }
+            let mut next_remaining = Vec::new();
+            let mut made_progress = false;
+            for (link_path, lnk_target) in remaining {
+                let resolved_src =
+                    crorust_common::boundary_archive::validate_contained_symlink_target(
+                        &canonical_dest,
+                        &link_path,
+                        &lnk_target,
+                    )?;
+                if let Some(parent) = link_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                match crorust_common::symlink::copy_symlink_entry(
+                    &lnk_target,
+                    &resolved_src,
+                    &link_path,
+                ) {
+                    Ok(()) => {
+                        created_links.push((lnk_target, link_path));
+                        made_progress = true;
+                    }
+                    Err(_) => {
+                        next_remaining.push((link_path, lnk_target));
+                    }
+                }
+            }
+            remaining = next_remaining;
+            if !made_progress {
+                break;
+            }
+        }
+        if !remaining.is_empty() {
+            tracing::warn!(
+                count = remaining.len(),
+                "Skipped {} unresolved/dangling YAA1 symlink(s) during extraction",
+                remaining.len()
+            );
+        }
+        crorust_common::boundary_archive::verify_extracted_symlinks_contained(
+            &canonical_dest,
+            &created_links,
+        )?;
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_xar_toc_supports_payload_and_content() {
+        let pkg_toc = r#"<xar><toc><file id="1"><name>Payload</name><data><offset>128</offset><length>4096</length></data></file></toc></xar>"#;
+        let loc1 = ApplePkgExtractor::parse_payload_location_from_toc(pkg_toc)
+            .expect("should parse .pkg Payload");
+        assert_eq!(loc1.offset, 128);
+        assert_eq!(loc1.length, 4096);
+
+        let xip_toc = r#"<xar><toc><file id="1"><name>Metadata</name><data><offset>0</offset><length>64</length></data></file><file id="2"><name>Content</name><data><offset>64</offset><length>8192</length></data></file></toc></xar>"#;
+        let loc2 = ApplePkgExtractor::parse_payload_location_from_toc(xip_toc)
+            .expect("should parse .xip Content");
+        assert_eq!(loc2.offset, 64);
+        assert_eq!(loc2.length, 8192);
+    }
+
+    #[test]
+    fn test_yaa1_minimal_sdk_extraction() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let yaa_file = tmp.path().join("content.yaa");
+        let out_dir = tmp.path().join("out");
+
+        let path_str = "MacOSX15.0.sdk/SDKSettings.json";
+        let payload = br#"{"Version":"15.0"}"#;
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"TYP1");
+        body.push(b'F');
+        body.extend_from_slice(b"PATP");
+        body.extend_from_slice(&(path_str.len() as u16).to_le_bytes());
+        body.extend_from_slice(path_str.as_bytes());
+        body.extend_from_slice(b"DATA");
+        body.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+
+        let mut archive = Vec::new();
+        archive.extend_from_slice(b"YAA1");
+        archive.extend_from_slice(&((6 + body.len()) as u16).to_le_bytes());
+        archive.extend_from_slice(&body);
+        archive.extend_from_slice(payload);
+
+        std::fs::write(&yaa_file, &archive)?;
+        YaaExtractor::extract(&yaa_file, &out_dir)?;
+
+        let extracted = out_dir.join(path_str);
+        assert!(extracted.is_file());
+        assert_eq!(std::fs::read(&extracted)?, payload);
+        Ok(())
+    }
+
+    fn build_yaa_entry(body: &[u8], blobs: &[&[u8]]) -> Vec<u8> {
+        let mut entry = Vec::new();
+        entry.extend_from_slice(b"YAA1");
+        entry.extend_from_slice(&((6 + body.len()) as u16).to_le_bytes());
+        entry.extend_from_slice(body);
+        for blob in blobs {
+            entry.extend_from_slice(blob);
+        }
+        entry
+    }
+
+    #[test]
+    fn test_yaa1_xata_before_data_writes_only_dat_and_applies_mod() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let yaa_file = tmp.path().join("xata_then_data.yaa");
+        let out_dir = tmp.path().join("out");
+
+        let path_str = "usr/bin/tool";
+        let xattr_blob = b"com.apple.quarantine\x000081;deadbeef";
+        let data_blob = b"#!/bin/sh\necho ok\n";
+
+        let mut body = Vec::new();
+        body.extend_from_slice(b"TYP1");
+        body.push(b'F');
+        body.extend_from_slice(b"PATP");
+        body.extend_from_slice(&(path_str.len() as u16).to_le_bytes());
+        body.extend_from_slice(path_str.as_bytes());
+        body.extend_from_slice(b"MOD2");
+        body.extend_from_slice(&(0o755u16).to_le_bytes());
+        // XATA declared BEFORE DATA — must be sunk, not written as file contents.
+        body.extend_from_slice(b"XATA");
+        body.extend_from_slice(&(xattr_blob.len() as u16).to_le_bytes());
+        body.extend_from_slice(b"DATA");
+        body.extend_from_slice(&(data_blob.len() as u16).to_le_bytes());
+
+        let archive = build_yaa_entry(&body, &[xattr_blob, data_blob]);
+        std::fs::write(&yaa_file, &archive)?;
+        YaaExtractor::extract(&yaa_file, &out_dir)?;
+
+        let extracted = out_dir.join(path_str);
+        assert!(extracted.is_file());
+        assert_eq!(std::fs::read(&extracted)?, data_blob);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&extracted)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "expected executable mode 0o755");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_yaa1_z_flag_and_unknown_field_kind_rejection() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let out_dir = tmp.path().join("out");
+
+        // 1. Entry with 'Z' zero-length flag followed by a second entry must not desync.
+        let mut body1 = Vec::new();
+        body1.extend_from_slice(b"TYP1");
+        body1.push(b'F');
+        body1.extend_from_slice(b"FLGZ"); // 0-byte flag
+        body1.extend_from_slice(b"PATP");
+        body1.extend_from_slice(&(5u16).to_le_bytes());
+        body1.extend_from_slice(b"a.txt");
+        body1.extend_from_slice(b"DATA");
+        body1.extend_from_slice(&(5u16).to_le_bytes());
+
+        let mut body2 = Vec::new();
+        body2.extend_from_slice(b"TYP1");
+        body2.push(b'F');
+        body2.extend_from_slice(b"PATP");
+        body2.extend_from_slice(&(5u16).to_le_bytes());
+        body2.extend_from_slice(b"b.txt");
+        body2.extend_from_slice(b"DATA");
+        body2.extend_from_slice(&(5u16).to_le_bytes());
+
+        let mut archive = build_yaa_entry(&body1, &[b"hello"]);
+        archive.extend_from_slice(&build_yaa_entry(&body2, &[b"world"]));
+        let z_file = tmp.path().join("z_flag.yaa");
+        std::fs::write(&z_file, &archive)?;
+        YaaExtractor::extract(&z_file, &out_dir)?;
+        assert_eq!(std::fs::read(out_dir.join("a.txt"))?, b"hello");
+        assert_eq!(std::fs::read(out_dir.join("b.txt"))?, b"world");
+
+        // 2. Entry with an unknown field kind ('Q') must return Err instead of silently desyncing.
+        let mut bad_body = Vec::new();
+        bad_body.extend_from_slice(b"TYP1");
+        bad_body.push(b'F');
+        bad_body.extend_from_slice(b"UNKQ");
+        let bad_archive = build_yaa_entry(&bad_body, &[]);
+        let bad_file = tmp.path().join("bad_kind.yaa");
+        std::fs::write(&bad_file, &bad_archive)?;
+        let err = YaaExtractor::extract(&bad_file, &out_dir).unwrap_err();
+        assert!(
+            err.to_string().contains("Unsupported YAA1 field kind"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_yaa1_rejects_path_traversal_and_escaping_symlink() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let out_dir = tmp.path().join("out");
+        let escaped_file = tmp.path().join("escaped.txt");
+
+        // 1. Path traversal entry `../escaped.txt` must be skipped (and its blob consumed cleanly).
+        let mut trav_body = Vec::new();
+        trav_body.extend_from_slice(b"TYP1");
+        trav_body.push(b'F');
+        trav_body.extend_from_slice(b"PATP");
+        let trav_path = b"../escaped.txt";
+        trav_body.extend_from_slice(&(trav_path.len() as u16).to_le_bytes());
+        trav_body.extend_from_slice(trav_path);
+        trav_body.extend_from_slice(b"DATA");
+        trav_body.extend_from_slice(&(4u16).to_le_bytes());
+
+        // 2. Escaping symlink `link -> ../../etc/passwd` must not be created.
+        let mut sym_body = Vec::new();
+        sym_body.extend_from_slice(b"TYP1");
+        sym_body.push(b'L');
+        sym_body.extend_from_slice(b"PATP");
+        sym_body.extend_from_slice(&(4u16).to_le_bytes());
+        sym_body.extend_from_slice(b"link");
+        sym_body.extend_from_slice(b"LNKP");
+        let sym_target = b"../../etc/passwd";
+        sym_body.extend_from_slice(&(sym_target.len() as u16).to_le_bytes());
+        sym_body.extend_from_slice(sym_target);
+
+        let mut archive = build_yaa_entry(&trav_body, &[b"evil"]);
+        archive.extend_from_slice(&build_yaa_entry(&sym_body, &[]));
+        let yaa_file = tmp.path().join("traversal.yaa");
+        std::fs::write(&yaa_file, &archive)?;
+        let err = YaaExtractor::extract(&yaa_file, &out_dir)
+            .expect_err("escaping symlink in YAA1 archive must fail extraction");
+        assert!(
+            err.to_string().contains("Security violation"),
+            "unexpected error: {err}"
+        );
+
+        assert!(
+            !escaped_file.exists(),
+            "path traversal wrote outside destination"
+        );
+        assert!(
+            std::fs::symlink_metadata(out_dir.join("link")).is_err(),
+            "escaping symlink should not be created"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_pbzx_stops_at_payload_length_ignoring_trailing_xar_metadata() -> Result<()> {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir()?;
+        let xip_path = tmp.path().join("synthetic.xip");
+        let staging = tmp.path().join("staging");
+        std::fs::create_dir_all(&staging)?;
+
+        // Build a valid YAA1 payload inside a single uncompressed pbzx chunk.
+        let mut yaa_body = Vec::new();
+        yaa_body.extend_from_slice(b"TYP1");
+        yaa_body.push(b'F');
+        yaa_body.extend_from_slice(b"PATP");
+        yaa_body.extend_from_slice(&(8u16).to_le_bytes());
+        yaa_body.extend_from_slice(b"info.txt");
+        yaa_body.extend_from_slice(b"DATA");
+        yaa_body.extend_from_slice(&(2u16).to_le_bytes());
+        let yaa_bytes = build_yaa_entry(&yaa_body, &[b"ok"]);
+
+        let mut pbzx = Vec::new();
+        pbzx.extend_from_slice(b"pbzx");
+        pbzx.extend_from_slice(&0u64.to_be_bytes()); // flags
+        pbzx.extend_from_slice(&(yaa_bytes.len() as u64).to_be_bytes()); // uncompressed_len
+        pbzx.extend_from_slice(&(yaa_bytes.len() as u64).to_be_bytes()); // compressed_len (raw)
+        pbzx.extend_from_slice(&yaa_bytes);
+
+        // Trailing XAR heap entry (simulating Xcode `Metadata` XML): if read as a pbzx chunk
+        // header, its big-endian bytes would decode as a multi-exabyte compressed_len and OOM!
+        let trailing_metadata =
+            b"<?xml version=\"1.0\"?><plist><dict><key>Version</key><string>16.0</string></dict></plist>";
+
+        let toc_xml = format!(
+            r#"<xar><toc><file id="1"><name>Content</name><data><offset>0</offset><length>{}</length></data></file><file id="2"><name>Metadata</name><data><offset>{}</offset><length>{}</length></data></file></toc></xar>"#,
+            pbzx.len(),
+            pbzx.len(),
+            trailing_metadata.len()
+        );
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(toc_xml.as_bytes())?;
+        let toc_compressed = enc.finish()?;
+
+        // Assemble minimal 28-byte XAR header + compressed TOC + heap (pbzx + trailing metadata)
+        let mut xar = Vec::new();
+        xar.extend_from_slice(b"xar!");
+        xar.extend_from_slice(&28u16.to_be_bytes()); // header_size
+        xar.extend_from_slice(&1u16.to_be_bytes()); // version
+        xar.extend_from_slice(&(toc_compressed.len() as u64).to_be_bytes()); // toc_compressed_len
+        xar.extend_from_slice(&(toc_xml.len() as u64).to_be_bytes()); // toc_uncompressed_len
+        xar.extend_from_slice(&0u32.to_be_bytes()); // checksum algo
+        xar.extend_from_slice(&toc_compressed);
+        xar.extend_from_slice(&pbzx);
+        xar.extend_from_slice(trailing_metadata);
+
+        std::fs::write(&xip_path, &xar)?;
+        ApplePkgExtractor::extract_xar_pbzx(&xip_path, &staging)?;
+
+        let extracted = staging.join("unpacked").join("info.txt");
+        assert!(extracted.is_file());
+        assert_eq!(std::fs::read(&extracted)?, b"ok");
+        Ok(())
+    }
+
+    #[test]
+    fn test_cpio_rejects_escaping_symlink() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("out");
+
+        // Build a minimal ODC ("070707") CPIO archive with a symlink `escape -> ../../etc/passwd`
+        let name = b"escape\0";
+        let target = b"../../etc/passwd";
+        let trailer = b"TRAILER!!!\0";
+
+        let mut cpio = Vec::new();
+        cpio.extend_from_slice(
+            format!(
+                "070707000000000001{:06o}00000000000000000100000000000000000{:06o}{:011o}",
+                0o120777u32,
+                name.len(),
+                target.len()
+            )
+            .as_bytes(),
+        );
+        cpio.extend_from_slice(name);
+        cpio.extend_from_slice(target);
+        cpio.extend_from_slice(
+            format!(
+                "07070700000000000000000000000000000000000100000000000000000{:06o}00000000000",
+                trailer.len()
+            )
+            .as_bytes(),
+        );
+        cpio.extend_from_slice(trailer);
+
+        let err = CpioExtractor::extract(std::io::Cursor::new(&cpio), &dest)
+            .expect_err("CPIO extraction must reject escaping symlink");
+        assert!(
+            err.to_string().contains("Security violation")
+                || err.to_string().contains("escapes")
+                || err.to_string().contains("Symlink"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_yaa_rejects_chained_symlink_escape() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaa_path = dir.path().join("chained.yaa");
+        let dest = dir.path().join("out");
+
+        let mut stream = Vec::new();
+        // Entry 1: symlink `a/b/link1 -> ../..`
+        let mut b1 = Vec::new();
+        b1.extend_from_slice(b"TYP1");
+        b1.push(b'L');
+        b1.extend_from_slice(b"PATP");
+        b1.extend_from_slice(&(9u16.to_le_bytes()));
+        b1.extend_from_slice(b"a/b/link1");
+        b1.extend_from_slice(b"LNKP");
+        b1.extend_from_slice(&(5u16.to_le_bytes()));
+        b1.extend_from_slice(b"../..");
+        stream.extend_from_slice(&build_yaa_entry(&b1, &[]));
+
+        // Entry 2: symlink `evil -> a/b/link1/../../etc/passwd`
+        let mut b2 = Vec::new();
+        b2.extend_from_slice(b"TYP1");
+        b2.push(b'L');
+        b2.extend_from_slice(b"PATP");
+        b2.extend_from_slice(&(4u16.to_le_bytes()));
+        b2.extend_from_slice(b"evil");
+        b2.extend_from_slice(b"LNKP");
+        b2.extend_from_slice(&(26u16.to_le_bytes()));
+        b2.extend_from_slice(b"a/b/link1/../../etc/passwd");
+        stream.extend_from_slice(&build_yaa_entry(&b2, &[]));
+
+        std::fs::write(&yaa_path, &stream)?;
+        let err = YaaExtractor::extract(&yaa_path, &dest)
+            .expect_err("YAA1 extraction must reject chained symlink escape");
+        assert!(
+            err.to_string().contains("Security violation")
+                || err.to_string().contains("escapes")
+                || err.to_string().contains("Symlink"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_unpack_cpio_does_not_fallback_on_security_violation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cpio_path = dir.path().join("evil.cpio");
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest)?;
+
+        // Build an ODC CPIO archive containing an escaping symlink `escape -> /etc/passwd`
+        let mut archive = Vec::new();
+        let name = b"escape\0";
+        let target = b"/etc/passwd";
+        let hdr = format!(
+            "07070700000000000112077700000000000000000100000000000000000{:06o}{:011o}",
+            name.len(),
+            target.len()
+        );
+        archive.extend_from_slice(hdr.as_bytes());
+        archive.extend_from_slice(name);
+        archive.extend_from_slice(target);
+        let trailer_name = b"TRAILER!!!\0";
+        let trailer_hdr = format!(
+            "07070700000000000000000000000000000000000100000000000000000{:06o}{:011o}",
+            trailer_name.len(),
+            0
+        );
+        archive.extend_from_slice(trailer_hdr.as_bytes());
+        archive.extend_from_slice(trailer_name);
+        std::fs::write(&cpio_path, &archive)?;
+
+        let err = ApplePkgExtractor::unpack_cpio_archive(&cpio_path, &dest).expect_err(
+            "unpack_cpio_archive must never fall back to bsdtar/cpio on security violation",
+        );
+        assert!(
+            ApplePkgExtractor::is_security_error(&err),
+            "expected security error without fallback, got: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_payload_location_skips_directory_and_ea_offsets() {
+        let toc = r#"<xar><toc>
+            <file id="1"><type>directory</type><name>Payload</name></file>
+            <file id="2">
+                <type>file</type>
+                <name>Payload</name>
+                <ea><offset>10</offset><length>5</length></ea>
+                <data><offset>512</offset><length>4096</length></data>
+            </file>
+        </toc></xar>"#;
+        let loc = ApplePkgExtractor::parse_payload_location_from_toc(toc)
+            .expect("must find <data> offset/length after skipping directory and <ea>");
+        assert_eq!(loc.offset, 512);
+        assert_eq!(loc.length, 4096);
+    }
+
+    #[test]
+    fn test_extract_xar_pbzx_rejects_xz_chunk_exceeding_declared_uncompressed_len() -> Result<()> {
+        use std::io::Write;
+
+        // Compress 64 bytes with XZ, but declare uncompressed_len = 16 in the pbzx chunk header.
+        let mut xz_enc = xz2::write::XzEncoder::new(Vec::new(), 1);
+        xz_enc.write_all(&[0x41u8; 64])?;
+        let xz_bytes = xz_enc.finish()?;
+
+        let mut pbzx = Vec::new();
+        pbzx.extend_from_slice(b"pbzx");
+        pbzx.extend_from_slice(&0u64.to_be_bytes()); // flags
+        pbzx.extend_from_slice(&16u64.to_be_bytes()); // declared uncompressed_len = 16 (< 64 actual)
+        pbzx.extend_from_slice(&(xz_bytes.len() as u64).to_be_bytes());
+        pbzx.extend_from_slice(&xz_bytes);
+
+        let toc_xml = format!(
+            r#"<xar><toc><file id="1"><type>file</type><name>Payload</name><data><offset>0</offset><length>{}</length></data></file></toc></xar>"#,
+            pbzx.len()
+        );
+        let mut zlib_enc =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib_enc.write_all(toc_xml.as_bytes())?;
+        let toc_compressed = zlib_enc.finish()?;
+
+        let mut xar = Vec::new();
+        xar.extend_from_slice(b"xar!");
+        xar.extend_from_slice(&28u16.to_be_bytes()); // header_size
+        xar.extend_from_slice(&1u16.to_be_bytes()); // version
+        xar.extend_from_slice(&(toc_compressed.len() as u64).to_be_bytes());
+        xar.extend_from_slice(&(toc_xml.len() as u64).to_be_bytes());
+        xar.extend_from_slice(&1u32.to_be_bytes()); // cksum_alg
+        xar.extend_from_slice(&toc_compressed);
+        xar.extend_from_slice(&pbzx);
+
+        let dir = tempfile::tempdir()?;
+        let pkg_path = dir.path().join("bomb.pkg");
+        let staging = dir.path().join("staging");
+        std::fs::write(&pkg_path, &xar)?;
+
+        let err = ApplePkgExtractor::extract_xar_pbzx(&pkg_path, &staging)
+            .expect_err("must reject XZ chunk exceeding declared uncompressed_len");
+        assert!(
+            ApplePkgExtractor::is_security_error(&err),
+            "expected security error, got: {err:#}"
+        );
         Ok(())
     }
 }

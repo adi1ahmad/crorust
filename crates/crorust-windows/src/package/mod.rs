@@ -2,11 +2,13 @@ pub mod block_map;
 pub mod manifest;
 pub mod msix_container;
 pub mod msix_packager;
+pub(crate) mod msix_zip;
 pub mod opc;
 
+#[allow(deprecated)]
+pub use block_map::hash_payload_blocks_parallel;
 pub use block_map::{
-    hash_payload_blocks_parallel, BlockRecord, MsixBlockMapBuilder, MsixBlockMapDescriptor,
-    BLOCK_SIZE,
+    deflate_blocks_sync_flush, BlockRecord, MsixBlockMapBuilder, MsixBlockMapDescriptor, BLOCK_SIZE,
 };
 pub use manifest::{
     ManifestApplicationCollection, ManifestApplicationEntry, ManifestCapability,

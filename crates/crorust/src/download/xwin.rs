@@ -20,7 +20,7 @@ impl XWinManager {
     pub fn new(env: &BuildEnv) -> Self {
         let windows_cfg = env.manifest_config().windows_platform_config();
         let version = windows_cfg.sdk_version().to_string();
-        let is_offline = env.manifest_config().toolchain().is_offline_enforced();
+        let is_offline = env.is_offline();
         Self::with_cache_dir(env.cache_directory(), &version, is_offline)
     }
 
@@ -66,7 +66,29 @@ impl XWinManager {
         println!("==> Acquiring Windows SDK & MSVC CRT via xwin (official Microsoft CDN)...");
         let xwin_bin = self.ensure_xwin_binary()?;
 
-        let staging = self.target_dir.with_extension("staging");
+        let parent = self
+            .target_dir
+            .parent()
+            .context("xwin target_dir has no parent directory")?;
+        std::fs::create_dir_all(parent)?;
+        let lock_path = parent.join(".xwin.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("Failed to open xwin lock file: {}", lock_path.display()))?;
+        let mut lock = fd_lock::RwLock::new(lock_file);
+        let _guard = lock
+            .write()
+            .context("Failed to acquire xwin staging lock")?;
+
+        // Re-check after acquiring lock in case a concurrent build completed it
+        if self.is_installed() {
+            return Ok(self.target_dir.clone());
+        }
+
+        let staging = parent.join(format!(".xwin-staging-{}", std::process::id()));
         if staging.exists() {
             let _ = std::fs::remove_dir_all(&staging);
         }
@@ -78,6 +100,8 @@ impl XWinManager {
 
         let mut cmd = Command::new(&xwin_bin);
         cmd.arg("--accept-license")
+            .arg("--arch")
+            .arg("x86_64,aarch64")
             .arg("--cache-dir")
             .arg(&self.cache_download_dir)
             .arg("splat")
@@ -105,22 +129,25 @@ impl XWinManager {
             );
         }
 
-        // Write completion marker
-        std::fs::write(staging.join(".complete"), b"ok\n")?;
-
         if self.target_dir.exists() {
             let _ = std::fs::remove_dir_all(&self.target_dir);
         }
         if let Some(parent) = self.target_dir.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::rename(&staging, &self.target_dir).with_context(|| {
-            format!(
-                "Failed to move staged Windows SDK from `{}` to `{}`",
-                staging.display(),
-                self.target_dir.display()
-            )
-        })?;
+        crate::download::atomic_rename_with_backoff(&staging, &self.target_dir).with_context(
+            || {
+                format!(
+                    "Failed to move staged Windows SDK from `{}` to `{}`",
+                    staging.display(),
+                    self.target_dir.display()
+                )
+            },
+        )?;
+
+        // Write completion marker only after the target directory is fully in place
+        // (guards against interrupted copy fallbacks on Windows / cross-device moves).
+        std::fs::write(self.target_dir.join(".complete"), b"ok\n")?;
 
         println!(
             "==> Windows SDK sysroot ready at `{}`",
@@ -134,16 +161,24 @@ impl XWinManager {
             return Ok(bin);
         }
 
+        let xwin_exe = crorust_common::host_executable_name("xwin");
         if let Some(home) = dirs::home_dir() {
-            let cargo_xwin = home.join(".cargo").join("bin").join("xwin");
+            let cargo_xwin = home.join(".cargo").join("bin").join(&xwin_exe);
             if cargo_xwin.exists() {
                 return Ok(cargo_xwin);
             }
         }
 
+        if self.is_offline {
+            bail!(
+                "Offline mode enabled: `xwin` binary is not installed on PATH or in `~/.cargo/bin`. \
+                 Install `xwin` while online before running offline Windows cross-builds."
+            );
+        }
+
         println!("==> `xwin` not found on PATH. Automatically installing via cargo...");
         let status = Command::new("cargo")
-            .args(["install", "xwin", "--locked", "--version", "0.10.0"])
+            .args(["install", "xwin", "--locked", "--version", "0.6.6"])
             .status()
             .context("Failed to invoke `cargo install xwin`")?;
 
@@ -156,7 +191,7 @@ impl XWinManager {
         }
 
         if let Some(home) = dirs::home_dir() {
-            let cargo_xwin = home.join(".cargo").join("bin").join("xwin");
+            let cargo_xwin = home.join(".cargo").join("bin").join(&xwin_exe);
             if cargo_xwin.exists() {
                 return Ok(cargo_xwin);
             }

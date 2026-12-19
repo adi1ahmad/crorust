@@ -29,8 +29,12 @@
     <meta property="twitter:description" content="Compile, package, and cryptographically sign native applications for all platforms from Linux, macOS, or Windows without external IDEs." />
     <meta property="twitter:image" content="https://crorust.com/assets/icon_512.png" />
 
-    <link rel="icon" type="image/png" href="assets/icon.png" />
-    <link rel="apple-touch-icon" href="assets/icon_512.png" />
+    <!-- Favicon & Touch Icons -->
+    <link rel="icon" type="image/x-icon" href="favicon.ico" />
+    <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
+    <link rel="icon" type="image/png" sizes="64x64" href="assets/icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="assets/icon_192.png" />
+    <link rel="apple-touch-icon" sizes="512x512" href="assets/icon_512.png" />
 
     <!-- Schema.org Structured Data (JSON-LD Knowledge Graph) -->
     <script type="application/ld+json">
@@ -52,13 +56,15 @@
           "sameAs": [
             "https://github.com/adi1ahmad/crorust",
             "https://crates.io/crates/crorust",
-            "https://docs.rs/crorust/latest/crorust/"
+            "https://docs.rs/crorust/0.0.2/crorust/",
+            "https://docs.rs/crorust"
           ]
         },
         {
           "@type": "SoftwareApplication",
           "@id": "https://crorust.com/#software-crorust",
           "name": "crorust",
+          "softwareVersion": "0.0.2",
           "operatingSystem": "Linux, macOS, Windows",
           "applicationCategory": "DeveloperApplication",
           "offers": {
@@ -67,6 +73,12 @@
             "priceCurrency": "USD"
           },
           "downloadUrl": "https://crates.io/crates/crorust",
+          "codeRepository": "https://github.com/adi1ahmad/crorust",
+          "sameAs": [
+            "https://crates.io/crates/crorust",
+            "https://docs.rs/crorust/0.0.2/crorust/",
+            "https://docs.rs/crorust"
+          ],
           "featureList": [
             "Zero-config cross-compilation from Linux, macOS, and Windows",
             "Pure-Rust Android APK generation with APK Signature Scheme v2 without Gradle",
@@ -95,7 +107,7 @@
           "@type": "Course",
           "@id": "https://crorust.com/#manual",
           "name": "Ruxt Framework Technical Manual: Cross-Platform Rust GUI Engineering",
-          "description": "Comprehensive 7-chapter guide covering OS window servers, winit 0.30, egui immediate-mode architecture, context internals, 2D layout geometry, and wgpu hardware pipelines.",
+          "description": "7-chapter guide covering OS window servers, winit 0.30, egui immediate-mode architecture, context internals, 2D layout geometry, and wgpu hardware pipelines.",
           "provider": {
             "@type": "Person",
             "name": "Adil Ahmad",
@@ -206,7 +218,10 @@
     <link data-trunk rel="rust" href="Cargo.toml" data-bin="ruxt-app" data-wasm-opt="2" />
     <link rel="manifest" href="assets/manifest.webmanifest" />
     <link data-trunk rel="copy-file" href="assets/manifest.webmanifest" data-target-path="assets" />
+    <link data-trunk rel="copy-file" href="assets/favicon.ico" />
+    <link data-trunk rel="copy-file" href="assets/icon.svg" data-target-path="assets" />
     <link data-trunk rel="copy-file" href="assets/icon.png" data-target-path="assets" />
+    <link data-trunk rel="copy-file" href="assets/icon_192.png" data-target-path="assets" />
     <link data-trunk rel="copy-file" href="assets/icon_512.png" data-target-path="assets" />
     <link data-trunk rel="copy-file" href="assets/ruxt-logo.svg" data-target-path="assets" />
     <link data-trunk rel="copy-file" href="assets/robots.txt" />
@@ -234,9 +249,14 @@
                 </ol>
                 <nav aria-label="Ecosystem Authority Links">
                     <ul>
-                        <li><a href="https://crates.io/crates/crorust" rel="noopener">Install crorust on crates.io</a></li>
-                        <li><a href="https://docs.rs/crorust/latest/crorust/" rel="noopener">crorust API Documentation on docs.rs</a></li>
-                        <li><a href="https://github.com/adi1ahmad/crorust" rel="noopener">crorust Source Code on GitHub</a></li>
+                        <li><a href="https://crates.io/crates/crorust" rel="noopener">Install crorust on crates.io</a> (<code>cargo install crorust</code>)</li>
+                        <li><a href="https://docs.rs/crorust/0.0.2/crorust/" rel="noopener">crorust v0.0.2 API Reference on docs.rs</a></li>
+                        <li><a href="https://docs.rs/crorust/" rel="noopener">crorust Canonical API Documentation</a></li>
+                        <li><a href="https://github.com/adi1ahmad/crorust" rel="noopener">crorust Main Repository on GitHub</a></li>
+                        <li><a href="https://github.com/adi1ahmad/crorust/tree/main/crates/crorust-android" rel="noopener">crorust-android Pure-Rust AXML/ARSC Engine</a></li>
+                        <li><a href="https://github.com/adi1ahmad/crorust/tree/main/crates/crorust-apple" rel="noopener">crorust-apple Codesign &amp; Notarization Engine</a></li>
+                        <li><a href="https://github.com/adi1ahmad/crorust/tree/main/crates/crorust-windows" rel="noopener">crorust-windows MSIX &amp; PKCS#7 Engine</a></li>
+                        <li><a href="https://github.com/adi1ahmad/crorust/tree/main/crates/crorust-linux" rel="noopener">crorust-linux AppImage Packager</a></li>
                         <li><a href="#commands">CLI Commands Reference</a></li>
                         <li><a href="#crates">Platform Crates Architecture</a></li>
                         <li><a href="#ruxt-template">ruxt Starter Template &amp; Open Source License</a></li>
@@ -363,7 +383,7 @@ crorust run</code></pre>
 
                 <article>
                     <h3><code>crorust</code> — CLI Orchestrator &amp; Toolchain Synthesizer</h3>
-                    <p>The root command-line tool, configuration parser, and Cargo flag synthesizer. Available on <a href="https://crates.io/crates/crorust" rel="noopener">crates.io/crates/crorust</a> with official documentation on <a href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs/crorust</a> and full source code on <a href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>. crorust parses manifest.toml, resolves target hardware devices (via ADB and Xcode simulators), manages the hermetic toolchain cache in <code>~/.cache/crorust/</code>, and synthesizes <code>RUSTFLAGS</code>, <code>CFLAGS</code>, and linker flags.</p>
+                    <p>The root command-line tool, configuration parser, and Cargo flag synthesizer. Available on <a href="https://crates.io/crates/crorust" rel="noopener">crates.io/crates/crorust</a> with official documentation on <a href="https://docs.rs/crorust/0.0.2/crorust/" rel="noopener">docs.rs/crorust</a> and full source code on <a href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>. crorust parses manifest.toml, resolves target hardware devices (via ADB and Xcode simulators), manages the hermetic toolchain cache in <code>~/.cache/crorust/</code>, and synthesizes <code>RUSTFLAGS</code>, <code>CFLAGS</code>, and linker flags.</p>
                     <pre><code>crorust build --platform android --apk
 crorust run --device adb:emulator-5554</code></pre>
                 </article>
@@ -646,7 +666,7 @@ crorust build -p web                        # WebAssembly PWA distribution</code
     <noscript>
         <div class="loading-container">
             <p>JavaScript and WebAssembly are required to run the interactive crorust & ruxt showcase.</p>
-            <p>Explore crorust on <a href="https://crates.io/crates/crorust" style="color: #58a6ff;">crates.io</a>, read the <a href="https://docs.rs/crorust/latest/crorust/" style="color: #58a6ff;">documentation on docs.rs</a>, or inspect the <a href="https://github.com/adi1ahmad/crorust" style="color: #58a6ff;">source code on GitHub</a>.</p>
+            <p>Explore crorust on <a href="https://crates.io/crates/crorust" style="color: #58a6ff;">crates.io</a>, read the <a href="https://docs.rs/crorust/0.0.2/crorust/" style="color: #58a6ff;">documentation on docs.rs</a>, or inspect the <a href="https://github.com/adi1ahmad/crorust" style="color: #58a6ff;">source code on GitHub</a>.</p>
         </div>
     </noscript>
 

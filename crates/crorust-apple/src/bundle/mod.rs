@@ -29,6 +29,15 @@ impl AppleBundleContainer {
         self.director.set_icon_cache_dir(dir);
     }
 
+    pub fn with_development_signing(mut self, is_development: bool) -> Self {
+        self.director.set_development_signing(is_development);
+        self
+    }
+
+    pub fn set_development_signing(&mut self, is_development: bool) {
+        self.director.set_development_signing(is_development);
+    }
+
     pub fn register_existing_icon(&mut self) {
         self.director.register_existing_icons();
     }
@@ -89,6 +98,11 @@ impl AppleBundleContainer {
             .bundle_identifier
             .as_deref()
             .context("CFBundleIdentifier must be set before signing DMG")?;
-        crate::dmg::sign_disk_image(path, signer, bundle_id)
+        crate::dmg::sign_disk_image_with_mode(
+            path,
+            signer,
+            bundle_id,
+            self.director.is_development(),
+        )
     }
 }

@@ -1,11 +1,10 @@
 use super::{PackagingContext, PackagingOutput, PlatformPackager};
 use crate::cargo::CompilationCrateKind;
 use crate::core::env::SessionExecutionContext;
-use crate::core::target::{PackageFormat, TargetPlatform};
+use crate::core::target::{PackageFormat, TargetOpt, TargetPlatform};
 use crate::packaging_cache::{IncrementalDecision, PackagingStamp};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crorust_apple::AppleBundleContainer;
-use crorust_common::{ArchiveEntryOptions, BoundaryZipArchive};
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
@@ -31,9 +30,15 @@ impl PlatformPackager for MacosPackager {
         env: &SessionExecutionContext,
         ctx: &PackagingContext,
     ) -> Result<(IncrementalDecision, PackagingStamp)> {
-        let target = env.build_target().iter_compile_targets().next().unwrap();
+        let target = env
+            .build_target()
+            .iter_compile_targets()
+            .next()
+            .context("No Apple compile target configured")?;
         let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
-        let stamp_path = arch_dir.join(PackagingStamp::FILE_NAME);
+        let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
+            env.build_target().package_format(),
+        ));
 
         let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
         let mut bins = vec![main];
@@ -55,7 +60,13 @@ impl PlatformPackager for MacosPackager {
             None,
             prev_stamp.as_ref(),
         )?;
-        let decision = current_stamp.evaluate(prev_stamp.as_ref(), &app_out);
+        let mut decision = current_stamp.evaluate(prev_stamp.as_ref(), &app_out);
+        if decision == IncrementalDecision::SkipAll
+            && env.build_target().package_format() == PackageFormat::Dmg
+            && !arch_dir.join(format!("{}.dmg", env.app_name())).is_file()
+        {
+            decision = IncrementalDecision::FullRebuild;
+        }
         Ok((decision, current_stamp))
     }
 
@@ -66,10 +77,16 @@ impl PlatformPackager for MacosPackager {
         decision: IncrementalDecision,
         stamp: PackagingStamp,
     ) -> Result<PackagingOutput> {
-        let target = env.build_target().iter_compile_targets().next().unwrap();
+        let target = env
+            .build_target()
+            .iter_compile_targets()
+            .next()
+            .context("No Apple compile target configured")?;
         let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
         std::fs::create_dir_all(&arch_dir)?;
-        let stamp_path = arch_dir.join(PackagingStamp::FILE_NAME);
+        let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
+            env.build_target().package_format(),
+        ));
 
         let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
         let cdylib = if ctx.has_cdylib {
@@ -102,6 +119,9 @@ impl PlatformPackager for MacosPackager {
                 app
             };
 
+            app.set_development_signing(
+                env.build_target().optimization_profile() == TargetOpt::Debug,
+            );
             app.stage_executable_binary(&main)?;
 
             if let Some(lib) = cdylib {
@@ -117,7 +137,7 @@ impl PlatformPackager for MacosPackager {
             }
             if env.build_target().package_format() == PackageFormat::Dmg {
                 let out = arch_dir.join(format!("{}.dmg", env.app_name()));
-                apple_dmg::create_dmg(app.bundle_appdir(), &out, env.app_name(), 0x40000)?;
+                crorust_apple::create_disk_image(app.bundle_appdir(), &out, env.app_name())?;
                 if let Some(signer) = env.build_target().target_signer() {
                     app.sign_dmg_archive(&out, signer)?;
                     if let Some(api_key) = env.build_target().apple_api_key() {
@@ -186,9 +206,15 @@ impl PlatformPackager for IosPackager {
         env: &SessionExecutionContext,
         ctx: &PackagingContext,
     ) -> Result<(IncrementalDecision, PackagingStamp)> {
-        let target = env.build_target().iter_compile_targets().next().unwrap();
+        let target = env
+            .build_target()
+            .iter_compile_targets()
+            .next()
+            .context("No Apple compile target configured")?;
         let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
-        let stamp_path = arch_dir.join(PackagingStamp::FILE_NAME);
+        let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
+            env.build_target().package_format(),
+        ));
 
         let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
         let app_out = arch_dir.join(format!("{}.app", env.app_name()));
@@ -208,7 +234,13 @@ impl PlatformPackager for IosPackager {
             None,
             prev_stamp.as_ref(),
         )?;
-        let decision = current_stamp.evaluate(prev_stamp.as_ref(), &app_out);
+        let mut decision = current_stamp.evaluate(prev_stamp.as_ref(), &app_out);
+        if decision == IncrementalDecision::SkipAll
+            && env.build_target().package_format() == PackageFormat::Ipa
+            && !arch_dir.join(format!("{}.ipa", env.app_name())).is_file()
+        {
+            decision = IncrementalDecision::FullRebuild;
+        }
         Ok((decision, current_stamp))
     }
 
@@ -219,10 +251,16 @@ impl PlatformPackager for IosPackager {
         decision: IncrementalDecision,
         stamp: PackagingStamp,
     ) -> Result<PackagingOutput> {
-        let target = env.build_target().iter_compile_targets().next().unwrap();
+        let target = env
+            .build_target()
+            .iter_compile_targets()
+            .next()
+            .context("No Apple compile target configured")?;
         let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
         std::fs::create_dir_all(&arch_dir)?;
-        let stamp_path = arch_dir.join(PackagingStamp::FILE_NAME);
+        let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
+            env.build_target().package_format(),
+        ));
 
         let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
         let app_out = if decision != IncrementalDecision::SkipAll {
@@ -255,6 +293,9 @@ impl PlatformPackager for IosPackager {
                 app
             };
 
+            app.set_development_signing(
+                env.build_target().optimization_profile() == TargetOpt::Debug,
+            );
             app.stage_executable_binary(&main)?;
             if let Some(provisioning_profile) = env.build_target().apple_provisioning_profile() {
                 app.install_provisioning_profile(provisioning_profile)?;
@@ -264,13 +305,7 @@ impl PlatformPackager for IosPackager {
             if env.build_target().package_format() == PackageFormat::Ipa {
                 let app_dir = app.bundle_appdir();
                 let out = arch_dir.join(format!("{}.ipa", env.app_name()));
-                let mut ipa = BoundaryZipArchive::new(&out, false)?;
-                ipa.add_directory(
-                    app_dir,
-                    &Path::new("Payload").join(app_dir.file_name().unwrap()),
-                    ArchiveEntryOptions::Compressed,
-                )?;
-                ipa.finish()?;
+                crorust_apple::create_ipa(app_dir, &out, env.app_name())?;
             }
 
             stamp.save(&stamp_path)?;

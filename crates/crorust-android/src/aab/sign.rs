@@ -1,17 +1,18 @@
+use super::AabEntrySource;
 use anyhow::{Context, Result};
-use crorust_common::{ArchiveEntryOptions, IdentityKeypair};
+use crorust_common::identity_keypair::{verify_rsa_pkcs1_sha256, IdentityKeypair};
+use crorust_common::ArchiveEntryOptions;
 use rasn::prelude::*;
-use rasn_cms::pkcs7_compat::{EncapsulatedContentInfo, SignedData};
 use rasn_cms::{
-    AlgorithmIdentifier, CertificateChoices, ContentInfo, IssuerAndSerialNumber, SignerIdentifier,
-    SignerInfo,
+    AlgorithmIdentifier, CertificateChoices, ContentInfo, EncapsulatedContentInfo,
+    IssuerAndSerialNumber, SignedData, SignerIdentifier, SignerInfo,
 };
 use rasn_pkix::Attribute;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn generate_jar_signature(
-    entries: &BTreeMap<String, (Vec<u8>, ArchiveEntryOptions)>,
+    entries: &BTreeMap<String, (AabEntrySource, ArchiveEntryOptions)>,
     signer: Option<IdentityKeypair>,
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let signer = signer.unwrap_or_else(|| IdentityKeypair::debug_identity().clone());
@@ -22,14 +23,27 @@ pub fn generate_jar_signature(
 
     let mut entry_digests = BTreeMap::new();
 
-    for (name, (data, _)) in entries {
+    for (name, (source, _)) in entries {
         if name.starts_with("META-INF/") {
             continue;
         }
-        let digest = Sha256::digest(data);
-        let b64_digest = base64::encode(digest);
+        let b64_digest = match source {
+            AabEntrySource::InMemory(data) => base64::encode(Sha256::digest(data)),
+            AabEntrySource::FilePath(path) => {
+                let mut file = std::fs::File::open(path).with_context(|| {
+                    format!(
+                        "Failed opening AAB entry for JAR digest: {}",
+                        path.display()
+                    )
+                })?;
+                let mut hasher = Sha256::new();
+                std::io::copy(&mut file, &mut hasher)?;
+                base64::encode(hasher.finalize())
+            }
+        };
 
-        let section = format!("Name: {}\r\nSHA-256-Digest: {}\r\n\r\n", name, b64_digest);
+        let name_line = format_jar_header_line("Name", name);
+        let section = format!("{name_line}SHA-256-Digest: {b64_digest}\r\n\r\n");
         manifest_mf.push_str(&section);
 
         let section_digest = Sha256::digest(section.as_bytes());
@@ -48,10 +62,8 @@ pub fn generate_jar_signature(
     ));
 
     for (name, section_b64) in entry_digests {
-        cert_sf.push_str(&format!(
-            "Name: {}\r\nSHA-256-Digest: {}\r\n\r\n",
-            name, section_b64
-        ));
+        let name_line = format_jar_header_line("Name", &name);
+        cert_sf.push_str(&format!("{name_line}SHA-256-Digest: {section_b64}\r\n\r\n"));
     }
 
     let cert_sf_bytes = cert_sf.into_bytes();
@@ -112,19 +124,18 @@ fn build_jar_pkcs7(signer: &IdentityKeypair, data_to_sign: &[u8]) -> Result<Vec<
         digest_algorithm: digest_algorithm.clone(),
         signed_attrs: Some(signed_attrs),
         signature_algorithm: AlgorithmIdentifier {
-            algorithm: Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS1.into(),
+            algorithm: Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS1_RSA.into(),
             parameters: Some(Any::new(vec![5, 0])),
         },
         signature: OctetString::from(signature),
         unsigned_attrs: None,
     };
 
+    // JAR File Specification: META-INF/*.RSA is a detached PKCS#7 SignedData
+    // with id-data contentType and omitted eContent.
     let encap_content_info = EncapsulatedContentInfo {
         content_type: ObjectIdentifier::from(Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS7_DATA),
-        content: Any::new(
-            rasn::der::encode(&OctetString::from(data_to_sign.to_vec()))
-                .map_err(|e| anyhow::anyhow!("Failed DER-encoding EncapsulatedContentInfo: {e}"))?,
-        ),
+        content: None,
     };
 
     let signed_data = SignedData {
@@ -160,18 +171,37 @@ fn build_jar_pkcs7(signer: &IdentityKeypair, data_to_sign: &[u8]) -> Result<Vec<
 }
 
 pub fn verify_jar_pkcs7(cert_rsa_bytes: &[u8], cert_sf_bytes: &[u8]) -> Result<()> {
-    use rsa::{PaddingScheme, PublicKey, RsaPublicKey};
-
     let content_info: ContentInfo = rasn::der::decode(cert_rsa_bytes)
         .map_err(|e| anyhow::anyhow!("Failed decoding ContentInfo from CERT.RSA: {e}"))?;
+    anyhow::ensure!(
+        rasn_cms::CONTENT_SIGNED_DATA == content_info.content_type,
+        "Unexpected ContentInfo OID in CERT.RSA"
+    );
     let signed_data: SignedData = rasn::der::decode(content_info.content.as_bytes())
         .map_err(|e| anyhow::anyhow!("Failed decoding SignedData from CERT.RSA: {e}"))?;
+    anyhow::ensure!(
+        Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS7_DATA == signed_data.encap_content_info.content_type,
+        "Unexpected EncapsulatedContentInfo contentType in CERT.RSA"
+    );
+    anyhow::ensure!(
+        signed_data.encap_content_info.content.is_none(),
+        "CERT.RSA must be a detached PKCS#7 signature (eContent must be omitted)"
+    );
 
     let signer_info = signed_data
         .signer_infos
         .iter()
         .next()
         .context("CERT.RSA SignedData contains no SignerInfo")?;
+
+    let rsa_oid = ObjectIdentifier::from(Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS1_RSA);
+    let sha256_rsa_oid = ObjectIdentifier::new_unchecked(vec![1, 2, 840, 113549, 1, 1, 11].into());
+    anyhow::ensure!(
+        signer_info.signature_algorithm.algorithm == rsa_oid
+            || signer_info.signature_algorithm.algorithm == sha256_rsa_oid,
+        "Invalid SignerInfo signatureAlgorithm OID in CERT.RSA: {:?}",
+        signer_info.signature_algorithm.algorithm
+    );
 
     let signed_attrs = signer_info
         .signed_attrs
@@ -213,18 +243,78 @@ pub fn verify_jar_pkcs7(cert_rsa_bytes: &[u8], cert_sf_bytes: &[u8]) -> Result<(
         _ => anyhow::bail!("Unsupported certificate choice in CERT.RSA"),
     };
 
-    let spki_der = rasn::der::encode(&cert.tbs_certificate.subject_public_key_info)
-        .map_err(|e| anyhow::anyhow!("Failed re-encoding SubjectPublicKeyInfo: {e}"))?;
-    let pubkey: RsaPublicKey = rsa::pkcs8::DecodePublicKey::from_public_key_der(&spki_der)
-        .context("Failed decoding RSA public key from X.509 certificate")?;
+    let pubkey_pkcs1 = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key
+        .as_raw_slice();
 
     let encoded_attrs = rasn::der::encode(signed_attrs)
         .map_err(|e| anyhow::anyhow!("Failed DER-encoding signed_attrs for verification: {e}"))?;
-    let attrs_digest = Sha256::digest(&encoded_attrs);
-    let padding = PaddingScheme::new_pkcs1v15_sign::<Sha256>();
-    pubkey
-        .verify(padding, &attrs_digest, signer_info.signature.as_ref())
+    verify_rsa_pkcs1_sha256(pubkey_pkcs1, &encoded_attrs, signer_info.signature.as_ref())
         .context("RSA signature verification over DER-encoded signed_attrs failed")?;
 
     Ok(())
+}
+
+/// Formats a JAR manifest header (`<key>: <value>\r\n`), wrapping lines at <= 72 UTF-8 bytes
+/// using `\r\n ` continuation lines per the JAR File Specification.
+fn format_jar_header_line(key: &str, value: &str) -> String {
+    let full = format!("{key}: {value}");
+    let mut out = String::with_capacity(full.len() + 8);
+    let mut line_bytes = 0usize;
+    let mut is_first_line = true;
+
+    for ch in full.chars() {
+        let ch_len = ch.len_utf8();
+        let limit = if is_first_line { 70 } else { 69 };
+        if line_bytes + ch_len > limit {
+            out.push_str("\r\n ");
+            line_bytes = 0;
+            is_first_line = false;
+        }
+        out.push(ch);
+        line_bytes += ch_len;
+    }
+    out.push_str("\r\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_jar_manifest_wraps_long_entry_names_at_72_bytes() -> Result<()> {
+        let long_name = "base/res/drawable-xxhdpi-v4/very_long_resource_asset_name_with_utf8_ééé_that_exceeds_72_bytes_easily.png";
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            long_name.to_string(),
+            (
+                AabEntrySource::InMemory(b"png-bytes".to_vec()),
+                ArchiveEntryOptions::Unaligned,
+            ),
+        );
+
+        let files = generate_jar_signature(&entries, None)?;
+        let mf = std::str::from_utf8(&files[0].1)?;
+        let sf = std::str::from_utf8(&files[1].1)?;
+
+        for (label, content) in [("MANIFEST.MF", mf), ("CERT.SF", sf)] {
+            for line in content.split("\r\n") {
+                assert!(
+                    line.len() <= 70,
+                    "{label} line exceeds 72 bytes (with CRLF): len={} line={line:?}",
+                    line.len() + 2
+                );
+            }
+            assert!(
+                content.contains("\r\n "),
+                "{label} must emit continuation line for long entry name"
+            );
+        }
+
+        verify_jar_pkcs7(&files[2].1, &files[1].1)?;
+        Ok(())
+    }
 }

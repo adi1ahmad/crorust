@@ -5,7 +5,7 @@ use super::super::protocol::chunks::{
 };
 use super::super::protocol::string_pool::StringPoolBuilder;
 use super::super::resources::attribute_index::{
-    lookup_framework_attribute, lookup_framework_resource,
+    framework_attribute_format, lookup_framework_resource, AttributeValueFormat,
 };
 use super::super::resources::symbol_catalog::{ResourceIdentifierReference, ResourceSymbols};
 use super::super::resources::table_compiler::ResourceCatalogTable;
@@ -244,7 +244,7 @@ pub fn compile_xml_with_symbols(
     // of the string pool, matching attr_res_map 1-to-1.
     let mut res_attr_names = HashSet::new();
     let mut res_attrs = Vec::new();
-    collect_resource_attributes(&root, table, symbols, &mut res_attr_names, &mut res_attrs);
+    collect_resource_attributes(&root, table, symbols, &mut res_attr_names, &mut res_attrs)?;
     res_attrs.sort_by_key(|&(_, id)| id);
 
     let mut pool = StringPoolBuilder::new_utf8();
@@ -311,7 +311,7 @@ fn collect_resource_attributes(
     symbols: Option<&ResourceSymbols>,
     seen: &mut HashSet<String>,
     res_attrs: &mut Vec<(String, u32)>,
-) {
+) -> Result<()> {
     for attr in node.attributes() {
         let ns = attr.namespace();
         let name = attr.name();
@@ -322,14 +322,14 @@ fn collect_resource_attributes(
         if (is_android || is_auto) && !seen.contains(name) {
             seen.insert(name.to_string());
             let res_id = if is_android {
-                lookup_framework_attribute(name)
-                    .or_else(|| table.lookup_attribute_id(name).ok())
-                    .unwrap_or_else(|| {
-                        let hash = name
-                            .bytes()
-                            .fold(0u16, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u16));
-                        0x0101_0000 | (hash as u32)
-                    })
+                if let Ok(id) = table.lookup_attribute_id(name) {
+                    id
+                } else {
+                    anyhow::bail!(
+                        "Unknown Android framework attribute `android:{name}`; \
+                         regenerate framework_ids_gen.rs from a newer android.jar or provide android.jar"
+                    );
+                }
             } else {
                 symbols
                     .and_then(|s| s.get_attribute_id(name))
@@ -355,8 +355,9 @@ fn collect_resource_attributes(
     }
 
     for child in node.children() {
-        collect_resource_attributes(child, table, symbols, seen, res_attrs);
+        collect_resource_attributes(child, table, symbols, seen, res_attrs)?;
     }
+    Ok(())
 }
 
 fn index_non_resource_strings(node: &XmlElement, pool: &mut StringPoolBuilder) {
@@ -435,6 +436,9 @@ fn compile_node(
     let mut class_index = 0u16;
     let mut style_index = 0u16;
     for (i, attr) in compiled_attrs.iter().enumerate() {
+        if attr.namespace_uri_index != -1 {
+            continue;
+        }
         let name = &pool.strings()[attr.attribute_name_index as usize];
         if name == "id" {
             id_index = i as u16 + 1;
@@ -485,6 +489,12 @@ fn compile_attribute_typed_value(
     symbols: Option<&ResourceSymbols>,
     pool: &mut StringPoolBuilder,
 ) -> TypedResourceValue {
+    let format = framework_attribute_format(name);
+    if format == AttributeValueFormat::StringOnly {
+        let str_idx = pool.intern(value);
+        return TypedResourceValue::new(ResourceValueType::String, str_idx);
+    }
+
     // 1. Explicit null / empty references
     if value == "@null" || value == "@empty" {
         return TypedResourceValue::new(ResourceValueType::Reference, 0);
@@ -555,14 +565,20 @@ fn compile_attribute_typed_value(
         }
     }
 
-    // 3. Hex color literals
+    // 3. String-or-reference attributes (e.g. android:label="2026") must stay String when not @/?
+    if format == AttributeValueFormat::StringOrReference {
+        let str_idx = pool.intern(value);
+        return TypedResourceValue::new(ResourceValueType::String, str_idx);
+    }
+
+    // 4. Hex color literals
     if value.starts_with('#') {
         if let Some(color) = parse_color(value) {
             return TypedResourceValue::new(ResourceValueType::IntColorArgb8, color);
         }
     }
 
-    // 4. Layout dimension constants
+    // 5. Layout dimension constants
     if value == "match_parent" || value == "fill_parent" {
         return TypedResourceValue::new(ResourceValueType::IntDec, 0xffff_ffff);
     }
@@ -570,24 +586,17 @@ fn compile_attribute_typed_value(
         return TypedResourceValue::new(ResourceValueType::IntDec, 0xffff_fffe);
     }
 
-    // 5. Dimension units (dp, sp, px, pt, in, mm)
+    // 6. Dimension units (dp, sp, px, pt, in, mm)
     if let Some(dimen) = parse_dimension(value) {
         return TypedResourceValue::new(ResourceValueType::Dimension, dimen);
     }
 
-    // 6. Booleans
+    // 7. Booleans
     if value == "true" {
         return TypedResourceValue::new(ResourceValueType::IntBoolean, 0xffff_ffff);
     }
     if value == "false" {
         return TypedResourceValue::new(ResourceValueType::IntBoolean, 0);
-    }
-
-    // 7. Platform build version integers
-    if name == "platformBuildVersionCode" || name == "platformBuildVersionName" {
-        if let Ok(num) = value.parse::<i32>() {
-            return TypedResourceValue::new(ResourceValueType::IntDec, num as u32);
-        }
     }
 
     // 8. Hex and decimal numbers
@@ -655,6 +664,9 @@ fn compile_attribute_typed_value(
 
 fn parse_color(val: &str) -> Option<u32> {
     let hex = val.strip_prefix('#')?;
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         3 => {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
@@ -703,12 +715,13 @@ fn parse_dimension(val: &str) -> Option<u32> {
     for &(suffix, unit_code) in UNITS {
         if let Some(num_str) = val.strip_suffix(suffix) {
             if let Ok(num) = num_str.trim().parse::<f32>() {
-                let (mantissa, radix) = if (num - num.trunc()).abs() < 1e-5 {
-                    (num as i32, 0u32)
-                } else if num.abs() < 32768.0 {
-                    ((num * 128.0).round() as i32, 1u32)
+                let (mantissa, radix) = if (num - num.trunc()).abs() < 1e-5 || num.abs() >= 32768.0
+                {
+                    (num.round() as i32, 0u32) // COMPLEX_RADIX_23p0
+                } else if num.abs() < 128.0 {
+                    ((num * 32768.0).round() as i32, 2u32) // COMPLEX_RADIX_8p15
                 } else {
-                    ((num * 32768.0).round() as i32, 2u32)
+                    ((num * 128.0).round() as i32, 1u32) // COMPLEX_RADIX_16p7
                 };
                 let packed = (((mantissa as u32) & 0x00ff_ffff) << 8) | (radix << 4) | unit_code;
                 return Some(packed);
@@ -755,10 +768,10 @@ fn lookup_manifest_flag(attr_name: &str, flag_name: &str) -> Option<u32> {
             "keyboardHidden" => Some(0x0020),
             "navigation" => Some(0x0040),
             "orientation" => Some(0x0080),
-            "screenLayout" => Some(0x0800),
+            "screenLayout" => Some(0x0100),
             "uiMode" => Some(0x0200),
             "screenSize" => Some(0x0400),
-            "smallestScreenSize" => Some(0x1000),
+            "smallestScreenSize" => Some(0x0800),
             "density" => Some(0x1000),
             "layoutDirection" => Some(0x2000),
             "colorMode" => Some(0x4000),
@@ -838,5 +851,29 @@ fn lookup_manifest_enum(attr_name: &str, enum_name: &str) -> Option<u32> {
         }
     } else {
         None
+    }
+}
+
+/// Resolves a manifest flag or enum attribute string (including pipe-delimited bitmasks)
+/// into `(is_hex_flag, value)` for shared use by AXML and AAB protobuf encoders.
+pub(crate) fn resolve_manifest_flag_or_enum(attr_name: &str, value: &str) -> Option<(bool, u32)> {
+    if value.contains('|') {
+        let mut flag_data = 0u32;
+        let mut matched = false;
+        for part in value.split('|') {
+            if let Some(val) = lookup_manifest_flag(attr_name, part.trim()) {
+                flag_data |= val;
+                matched = true;
+            }
+        }
+        if matched {
+            Some((true, flag_data))
+        } else {
+            None
+        }
+    } else if let Some(val) = lookup_manifest_enum(attr_name, value) {
+        Some((false, val))
+    } else {
+        lookup_manifest_flag(attr_name, value).map(|val| (true, val))
     }
 }

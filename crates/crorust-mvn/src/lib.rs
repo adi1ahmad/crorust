@@ -11,7 +11,7 @@
 //!
 //!     subgraph Engine["Resolution Engine"]
 //!         Client["RepositoryClient<br/><i>Google Maven / Central</i>"]
-//!         POM["StreamingPomReader<br/><i>Fast XML parsing</i>"]
+//!         POM["ProjectObjectModel<br/><i>Fast XML parsing</i>"]
 //!         Solver["PubGrub Version Solver<br/><i>Conflict-driven clause learning</i>"]
 //!         Client --> POM --> Solver
 //!     end
@@ -35,6 +35,7 @@
 
 pub mod extract;
 pub mod interval;
+pub mod lockfile;
 pub mod manual {
     #![doc = include_str!("../docs/mvn.md")]
 }
@@ -43,6 +44,9 @@ pub mod registry;
 pub mod solver;
 
 pub use extract::ParallelAarUnpacker;
+pub use lockfile::{
+    LockedMavenArtifact, MavenLockfile, MAVEN_LOCKFILE_NAME, MAVEN_LOCKFILE_VERSION,
+};
 
 pub use interval::{
     parse_version_constraint, IntervalBoundEndpoint, IntervalLexer, IntervalParser, IntervalToken,
@@ -50,14 +54,15 @@ pub use interval::{
 };
 
 pub use model::{
-    DependencyContainer, DependencyRequirement, DependencyScopeKind, ManagedDependencyCatalog,
-    MavenCoordinates, ProjectObjectModel, RemoteArtifactRef, SemverVersion, StreamingPomReader,
+    DependencyContainer, DependencyExclusion, DependencyRequirement, DependencyScopeKind,
+    EffectivePom, GradleModuleMetadata, ManagedDependencyCatalog, MavenCoordinates, MavenVersion,
+    ParentReference, ProjectObjectModel, RemoteArtifactRef, SemverVersion,
 };
 
 pub use registry::{
     CachedMetadataEntry, Download, DownloadBatchItem, MavenMetadataDocument, PersistentMavenCache,
     ReleaseTimeline, RemoteArtifactRepository, RepositoryClient, RepositoryHttpCredentials,
-    VersionEnumeration, GOOGLE_MAVEN, GRADLE_PLUGIN_PORTAL, MAVEN_CENTRAL,
+    ResolvedArtifact, GOOGLE_MAVEN, GRADLE_PLUGIN_PORTAL, MAVEN_CENTRAL,
 };
 
 pub use solver::format_resolution_conflict;

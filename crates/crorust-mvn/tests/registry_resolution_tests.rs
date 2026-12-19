@@ -136,15 +136,9 @@ fn test_persistent_maven_cache_serde() -> Result<()> {
     cache.metadata_cache.insert(
         "https://repo1.maven.org/maven2/pkg/meta.xml".to_string(),
         CachedMetadataEntry {
-            etag: Some("etag-12345".to_string()),
-            last_modified: Some("Wed, 21 Oct 2025 07:28:00 GMT".to_string()),
             fetched_timestamp_utc: 1761000000,
             xml_payload: "<metadata/>".to_string(),
         },
-    );
-    cache.solved_graphs.insert(
-        "androidx.core:core:1.12.0".to_string(),
-        vec!["androidx.annotation:annotation:1.8.0".to_string()],
     );
 
     cache.save(&cache_file)?;
@@ -153,14 +147,12 @@ fn test_persistent_maven_cache_serde() -> Result<()> {
     let loaded = PersistentMavenCache::load_or_create(&cache_file);
     assert_eq!(loaded.metadata_cache.len(), 1);
     assert_eq!(
-        loaded.metadata_cache["https://repo1.maven.org/maven2/pkg/meta.xml"]
-            .etag
-            .as_deref(),
-        Some("etag-12345")
+        loaded.metadata_cache["https://repo1.maven.org/maven2/pkg/meta.xml"].xml_payload,
+        "<metadata/>"
     );
     assert_eq!(
-        loaded.solved_graphs["androidx.core:core:1.12.0"],
-        vec!["androidx.annotation:annotation:1.8.0"]
+        loaded.metadata_cache["https://repo1.maven.org/maven2/pkg/meta.xml"].fetched_timestamp_utc,
+        1761000000
     );
 
     Ok(())
@@ -220,5 +212,45 @@ fn test_repository_affinity_avoids_google_404_for_central_libraries() -> Result<
     client.record_artifact_repository(&pkg, &ver, 1);
     assert_eq!(client.get_artifact_repository(&pkg, &ver), Some(1));
 
+    Ok(())
+}
+
+#[test]
+fn test_resolve_detailed_offline_rejects_missing_artifact_without_calling_fetcher() -> Result<()> {
+    struct PanicOnNetworkDownloader;
+
+    impl Download for PanicOnNetworkDownloader {
+        fn download(&self, _url: &str, _dest: &std::path::Path) -> Result<()> {
+            panic!("download must not be called in offline mode");
+        }
+
+        fn download_batch(
+            &self,
+            _items: &[crorust_mvn::registry::DownloadBatchItem],
+        ) -> Result<()> {
+            panic!("download_batch must not be called in offline mode");
+        }
+    }
+
+    let dir = tempdir()?;
+    let pkg = MavenCoordinates::new("androidx.annotation", "annotation");
+    let ver = SemverVersion::from_str("1.8.0")?;
+    let artifact_ref = crorust_mvn::model::RemoteArtifactRef::new(&pkg, &ver);
+
+    // Pre-seed only the POM in cache, leaving the .jar missing.
+    let pom_xml = r#"<project><groupId>androidx.annotation</groupId><artifactId>annotation</artifactId><version>1.8.0</version><packaging>jar</packaging></project>"#;
+    std::fs::write(dir.path().join(artifact_ref.file_name("pom")), pom_xml)?;
+
+    let mut client = RepositoryClient::new(dir.path().to_path_buf(), PanicOnNetworkDownloader)?
+        .with_offline(true);
+    client.add_repository("https://maven.google.com");
+
+    let err = client
+        .resolve_detailed(pkg, ver)
+        .expect_err("offline resolve_detailed must fail when cached jar is missing");
+    assert!(
+        err.to_string().contains("Offline mode"),
+        "unexpected error: {err}"
+    );
     Ok(())
 }

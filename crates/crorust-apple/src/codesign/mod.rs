@@ -4,7 +4,6 @@ use apple_codesign::notarization::{
 };
 use apple_codesign::stapling::Stapler;
 use crorust_common::IdentityKeypair;
-use pkcs8::EncodePrivateKey;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use x509_certificate::{CapturedX509Certificate, InMemorySigningKeyPair};
@@ -14,14 +13,8 @@ pub const NOTARIZE_TIMEOUT: Duration = Duration::from_secs(900);
 pub fn prepare_signing_key_and_cert(
     signer: &IdentityKeypair,
 ) -> Result<(InMemorySigningKeyPair, CapturedX509Certificate)> {
-    let cert_der = rasn::der::encode(signer.x509_certificate())
-        .map_err(|e| anyhow::anyhow!("Failed DER-encoding X.509 signing certificate: {e}"))?;
-    let cert = CapturedX509Certificate::from_der(cert_der)?;
-    let secret = signer
-        .private_key()
-        .to_pkcs8_der()
-        .map_err(|e| anyhow::anyhow!("Failed encoding RSA private key to PKCS#8 DER: {e}"))?;
-    let key = InMemorySigningKeyPair::from_pkcs8_der(secret.as_bytes())?;
+    let cert = CapturedX509Certificate::from_der(signer.certificate_chain_der.as_slice())?;
+    let key = InMemorySigningKeyPair::from_pkcs8_der(signer.private_key_pkcs8_der())?;
     Ok((key, cert))
 }
 

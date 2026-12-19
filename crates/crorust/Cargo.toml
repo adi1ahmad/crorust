@@ -26,14 +26,13 @@ default = [
 ]
 
 platform-android = []
-platform-apple = ["dep:apple-dmg", "dep:serde_json", "dep:app-store-connect"]
+platform-apple = ["dep:serde_json", "dep:app-store-connect"]
 platform-windows = []
 platform-linux = []
 platform-web = []
 
 [dependencies]
 anyhow.workspace = true
-apple-dmg = { workspace = true, optional = true }
 app-store-connect = { workspace = true, optional = true }
 base64.workspace = true
 brotli.workspace = true
@@ -55,6 +54,7 @@ hex.workspace = true
 indicatif.workspace = true
 log.workspace = true
 log-panics.workspace = true
+pem.workspace = true
 plist.workspace = true
 quick-xml.workspace = true
 rayon.workspace = true
@@ -71,6 +71,7 @@ tracing-log.workspace = true
 tracing-subscriber.workspace = true
 walkdir.workspace = true
 which.workspace = true
+x509-certificate.workspace = true
 xz2.workspace = true
 zip.workspace = true
 zstd.workspace = true

@@ -79,6 +79,10 @@ jobs:
         shell: bash
         run: cargo test --workspace --all-features --locked --no-fail-fast
 
+      - name: Verify committed template.tar.zst matches templates/crorust.ruxt
+        shell: bash
+        run: bash scripts/verify-template-archive.sh
+
   tier1-tests-macos:
     name: "Tier 1: Tests (macos-15)"
     runs-on: macos-15
@@ -109,6 +113,10 @@ jobs:
       - name: Workspace Unit & Integration Tests
         shell: bash
         run: cargo test --workspace --all-features --locked --no-fail-fast
+
+      - name: Verify committed template.tar.zst matches templates/crorust.ruxt
+        shell: bash
+        run: bash scripts/verify-template-archive.sh
 
   tier1-tests-windows:
     name: "Tier 1: Tests (windows-2025)"
@@ -168,6 +176,10 @@ jobs:
       - name: Workspace Unit & Integration Tests
         shell: bash
         run: cargo test --workspace --all-features --locked --no-fail-fast
+
+      - name: Verify committed template.tar.zst matches templates/crorust.ruxt
+        shell: bash
+        run: bash scripts/verify-template-archive.sh
 
   # ============================================================================
   # TIER 2: Fast CLI Binary Staging
@@ -593,7 +605,7 @@ jobs:
           host_slug: ${{ matrix.host-slug }}
           nightly: ${{ env.RUST_NIGHTLY }}
           cache_dir: ${{ github.workspace }}/.cache/crorust-tools
-          tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/download/catalog.rs', 'crates/crorust/src/commands/i.rs', 'templates/crorust.ruxt/manifest.toml') }}
+          tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/download/catalog.rs', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
 
   tier4-dogfood-macos:
     name: "Tier 4: Build (${{ matrix.host-os }} -> ${{ matrix.target-platform }}-${{ matrix.target-arch }})"
@@ -655,7 +667,7 @@ jobs:
           host_slug: ${{ matrix.host-slug }}
           nightly: ${{ env.RUST_NIGHTLY }}
           cache_dir: ${{ github.workspace }}/.cache/crorust-tools
-          tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/download/catalog.rs', 'crates/crorust/src/commands/i.rs', 'templates/crorust.ruxt/manifest.toml') }}
+          tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/download/catalog.rs', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
 
   tier4-dogfood-windows:
     name: "Tier 4: Build (${{ matrix.host-os }} -> ${{ matrix.target-platform }}-${{ matrix.target-arch }})"
@@ -717,7 +729,137 @@ jobs:
           host_slug: ${{ matrix.host-slug }}
           nightly: ${{ env.RUST_NIGHTLY }}
           cache_dir: ${{ github.workspace }}/.cache/crorust-tools
-          tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/download/catalog.rs', 'crates/crorust/src/commands/i.rs', 'templates/crorust.ruxt/manifest.toml') }}
+          tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/download/catalog.rs', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
+
+  tier4_5-verify-linux-and-android:
+    name: "Tier 4.5: Native Verification (Linux AppImage + Android APK/AAB)"
+    needs: [tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install Linux verification tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            squashfs-tools xvfb unzip \
+            libgl1-mesa-dri mesa-vulkan-drivers libgl1 libegl1 libxkbcommon-x11-0
+
+      - name: Download bundletool
+        run: |
+          set -euo pipefail
+          BUNDLETOOL_VER="1.17.2"
+          BUNDLETOOL_SHA256="2d4ad908faea64047c1cc9cb747e6aa667c6ab192e09607bd16b67246a8cd6ae"
+          curl -fsSL --retry 3 --retry-delay 2 -o bundletool.jar \
+            "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VER}/bundletool-all-${BUNDLETOOL_VER}.jar"
+          echo "${BUNDLETOOL_SHA256}  bundletool.jar" | sha256sum -c -
+
+      - name: Download staged Linux artifacts from all hosts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ruxt-linux-*
+          path: downloaded_artifacts
+
+      - name: Download staged Android artifacts from all hosts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ruxt-android-*
+          path: downloaded_artifacts
+
+      - name: Verify all cross-built Linux AppImages
+        run: |
+          set -euo pipefail
+          for dir in downloaded_artifacts/ruxt-linux-*; do
+            APPIMAGE=$(find "$dir" -maxdepth 2 -type f -name "*.AppImage" -print | awk 'NR==1{print}')
+            test -n "$APPIMAGE"
+            bash scripts/verify-containers/verify_appimage.sh "$APPIMAGE"
+          done
+
+      - name: Verify all cross-built Android APKs and AABs
+        run: |
+          set -euo pipefail
+          for dir in downloaded_artifacts/ruxt-android-*; do
+            APK=$(find "$dir" -maxdepth 2 -type f -name "*.apk" -print | awk 'NR==1{print}')
+            AAB=$(find "$dir" -maxdepth 2 -type f -name "*.aab" -print | awk 'NR==1{print}')
+            test -n "$APK"
+            test -n "$AAB"
+            bash scripts/verify-containers/verify_android.sh "$APK" "$AAB" "$PWD/bundletool.jar"
+          done
+
+  tier4_5-verify-windows:
+    name: "Tier 4.5: Native Verification (Windows MSIX)"
+    needs: [tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Download staged Windows artifacts from all hosts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ruxt-windows-*
+          path: downloaded_artifacts
+
+      - name: Verify all cross-built Windows MSIX packages
+        shell: pwsh
+        run: |
+          $msixFiles = Get-ChildItem -Path downloaded_artifacts -Recurse -Filter "*.msix"
+          if (-not $msixFiles) { throw "No .msix artifacts found to verify!" }
+          foreach ($msix in $msixFiles) {
+            & .\scripts\verify-containers\verify_msix.ps1 -MsixPath $msix.FullName
+          }
+
+  tier4_5-verify-apple:
+    name: "Tier 4.5: Native Verification (macOS APP/DMG + iOS APP/IPA)"
+    needs: [tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Download staged macOS artifacts from all hosts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ruxt-macos-*
+          path: downloaded_artifacts
+
+      - name: Download staged iOS artifacts from all hosts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ruxt-ios-*
+          path: downloaded_artifacts
+
+      - name: Verify all cross-built macOS bundles & DMGs
+        run: |
+          set -euo pipefail
+          for dir in downloaded_artifacts/ruxt-macos-*; do
+            for tar_file in "$dir"/*.app.tar; do
+              test -f "$tar_file"
+              tar -xf "$tar_file" -C "$dir"
+            done
+            bash scripts/verify-containers/verify_apple.sh macos "$dir"
+          done
+
+      - name: Verify all cross-built iOS bundles & IPAs
+        run: |
+          set -euo pipefail
+          for dir in downloaded_artifacts/ruxt-ios-*; do
+            for tar_file in "$dir"/*.app.tar; do
+              test -f "$tar_file"
+              tar -xf "$tar_file" -C "$dir"
+            done
+            bash scripts/verify-containers/verify_apple.sh ios "$dir"
+          done
 
   tier5-diagnostics-summary:
     name: "Tier 5: CI Run Summary"
@@ -733,6 +875,9 @@ jobs:
       - tier4-dogfood-linux
       - tier4-dogfood-macos
       - tier4-dogfood-windows
+      - tier4_5-verify-linux-and-android
+      - tier4_5-verify-windows
+      - tier4_5-verify-apple
     runs-on: ubuntu-24.04
     if: always()
     steps:
@@ -751,6 +896,9 @@ jobs:
           T4_L: ${{ needs.tier4-dogfood-linux.result }}
           T4_M: ${{ needs.tier4-dogfood-macos.result }}
           T4_W: ${{ needs.tier4-dogfood-windows.result }}
+          T45_LA: ${{ needs.tier4_5-verify-linux-and-android.result }}
+          T45_W: ${{ needs.tier4_5-verify-windows.result }}
+          T45_A: ${{ needs.tier4_5-verify-apple.result }}
         run: |
           icon() {
             case "$1" in
@@ -774,6 +922,9 @@ jobs:
             echo "| Tier 4: Cross-Platform Matrix Dogfooding (Linux Host) | $(icon "$T4_L") \`$T4_L\` |"
             echo "| Tier 4: Cross-Platform Matrix Dogfooding (macOS Host) | $(icon "$T4_M") \`$T4_M\` |"
             echo "| Tier 4: Cross-Platform Matrix Dogfooding (Windows Host) | $(icon "$T4_W") \`$T4_W\` |"
+            echo "| Tier 4.5: Native Verification (AppImage + APK/AAB) | $(icon "$T45_LA") \`$T45_LA\` |"
+            echo "| Tier 4.5: Native Verification (Windows MSIX) | $(icon "$T45_W") \`$T45_W\` |"
+            echo "| Tier 4.5: Native Verification (macOS/iOS Bundles) | $(icon "$T45_A") \`$T45_A\` |"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -789,9 +940,10 @@ jobs:
             echo "| :--- | :--- | ---: | :--- |"
             echo "$JOBS_JSON" | jq -r '
               .[] | select(.name | startswith("Tier 5") | not) |
-              ( (.started_at // empty) as $s | (.completed_at // empty) as $c
-                | (($c|fromdateiso8601) - ($s|fromdateiso8601)) ) as $d |
-              "| \(.name) | \(.conclusion // .status) | \(($d // 0) / 60 | floor)m \(($d // 0) % 60)s | \(
+              (if (.started_at and .completed_at) then
+                 (((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601)) | "\((. / 60 | floor))m \((. % 60))s")
+               else "-" end) as $dur |
+              "| \(.name) | \(.conclusion // .status) | \($dur) | \(
                 ([.steps[]? | select(.conclusion == "failure" or .conclusion == "cancelled") | .name] | first) // "-" ) |"
             ' || true
             echo
@@ -821,3 +973,24 @@ jobs:
             echo
             echo "Reproduce the analysis locally with: \`scripts/fetch-ci-logs.sh ${{ github.run_id }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fail gate if any upstream tier failed
+        shell: bash
+        env:
+          NEEDS_JSON: ${{ toJson(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          failed = [
+              f"{name} ({info.get('result')})"
+              for name, info in needs.items()
+              if info.get("result") != "success"
+          ]
+          if failed:
+              print("CI Gate FAILED — upstream jobs did not succeed:", file=sys.stderr)
+              for item in failed:
+                  print(f"  - {item}", file=sys.stderr)
+              sys.exit(1)
+          print("CI Gate PASSED — all upstream tiers succeeded.")
+          PY

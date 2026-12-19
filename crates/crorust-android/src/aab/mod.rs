@@ -8,13 +8,17 @@ use crorust_common::{
     ArchiveEntryOptions, BoundaryZipArchive, IdentityKeypair, RasterResizer, TransformConstraint,
 };
 use std::collections::BTreeMap;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
+
+pub enum AabEntrySource {
+    InMemory(Vec<u8>),
+    FilePath(PathBuf),
+}
 
 pub struct Aab {
     manifest: AndroidXmlManifestDescriptor,
     path: PathBuf,
-    entries: BTreeMap<String, (Vec<u8>, ArchiveEntryOptions)>,
+    entries: BTreeMap<String, (AabEntrySource, ArchiveEntryOptions)>,
 }
 
 impl Aab {
@@ -30,16 +34,26 @@ impl Aab {
         let config_bytes = proto::encode_bundle_config()?;
         self.entries.insert(
             "BundleConfig.pb".to_string(),
-            (config_bytes, ArchiveEntryOptions::Compressed),
+            (
+                AabEntrySource::InMemory(config_bytes),
+                ArchiveEntryOptions::Compressed,
+            ),
         );
         Ok(())
     }
 
     pub fn add_manifest(&mut self) -> Result<()> {
-        let manifest_proto = proto::encode_manifest_xml(&self.manifest)?;
+        self.add_manifest_with_symbols(None)
+    }
+
+    pub fn add_manifest_with_symbols(&mut self, symbols: Option<&ResourceSymbols>) -> Result<()> {
+        let manifest_proto = proto::encode_manifest_xml_with_symbols(&self.manifest, symbols)?;
         self.entries.insert(
             "base/manifest/AndroidManifest.xml".to_string(),
-            (manifest_proto, ArchiveEntryOptions::Compressed),
+            (
+                AabEntrySource::InMemory(manifest_proto),
+                ArchiveEntryOptions::Compressed,
+            ),
         );
         Ok(())
     }
@@ -53,59 +67,120 @@ impl Aab {
         let res_table_bytes = proto::encode_resource_table(&self.manifest, has_icon, symbols)?;
         self.entries.insert(
             "base/resources.pb".to_string(),
-            (res_table_bytes, ArchiveEntryOptions::Compressed),
+            (
+                AabEntrySource::InMemory(res_table_bytes),
+                ArchiveEntryOptions::Compressed,
+            ),
         );
 
         if let Some(path) = icon {
-            let mut scaler = RasterResizer::open(path)?;
-            scaler.optimize();
-
+            let scaler = RasterResizer::open(path)?;
             let pkg = self.manifest.package.as_deref().unwrap_or("app");
             let mipmap = crate::resources::compile_mipmap_resources(pkg, "icon")?;
-            for (name, size) in mipmap.variants() {
-                let mut buf = Vec::new();
-                let mut cursor = Cursor::new(&mut buf);
-                scaler.write(&mut cursor, TransformConstraint::new(size))?;
+            let variants: Vec<(String, u32)> = mipmap.variants().collect();
+            let constraints: Vec<TransformConstraint> = variants
+                .iter()
+                .map(|(_, size)| TransformConstraint::new(*size))
+                .collect();
+            let rendered = scaler.render_batch_parallel(&constraints)?;
 
+            for ((name, _), (_, png_bytes)) in variants.into_iter().zip(rendered) {
                 let path_ref: &Path = name.as_ref();
                 let norm_rel = crorust_common::normalize_zip_entry_path(path_ref)?;
                 let dest = format!("base/{}", norm_rel);
-                self.entries
-                    .insert(dest, (buf, ArchiveEntryOptions::Compressed));
+                self.entries.insert(
+                    dest,
+                    (
+                        AabEntrySource::InMemory(png_bytes),
+                        ArchiveEntryOptions::Compressed,
+                    ),
+                );
             }
         }
         Ok(())
     }
 
     pub fn add_dex(&mut self, dex_path: &Path, dex_index: usize) -> Result<()> {
+        anyhow::ensure!(
+            dex_path.is_file(),
+            "DEX file does not exist: {:?}",
+            dex_path
+        );
         let file_name = if dex_index == 0 {
             "classes.dex".to_string()
         } else {
             format!("classes{}.dex", dex_index + 1)
         };
         let dest = format!("base/dex/{}", file_name);
-        let bytes = std::fs::read(dex_path)
-            .with_context(|| format!("Failed to read DEX file: {:?}", dex_path))?;
-        self.entries
-            .insert(dest, (bytes, ArchiveEntryOptions::Compressed));
+        self.entries.insert(
+            dest,
+            (
+                AabEntrySource::FilePath(dex_path.to_path_buf()),
+                ArchiveEntryOptions::Compressed,
+            ),
+        );
         Ok(())
     }
 
     pub fn add_lib(&mut self, abi: &str, lib_path: &Path) -> Result<()> {
+        anyhow::ensure!(
+            lib_path.is_file(),
+            "Shared library does not exist: {:?}",
+            lib_path
+        );
         let lib_name = lib_path
             .file_name()
             .context("Missing library filename")?
             .to_str()
             .context("Non-UTF8 library filename")?;
         let dest = format!("base/lib/{}/{}", abi, lib_name);
-        let bytes = std::fs::read(lib_path)
-            .with_context(|| format!("Failed to read shared library: {:?}", lib_path))?;
-        self.entries
-            .insert(dest, (bytes, ArchiveEntryOptions::Unaligned));
+        self.entries.insert(
+            dest,
+            (
+                AabEntrySource::FilePath(lib_path.to_path_buf()),
+                ArchiveEntryOptions::Unaligned,
+            ),
+        );
+        Ok(())
+    }
+
+    pub fn add_resource_file(&mut self, source_path: &Path, apk_rel_path: &Path) -> Result<()> {
+        anyhow::ensure!(
+            source_path.is_file(),
+            "Resource source file does not exist: {:?}",
+            source_path
+        );
+        let norm_rel = crorust_common::normalize_zip_entry_path(apk_rel_path)?;
+        let dest = format!("base/{}", norm_rel);
+        self.entries.insert(
+            dest,
+            (
+                AabEntrySource::FilePath(source_path.to_path_buf()),
+                ArchiveEntryOptions::Compressed,
+            ),
+        );
+        Ok(())
+    }
+
+    pub fn add_resource_bytes(&mut self, apk_rel_path: &Path, data: Vec<u8>) -> Result<()> {
+        let norm_rel = crorust_common::normalize_zip_entry_path(apk_rel_path)?;
+        let dest = format!("base/{}", norm_rel);
+        self.entries.insert(
+            dest,
+            (
+                AabEntrySource::InMemory(data),
+                ArchiveEntryOptions::Compressed,
+            ),
+        );
         Ok(())
     }
 
     pub fn add_asset(&mut self, source_path: &Path, rel_dest: &Path) -> Result<()> {
+        anyhow::ensure!(
+            source_path.is_file(),
+            "Asset source file does not exist: {:?}",
+            source_path
+        );
         let dest = if rel_dest.as_os_str().is_empty() || rel_dest == Path::new(".") {
             let file_name = source_path
                 .file_name()
@@ -127,23 +202,38 @@ impl Aab {
             let norm_rel = crorust_common::normalize_zip_entry_path(rel_dest)?;
             format!("base/assets/{}", norm_rel)
         };
-        let bytes = std::fs::read(source_path)
-            .with_context(|| format!("Failed reading asset: {:?}", source_path))?;
-        self.entries
-            .insert(dest, (bytes, ArchiveEntryOptions::Compressed));
+        self.entries.insert(
+            dest,
+            (
+                AabEntrySource::FilePath(source_path.to_path_buf()),
+                ArchiveEntryOptions::Compressed,
+            ),
+        );
         Ok(())
     }
 
     pub fn finish(mut self, signer: Option<IdentityKeypair>) -> Result<()> {
         let jar_sig_files = sign::generate_jar_signature(&self.entries, signer)?;
         for (name, sig_data) in jar_sig_files {
-            self.entries
-                .insert(name, (sig_data, ArchiveEntryOptions::Compressed));
+            self.entries.insert(
+                name,
+                (
+                    AabEntrySource::InMemory(sig_data),
+                    ArchiveEntryOptions::Compressed,
+                ),
+            );
         }
 
         let mut zip = BoundaryZipArchive::new(&self.path, true)?;
-        for (name, (data, opts)) in self.entries {
-            zip.create_file(Path::new(&name), opts, &data)?;
+        for (name, (source, opts)) in self.entries {
+            match source {
+                AabEntrySource::InMemory(data) => {
+                    zip.create_file(Path::new(&name), opts, &data)?;
+                }
+                AabEntrySource::FilePath(path) => {
+                    zip.write_file_entry(&path, Path::new(&name), opts)?;
+                }
+            }
         }
         zip.finish()?;
 

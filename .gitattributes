@@ -23,3 +23,26 @@ templates/** text=auto eol=lf
 *.dylib -text -eol binary
 *.dll -text -eol binary
 *.exe -text -eol binary
+
+# Extensionless embedded Linux AppImage ELF runtime stubs
+crates/crorust-linux/assets/runtime-* -text -eol binary
+
+# Additional media & font binaries
+*.webp -text -eol binary
+*.ttf -text -eol binary
+*.otf -text -eol binary
+*.woff -text -eol binary
+*.woff2 -text -eol binary
+
+# Platform distribution packages & compiled bytecode/resource binaries
+*.apk -text -eol binary
+*.aab -text -eol binary
+*.msix -text -eol binary
+*.ipa -text -eol binary
+*.dmg -text -eol binary
+*.AppImage -text -eol binary
+*.pri -text -eol binary
+*.dex -text -eol binary
+*.class -text -eol binary
+*.p7x -text -eol binary
+*.mobileprovision -text -eol binary

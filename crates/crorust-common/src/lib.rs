@@ -82,7 +82,6 @@ pub use rasn_pkix::Certificate;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::Digest;
 
     const TEST_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCjKIEYb/5zSPiE\ndk7DOTo5+xwEHGfq1Nk+vKPs5FeiKsoXLrL55sC4+I/D2ErA+l0xKXPfe78p/qY9\noimria4qyGKliYbsulxJAEfDu3ps7IKJZ4qPVJHJrpONlCI2uioMsByqOB0bbOpW\nQmBODawoQ2Gx4iEdWPSrqKl6IKFzufGxYJ5wybJA9jxp8TzKr1iPMb2CLFtxZb5b\n4cBIGVrB+Iodycf3Islfa2coe3/H5Q1F2xEoCq0wj2V0riIJNEQRNevXuvumm6Bt\nTirqitAKWQC1kk1OBBzy09TnD2qMQpidFhhNK+sXdl0aS8OLdo5SO8SEsYUh76/1\nnxTpE59ZAgMBAAECggEAAgUcewxY6L26qO4ribZ1ynW5yjG9Vh6SPXj5qRNHI/h2\nZczT1az2DhwysHSnMUYwPO1z1CycqGURExKExE1JMRmnwf+mwlvIzHUSzmEt8fcI\nIzIbWKyt/OKazE4NEeMiZeOQyUk2UAp8SLrb5R99dgamiRyg9xNsvQrSpVLN2OhL\nfoP6jQhh1hFZ0ZZ+Ic9KJHwXsPUTrzF+Geq2eIV1iKFtSndvg/9vKyhoUvnw91x7\ntAjMUXPoTTbFXl73JTSNwL2dI1AVf1wZ00g3wfZl6SM4aURwavZyrs0Jwxngx+SU\n5PjNEEA9Nv8eI/7eE1JGLaVkG+YwV11xdS6LuktbQQKBgQDO5wvQU2il6nzvn5Fm\n6H182r/RtdkwRRVQbnqQXV6BGgFjHUBMfAdg+VH229zOpYL2u3KSkJ63u8i5Oinf\n/N04cy9ubOEiam10XXRfWFRmEGxcYOWPYLTYKO8Ywk7E8qTTdRYB/By/Y6CvFkFI\nrsPFbGmS4JxCso+FneGGQ163QQKBgQDJ4BIhwwFo9PXihWpL3oMeOyySIxXf9MRy\nDr+bHiQszh2XR50rC78bYmhSo2GeYlSAJ0HuFf1oxxAVIa7Oytj4rCWvaPd84tvi\nCC+aNxkmkDmw1j2LMx62adQmi81sScuWNOoHjMsH0Tr0sc6/HHrH+fPfmDx3EcaG\n0+TeAo86GQKBgQCib4o62AEEoX/MsL36yPQcHbES9224E8SUDOh0hpk3Si9knQZq\nBcXVQGg1Io/MPO0AwFFG9/tjzC3eHefaTi9vrh7C1wA5gMzF2skOQc6hAqvQKtKP\nKiFQw3JTQdmNjeIRkY7hqAj5yUHRs+s1IN/aEy8ffO+w/XboM/dm7WVjAQKBgBkT\nsYzqGWm9TDIIWqz0BhuiRCYfH5+DW0fD1z9gniPGstxQ9BAd1G6FaeoiC4VON6r3\ntXPq3WC/oZrOZVWg0xUI5WGFy4CC+cd5NtiUUZZ9wfzakCiTgBQuz0C+ixURka2m\nAxBPCAV/kzBESidpVUM0JHw5AAHWfm/PMJX3gW05AoGBAMSa2VqCbYg6NEw5tCoG\nbrZTUgHElNzLDgIdmX0iqwGRVfkh5j/S48keNE1+XFljelmdl7Ivww/OW3LlqUZ5\nCTt3XocnB2uxXtpDwjmRJIBOYkWTAQEf1RnmR7EDSiK4hlDGtvM94ulntdlDSbHI\nlIJvpU0xiFn9EQYl4ORYLfG+\n-----END PRIVATE KEY-----\n-----BEGIN CERTIFICATE-----\nMIIDZzCCAk+gAwIBAgIUFJAR4YTdIM08o/S/gbaVTCgHUWAwDQYJKoZIhvcNAQEL\nBQAwQzELMAkGA1UEBhMCVVMxCzAJBgNVBAgMAkNBMRAwDgYDVQQKDAdDcm9ydXN0\nMRUwEwYDVQQDDAxDcm9ydXN0IFRlc3QwHhcNMjYxMDE3MTQxNjQzWhcNMjcxMDE3\nMTQxNjQzWjBDMQswCQYDVQQGEwJVUzELMAkGA1UECAwCQ0ExEDAOBgNVBAoMB0Ny\nb3J1c3QxFTATBgNVBAMMDENyb3J1c3QgVGVzdDCCASIwDQYJKoZIhvcNAQEBBQAD\nggEPADCCAQoCggEBAKMogRhv/nNI+IR2TsM5Ojn7HAQcZ+rU2T68o+zkV6Iqyhcu\nsvnmwLj4j8PYSsD6XTEpc997vyn+pj2iKauJrirIYqWJhuy6XEkAR8O7emzsgoln\nio9Ukcmuk42UIja6KgywHKo4HRts6lZCYE4NrChDYbHiIR1Y9KuoqXogoXO58bFg\nnnDJskD2PGnxPMqvWI8xvYIsW3FlvlvhwEgZWsH4ih3Jx/ciyV9rZyh7f8flDUXb\nESgKrTCPZXSuIgk0RBE169e6+6aboG1OKuqK0ApZALWSTU4EHPLT1OcPaoxCmJ0W\nGE0r6xd2XRpLw4t2jlI7xISxhSHvr/WfFOkTn1kCAwEAAaNTMFEwHQYDVR0OBBYE\nFNmjVNJJ0Crfyr1hPz2BL1pX6niZMB8GA1UdIwQYMBaAFNmjVNJJ0Crfyr1hPz2B\nL1pX6niZMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAC+4M52H\nI3XphHCLoWj5zSumosTQQHWS77iKzxPHoW8Cs9Kag9JsO/Cb012yfItqG3EzdhbJ\n0XIv9BVzb98CAFpss+Ff3LLxZB3B5T0SnOKpvp6XUAJvfYSyHbntDcy0PTN0MZyL\niswjWptSMz0mN2Vme7HTWDM/x3EEf1EQY7fAYWCXBSJm0pjROSbCxBomgGPhxGQa\nM55bxJ5NGWOe4Y+7cbgPtzMzAE/xjQK5poVd7OvtXfhuaAu7Pj5KFfwBXMwh4eD6\nae3kj7a6U1rOWB9bVAZJpN9JBZtYnDewnxOAENxlpGY6TQRMrY8UmjJNVdANbNdi\nP6f3JY0VoYOzw/U=\n-----END CERTIFICATE-----";
 
@@ -95,10 +94,15 @@ mod tests {
             .expect("signing should succeed");
         assert_eq!(sig.len(), 256);
 
-        let digest = sha2::Sha256::digest(payload);
-        let padding = rsa::PaddingScheme::new_pkcs1v15_sign::<sha2::Sha256>();
-        rsa::PublicKey::verify(signer.public_key_der(), padding, &digest, &sig)
+        signer
+            .verify_payload_signature(payload, &sig)
             .expect("signature must verify successfully with public key");
+        assert!(
+            signer
+                .verify_payload_signature(b"tampered payload", &sig)
+                .is_err(),
+            "tampered payload must fail verification"
+        );
     }
 
     #[test]

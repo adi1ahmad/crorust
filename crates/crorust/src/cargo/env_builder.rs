@@ -1,0 +1,376 @@
+use super::tool_resolver;
+use crate::{task, TargetCompilationUnit, TargetOpt, TargetPlatform};
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub struct CargoCompilationEnvironment {
+    pub(super) execution_command: Command,
+    pub(super) target: TargetCompilationUnit,
+    pub(super) target_triple: Option<&'static str>,
+    pub(super) c_compiler_flags: String,
+    pub(super) cxx_compiler_flags: String,
+    pub(super) rust_compiler_flags: Vec<String>,
+    pub(super) shim_dir: PathBuf,
+}
+
+impl CargoCompilationEnvironment {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        target: TargetCompilationUnit,
+        enabled_features: &[String],
+        disable_default_features_flag: bool,
+        workspace_dir: &Path,
+        output_dir: &Path,
+        offline_mode_flag: bool,
+        package_filter: Option<&str>,
+        bin_filter: Option<&str>,
+    ) -> Result<Self> {
+        let target_triple = if target.targets_current_host()? {
+            None
+        } else {
+            Some(target.rust_target_triple()?)
+        };
+
+        let cargo_executable = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let mut cmd = Command::new(cargo_executable);
+        cmd.current_dir(workspace_dir);
+
+        cmd.args(["build", "--target-dir"]);
+        cmd.arg(output_dir);
+
+        if let Some(pkg) = package_filter {
+            cmd.args(["-p", pkg]);
+        }
+
+        if target.target_platform() != TargetPlatform::Android {
+            if let Some(bin_name) = bin_filter {
+                cmd.args(["--bin", bin_name]);
+            }
+        }
+
+        if target.optimization_profile() == TargetOpt::Release {
+            cmd.args(["--release"]);
+        }
+
+        if let Some(triple) = target_triple {
+            cmd.args(["--target", triple]);
+        }
+
+        if offline_mode_flag {
+            cmd.args(["--offline"]);
+        }
+
+        if disable_default_features_flag {
+            cmd.args(["--no-default-features"]);
+        }
+
+        for feat in enabled_features {
+            cmd.args(["--features", feat]);
+        }
+
+        Ok(Self {
+            execution_command: cmd,
+            target,
+            target_triple,
+            c_compiler_flags: String::new(),
+            cxx_compiler_flags: String::new(),
+            rust_compiler_flags: Vec::new(),
+            shim_dir: tool_resolver::default_shim_dir(),
+        })
+    }
+
+    pub fn with_shim_dir(mut self, shim_dir: PathBuf) -> Self {
+        self.shim_dir = shim_dir;
+        self
+    }
+
+    /// `extra_dirs` are searched for LLVM binaries when they are not on `PATH`
+    /// (for example the Android NDK's `toolchains/llvm/prebuilt/*/bin`).
+    pub fn configure_llvm_toolchain(
+        &mut self,
+        linker_name: Option<&str>,
+        extra_dirs: &[PathBuf],
+    ) -> Result<()> {
+        let shim_dir = self.shim_dir.clone();
+        let archiver = tool_resolver::resolve(&tool_resolver::LLVM_AR, extra_dirs, &shim_dir)?;
+        let c_compiler = tool_resolver::resolve(&tool_resolver::CLANG, extra_dirs, &shim_dir)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "clang".to_string());
+        let cxx_compiler = tool_resolver::resolve(&tool_resolver::CLANG_CXX, extra_dirs, &shim_dir)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "clang++".to_string());
+
+        self.configure_tool_executable(CompilationTool::CCompiler, &c_compiler);
+        self.configure_tool_executable(CompilationTool::CxxCompiler, &cxx_compiler);
+        self.configure_tool_executable(CompilationTool::StaticArchiver, archiver);
+        self.configure_tool_executable(CompilationTool::BinaryLinker, &c_compiler);
+        if let Some(ld) = linker_name {
+            self.configure_linker_flavor(ld);
+        }
+        Ok(())
+    }
+
+    pub fn configure_msvc_toolchain(&mut self) -> Result<()> {
+        let shim_dir = self.shim_dir.clone();
+        let cl = tool_resolver::resolve(&tool_resolver::CLANG_CL, &[], &shim_dir)?;
+        let lib = tool_resolver::resolve(&tool_resolver::LLVM_LIB, &[], &shim_dir)?;
+        self.configure_tool_executable(CompilationTool::CCompiler, &cl);
+        self.configure_tool_executable(CompilationTool::CxxCompiler, &cl);
+        self.configure_tool_executable(CompilationTool::StaticArchiver, lib);
+        self.configure_tool_executable(CompilationTool::BinaryLinker, "rust-lld");
+        Ok(())
+    }
+
+    pub fn configure_tool_executable<P: AsRef<Path>>(
+        &mut self,
+        tool: CompilationTool,
+        binary_path: P,
+    ) {
+        let path_str = binary_path
+            .as_ref()
+            .to_str()
+            .expect("Valid UTF-8 tool path");
+        match tool {
+            CompilationTool::CCompiler
+            | CompilationTool::CxxCompiler
+            | CompilationTool::StaticArchiver => {
+                self.export_triple_environment(&tool.to_string(), path_str);
+            }
+            CompilationTool::BinaryLinker => {
+                self.export_target_environment("LINKER", path_str);
+            }
+        }
+    }
+
+    pub fn export_target_environment(&mut self, variable_suffix: &str, value: &str) {
+        if let Some(triple) = self.target_triple {
+            let normalized_triple = triple.replace('-', "_");
+            let key = format!(
+                "CARGO_TARGET_{}_{}",
+                normalized_triple.to_uppercase(),
+                variable_suffix
+            );
+            self.execution_command.env(key, value);
+        } else {
+            self.execution_command.env(variable_suffix, value);
+        }
+    }
+
+    pub fn export_bindgen_clang_environment(&mut self, args_payload: &str) {
+        if let Some(triple) = self.target_triple {
+            let normalized_triple = triple.replace('-', "_");
+            let key = format!("BINDGEN_EXTRA_CLANG_ARGS_{normalized_triple}");
+            self.execution_command.env(key, args_payload);
+        } else {
+            self.execution_command
+                .env("BINDGEN_EXTRA_CLANG_ARGS", args_payload);
+        }
+    }
+
+    pub fn export_triple_environment(&mut self, prefix: &str, value: &str) {
+        if let Some(triple) = self.target_triple {
+            self.execution_command
+                .env(format!("{prefix}_{triple}"), value);
+        } else {
+            self.execution_command.env(prefix, value);
+        }
+    }
+
+    pub fn append_library_search_dir(&mut self, dir_path: &Path) {
+        let clean = crate::sanitize_path(dir_path);
+        self.rust_compiler_flags.push(format!("-Lnative={clean}"));
+    }
+
+    pub fn append_framework_search_dir(&mut self, framework_path: &Path) {
+        let clean = crate::sanitize_path(framework_path);
+        self.rust_compiler_flags
+            .push(format!("-Lframework={clean}"));
+    }
+
+    pub fn link_named_library(&mut self, library_name: &str) {
+        self.rust_compiler_flags.push(format!("-l{library_name}"));
+    }
+
+    pub fn link_named_framework(&mut self, framework_name: &str) {
+        self.rust_compiler_flags
+            .push(format!("-lframework={framework_name}"));
+    }
+
+    pub fn append_target_feature(&mut self, feature: &str) {
+        self.rust_compiler_flags
+            .push(format!("-Ctarget-feature={feature}"));
+    }
+
+    pub fn append_linker_arg(&mut self, linker_argument: &str) {
+        self.rust_compiler_flags
+            .push(format!("-Clink-arg={linker_argument}"));
+    }
+
+    pub fn define_macro_constant(&mut self, macro_name: &str, macro_val: &str) {
+        self.c_compiler_flags
+            .push_str(&format!("-D{macro_name}={macro_val} "));
+    }
+
+    pub fn append_c_include_dir(&mut self, inc_path: &Path) {
+        let clean = crate::sanitize_path(inc_path);
+        self.append_c_compiler_flag(&format!("-I{clean}"));
+    }
+
+    pub fn append_msvc_include_dir(&mut self, inc_path: &Path) {
+        let clean = crate::sanitize_path(inc_path);
+        self.append_c_compiler_flag(&format!("-imsvc{clean}"));
+    }
+
+    pub fn configure_sysroot_path(&mut self, sysroot_path: &Path) {
+        let clean = crate::sanitize_path(sysroot_path);
+        let flag = format!("--sysroot={clean}");
+        self.append_c_compiler_flag(&flag);
+        self.append_linker_arg(&flag);
+    }
+
+    pub fn append_c_compiler_flag(&mut self, compiler_flag: &str) {
+        let quoted = quote_c_flag_if_needed(compiler_flag);
+        self.c_compiler_flags.push_str(&quoted);
+        self.c_compiler_flags.push(' ');
+    }
+
+    pub fn append_cxx_compiler_flag(&mut self, compiler_flag: &str) {
+        let quoted = quote_c_flag_if_needed(compiler_flag);
+        self.cxx_compiler_flags.push_str(&quoted);
+        self.cxx_compiler_flags.push(' ');
+    }
+
+    pub fn configure_linker_flavor(&mut self, linker_name: &str) {
+        self.append_linker_arg(&format!("-fuse-ld={linker_name}"));
+    }
+
+    pub fn append_cargo_argument(&mut self, cli_argument: &str) {
+        self.execution_command.arg(cli_argument);
+    }
+
+    pub fn build_encoded_rustflags(&self) -> String {
+        let mut combined: Vec<String> = Vec::new();
+        if let Ok(existing) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
+            if !existing.is_empty() {
+                combined.extend(existing.split('\x1f').map(String::from));
+            }
+        } else if let Ok(existing) = std::env::var("RUSTFLAGS") {
+            combined.extend(existing.split_whitespace().map(String::from));
+        }
+        combined.extend(self.rust_compiler_flags.iter().cloned());
+        combined.join("\x1f")
+    }
+
+    pub fn execute_compilation_task(mut self) -> Result<()> {
+        let encoded_rustflags = self.build_encoded_rustflags();
+        if !encoded_rustflags.is_empty() {
+            self.execution_command
+                .env("CARGO_ENCODED_RUSTFLAGS", &encoded_rustflags);
+            self.execution_command.env_remove("RUSTFLAGS");
+        }
+        self.export_bindgen_clang_environment(&self.c_compiler_flags.clone());
+        self.export_triple_environment("CFLAGS", &self.c_compiler_flags.clone());
+        self.export_triple_environment(
+            "CXXFLAGS",
+            &format!("{}{}", self.c_compiler_flags, self.cxx_compiler_flags),
+        );
+        task::run(&mut self.execution_command)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn c_compiler_flags_for_test(&self) -> &str {
+        &self.c_compiler_flags
+    }
+
+    #[cfg(test)]
+    pub fn cxx_compiler_flags_for_test(&self) -> &str {
+        &self.cxx_compiler_flags
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompilationTool {
+    CCompiler,
+    CxxCompiler,
+    BinaryLinker,
+    StaticArchiver,
+}
+
+impl std::fmt::Display for CompilationTool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CCompiler => f.write_str("CC"),
+            Self::CxxCompiler => f.write_str("CXX"),
+            Self::BinaryLinker => f.write_str("LINKER"),
+            Self::StaticArchiver => f.write_str("AR"),
+        }
+    }
+}
+
+/// Quotes a single C/Clang compiler flag if it contains whitespace so space-delimited
+/// env vars (`CFLAGS`, `CXXFLAGS`, `BINDGEN_EXTRA_CLANG_ARGS`) do not split paths.
+pub(crate) fn quote_c_flag_if_needed(flag: &str) -> String {
+    if flag.chars().any(char::is_whitespace) && !flag.starts_with('"') {
+        format!("\"{}\"", flag.replace('"', "\\\""))
+    } else {
+        flag.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::target::TargetArch;
+
+    #[test]
+    fn test_build_encoded_rustflags_preserves_spaces_with_unit_separator() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let target =
+            TargetCompilationUnit::new(TargetPlatform::Linux, TargetArch::X64, TargetOpt::Debug);
+        let mut env = CargoCompilationEnvironment::new(
+            target,
+            &[],
+            false,
+            tmp.path(),
+            tmp.path(),
+            true,
+            None,
+            None,
+        )?;
+
+        let spaced_lib_dir = tmp.path().join("sdk with spaces").join("usr").join("lib");
+        env.append_library_search_dir(&spaced_lib_dir);
+        env.append_linker_arg("-Wl,-rpath,$ORIGIN/lib");
+
+        let encoded = env.build_encoded_rustflags();
+        let parts: Vec<&str> = encoded.split('\x1f').collect();
+
+        // Each flag with a spaced path must stay intact as a single \x1f-delimited token.
+        assert!(
+            parts
+                .iter()
+                .any(|p| p.contains("sdk with spaces") && p.starts_with("-Lnative=")),
+            "expected -Lnative=<spaced path> as a single token, got: {parts:?}"
+        );
+        assert!(
+            parts.contains(&"-Clink-arg=-Wl,-rpath,$ORIGIN/lib"),
+            "expected linker arg token, got: {parts:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_quote_c_flag_if_needed_quotes_paths_with_spaces() {
+        assert_eq!(quote_c_flag_if_needed("-I/usr/include"), "-I/usr/include");
+        assert_eq!(
+            quote_c_flag_if_needed("-IC:/Users/Jane Doe/sdk/include"),
+            "\"-IC:/Users/Jane Doe/sdk/include\""
+        );
+        assert_eq!(
+            quote_c_flag_if_needed("\"-I/already quoted\""),
+            "\"-I/already quoted\""
+        );
+    }
+}

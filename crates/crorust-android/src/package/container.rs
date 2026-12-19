@@ -1,6 +1,8 @@
 use crate::manifest::manifest_dom::AndroidXmlManifestDescriptor;
 use crate::package::authenticity::sign_apk_file;
-use crate::package::boundary_align::{ANDROID_DEX_ALIGNMENT, ANDROID_SO_ALIGNMENT};
+use crate::package::boundary_align::{
+    ANDROID_ARSC_ALIGNMENT, ANDROID_DEX_ALIGNMENT, ANDROID_SO_ALIGNMENT,
+};
 use crate::resources::compile_resources;
 use crate::resources::ResourceSymbols;
 use anyhow::{Context, Result};
@@ -79,7 +81,7 @@ pub fn assemble_android_package(spec: &AndroidPackageSpec) -> Result<PackageOutp
             sink.write_entry(
                 "resources.arsc",
                 arsc_bytes,
-                EntryCompressionStrategy::CompressedDeflate,
+                EntryCompressionStrategy::StoredBoundaryAligned(ANDROID_ARSC_ALIGNMENT),
             )?;
         }
 
@@ -110,9 +112,6 @@ pub fn assemble_android_package(spec: &AndroidPackageSpec) -> Result<PackageOutp
     }
 
     let sealed_path = spec.output_path;
-    if sealed_path.exists() {
-        let _ = std::fs::remove_file(sealed_path);
-    }
     crorust_common::atomic_replace_file(&intermediate_path, sealed_path)
         .context("failed to move unsealed archive to output destination")?;
 

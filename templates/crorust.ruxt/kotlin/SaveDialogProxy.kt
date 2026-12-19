@@ -42,6 +42,13 @@ object SaveDialogProxy {
         }
     }
 
+    /** Call from MainActivity.onDestroy() to release the Activity reference. */
+    @JvmStatic
+    fun unregisterLauncher() {
+        launcher?.unregister()
+        launcher = null
+    }
+
     @JvmStatic
     fun open(suggestedName: String) {
         val l = launcher ?: run {

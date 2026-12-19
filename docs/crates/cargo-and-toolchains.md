@@ -49,7 +49,7 @@ flowchart LR
 
 ## 2. Environment Variable Synthesis
 
-[`CargoEnvironmentSynthesizer`](../../crates/crorust/src/cargo/synthesizer.rs) injects target-specific configurations:
+`CargoCompilationEnvironment` (`crates/crorust/src/cargo/`) injects target-specific configurations:
 
 ### 1. Android Targets (`*-linux-android`)
 - **Sysroot**: `-C link-arg=--sysroot=<cache>/tools/<host>/ndk/toolchains/llvm/prebuilt/<host>/sysroot`

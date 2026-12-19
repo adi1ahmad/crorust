@@ -204,6 +204,34 @@ impl AppImageContainerBuilder {
         Ok(())
     }
 
+    pub fn configure_apprun_wrapper(&self) -> Result<()> {
+        let apprun_path = self.bundle_directory.join("AppRun");
+        if apprun_path.exists() || apprun_path.is_symlink() {
+            let _ = std::fs::remove_file(&apprun_path);
+        }
+        ensure!(
+            !self.app_identifier.is_empty()
+                && !self.app_identifier.contains('/')
+                && !self.app_identifier.contains('\\')
+                && !self.app_identifier.contains('\0'),
+            "Invalid AppImage binary identifier: `{}`",
+            self.app_identifier
+        );
+        let escaped_bin = format!("'{}'", self.app_identifier.replace('\'', "'\\''"));
+        let script = format!(
+            "#!/bin/sh\n\
+             HERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\n\
+             export LD_LIBRARY_PATH=\"$HERE/usr/lib:$HERE/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n\
+             exec \"$HERE\"/{escaped_bin} \"$@\"\n",
+        );
+        std::fs::write(&apprun_path, script).with_context(|| {
+            format!("Failed writing AppRun wrapper at {}", apprun_path.display())
+        })?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&apprun_path, std::fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
     pub fn generate_desktop_file(&self) -> Result<()> {
         let entry = DesktopEntrySpec::for_app(&self.app_identifier);
         let path = self
@@ -290,6 +318,13 @@ impl AppImageContainerBuilder {
             tracing::warn!("AppImage digital signatures not yet implemented; proceeding unsigned");
         }
 
+        if matches!(options.compression, SquashfsCompression::Xz) {
+            bail!(
+                "SquashFS XZ compression is incompatible with the embedded CroRust Gzip runtime stub. \
+                 Set `linux.compression = \"gzip\"` in manifest.toml."
+            );
+        }
+
         let execute_system_tool = match options.backend {
             SquashfsBackend::System => {
                 ensure!(
@@ -344,7 +379,12 @@ impl AppImageContainerBuilder {
 
         let comp_flag = match compression {
             SquashfsCompression::Gzip => "gzip",
-            SquashfsCompression::Xz => "xz",
+            SquashfsCompression::Xz => {
+                bail!(
+                    "SquashFS XZ compression is incompatible with the embedded CroRust Gzip runtime stub. \
+                     Set `linux.compression = \"gzip\"` in manifest.toml."
+                );
+            }
         };
 
         let execution = Command::new("mksquashfs")
@@ -388,9 +428,8 @@ impl AppImageContainerBuilder {
             }
             SquashfsCompression::Xz => {
                 bail!(
-                    "Pure-Rust SquashFS packaging currently supports Gzip compression across all platforms. \
-                     To use XZ compression, install the host system `mksquashfs` utility or configure \
-                     `linux.compression = \"gzip\"` in manifest.toml."
+                    "SquashFS XZ compression is incompatible with the embedded CroRust Gzip runtime stub. \
+                     Set `linux.compression = \"gzip\"` in manifest.toml."
                 );
             }
         }

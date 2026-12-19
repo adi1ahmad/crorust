@@ -91,8 +91,8 @@ publisher = "CN=Contoso"
     assert_eq!(android.compile_sdk, Some(35));
     assert_eq!(android.ndk_version.as_deref(), Some("26.3.11579264"));
     let gradle = android.gradle.as_ref().expect("Gradle config present");
-    assert_eq!(gradle.version, "8.8");
-    assert_eq!(gradle.jvm_args, "-Xmx6144m");
+    assert_eq!(gradle.resolved_version(), "8.8");
+    assert_eq!(gradle.resolved_jvm_args(), "-Xmx6144m");
     assert_eq!(android.agp_version(), "8.8.0");
     assert_eq!(android.kotlin_version(), "2.1.10");
     assert_eq!(android.jvm_target(), "21");
@@ -174,6 +174,35 @@ offlin = true
         err.to_string().contains("unknown field `offlin`"),
         "Expected unknown field rejection in toolchain block, got: {err}"
     );
+
+    // Nested platform manifest and game_activity strict schema checks
+    for (label, snippet) in [
+        (
+            "android.game_activity",
+            "[android.game_activity]\nenabled = true\nversin = \"4.4.2\"\n",
+        ),
+        (
+            "android.manifest.application",
+            "[android.manifest.application]\nlable = \"App\"\n",
+        ),
+        (
+            "android.manifest.application.activities",
+            "[[android.manifest.application.activities]]\nexportd = true\n",
+        ),
+        (
+            "windows.manifest.identity",
+            "[windows.manifest.identity]\npublsher = \"CN=Acme\"\n",
+        ),
+        (
+            "windows.manifest.properties",
+            "[windows.manifest.properties]\ndisplay_nam = \"App\"\n",
+        ),
+    ] {
+        assert!(
+            toml::from_str::<ManifestConfig>(snippet).is_err(),
+            "Expected deny_unknown_fields rejection in {label}"
+        );
+    }
 }
 
 #[test]
@@ -322,9 +351,9 @@ package = "com.example.exhaustive"
 version_code = 42
 version_name = "1.2.3"
 compile_sdk_version = 35
-compile_sdk_version_codename = 35
+compile_sdk_version_codename = "15"
 platform_build_version_code = 35
-platform_build_version_name = 35
+platform_build_version_name = "15"
 
 [android.manifest.sdk]
 min_sdk_version = 21
@@ -509,9 +538,29 @@ CFBundleName = "BaseApp"
 
 [windows.manifest.identity]
 name = "BaseIdentity"
+publisher = "CN=BaseCorp"
+version = "1.0.0.0"
+
+[windows.manifest.properties]
+display_name = "BaseDisplay"
+publisher_display_name = "BaseCorp"
+logo = "Assets\\BaseLogo.png"
 "#;
 
     let override_toml = r#"
+[android.manifest]
+compile_sdk_version_codename = "15"
+platform_build_version_code = 35
+platform_build_version_name = "15"
+ns_android = "http://schemas.example.com/android"
+
+[[android.manifest.permission]]
+name = "com.example.CUSTOM_PERM"
+protection_level = "signature"
+
+[android.manifest.application]
+app_component_factory = "androidx.core.app.CoreComponentFactory"
+
 [android.debug.reverse]
 "tcp:9090" = "tcp:9090"
 
@@ -528,6 +577,9 @@ CFBundleDisplayName = "OverrideApp"
 
 [windows.manifest.identity]
 name = "OverrideIdentity"
+
+[windows.manifest.properties]
+description = "Override description only"
 "#;
 
     let mut base: ManifestConfig = toml::from_str(base_toml).unwrap();
@@ -567,9 +619,69 @@ name = "OverrideIdentity"
     );
     assert_eq!(base.macos.info.bundle_name.as_deref(), Some("BaseApp"));
     assert_eq!(base.macos.info.display_name.as_deref(), Some("OverrideApp"));
+    // Android manifest previously dropped fields must survive merge
+    assert_eq!(
+        base.android
+            .manifest
+            .compile_sdk_version_codename
+            .as_deref(),
+        Some("15")
+    );
+    assert_eq!(base.android.manifest.platform_build_version_code, Some(35));
+    assert_eq!(
+        base.android.manifest.platform_build_version_name.as_deref(),
+        Some("15")
+    );
+    assert_eq!(
+        base.android.manifest.ns_android,
+        "http://schemas.example.com/android"
+    );
+    assert_eq!(base.android.manifest.permission.len(), 1);
+    assert_eq!(
+        base.android.manifest.permission[0].name.as_deref(),
+        Some("com.example.CUSTOM_PERM")
+    );
+    assert_eq!(
+        base.android
+            .manifest
+            .application
+            .app_component_factory
+            .as_deref(),
+        Some("androidx.core.app.CoreComponentFactory")
+    );
+    // Windows identity partial override must not clobber sibling fields
     assert_eq!(
         base.windows.manifest.identity.name.as_deref(),
         Some("OverrideIdentity")
+    );
+    assert_eq!(
+        base.windows.manifest.identity.publisher.as_deref(),
+        Some("CN=BaseCorp")
+    );
+    assert_eq!(
+        base.windows.manifest.identity.version.as_deref(),
+        Some("1.0.0.0")
+    );
+    // Windows properties partial override without display_name must merge description and preserve siblings
+    assert_eq!(
+        base.windows.manifest.properties.display_name.as_deref(),
+        Some("BaseDisplay")
+    );
+    assert_eq!(
+        base.windows
+            .manifest
+            .properties
+            .publisher_display_name
+            .as_deref(),
+        Some("BaseCorp")
+    );
+    assert_eq!(
+        base.windows.manifest.properties.logo.as_deref(),
+        Some("Assets\\BaseLogo.png")
+    );
+    assert_eq!(
+        base.windows.manifest.properties.description.as_deref(),
+        Some("Override description only")
     );
 }
 
@@ -661,4 +773,229 @@ wry = true
         err.to_string().contains("unknown field `wry`"),
         "Expected unknown field rejection for obsolete `wry` key, got: {err}"
     );
+}
+
+#[test]
+fn test_harmonize_respects_root_name_version_version_code_and_activity_name() {
+    use crorust::cargo::manifest::{CargoPackageSection, WorkspaceInheritable};
+    use crorust::core::TargetOpt;
+
+    let toml_str = r#"
+package = "com.acme.demo"
+name = "My Cool App"
+version = "2.3.4"
+version_code = 4200
+
+[android.activity]
+name = "com.acme.demo.CustomActivity"
+"#;
+
+    let mut cfg: ManifestConfig = toml::from_str(toml_str).unwrap();
+    let pkg = CargoPackageSection {
+        name: "acme-bin".to_string(),
+        version: WorkspaceInheritable::Value("0.1.0".to_string()),
+        description: Some(WorkspaceInheritable::Value("Cargo desc".to_string())),
+        default_run: None,
+    };
+
+    cfg.harmonize_with_cargo_package(&pkg, None, TargetOpt::Debug, Path::new("."), None)
+        .unwrap();
+
+    // Android manifest uses root name/version/version_code and [android.activity] name,
+    // while keeping native lib_name anchored to the Cargo package name.
+    let android_manifest = &cfg.android.manifest;
+    assert_eq!(android_manifest.version_name.as_deref(), Some("2.3.4"));
+    assert_eq!(android_manifest.version_code, Some(4200));
+    assert_eq!(
+        android_manifest.application.label.as_deref(),
+        Some("My Cool App")
+    );
+    let main_act = &android_manifest.application.activities[0];
+    assert_eq!(
+        main_act.name.as_deref(),
+        Some("com.acme.demo.CustomActivity")
+    );
+    assert!(main_act
+        .meta_data
+        .iter()
+        .any(|m| m.name.as_deref() == Some("android.app.lib_name")
+            && m.value.as_deref() == Some("acme_bin")));
+
+    // iOS & macOS plists use root name & version
+    assert_eq!(cfg.ios.info.bundle_name.as_deref(), Some("My Cool App"));
+    assert_eq!(cfg.ios.info.short_version_string.as_deref(), Some("2.3.4"));
+    assert_eq!(cfg.ios.info.bundle_version.as_deref(), Some("2.3.4"));
+    assert_eq!(cfg.macos.info.bundle_name.as_deref(), Some("My Cool App"));
+    assert_eq!(
+        cfg.macos.info.short_version_string.as_deref(),
+        Some("2.3.4")
+    );
+    assert_eq!(cfg.macos.info.bundle_version.as_deref(), Some("2.3.4"));
+
+    // Windows manifest uses root name & 4-part normalized MSIX version
+    assert_eq!(
+        cfg.windows.manifest.properties.display_name.as_deref(),
+        Some("My Cool App")
+    );
+    assert_eq!(
+        cfg.windows.manifest.identity.version.as_deref(),
+        Some("2.3.4.0")
+    );
+}
+
+#[test]
+fn test_target_resolution_honors_manifest_linux_libc_and_ios_simulator() {
+    use crorust::core::args::PlatformTargetArguments;
+    use crorust::core::{AppleTargetEnv, BuildMode, TargetArch, TargetPlatform};
+
+    let linux_cfg: ManifestConfig = toml::from_str(
+        r#"
+[linux]
+libc = "musl"
+"#,
+    )
+    .unwrap();
+    let linux_args = PlatformTargetArguments {
+        platform: Some(TargetPlatform::Linux),
+        arch: Some(TargetArch::X64),
+        ..Default::default()
+    };
+    let linux_target = linux_args
+        .build_target_with_mode(&linux_cfg, BuildMode::Build)
+        .unwrap();
+    assert_eq!(
+        linux_target.target_linux_libc(),
+        Some(LinuxLibcVariant::Musl)
+    );
+
+    let ios_cfg: ManifestConfig = toml::from_str(
+        r#"
+[ios]
+simulator = true
+"#,
+    )
+    .unwrap();
+    let ios_args = PlatformTargetArguments {
+        platform: Some(TargetPlatform::Ios),
+        arch: Some(TargetArch::Arm64),
+        ..Default::default()
+    };
+    let ios_target = ios_args
+        .build_target_with_mode(&ios_cfg, BuildMode::Build)
+        .unwrap();
+    assert_eq!(
+        ios_target.target_apple_env(),
+        Some(AppleTargetEnv::Simulator)
+    );
+}
+
+#[test]
+fn test_android_theme_not_overwritten_when_user_sets_framework_theme() {
+    use crorust::packaging::android::resolve_apk_default_theme;
+
+    assert_eq!(
+        resolve_apk_default_theme(None),
+        Some("Theme.AppCompat.NoActionBar")
+    );
+    assert_eq!(
+        resolve_apk_default_theme(Some("@style/MyCustomTheme")),
+        Some("MyCustomTheme")
+    );
+    assert_eq!(
+        resolve_apk_default_theme(Some("@android:style/Theme.Material.NoActionBar")),
+        None
+    );
+}
+
+#[test]
+fn test_merge_android_gradle_partial_override_preserves_siblings() {
+    let parent_toml = r#"
+[android.gradle]
+version = "8.8"
+distribution_url = "https://mirrors.internal/gradle-8.8-bin.zip"
+"#;
+    let child_toml = r#"
+[android.gradle]
+jvm_args = "-Xmx4096m"
+"#;
+
+    let mut parent: ManifestConfig = toml::from_str(parent_toml).unwrap();
+    let child: ManifestConfig = toml::from_str(child_toml).unwrap();
+    parent.merge(child);
+
+    let gradle = parent
+        .android
+        .gradle
+        .as_ref()
+        .expect("gradle config present");
+    assert_eq!(gradle.resolved_version(), "8.8");
+    assert_eq!(
+        gradle.distribution_url.as_deref(),
+        Some("https://mirrors.internal/gradle-8.8-bin.zip")
+    );
+    assert_eq!(gradle.resolved_jvm_args(), "-Xmx4096m");
+}
+
+#[test]
+fn test_harmonize_windows_manifest_pads_semver_to_4_parts() {
+    use crorust::cargo::manifest::{CargoPackageSection, WorkspaceInheritable};
+    use crorust::core::TargetOpt;
+
+    let toml_str = r#"
+package = "com.acme.msix"
+name = "MsixApp"
+version = "2.3.4-rc.1"
+"#;
+    let mut cfg: ManifestConfig = toml::from_str(toml_str).unwrap();
+    let pkg = CargoPackageSection {
+        name: "msix-app".to_string(),
+        version: WorkspaceInheritable::Value("0.1.0".to_string()),
+        description: None,
+        default_run: None,
+    };
+
+    cfg.harmonize_with_cargo_package(&pkg, None, TargetOpt::Debug, Path::new("."), None)
+        .unwrap();
+
+    assert_eq!(
+        cfg.windows.manifest.identity.version.as_deref(),
+        Some("2.3.4.0")
+    );
+}
+
+#[test]
+fn test_merge_deduplicates_uses_feature_and_permission() {
+    let parent_toml = r#"
+[[android.manifest.permission]]
+name = "com.example.CUSTOM_PERM"
+protection_level = "signature"
+
+[[android.manifest.uses_feature]]
+name = "android.hardware.camera"
+required = false
+"#;
+    let child_toml = r#"
+[[android.manifest.permission]]
+name = "com.example.CUSTOM_PERM"
+protection_level = "signature"
+
+[[android.manifest.permission]]
+name = "com.example.SECOND_PERM"
+protection_level = "normal"
+
+[[android.manifest.uses_feature]]
+name = "android.hardware.camera"
+required = false
+
+[[android.manifest.uses_feature]]
+name = "android.hardware.bluetooth"
+required = false
+"#;
+
+    let mut parent: ManifestConfig = toml::from_str(parent_toml).unwrap();
+    let child: ManifestConfig = toml::from_str(child_toml).unwrap();
+    parent.merge(child);
+
+    assert_eq!(parent.android.manifest.permission.len(), 2);
+    assert_eq!(parent.android.manifest.uses_feature.len(), 2);
 }

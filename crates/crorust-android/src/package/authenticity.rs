@@ -1,10 +1,8 @@
 use anyhow::{Context, Result};
 use crorust_common::archive_directory::CentralDirectoryLocator;
-use crorust_common::identity_keypair::IdentityKeypair;
-use rasn_pkix::Certificate;
+use crorust_common::identity_keypair::{verify_rsa_pkcs1_sha256, IdentityKeypair};
+use rasn_pkix::{Certificate, SubjectPublicKeyInfo};
 use rayon::prelude::*;
-use rsa::pkcs8::{DecodePublicKey, EncodePublicKey};
-use rsa::{PaddingScheme, PublicKey, RsaPublicKey};
 use sha2::{Digest as _, Sha256};
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
@@ -109,7 +107,9 @@ pub fn compute_apk_digest_parallel<R: Read + Seek>(
     if eocd_record.len() >= 20 {
         let mut eocd_cursor = Cursor::new(&mut eocd_record);
         eocd_cursor.seek(SeekFrom::Start(16))?;
-        write_u32_le(&mut eocd_cursor, signing_block_start as u32)?;
+        let sb_start_u32 = u32::try_from(signing_block_start)
+            .context("APK exceeds ZIP32 4 GiB limit (signing_block_start > u32::MAX)")?;
+        write_u32_le(&mut eocd_cursor, sb_start_u32)?;
     }
 
     for chunk in eocd_record.chunks(MAX_CHUNK_SIZE) {
@@ -179,7 +179,10 @@ pub fn sign_apk_file(target_path: &Path, identity: Option<&IdentityKeypair>) -> 
 
         let new_cd_offset = sink.stream_position()?;
         apk_reader.seek(SeekFrom::Start(envelope.cd_start))?;
-        let cd_total_size = envelope.cde_start - envelope.cd_start;
+        let cd_total_size = envelope
+            .cde_start
+            .checked_sub(envelope.cd_start)
+            .context("Malformed ZIP: cde_start precedes cd_start")?;
         let mut p2 = (&mut apk_reader).take(cd_total_size);
         std::io::copy(&mut p2, &mut sink)?;
 
@@ -188,7 +191,9 @@ pub fn sign_apk_file(target_path: &Path, identity: Option<&IdentityKeypair>) -> 
         std::io::copy(&mut apk_reader, &mut sink)?;
 
         sink.seek(SeekFrom::Start(new_cde_offset + 16))?;
-        write_u32_le(&mut sink, new_cd_offset as u32)?;
+        let new_cd_u32 = u32::try_from(new_cd_offset)
+            .context("Signed APK exceeds ZIP32 4 GiB limit (new_cd_offset > u32::MAX)")?;
+        write_u32_le(&mut sink, new_cd_u32)?;
         sink.flush()?;
         Ok(())
     })();
@@ -229,6 +234,11 @@ pub fn verify_apk_signature(path: &Path) -> Result<Vec<Certificate>> {
         env_meta.cd_start,
         env_meta.cde_start,
     )?;
+    anyhow::ensure!(
+        !target_v2.signers.is_empty(),
+        "APK v2 signature block contains zero signers"
+    );
+
     let mut certs = Vec::new();
 
     for signer_item in &target_v2.signers {
@@ -242,10 +252,13 @@ pub fn verify_apk_signature(path: &Path) -> Result<Vec<Certificate>> {
                 "unsupported signature algorithm 0x{:x}",
                 sig_item.algorithm
             );
-            let public_key = RsaPublicKey::from_public_key_der(&signer_item.public_key)?;
-            let hashed_data = Sha256::digest(&signer_item.signed_data);
-            let p_scheme = PaddingScheme::new_pkcs1v15_sign::<sha2::Sha256>();
-            public_key.verify(p_scheme, &hashed_data, &sig_item.signature)?;
+            let spki: SubjectPublicKeyInfo = rasn::der::decode(&signer_item.public_key)
+                .map_err(|e| anyhow::anyhow!("failed decoding APK v2 signer SPKI: {e}"))?;
+            verify_rsa_pkcs1_sha256(
+                spki.subject_public_key.as_raw_slice(),
+                &signer_item.signed_data,
+                &sig_item.signature,
+            )?;
         }
 
         let mut data_slice = Cursor::new(&signer_item.signed_data[..]);
@@ -265,9 +278,22 @@ pub fn verify_apk_signature(path: &Path) -> Result<Vec<Certificate>> {
                 "APK v2 signature hash mismatch"
             );
         }
-        for der in &parsed_data.certificates {
+        anyhow::ensure!(
+            !parsed_data.certificates.is_empty(),
+            "found no X.509 certificates in APK v2 signed data"
+        );
+        for (idx, der) in parsed_data.certificates.iter().enumerate() {
             let c = rasn::der::decode::<Certificate>(der)
                 .map_err(|e| anyhow::anyhow!("failed decoding X.509 certificate: {e}"))?;
+            if idx == 0 {
+                let cert_spki_der =
+                    rasn::der::encode(&c.tbs_certificate.subject_public_key_info)
+                        .map_err(|e| anyhow::anyhow!("failed encoding certificate SPKI: {e}"))?;
+                anyhow::ensure!(
+                    cert_spki_der == signer_item.public_key,
+                    "APK v2 security violation: first certificate SPKI does not match signer public key"
+                );
+            }
             certs.push(c);
         }
     }
@@ -309,23 +335,58 @@ pub fn inspect_signing_block_envelope<R: Read + Seek>(
         meta.sb_start = meta.cd_start;
         return Ok(meta);
     }
-    let mut current_offset = r.seek(SeekFrom::Current(-(block_size_remaining as i64)))?;
-    meta.sb_start = current_offset
+    anyhow::ensure!(
+        block_size_remaining >= 24 && block_size_remaining <= meta.cd_start,
+        "Malformed APK Signing Block: size {} out of range (cd_start={})",
+        block_size_remaining,
+        meta.cd_start
+    );
+    let block_payload_start = meta.cd_start - block_size_remaining;
+    meta.sb_start = block_payload_start
         .checked_sub(8)
         .context("Malformed APK Signing Block: start offset underflow")?;
 
+    // Verify leading uint64 size_of_block matches trailing uint64 size_of_block (APK v2 spec)
+    r.seek(SeekFrom::Start(meta.sb_start))?;
+    let leading_block_size = read_u64_le(r)?;
+    anyhow::ensure!(
+        leading_block_size == block_size_remaining,
+        "Malformed APK Signing Block: leading size ({leading_block_size}) != trailing size ({block_size_remaining})"
+    );
+
+    let mut current_offset = block_payload_start;
     while block_size_remaining > 24 {
         let entry_length = read_u64_le(r)?;
+        anyhow::ensure!(
+            entry_length >= 4,
+            "Malformed APK Signing Block: pair length ({entry_length}) < 4"
+        );
+        let pair_total = entry_length
+            .checked_add(8)
+            .context("Malformed APK Signing Block: pair length overflow")?;
+        let next_remaining = block_size_remaining
+            .checked_sub(pair_total)
+            .context("Malformed APK Signing Block: pair length exceeds remaining_size")?;
+        anyhow::ensure!(
+            next_remaining >= 24,
+            "Malformed APK Signing Block: pair overruns 24-byte footer"
+        );
+        let next_offset = current_offset
+            .checked_add(pair_total)
+            .context("Malformed APK Signing Block: pair seek offset overflow")?;
+
         let entry_id = read_u32_le(r)?;
         meta.blocks.push(AuxiliarySigningRecord {
             id: entry_id,
             start: current_offset + 12,
         });
-        current_offset = r.seek(SeekFrom::Start(current_offset + entry_length + 8))?;
-        block_size_remaining = block_size_remaining
-            .checked_sub(entry_length.saturating_add(8))
-            .context("Malformed APK Signing Block: pair length exceeds remaining_size")?;
+        current_offset = r.seek(SeekFrom::Start(next_offset))?;
+        block_size_remaining = next_remaining;
     }
+    anyhow::ensure!(
+        block_size_remaining == 24,
+        "Malformed APK Signing Block: trailing bytes mismatch ({block_size_remaining})"
+    );
     Ok(meta)
 }
 
@@ -366,6 +427,24 @@ struct ParsedV2Block {
     pub signers: Vec<ParsedSigner>,
 }
 
+const MAX_APK_V2_FIELD_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_bounded_bytes<R: Read>(
+    r: &mut R,
+    len: u32,
+    max_allowed: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let n = len as usize;
+    anyhow::ensure!(
+        n <= max_allowed && n <= MAX_APK_V2_FIELD_BYTES,
+        "Malformed APK v2 {label}: length {n} exceeds bound {max_allowed}"
+    );
+    let mut buf = vec![0u8; n];
+    r.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
 fn read_v2_signature_block<R: Read>(r: &mut R) -> Result<ParsedV2Block> {
     let mut signers = Vec::new();
     let mut remaining = read_u32_le(r)? as u64;
@@ -374,13 +453,21 @@ fn read_v2_signature_block<R: Read>(r: &mut R) -> Result<ParsedV2Block> {
         remaining = remaining
             .checked_sub((signer_length as u64).saturating_add(4))
             .context("Malformed APK v2 block: signer_size exceeds remaining_size")?;
+        let mut signer_rem = signer_length as usize;
 
         let data_len = read_u32_le(r)?;
-        let mut signed_data = vec![0u8; data_len as usize];
-        r.read_exact(&mut signed_data)?;
+        signer_rem = signer_rem
+            .checked_sub(4)
+            .context("Malformed APK v2 block: truncated signed_data length")?;
+        let signed_data = read_bounded_bytes(r, data_len, signer_rem, "signed_data")?;
+        signer_rem -= signed_data.len();
 
         let mut signatures = Vec::new();
         let mut sigs_remaining = read_u32_le(r)?;
+        signer_rem = signer_rem
+            .checked_sub(4)
+            .and_then(|rem| rem.checked_sub(sigs_remaining as usize))
+            .context("Malformed APK v2 block: signatures sequence exceeds signer_size")?;
         while sigs_remaining > 0 {
             let single_sig_len = read_u32_le(r)?;
             sigs_remaining = sigs_remaining
@@ -388,8 +475,14 @@ fn read_v2_signature_block<R: Read>(r: &mut R) -> Result<ParsedV2Block> {
                 .context("Malformed APK v2 block: sig_size exceeds remaining_sig_size")?;
             let algorithm = read_u32_le(r)?;
             let raw_sig_len = read_u32_le(r)?;
-            let mut signature = vec![0u8; raw_sig_len as usize];
-            r.read_exact(&mut signature)?;
+            let max_sig = (single_sig_len as usize)
+                .checked_sub(8)
+                .context("Malformed APK v2 block: single_sig_len < 8")?;
+            anyhow::ensure!(
+                raw_sig_len as usize == max_sig,
+                "Malformed APK v2 block: signature length ({raw_sig_len}) != enclosing record ({max_sig})"
+            );
+            let signature = read_bounded_bytes(r, raw_sig_len, max_sig, "signature")?;
             signatures.push(ParsedSig {
                 algorithm,
                 signature,
@@ -397,8 +490,14 @@ fn read_v2_signature_block<R: Read>(r: &mut R) -> Result<ParsedV2Block> {
         }
 
         let key_len = read_u32_le(r)?;
-        let mut public_key = vec![0u8; key_len as usize];
-        r.read_exact(&mut public_key)?;
+        signer_rem = signer_rem
+            .checked_sub(4)
+            .context("Malformed APK v2 block: truncated public_key length")?;
+        anyhow::ensure!(
+            key_len as usize == signer_rem,
+            "Malformed APK v2 block: public_key length ({key_len}) != remaining signer bytes ({signer_rem})"
+        );
+        let public_key = read_bounded_bytes(r, key_len, signer_rem, "public_key")?;
 
         signers.push(ParsedSigner {
             signed_data,
@@ -421,19 +520,25 @@ fn read_signed_data_payload<R: Read>(r: &mut R) -> Result<ParsedSignedData> {
             .context("Malformed APK v2 SignedData: digest length overflow")?;
         let algorithm = read_u32_le(r)?;
         let digest_len = read_u32_le(r)?;
-        let mut digest = vec![0u8; digest_len as usize];
-        r.read_exact(&mut digest)?;
+        let max_digest = (entry_len as usize)
+            .checked_sub(8)
+            .context("Malformed APK v2 SignedData: digest entry_len < 8")?;
+        anyhow::ensure!(
+            digest_len as usize == max_digest,
+            "Malformed APK v2 SignedData: digest length ({digest_len}) != enclosing record ({max_digest})"
+        );
+        let digest = read_bounded_bytes(r, digest_len, max_digest, "digest")?;
         digests.push((algorithm, digest));
     }
 
     let mut remaining_certs = read_u32_le(r)?;
     while remaining_certs > 0 {
         let cert_entry_len = read_u32_le(r)?;
+        let max_cert = remaining_certs as usize;
         remaining_certs = remaining_certs
             .checked_sub(cert_entry_len.saturating_add(4))
             .context("Malformed APK v2 SignedData: cert length overflow")?;
-        let mut cert = vec![0u8; cert_entry_len as usize];
-        r.read_exact(&mut cert)?;
+        let cert = read_bounded_bytes(r, cert_entry_len, max_cert, "certificate")?;
         certificates.push(cert);
     }
 
@@ -448,8 +553,7 @@ fn build_apk_v2_signature_block(
     keypair: &IdentityKeypair,
     destination: &mut Vec<u8>,
 ) -> Result<()> {
-    let cert_der = rasn::der::encode(keypair.x509_certificate())
-        .map_err(|e| anyhow::anyhow!("Failed encoding signing certificate DER: {e}"))?;
+    let cert_der = &keypair.certificate_chain_der;
 
     let mut signed_data = Vec::new();
     let digest_entry_size = 4 + 4 + 32;
@@ -461,14 +565,14 @@ fn build_apk_v2_signature_block(
 
     write_u32_le(&mut signed_data, (cert_der.len() + 4) as u32)?;
     write_u32_le(&mut signed_data, cert_der.len() as u32)?;
-    signed_data.write_all(&cert_der)?;
+    signed_data.write_all(cert_der)?;
 
     write_u32_le(&mut signed_data, 0)?;
 
     let signature = keypair
         .sign_payload_digest(&signed_data)
         .context("failed to compute RSA signature over APK signed data")?;
-    let pubkey_der = keypair.public_key().to_public_key_der()?.as_ref().to_vec();
+    let pubkey_der = keypair.spki_der();
 
     let mut signer_bytes = Vec::new();
     write_u32_le(&mut signer_bytes, signed_data.len() as u32)?;
@@ -482,11 +586,196 @@ fn build_apk_v2_signature_block(
     signer_bytes.write_all(&signature)?;
 
     write_u32_le(&mut signer_bytes, pubkey_der.len() as u32)?;
-    signer_bytes.write_all(&pubkey_der)?;
+    signer_bytes.write_all(pubkey_der)?;
 
     write_u32_le(destination, signer_bytes.len() as u32 + 4)?;
     write_u32_le(destination, signer_bytes.len() as u32)?;
     destination.write_all(&signer_bytes)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_read_v2_signature_block_rejects_oversized_length_prefix() {
+        // Construct a signer sequence where `data_len` is 0x7FFF_FFFF (far larger than signer_length = 16).
+        let mut buf = Vec::new();
+        write_u32_le(&mut buf, 20).unwrap(); // remaining = 20
+        write_u32_le(&mut buf, 16).unwrap(); // signer_length = 16
+        write_u32_le(&mut buf, 0x7FFF_FFFF).unwrap(); // bogus data_len
+        buf.extend_from_slice(&[0u8; 12]);
+
+        let err = read_v2_signature_block(&mut Cursor::new(&buf))
+            .err()
+            .expect("must reject oversized data_len without OOM");
+        assert!(
+            err.to_string().contains("exceeds bound"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_apk_v2_rejects_mismatched_certificate_spki() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let raw_apk = dir.path().join("raw.apk");
+        {
+            let file = std::fs::File::create(&raw_apk)?;
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("AndroidManifest.xml", zip::write::FileOptions::default())?;
+            zip.write_all(b"manifest")?;
+            zip.finish()?;
+        }
+
+        let key_a = IdentityKeypair::default_debug()?;
+        let signed_apk = dir.path().join("signed.apk");
+        std::fs::copy(&raw_apk, &signed_apk)?;
+        sign_apk_file(&signed_apk, Some(&key_a))?;
+
+        // Sanity check: valid APK verifies cleanly
+        let certs = verify_apk_signature(&signed_apk)?;
+        assert_eq!(certs.len(), 1);
+
+        // Clone the certificate and mutate its SPKI bitstring so its SPKI differs from key_a
+        let mut spoofed_cert = key_a.x509_certificate().clone();
+        let mut spk_bytes = spoofed_cert
+            .tbs_certificate
+            .subject_public_key_info
+            .subject_public_key
+            .as_raw_slice()
+            .to_vec();
+        spk_bytes[0] ^= 0xFF;
+        spoofed_cert
+            .tbs_certificate
+            .subject_public_key_info
+            .subject_public_key = rasn::types::BitString::from_vec(spk_bytes);
+        let cert_b_der = rasn::der::encode(&spoofed_cert)
+            .map_err(|e| anyhow::anyhow!("encode spoofed cert: {e}"))?;
+
+        let apk_bytes = std::fs::read(&raw_apk)?;
+        let mut cursor = Cursor::new(&apk_bytes);
+        let meta = inspect_signing_block_envelope(&mut cursor)?;
+        let hash =
+            compute_apk_digest_parallel(&mut cursor, meta.sb_start, meta.cd_start, meta.cde_start)?;
+
+        // Build forged v2 payload: spoofed cert inside signed_data, signed by key_a, public_key = key_a
+        let mut signed_data = Vec::new();
+        write_u32_le(&mut signed_data, 44)?;
+        write_u32_le(&mut signed_data, 40)?;
+        write_u32_le(&mut signed_data, RSA_PKCS1V15_SHA2_256)?;
+        write_u32_le(&mut signed_data, 32)?;
+        signed_data.write_all(&hash)?;
+        write_u32_le(&mut signed_data, (cert_b_der.len() + 4) as u32)?;
+        write_u32_le(&mut signed_data, cert_b_der.len() as u32)?;
+        signed_data.write_all(&cert_b_der)?;
+        write_u32_le(&mut signed_data, 0)?;
+
+        let sig = key_a.sign_payload_digest(&signed_data)?;
+        let pub_a = key_a.spki_der();
+        let mut signer_bytes = Vec::new();
+        write_u32_le(&mut signer_bytes, signed_data.len() as u32)?;
+        signer_bytes.write_all(&signed_data)?;
+        let sig_entry_size = 8 + sig.len() as u32;
+        write_u32_le(&mut signer_bytes, sig_entry_size + 4)?;
+        write_u32_le(&mut signer_bytes, sig_entry_size)?;
+        write_u32_le(&mut signer_bytes, RSA_PKCS1V15_SHA2_256)?;
+        write_u32_le(&mut signer_bytes, sig.len() as u32)?;
+        signer_bytes.write_all(&sig)?;
+        write_u32_le(&mut signer_bytes, pub_a.len() as u32)?;
+        signer_bytes.write_all(pub_a)?;
+
+        let mut payload = Vec::new();
+        write_u32_le(&mut payload, signer_bytes.len() as u32 + 4)?;
+        write_u32_le(&mut payload, signer_bytes.len() as u32)?;
+        payload.write_all(&signer_bytes)?;
+
+        let mut forged = Vec::new();
+        forged.extend_from_slice(&apk_bytes[..meta.cd_start as usize]);
+        let total_size = payload.len() as u64 + 36;
+        write_u64_le(&mut forged, total_size)?;
+        write_u64_le(&mut forged, payload.len() as u64 + 4)?;
+        write_u32_le(&mut forged, APK_SIGNING_BLOCK_V2_ID)?;
+        forged.write_all(&payload)?;
+        write_u64_le(&mut forged, total_size)?;
+        forged.write_all(APK_SIGNING_BLOCK_MAGIC)?;
+
+        let new_cd_start = forged.len() as u32;
+        forged.extend_from_slice(&apk_bytes[meta.cd_start as usize..]);
+        let new_eocd_pos = forged.len() - (apk_bytes.len() - meta.cde_start as usize);
+        forged[new_eocd_pos + 16..new_eocd_pos + 20].copy_from_slice(&new_cd_start.to_le_bytes());
+
+        let forged_path = dir.path().join("forged.apk");
+        std::fs::write(&forged_path, &forged)?;
+
+        let err = verify_apk_signature(&forged_path)
+            .expect_err("must reject APK v2 where certificates[0] SPKI != signer public_key");
+        assert!(err.to_string().contains("SPKI"), "unexpected error: {err}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_apk_signature_rejects_zero_signers_and_mismatched_envelope() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base_apk = dir.path().join("base.apk");
+        {
+            let file = File::create(&base_apk)?;
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("AndroidManifest.xml", zip::write::FileOptions::default())?;
+            zip.write_all(b"dummy")?;
+            zip.finish()?;
+        }
+        let apk_bytes = std::fs::read(&base_apk)?;
+        let meta = inspect_signing_block_envelope(&mut Cursor::new(&apk_bytes))?;
+
+        // 1. Empty signers sequence (len = 0) must be rejected
+        let payload = 0u32.to_le_bytes();
+        let mut zero_signers = Vec::new();
+        zero_signers.extend_from_slice(&apk_bytes[..meta.cd_start as usize]);
+        let total_size = payload.len() as u64 + 36;
+        write_u64_le(&mut zero_signers, total_size)?;
+        write_u64_le(&mut zero_signers, payload.len() as u64 + 4)?;
+        write_u32_le(&mut zero_signers, APK_SIGNING_BLOCK_V2_ID)?;
+        zero_signers.write_all(&payload)?;
+        write_u64_le(&mut zero_signers, total_size)?;
+        zero_signers.write_all(APK_SIGNING_BLOCK_MAGIC)?;
+        let new_cd_start = zero_signers.len() as u32;
+        zero_signers.extend_from_slice(&apk_bytes[meta.cd_start as usize..]);
+        let new_eocd_pos = zero_signers.len() - (apk_bytes.len() - meta.cde_start as usize);
+        zero_signers[new_eocd_pos + 16..new_eocd_pos + 20]
+            .copy_from_slice(&new_cd_start.to_le_bytes());
+
+        let zero_path = dir.path().join("zero_signers.apk");
+        std::fs::write(&zero_path, &zero_signers)?;
+        let err = verify_apk_signature(&zero_path)
+            .expect_err("APK v2 block with zero signers must be rejected");
+        assert!(
+            err.to_string().contains("zero signers"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Leading size != trailing size must be rejected
+        let mut bad_leading = zero_signers.clone();
+        let sb_start = meta.cd_start as usize;
+        bad_leading[sb_start..sb_start + 8].copy_from_slice(&(total_size + 8).to_le_bytes());
+        let err = inspect_signing_block_envelope(&mut Cursor::new(&bad_leading))
+            .expect_err("mismatched leading vs trailing block size must fail");
+        assert!(
+            err.to_string().contains("leading size"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Pair length overflow (u64::MAX - 4) must fail cleanly without panic
+        let mut bad_pair = zero_signers;
+        bad_pair[sb_start + 8..sb_start + 16].copy_from_slice(&(u64::MAX - 4).to_le_bytes());
+        let err = inspect_signing_block_envelope(&mut Cursor::new(&bad_pair))
+            .expect_err("overflowing pair length must fail cleanly");
+        assert!(
+            err.to_string().contains("overflow"),
+            "unexpected error: {err}"
+        );
+
+        Ok(())
+    }
 }

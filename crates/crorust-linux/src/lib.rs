@@ -6,39 +6,36 @@
 //! ```mermaid
 //! flowchart LR
 //!     subgraph Assembly["AppDir Filesystem"]
-//!         Bin[Linux ELF Executable] --> Dir[AppDirFilesystemLayout]
+//!         Bin[Linux ELF Executable] --> Dir[AppImageContainerBuilder]
 //!         Icon[PNG Icon] --> Dir
 //!         Desk[Desktop Entry] --> Dir
 //!         Run[AppRun Entrypoint] --> Dir
 //!     end
 //!
 //!     subgraph Compression["SquashFS v4 Generation"]
-//!         Dir --> Back[Pure-Rust backhand<br/><i>gzip / xz compression</i>]
+//!         Dir --> Back[Pure-Rust backhand<br/><i>gzip compression</i>]
 //!     end
 //!
 //!     subgraph Composite["Composite Binary Construction"]
-//!         Stub[Embedded 128KB ELF Runtime Stub] --> Comp[Binary Concatenation]
+//!         Stub["Embedded static musl ELF Runtime Stub (~540-600 KiB)"] --> Comp[Binary Concatenation]
 //!         Back --> Comp
 //!         Comp --> AppImg[Type 2 .AppImage]
 //!     end
 //! ```
 //!
 //! ## Core Modules
-//! - [`appdir`]: Freedesktop-compliant application directory layout.
-//! - [`appimage`]: Pure-Rust SquashFS packaging and runtime stub integration.
+//! - [`appimage`]: Pure-Rust AppDir assembly, SquashFS packaging, and runtime stub integration.
 //! - [`portable`]: Portable Linux binary packaging.
 //! - [`manual`]: In-depth architectural guide for pure-Rust Linux AppImage packaging.
 //!
 //! Official Website: [crorust.com](https://crorust.com)
 
-pub mod appdir;
 pub mod appimage;
 pub mod manual {
     #![doc = include_str!("../docs/linux.md")]
 }
 pub mod portable;
 
-pub use appdir::AppDirFilesystemLayout;
 pub use appimage::{
     assemble_linux_package, AppImageContainerBuilder, AppImageOptions, LinuxPackageSpec,
     PackageOutputDescriptor, SquashfsBackend, SquashfsCompression, RUNTIME_AARCH64, RUNTIME_X86_64,
@@ -155,17 +152,24 @@ mod tests {
         )?;
         arm_app_xz.install_file(&dummy_bin, Path::new("ArmAppXz"))?;
         let arm_xz_out = temp_dir.path().join("ArmAppXz.AppImage");
-        let pure_rust_xz_err = arm_app_xz.build_with_options(
-            &arm_xz_out,
-            None,
-            &AppImageOptions {
-                backend: SquashfsBackend::PureRust,
-                compression: SquashfsCompression::Xz,
-            },
+        let pure_rust_xz_err = arm_app_xz
+            .build_with_options(
+                &arm_xz_out,
+                None,
+                &AppImageOptions {
+                    backend: SquashfsBackend::PureRust,
+                    compression: SquashfsCompression::Xz,
+                },
+            )
+            .expect_err("Pure-Rust backend must reject Xz with helpful guidance")
+            .to_string();
+        assert!(
+            !pure_rust_xz_err.contains("mksquashfs"),
+            "Pure-Rust XZ error must not tell users to install mksquashfs: {pure_rust_xz_err}"
         );
         assert!(
-            pure_rust_xz_err.is_err(),
-            "Pure-Rust backend must reject Xz with helpful guidance"
+            pure_rust_xz_err.to_lowercase().contains("gzip"),
+            "Pure-Rust XZ error should direct users to gzip: {pure_rust_xz_err}"
         );
 
         let bad_arch = AppImageContainerBuilder::new(
@@ -174,6 +178,175 @@ mod tests {
             "mips64".to_string(),
         )?;
         assert!(bad_arch.runtime_stub().is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_embedded_runtime_stubs_are_static_type2_elf() {
+        for (name, stub) in [
+            ("runtime-x86_64", RUNTIME_X86_64),
+            ("runtime-aarch64", RUNTIME_AARCH64),
+        ] {
+            assert!(stub.len() > 64, "{name} too small");
+            assert_eq!(&stub[0..4], b"\x7fELF", "{name} missing ELF magic");
+            assert_eq!(stub[4], 2, "{name} must be 64-bit ELF");
+            assert_eq!(stub[5], 1, "{name} must be little-endian ELF");
+            assert_eq!(
+                &stub[8..11],
+                b"AI\x02",
+                "{name} missing AppImage Type 2 magic AI\\x02 in e_ident[8..11]"
+            );
+            let needed =
+                crorust_common::elf_resolver::read_elf_dt_needed_direct(stub).unwrap_or_default();
+            assert!(
+                needed.is_empty(),
+                "{name} must be statically linked with zero DT_NEEDED entries, found: {:?}",
+                needed
+            );
+        }
+    }
+
+    #[test]
+    fn test_mksquashfs_xz_rejected_for_gzip_stub() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let app = AppImageContainerBuilder::new(
+            temp_dir.path(),
+            "XzRejectApp".to_string(),
+            "x86_64".to_string(),
+        )?;
+        let dummy_bin = temp_dir.path().join("bin");
+        std::fs::write(&dummy_bin, b"#!/bin/sh\necho ok")?;
+        app.install_file(&dummy_bin, Path::new("XzRejectApp"))?;
+        let out = temp_dir.path().join("XzRejectApp.AppImage");
+        let res = app.build_with_options(
+            &out,
+            None,
+            &AppImageOptions {
+                backend: SquashfsBackend::System,
+                compression: SquashfsCompression::Xz,
+            },
+        );
+        assert!(
+            res.is_err(),
+            "XZ compression must be rejected for gzip stub"
+        );
+        let msg = res.unwrap_err().to_string().to_lowercase();
+        assert!(
+            msg.contains("xz") && msg.contains("gzip"),
+            "expected XZ/gzip incompatibility error regardless of mksquashfs presence, got: {msg}"
+        );
+        assert!(
+            !msg.contains("mksquashfs"),
+            "XZ error message must not suggest mksquashfs: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_assemble_linux_package_with_shared_libs_uses_apprun_wrapper() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let dummy_bin = temp_dir.path().join("my_app");
+        std::fs::write(&dummy_bin, b"#!/bin/sh\necho ok\n")?;
+        let dummy_so = temp_dir.path().join("libfoo.so.1");
+        std::fs::write(&dummy_so, b"\x7fELFdummyso")?;
+        let out = temp_dir.path().join("MyApp.AppImage");
+
+        let spec = LinuxPackageSpec {
+            application_name: "MyApp",
+            target_arch: "x86_64",
+            binary_path: &dummy_bin,
+            icon_path: None,
+            shared_libraries: &[dummy_so.as_path()],
+            desktop_file_content: None,
+            output_path: &out,
+            options: Some(AppImageOptions {
+                backend: SquashfsBackend::PureRust,
+                compression: SquashfsCompression::Gzip,
+            }),
+        };
+        assemble_linux_package(&spec)?;
+
+        let reader = BufReader::new(File::open(&out)?);
+        let sqfs = FilesystemReader::from_reader_with_offset(reader, RUNTIME_X86_64.len() as u64)?;
+
+        let mut apprun_contents = None;
+        let mut found_lib = false;
+        for node in sqfs.files() {
+            let p = node.fullpath.to_string_lossy();
+            if p == "/AppRun" {
+                if let InnerNode::File(ref file_reader) = node.inner {
+                    let mut buf = String::new();
+                    sqfs.file(file_reader).reader().read_to_string(&mut buf)?;
+                    apprun_contents = Some(buf);
+                } else {
+                    panic!("AppRun must be a wrapper script file when shared_libraries is non-empty, not a symlink");
+                }
+            } else if p == "/usr/lib/libfoo.so.1" {
+                found_lib = true;
+            }
+        }
+
+        assert!(found_lib, "Expected /usr/lib/libfoo.so.1 inside SquashFS");
+        let script = apprun_contents.expect("Expected /AppRun file inside SquashFS");
+        assert!(
+            script.contains("LD_LIBRARY_PATH"),
+            "AppRun wrapper must export LD_LIBRARY_PATH, got: {script}"
+        );
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn test_appimage_executes_and_reports_offset_on_linux_host() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let app = AppImageContainerBuilder::new(
+            temp_dir.path(),
+            "SmokeApp".to_string(),
+            "x86_64".to_string(),
+        )?;
+        app.generate_desktop_file()?;
+        let dummy_bin = temp_dir.path().join("smoke_bin");
+        std::fs::write(&dummy_bin, b"#!/bin/sh\necho \"hello:$1:$2\"\n")?;
+        app.install_file(&dummy_bin, Path::new("SmokeApp"))?;
+        app.configure_apprun_wrapper()?;
+
+        let out = temp_dir.path().join("SmokeApp.AppImage");
+        app.build_with_options(
+            &out,
+            None,
+            &AppImageOptions {
+                backend: SquashfsBackend::PureRust,
+                compression: SquashfsCompression::Gzip,
+            },
+        )?;
+
+        let offset_out = std::process::Command::new(&out)
+            .arg("--appimage-offset")
+            .output()?;
+        assert!(
+            offset_out.status.success(),
+            "--appimage-offset failed: {}",
+            String::from_utf8_lossy(&offset_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&offset_out.stdout).trim(),
+            RUNTIME_X86_64.len().to_string()
+        );
+
+        // Verify normal execution and that argv[2] == "--appimage-version" is NOT intercepted
+        let run_out = std::process::Command::new(&out)
+            .args(["world", "--appimage-version"])
+            .output()?;
+        assert!(
+            run_out.status.success(),
+            "AppImage execution failed: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&run_out.stdout).trim(),
+            "hello:world:--appimage-version"
+        );
 
         Ok(())
     }

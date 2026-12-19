@@ -1,0 +1,546 @@
+mod audit;
+mod cache_audit;
+mod probe;
+mod provision;
+mod system_install;
+
+pub use audit::SideloadItem;
+pub use cache_audit::audit_and_clean_cache;
+pub use provision::{determine_info_target_cache, UNIVERSAL_TARGET_TRIPLES};
+
+use crate::core::target::{TargetArch, TargetCompilationUnit, TargetOpt, TargetPlatform};
+use anyhow::Result;
+use clap::Parser;
+use probe::DiagnosticCategory;
+use provision::{ensure_rustup_components, ensure_rustup_targets, provision_managed_tools};
+use std::path::{Path, PathBuf};
+use system_install::{execute_system_package_installation, print_system_remediation_hints};
+
+#[derive(Parser, Clone, Debug, Default)]
+pub struct IArgs {
+    #[clap(long)]
+    pub fix: bool,
+
+    /// With --fix: exit successfully even if some required tools could not be provisioned
+    #[clap(long)]
+    pub allow_partial: bool,
+
+    #[clap(long)]
+    pub clean_cache: bool,
+
+    /// Run host system package manager (apt, dnf, pacman, brew, winget) to install missing system tools
+    #[clap(long)]
+    pub system: bool,
+
+    /// Explicitly override cache directory destination
+    #[clap(long)]
+    pub cache_dir: Option<PathBuf>,
+
+    /// Force global cache (~/.cache/crorust/) instead of default project-local .cache
+    #[clap(long)]
+    pub global_cache: bool,
+
+    /// Force project-local cache (`<project>`/.cache/crorust/)
+    #[clap(long)]
+    pub project_cache: bool,
+
+    #[clap(short = 'C', long)]
+    pub project: Option<PathBuf>,
+
+    #[clap(long)]
+    pub offline: bool,
+
+    #[clap(long)]
+    pub emit_sideload_manifest: bool,
+
+    #[clap(long)]
+    pub sideload_out: Option<PathBuf>,
+}
+
+pub struct ToolStatus {
+    pub name: String,
+    pub system_version: Option<String>,
+    pub managed_version: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SystemIEngine {
+    audit_groups: Vec<DiagnosticCategory>,
+}
+
+pub fn run_system_i_check(args: &IArgs) -> Result<()> {
+    let search_dir = args
+        .project
+        .clone()
+        .or_else(|| std::env::current_dir().ok());
+    let detected_root = crate::commands::cache::detect_project_root(search_dir.as_deref());
+    let project_cache = crate::commands::cache::discover_project_cache(search_dir.as_deref());
+    let global_cache = crate::SessionExecutionContext::global_cache_dir();
+
+    let manifest_base_dir = detected_root.as_deref().or(search_dir.as_deref());
+    let parsed_manifest = manifest_base_dir.and_then(|dir| {
+        let m = if dir.is_file() {
+            dir.to_path_buf()
+        } else {
+            dir.join("manifest.toml")
+        };
+        if m.is_file() {
+            crate::config::ManifestConfig::parse_file(&m).ok()
+        } else {
+            let cargo_path = if dir.is_file() {
+                dir.parent().unwrap_or(Path::new(".")).join("Cargo.toml")
+            } else {
+                dir.join("Cargo.toml")
+            };
+            crate::config::ManifestConfig::parse_cargo_metadata(&cargo_path)
+                .ok()
+                .flatten()
+        }
+    });
+
+    let target_cache =
+        determine_info_target_cache(args, detected_root.as_deref(), parsed_manifest.as_ref());
+
+    let effective_offline = args.offline
+        || parsed_manifest
+            .as_ref()
+            .is_some_and(|m| m.toolchain.is_offline_enforced());
+    if effective_offline && args.fix {
+        anyhow::bail!(
+            "Cannot combine offline mode (`--offline` or `toolchain.offline = true`) and `--fix` (downloading missing tools requires network access)."
+        );
+    }
+
+    if args.clean_cache || args.fix {
+        println!("Auditing and cleaning crorust toolchain caches...");
+        if target_cache != global_cache {
+            let (count, bytes) = audit_and_clean_cache(&target_cache, "Target Cache")?;
+            if count > 0 {
+                println!(
+                    "  Cleaned {} corrupted/incomplete item(s) ({}) from Target Cache.",
+                    count,
+                    crate::commands::cache::format_bytes(bytes)
+                );
+            }
+        }
+        if let Some(proj_cache) = &project_cache {
+            if *proj_cache != target_cache {
+                let (count, bytes) = audit_and_clean_cache(proj_cache, "Project Cache")?;
+                if count > 0 {
+                    println!(
+                        "  Cleaned {} corrupted/incomplete item(s) ({}) from Project Cache.",
+                        count,
+                        crate::commands::cache::format_bytes(bytes)
+                    );
+                }
+            }
+        }
+        let (count, bytes) = audit_and_clean_cache(&global_cache, "Global Cache")?;
+        if count > 0 {
+            println!(
+                "  Cleaned {} corrupted/incomplete item(s) ({}) from Global Cache.",
+                count,
+                crate::commands::cache::format_bytes(bytes)
+            );
+        }
+        println!();
+    }
+
+    if args.fix {
+        println!("Running diagnostic self-healing (`crorust i --fix`)...");
+        let host_target = TargetCompilationUnit::new(
+            TargetPlatform::detect_host()?,
+            TargetArch::detect_host()?,
+            TargetOpt::Debug,
+        );
+        let host_triple = host_target.rust_target_triple()?;
+        let mut target_triples = vec![host_triple];
+        for &triple in UNIVERSAL_TARGET_TRIPLES {
+            if !target_triples.contains(&triple) {
+                target_triples.push(triple);
+            }
+        }
+        let added = ensure_rustup_targets(&target_triples)?;
+        if added.is_empty() {
+            println!("  [i --fix] ✓ Universal Rust target triples are already installed.");
+        } else {
+            println!(
+                "  [i --fix] ✓ Added Rust target triples: {}",
+                added.join(", ")
+            );
+        }
+
+        let added_components = ensure_rustup_components(&["llvm-tools-preview"])?;
+        if added_components.is_empty() {
+            println!("  [i --fix] ✓ Required Rustup components (`llvm-tools-preview`) already installed.");
+        } else {
+            println!(
+                "  [i --fix] ✓ Added Rustup components: {}",
+                added_components.join(", ")
+            );
+        }
+
+        let mirror = parsed_manifest
+            .as_ref()
+            .and_then(|c| c.toolchain().mirror_url.clone());
+
+        provision_managed_tools(&target_cache, host_triple, mirror, args.allow_partial)?;
+        println!();
+    }
+
+    let inspector = SystemIEngine::default();
+    print!("{inspector}");
+
+    let mut cache_roots: Vec<PathBuf> = Vec::new();
+    if !cache_roots.contains(&target_cache) {
+        cache_roots.push(target_cache.clone());
+    }
+    if let Some(proj) = &project_cache {
+        if !cache_roots.contains(proj) {
+            cache_roots.push(proj.clone());
+        }
+    }
+    if !cache_roots.contains(&global_cache) {
+        cache_roots.push(global_cache.clone());
+    }
+
+    let managed = inspector.check_managed_tools(&cache_roots);
+    if !managed.is_empty() {
+        println!("\n-----------------------managed tools------------------------");
+        for tool in managed {
+            let status = match (&tool.managed_version, &tool.system_version) {
+                (Some(managed), _) => managed.clone(),
+                (None, Some(system)) => format!("Not cached ({system})"),
+                (None, None) => "Not installed (run `crorust i --fix` to provision)".into(),
+            };
+            println!("{:<28} {}", tool.name, status);
+        }
+    }
+
+    println!("\nCache Diagnostics:");
+    println!(
+        "  Active Cache Directory:  {} ({})",
+        target_cache.display(),
+        crate::commands::cache::format_bytes(crate::commands::cache::compute_dir_size(
+            &target_cache
+        ))
+    );
+    if let Some(proj_cache) = &project_cache {
+        if *proj_cache != target_cache {
+            let proj_size = crate::commands::cache::compute_dir_size(proj_cache);
+            println!(
+                "  Project Cache Directory: {} ({})",
+                proj_cache.display(),
+                crate::commands::cache::format_bytes(proj_size)
+            );
+        }
+    }
+
+    let global_size = crate::commands::cache::compute_dir_size(&global_cache);
+    if global_cache != target_cache {
+        println!(
+            "  Global Cache Directory:  {} ({})",
+            global_cache.display(),
+            crate::commands::cache::format_bytes(global_size)
+        );
+        if global_size > 0 {
+            println!("  Recommendation:          Run 'crorust cache clean --global' if not sharing SDKs across projects.");
+        }
+    }
+
+    let missing_sys = inspector.missing_required_tools();
+    let nix_override = parsed_manifest.as_ref().and_then(|m| m.toolchain.nix);
+    if args.fix && args.system {
+        execute_system_package_installation(&missing_sys, nix_override)?;
+    } else {
+        print_system_remediation_hints(&missing_sys, nix_override);
+    }
+
+    let emit_sideload = args.emit_sideload_manifest || args.sideload_out.is_some();
+    if args.offline || emit_sideload {
+        let host_platform = TargetPlatform::detect_host()?;
+        let host_arch = TargetArch::detect_host()?;
+        let min_sdk = parsed_manifest
+            .as_ref()
+            .and_then(|c| c.android_platform_config().min_sdk);
+        let ready = inspector.audit_offline_readiness(
+            &cache_roots,
+            host_platform,
+            host_arch,
+            min_sdk,
+            emit_sideload,
+            args.sideload_out.as_deref(),
+        )?;
+        if args.offline && !ready {
+            std::process::exit(1);
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::download::catalog::ToolCatalog;
+    use crate::ToolManager;
+    use provision::{evaluate_report, provision_artifact_with_verification, ProvisioningReport};
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_audit_and_clean_cache_removes_corrupted_archive_and_incomplete_dir() {
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path();
+
+        let download_dir = cache_root.join("download");
+        std::fs::create_dir_all(&download_dir).unwrap();
+        let corrupted_zip = download_dir.join("gradle-8.7-bin.zip");
+        std::fs::write(&corrupted_zip, b"corrupted-zip-payload").unwrap();
+
+        let incomplete_tool = cache_root
+            .join("tools")
+            .join("linux-x64")
+            .join("gradle")
+            .join("8.7");
+        std::fs::create_dir_all(&incomplete_tool).unwrap();
+        std::fs::write(incomplete_tool.join("partial.jar"), b"partial").unwrap();
+
+        let valid_tool = cache_root
+            .join("tools")
+            .join("linux-x64")
+            .join("kotlin")
+            .join("1.9.22");
+        std::fs::create_dir_all(&valid_tool).unwrap();
+        std::fs::write(valid_tool.join(".complete"), b"ok").unwrap();
+
+        let (removed, freed) = audit_and_clean_cache(cache_root, "Test Cache").unwrap();
+        assert!(removed >= 2);
+        assert!(freed > 0);
+        assert!(
+            !corrupted_zip.exists(),
+            "Corrupted archive should be removed"
+        );
+        assert!(
+            !incomplete_tool.exists(),
+            "Incomplete extraction missing .complete should be removed"
+        );
+        assert!(
+            valid_tool.exists(),
+            "Valid extraction with .complete must be preserved"
+        );
+    }
+
+    #[test]
+    fn test_check_managed_tools_detects_project_and_global_caches() {
+        let proj_tmp = TempDir::new().unwrap();
+        let global_tmp = TempDir::new().unwrap();
+
+        let kotlin_complete = proj_tmp
+            .path()
+            .join("tools")
+            .join("linux-x64")
+            .join("kotlin")
+            .join("1.9.22");
+        std::fs::create_dir_all(&kotlin_complete).unwrap();
+        std::fs::write(kotlin_complete.join(".complete"), b"ok").unwrap();
+
+        let d8_complete = global_tmp
+            .path()
+            .join("tools")
+            .join("linux-x64")
+            .join("d8")
+            .join("34.0.0");
+        std::fs::create_dir_all(&d8_complete).unwrap();
+        std::fs::write(d8_complete.join(".complete"), b"ok").unwrap();
+
+        let doc = SystemIEngine::default();
+        let statuses = doc.check_managed_tools(&[
+            proj_tmp.path().to_path_buf(),
+            global_tmp.path().to_path_buf(),
+        ]);
+
+        let kotlin_status = statuses.iter().find(|s| s.name.contains("Kotlin")).unwrap();
+        assert!(kotlin_status.managed_version.is_some());
+
+        let d8_status = statuses.iter().find(|s| s.name.contains("D8")).unwrap();
+        assert!(d8_status.managed_version.is_some());
+    }
+
+    #[test]
+    fn test_determine_info_target_cache_defaults_to_dot_cache() {
+        let _guard = crate::core::env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_cache = std::env::var("CRORUST_CACHE_DIR").ok();
+        std::env::remove_var("CRORUST_CACHE_DIR");
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path();
+
+        let args = IArgs::default();
+        let cache = determine_info_target_cache(&args, Some(project_root), None);
+
+        if let Some(val) = prev_cache {
+            std::env::set_var("CRORUST_CACHE_DIR", val);
+        }
+
+        assert_eq!(cache, project_root.join(".cache").join("crorust"));
+    }
+
+    #[test]
+    fn test_determine_info_target_cache_respects_cli_overrides() {
+        let _guard = crate::core::env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearEnvGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl ClearEnvGuard {
+            fn clear(key: &'static str) -> Self {
+                let prev = std::env::var_os(key);
+                std::env::remove_var(key);
+                Self { key, prev }
+            }
+        }
+        impl Drop for ClearEnvGuard {
+            fn drop(&mut self) {
+                if let Some(v) = &self.prev {
+                    std::env::set_var(self.key, v);
+                }
+            }
+        }
+        let _clear_cache_dir = ClearEnvGuard::clear("CRORUST_CACHE_DIR");
+        let _clear_cache_scope = ClearEnvGuard::clear("CRORUST_CACHE_SCOPE");
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path();
+        let custom_dir = temp.path().join("custom_cache_location");
+
+        // 1. Explicit --cache-dir
+        let args_explicit = IArgs {
+            cache_dir: Some(custom_dir.clone()),
+            ..Default::default()
+        };
+        let cache = determine_info_target_cache(&args_explicit, Some(project_root), None);
+        assert_eq!(cache, custom_dir);
+
+        // 2. Explicit --global-cache
+        let args_global = IArgs {
+            global_cache: true,
+            ..Default::default()
+        };
+        let cache_global = determine_info_target_cache(&args_global, Some(project_root), None);
+        assert_eq!(
+            cache_global,
+            crate::SessionExecutionContext::global_cache_dir()
+        );
+
+        // 3. Explicit --project-cache
+        let args_project = IArgs {
+            project_cache: true,
+            ..Default::default()
+        };
+        let cache_proj = determine_info_target_cache(&args_project, Some(project_root), None);
+        assert_eq!(cache_proj, project_root.join(".cache").join("crorust"));
+    }
+
+    #[test]
+    fn test_determine_info_target_cache_respects_manifest_configuration() {
+        let _guard = crate::core::env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_cache = std::env::var("CRORUST_CACHE_DIR").ok();
+        std::env::remove_var("CRORUST_CACHE_DIR");
+
+        let temp = TempDir::new().unwrap();
+        let project_root = temp.path();
+
+        // Manifest with cache_scope = "global"
+        let manifest_global: crate::config::ManifestConfig = toml::from_str(
+            r#"
+            name = "test"
+            version = "1.0.0"
+            [toolchain]
+            cache_scope = "global"
+            "#,
+        )
+        .unwrap();
+
+        let args = IArgs::default();
+        let cache = determine_info_target_cache(&args, Some(project_root), Some(&manifest_global));
+        assert_eq!(cache, crate::SessionExecutionContext::global_cache_dir());
+
+        // Manifest with explicit cache_dir
+        let manifest_dir: crate::config::ManifestConfig = toml::from_str(
+            r#"
+            name = "test"
+            version = "1.0.0"
+            [toolchain]
+            cache_dir = "my_custom_cache"
+            "#,
+        )
+        .unwrap();
+
+        let cache_dir = determine_info_target_cache(&args, Some(project_root), Some(&manifest_dir));
+
+        if let Some(val) = prev_cache {
+            std::env::set_var("CRORUST_CACHE_DIR", val);
+        }
+
+        assert_eq!(cache_dir, project_root.join("my_custom_cache"));
+    }
+
+    fn failed(names: &[&str]) -> ProvisioningReport {
+        ProvisioningReport {
+            failed: names
+                .iter()
+                .map(|n| (n.to_string(), "HTTP 404".to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn report_with_required_failure_is_an_error() {
+        // Verify that a report containing missing required tools returns an error
+        let err = evaluate_report(&failed(&["Android NDK", "iOS Simulator SDK"]), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Android NDK"), "{err}");
+        assert!(
+            !err.contains("Simulator"),
+            "optional tool must not be listed: {err}"
+        );
+    }
+
+    #[test]
+    fn report_with_only_optional_failure_is_ok() {
+        assert!(evaluate_report(&failed(&["iOS Simulator SDK"]), false).is_ok());
+    }
+
+    #[test]
+    fn allow_partial_downgrades_required_failure() {
+        assert!(evaluate_report(&failed(&["Android NDK"]), true).is_ok());
+    }
+
+    #[test]
+    fn artifact_without_url_is_skipped_without_network() {
+        let temp = TempDir::new().unwrap();
+        let mgr = ToolManager::with_cache_dir(
+            temp.path().to_path_buf(),
+            "x86_64-unknown-linux-gnu",
+            None,
+            true, // offline: any download attempt would error, not skip
+        )
+        .unwrap();
+        let artifact = ToolCatalog::get_sysroot("iPhoneSimulator.sdk").unwrap();
+        assert!(artifact.url.is_empty());
+
+        let mut report = ProvisioningReport::default();
+        provision_artifact_with_verification(&mgr, &artifact, "iOS Simulator SDK", &mut report);
+
+        assert_eq!(report.skipped.len(), 1);
+        assert!(report.failed.is_empty());
+        assert!(report.succeeded.is_empty());
+    }
+}

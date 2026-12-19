@@ -99,12 +99,19 @@ fn render_crate_detail(ui: &mut Ui, info: &CrateInfo) {
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new("📖 docs.rs").small()).clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(
-                            "https://docs.rs/crorust/latest/crorust/",
+                            "https://docs.rs/crorust/0.0.2/crorust/",
                         ));
                     }
                     if ui.button(RichText::new("📦 crates.io").small()).clicked() {
                         ui.ctx()
                             .open_url(egui::OpenUrl::new_tab("https://crates.io/crates/crorust"));
+                    }
+                    let gh_url = format!(
+                        "https://github.com/adi1ahmad/crorust/tree/main/crates/{}",
+                        info.name
+                    );
+                    if ui.button(RichText::new("🐙 GitHub").small()).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(gh_url));
                     }
                 });
             } else {
@@ -114,14 +121,21 @@ fn render_crate_detail(ui: &mut Ui, info: &CrateInfo) {
                     ui.label(RichText::new(info.title).size(15.0).weak());
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(RichText::new("📖 docs.rs").small()).clicked() {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                "https://docs.rs/crorust/latest/crorust/",
-                            ));
+                        let gh_url = format!(
+                            "https://github.com/adi1ahmad/crorust/tree/main/crates/{}",
+                            info.name
+                        );
+                        if ui.button(RichText::new("🐙 GitHub").small()).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(gh_url));
                         }
                         if ui.button(RichText::new("📦 crates.io").small()).clicked() {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(
                                 "https://crates.io/crates/crorust",
+                            ));
+                        }
+                        if ui.button(RichText::new("📖 docs.rs").small()).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                "https://docs.rs/crorust/0.0.2/crorust/",
                             ));
                         }
                     });

@@ -171,12 +171,14 @@ runs:
     - name: Install Trunk & wasm tools for Web builds (Linux, cached)
       if: runner.os == 'Linux' && inputs.platform == 'web'
       shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         mkdir -p "$HOME/.cargo/bin"
 
         # 1. Install Trunk v0.21.8 if not already present
         if ! command -v trunk >/dev/null 2>&1; then
-          if command -v gh >/dev/null 2>&1; then
+          if [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
             gh release download v0.21.8 --repo trunk-rs/trunk --pattern "trunk-x86_64-unknown-linux-gnu.tar.gz" --output /tmp/trunk.tar.gz --clobber
           else
             url="https://github.com/trunk-rs/trunk/releases/download/v0.21.8/trunk-x86_64-unknown-linux-gnu.tar.gz"
@@ -190,7 +192,7 @@ runs:
 
         # 2. Install wasm-bindgen 0.2.129 to prevent on-the-fly CDN timeout crashes
         if ! command -v wasm-bindgen >/dev/null 2>&1 || [[ "$(wasm-bindgen --version 2>&1)" != *"0.2.129"* ]]; then
-          if command -v gh >/dev/null 2>&1; then
+          if [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
             gh release download 0.2.129 --repo wasm-bindgen/wasm-bindgen --pattern "wasm-bindgen-0.2.129-x86_64-unknown-linux-musl.tar.gz" --output /tmp/wasm-bindgen.tar.gz --clobber
           else
             wb_url="https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.129/wasm-bindgen-0.2.129-x86_64-unknown-linux-musl.tar.gz"
@@ -206,17 +208,16 @@ runs:
         if ! command -v wasm-opt >/dev/null 2>&1 || ! wasm-opt --version >/dev/null 2>&1; then
           echo "Installing wasm-opt version_116 (Linux x86_64)..."
           install_wasm_opt() {
-            set -e
-            if command -v gh >/dev/null 2>&1; then
-              gh release download version_116 --repo WebAssembly/binaryen --pattern "binaryen-version_116-x86_64-linux.tar.gz" --output /tmp/binaryen.tar.gz --clobber
+            if [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
+              gh release download version_116 --repo WebAssembly/binaryen --pattern "binaryen-version_116-x86_64-linux.tar.gz" --output /tmp/binaryen.tar.gz --clobber || return 1
             else
               opt_url="https://github.com/WebAssembly/binaryen/releases/download/version_116/binaryen-version_116-x86_64-linux.tar.gz"
-              curl -sSfL --retry 5 --retry-delay 2 --retry-connrefused "$opt_url" -o /tmp/binaryen.tar.gz
+              curl -sSfL --retry 5 --retry-delay 2 --retry-connrefused "$opt_url" -o /tmp/binaryen.tar.gz || return 1
             fi
-            echo "c55b74f3109cdae97490faf089b0286d3bba926bb6ea5ed00c8c784fc53718fd  /tmp/binaryen.tar.gz" | sha256sum -c -
-            tar -xzf /tmp/binaryen.tar.gz --strip-components=2 -C "$HOME/.cargo/bin" "binaryen-version_116/bin/wasm-opt"
+            echo "c55b74f3109cdae97490faf089b0286d3bba926bb6ea5ed00c8c784fc53718fd  /tmp/binaryen.tar.gz" | sha256sum -c - || return 1
+            tar -xzf /tmp/binaryen.tar.gz --strip-components=2 -C "$HOME/.cargo/bin" "binaryen-version_116/bin/wasm-opt" || return 1
             rm -f /tmp/binaryen.tar.gz
-            wasm-opt --version
+            wasm-opt --version || return 1
           }
 
           if install_wasm_opt; then
@@ -230,12 +231,14 @@ runs:
     - name: Install Trunk & wasm tools for Web builds (macOS, cached)
       if: runner.os == 'macOS' && inputs.platform == 'web'
       shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         mkdir -p "$HOME/.cargo/bin"
 
         # 1. Install Trunk v0.21.8 if not already present
         if ! command -v trunk >/dev/null 2>&1; then
-          if command -v gh >/dev/null 2>&1; then
+          if [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
             gh release download v0.21.8 --repo trunk-rs/trunk --pattern "trunk-aarch64-apple-darwin.tar.gz" --output /tmp/trunk.tar.gz --clobber
           else
             url="https://github.com/trunk-rs/trunk/releases/download/v0.21.8/trunk-aarch64-apple-darwin.tar.gz"
@@ -249,7 +252,7 @@ runs:
 
         # 2. Install wasm-bindgen 0.2.129 to prevent on-the-fly CDN timeout crashes
         if ! command -v wasm-bindgen >/dev/null 2>&1 || [[ "$(wasm-bindgen --version 2>&1)" != *"0.2.129"* ]]; then
-          if command -v gh >/dev/null 2>&1; then
+          if [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
             gh release download 0.2.129 --repo wasm-bindgen/wasm-bindgen --pattern "wasm-bindgen-0.2.129-aarch64-apple-darwin.tar.gz" --output /tmp/wasm-bindgen.tar.gz --clobber
           else
             wb_url="https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.129/wasm-bindgen-0.2.129-aarch64-apple-darwin.tar.gz"
@@ -265,19 +268,18 @@ runs:
         if ! command -v wasm-opt >/dev/null 2>&1 || ! wasm-opt --version >/dev/null 2>&1; then
           echo "Installing wasm-opt version_116 (macOS arm64)..."
           install_wasm_opt() {
-            set -e
-            mkdir -p "$HOME/.cargo/lib"
-            if command -v gh >/dev/null 2>&1; then
-              gh release download version_116 --repo WebAssembly/binaryen --pattern "binaryen-version_116-arm64-macos.tar.gz" --output /tmp/binaryen.tar.gz --clobber
+            mkdir -p "$HOME/.cargo/lib" || return 1
+            if [ -n "${GH_TOKEN:-}" ] && command -v gh >/dev/null 2>&1; then
+              gh release download version_116 --repo WebAssembly/binaryen --pattern "binaryen-version_116-arm64-macos.tar.gz" --output /tmp/binaryen.tar.gz --clobber || return 1
             else
               opt_url="https://github.com/WebAssembly/binaryen/releases/download/version_116/binaryen-version_116-arm64-macos.tar.gz"
-              curl -sSfL --retry 5 --retry-delay 2 --retry-connrefused "$opt_url" -o /tmp/binaryen.tar.gz
+              curl -sSfL --retry 5 --retry-delay 2 --retry-connrefused "$opt_url" -o /tmp/binaryen.tar.gz || return 1
             fi
-            echo "d8c978aec366629eae6fefbcedaf5093b829e4c5ab0e2990973b6e337c544867  /tmp/binaryen.tar.gz" | shasum -a 256 -c -
-            tar -xzf /tmp/binaryen.tar.gz --strip-components=1 -C "$HOME/.cargo" "binaryen-version_116/bin/wasm-opt" "binaryen-version_116/lib/libbinaryen.dylib"
+            echo "d8c978aec366629eae6fefbcedaf5093b829e4c5ab0e2990973b6e337c544867  /tmp/binaryen.tar.gz" | shasum -a 256 -c - || return 1
+            tar -xzf /tmp/binaryen.tar.gz --strip-components=1 -C "$HOME/.cargo" "binaryen-version_116/bin/wasm-opt" "binaryen-version_116/lib/libbinaryen.dylib" || return 1
             cp -f "$HOME/.cargo/lib/libbinaryen.dylib" "$HOME/.cargo/bin/" 2>/dev/null || true
             rm -f /tmp/binaryen.tar.gz
-            wasm-opt --version
+            wasm-opt --version || return 1
           }
 
           if install_wasm_opt; then
@@ -291,6 +293,8 @@ runs:
     - name: Install Trunk & wasm tools for Web builds (Windows, cached)
       if: runner.os == 'Windows' && inputs.platform == 'web'
       shell: pwsh
+      env:
+        GH_TOKEN: ${{ github.token }}
       run: |
         $dest = Join-Path $env:USERPROFILE ".cargo\bin"
         New-Item -ItemType Directory -Force -Path $dest | Out-Null
@@ -298,7 +302,7 @@ runs:
         # 1. Install Trunk v0.21.8 if not already present
         if (-not (Get-Command trunk -ErrorAction SilentlyContinue)) {
           $zip = Join-Path $env:TEMP "trunk.zip"
-          if (Get-Command gh -ErrorAction SilentlyContinue) {
+          if ($env:GH_TOKEN -and (Get-Command gh -ErrorAction SilentlyContinue)) {
             gh release download v0.21.8 --repo trunk-rs/trunk --pattern "trunk-x86_64-pc-windows-msvc.zip" --output $zip --clobber
           } else {
             $url = "https://github.com/trunk-rs/trunk/releases/download/v0.21.8/trunk-x86_64-pc-windows-msvc.zip"
@@ -317,7 +321,7 @@ runs:
         $wbCmd = Get-Command wasm-bindgen -ErrorAction SilentlyContinue
         if (-not $wbCmd -or ((wasm-bindgen --version) -notmatch "0.2.129")) {
           $tarGz = Join-Path $env:TEMP "wasm-bindgen.tar.gz"
-          if (Get-Command gh -ErrorAction SilentlyContinue) {
+          if ($env:GH_TOKEN -and (Get-Command gh -ErrorAction SilentlyContinue)) {
             gh release download 0.2.129 --repo wasm-bindgen/wasm-bindgen --pattern "wasm-bindgen-0.2.129-x86_64-pc-windows-msvc.tar.gz" --output $tarGz --clobber
           } else {
             $wbUrl = "https://github.com/rustwasm/wasm-bindgen/releases/download/0.2.129/wasm-bindgen-0.2.129-x86_64-pc-windows-msvc.tar.gz"
@@ -345,7 +349,7 @@ runs:
           Write-Host "Installing wasm-opt version_116 (Windows x86_64)..."
           $optTar = Join-Path $env:TEMP "binaryen.tar.gz"
           try {
-            if (Get-Command gh -ErrorAction SilentlyContinue) {
+            if ($env:GH_TOKEN -and (Get-Command gh -ErrorAction SilentlyContinue)) {
               gh release download version_116 --repo WebAssembly/binaryen --pattern "binaryen-version_116-x86_64-windows.tar.gz" --output $optTar --clobber
             } else {
               $optUrl = "https://github.com/WebAssembly/binaryen/releases/download/version_116/binaryen-version_116-x86_64-windows.tar.gz"
@@ -394,6 +398,29 @@ runs:
           --release \
           --verbose
 
+    - name: Package secondary distribution format (MSIX / AAB)
+      if: inputs.platform == 'windows' || inputs.platform == 'android'
+      shell: bash
+      env:
+        CRORUST_CACHE_DIR: ${{ inputs.cache_dir }}
+      run: |
+        set -euo pipefail
+        if [ "${{ runner.os }}" = "Windows" ]; then CRORUST="./bin/crorust.exe"; else CRORUST="./bin/crorust"; fi
+        if [ "${{ inputs.platform }}" = "windows" ]; then
+          EXTRA_FORMAT="msix"
+        else
+          EXTRA_FORMAT="aab"
+        fi
+        echo "Packaging secondary distribution format: --format $EXTRA_FORMAT"
+        "$CRORUST" build \
+          --project templates/crorust.ruxt \
+          --platform ${{ inputs.platform }} \
+          --arch ${{ inputs.arch }} \
+          --format "$EXTRA_FORMAT" \
+          --cache-dir "${{ inputs.cache_dir }}" \
+          --release \
+          --verbose
+
     - name: Prune raw archives before caching
       if: success()
       shell: bash
@@ -437,11 +464,17 @@ runs:
         LIBGL_ALWAYS_SOFTWARE: "1"
         MESA_LOADER_DRIVER_OVERRIDE: "llvmpipe"
       run: |
-        APPDIR=$(find templates/crorust.ruxt -type d -name "*AppDir" 2>/dev/null | head -n 1)
+        APPDIR=$(find templates/crorust.ruxt -type d -name "*AppDir" -print 2>/dev/null | awk 'NR==1{print}')
         test -n "$APPDIR" && test -d "$APPDIR"
         test -f "$APPDIR/AppRun"
         chmod +x "$APPDIR/AppRun" || true
-        file -L "$APPDIR/AppRun" | grep -E "ELF 64-bit"
+        if file -L "$APPDIR/AppRun" | grep -qE "ELF 64-bit"; then
+          echo "AppRun points directly to an ELF 64-bit binary."
+        else
+          file -L "$APPDIR/AppRun" | grep -qE "POSIX shell script|shell script"
+          test -f "$APPDIR/ruxt"
+          file -L "$APPDIR/ruxt" | grep -E "ELF 64-bit"
+        fi
         if [ "${{ runner.os }}" = "Linux" ]; then
           timeout 2s xvfb-run -a -s "-screen 0 1024x768x24 +extension GLX" "$APPDIR/AppRun" || [ $? -eq 124 ]
         fi
@@ -451,12 +484,15 @@ runs:
       if: inputs.platform == 'macos'
       shell: bash
       run: |
-        APP_BUNDLE=$(find templates/crorust.ruxt -type d -path "*/macos/*" -name "*.app" 2>/dev/null | head -n 1)
+        APP_BUNDLE=$(find templates/crorust.ruxt -type d -path "*/macos/*" -name "*.app" -print 2>/dev/null | awk 'NR==1{print}')
         test -n "$APP_BUNDLE" && test -d "$APP_BUNDLE"
         PLIST="$APP_BUNDLE/Contents/Info.plist"
         test -f "$PLIST"
         if [ "${{ runner.os }}" = "Windows" ]; then PYTHON=python; else PYTHON=python3; fi
-        "$PYTHON" -c "import plistlib; p = plistlib.load(open('$PLIST', 'rb')); assert 'CFBundleIdentifier' in p"
+        "$PYTHON" -c "import plistlib, sys
+        with open(sys.argv[1], 'rb') as f:
+            p = plistlib.load(f)
+        assert 'CFBundleIdentifier' in p" "$PLIST"
         file "$APP_BUNDLE/Contents/MacOS/"* | grep -E "Mach-O 64-bit"
         echo "macOS App Bundle verified successfully at $APP_BUNDLE." >> "$GITHUB_STEP_SUMMARY"
 
@@ -464,12 +500,15 @@ runs:
       if: inputs.platform == 'ios'
       shell: bash
       run: |
-        IOS_APP=$(find templates/crorust.ruxt -type d -path "*/ios/*" -name "*.app" 2>/dev/null | head -n 1)
+        IOS_APP=$(find templates/crorust.ruxt -type d -path "*/ios/*" -name "*.app" -print 2>/dev/null | awk 'NR==1{print}')
         test -n "$IOS_APP" && test -d "$IOS_APP"
         PLIST="$IOS_APP/Info.plist"
         test -f "$PLIST"
         if [ "${{ runner.os }}" = "Windows" ]; then PYTHON=python; else PYTHON=python3; fi
-        "$PYTHON" -c "import plistlib; p = plistlib.load(open('$PLIST', 'rb')); assert 'CFBundleIdentifier' in p"
+        "$PYTHON" -c "import plistlib, sys
+        with open(sys.argv[1], 'rb') as f:
+            p = plistlib.load(f)
+        assert 'CFBundleIdentifier' in p" "$PLIST"
         file "$IOS_APP/"* | grep -E "Mach-O 64-bit"
         echo "iOS App Bundle verified successfully at $IOS_APP." >> "$GITHUB_STEP_SUMMARY"
 
@@ -477,7 +516,7 @@ runs:
       if: inputs.platform == 'android'
       shell: bash
       run: |
-        APK_FILE=$(find templates/crorust.ruxt -type f -name "*.apk" 2>/dev/null | head -n 1)
+        APK_FILE=$(find templates/crorust.ruxt -type f -name "*.apk" -print 2>/dev/null | awk 'NR==1{print}')
         test -n "$APK_FILE" && test -f "$APK_FILE"
         SIZE=$(stat -c%s "$APK_FILE" 2>/dev/null || stat -f%z "$APK_FILE")
         echo "Android APK Size: $SIZE bytes ($APK_FILE)"
@@ -492,7 +531,7 @@ runs:
       if: inputs.platform == 'windows'
       shell: bash
       run: |
-        WIN_EXE=$(find templates/crorust.ruxt -type f -path "*/windows/*" -name "*.exe" 2>/dev/null | head -n 1)
+        WIN_EXE=$(find templates/crorust.ruxt -type f -path "*/windows/*" -name "*.exe" -print 2>/dev/null | awk 'NR==1{print}')
         test -n "$WIN_EXE" && test -f "$WIN_EXE"
         SIZE=$(stat -c%s "$WIN_EXE" 2>/dev/null || stat -f%z "$WIN_EXE")
         test "$SIZE" -gt 100000
@@ -506,43 +545,107 @@ runs:
         DIST_DIR="templates/crorust.ruxt/.cache/web-static/dist"
         test -d "$DIST_DIR"
         test -f "$DIST_DIR/index.html"
-        WASM_FILE=$(find "$DIST_DIR" -maxdepth 2 -type f -name "*.wasm" 2>/dev/null | head -n 1)
+        WASM_FILE=$(find "$DIST_DIR" -maxdepth 2 -type f -name "*.wasm" -print 2>/dev/null | awk 'NR==1{print}')
         test -n "$WASM_FILE" && test -f "$WASM_FILE"
         echo "Web distribution package & WASM binary verified successfully in $DIST_DIR." >> "$GITHUB_STEP_SUMMARY"
 
     - name: Stage Application Build Artifacts for Upload
       shell: bash
       run: |
+        set -euo pipefail
         mkdir -p "${{ github.workspace }}/staged_artifacts"
         PLATFORM="${{ inputs.platform }}"
         ARCH="${{ inputs.arch }}"
 
         case "$PLATFORM" in
           android)
-            find templates/crorust.ruxt -type f -name "*.apk" -exec cp {} "${{ github.workspace }}/staged_artifacts/ruxt-android-${ARCH}.apk" \;
+            APK=$(find templates/crorust.ruxt -type f -name "*.apk" -print | awk 'NR==1{print}')
+            AAB=$(find templates/crorust.ruxt -type f -name "*.aab" -print | awk 'NR==1{print}')
+            test -n "$APK"
+            cp "$APK" "${{ github.workspace }}/staged_artifacts/ruxt-android-${ARCH}.apk"
+            test -n "$AAB"
+            cp "$AAB" "${{ github.workspace }}/staged_artifacts/ruxt-android-${ARCH}.aab"
             ;;
           web)
             WEB_DIST="templates/crorust.ruxt/.cache/web-static/dist"
-            if [ -d "$WEB_DIST" ]; then
-              cp -r "$WEB_DIST" "${{ github.workspace }}/staged_artifacts/ruxt-web-${ARCH}"
-            fi
+            test -d "$WEB_DIST"
+            cp -r "$WEB_DIST" "${{ github.workspace }}/staged_artifacts/ruxt-web-${ARCH}"
             ;;
           windows)
-            find templates/crorust.ruxt -type f -path "*/windows/*" -name "*.exe" -exec cp {} "${{ github.workspace }}/staged_artifacts/ruxt-windows-${ARCH}.exe" \;
-            find templates/crorust.ruxt -type f -path "*/windows/*" -name "*.msix" -exec cp {} "${{ github.workspace }}/staged_artifacts/ruxt-windows-${ARCH}.msix" \; 2>/dev/null || true
+            EXE=$(find templates/crorust.ruxt -type f -path "*/windows/*" -name "*.exe" -print | awk 'NR==1{print}')
+            MSIX=$(find templates/crorust.ruxt -type f -path "*/windows/*" -name "*.msix" -print | awk 'NR==1{print}')
+            test -n "$EXE"
+            cp "$EXE" "${{ github.workspace }}/staged_artifacts/ruxt-windows-${ARCH}.exe"
+            test -n "$MSIX"
+            cp "$MSIX" "${{ github.workspace }}/staged_artifacts/ruxt-windows-${ARCH}.msix"
             ;;
-          macos|ios)
-            APP_BUNDLE=$(find templates/crorust.ruxt -type d -path "*/$PLATFORM/*" -name "*.app" 2>/dev/null | head -n 1)
-            if [ -n "$APP_BUNDLE" ]; then
-              cp -rL "$APP_BUNDLE" "${{ github.workspace }}/staged_artifacts/ruxt-${PLATFORM}-${ARCH}.app"
+          macos)
+            APP_BUNDLE=$(find templates/crorust.ruxt -type d -path "*/macos/*" -name "*.app" -print | awk 'NR==1{print}')
+            DMG=$(find templates/crorust.ruxt -type f -path "*/macos/*" -name "*.dmg" -print | awk 'NR==1{print}')
+            test -n "$APP_BUNDLE"
+            if [ "${RUNNER_OS:-}" = "Windows" ]; then
+              python - "$APP_BUNDLE" "staged_artifacts/ruxt-macos-${ARCH}.app.tar" <<'PY'
+        import os, plistlib, sys, tarfile
+        app_dir, out_tar = sys.argv[1], sys.argv[2]
+        app_name = os.path.basename(app_dir.rstrip("/\\"))
+        plist_path = os.path.join(app_dir, "Contents", "Info.plist")
+        exec_rel = None
+        if os.path.isfile(plist_path):
+            with open(plist_path, "rb") as f:
+                exe = plistlib.load(f).get("CFBundleExecutable")
+            if exe:
+                exec_rel = "Contents/MacOS/" + exe
+        def _fix_mode(ti):
+            rel = ti.name[len(app_name) + 1:] if ti.name.startswith(app_name + "/") else ti.name
+            if exec_rel and rel == exec_rel:
+                ti.mode = 0o755
+            return ti
+        with tarfile.open(out_tar, "w") as tf:
+            tf.add(app_dir, arcname=app_name, filter=_fix_mode)
+        PY
+            else
+              tar -cf "staged_artifacts/ruxt-macos-${ARCH}.app.tar" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
             fi
+            test -n "$DMG"
+            cp "$DMG" "staged_artifacts/ruxt-macos-${ARCH}.dmg"
+            ;;
+          ios)
+            APP_BUNDLE=$(find templates/crorust.ruxt -type d -path "*/ios/*" -name "*.app" -print | awk 'NR==1{print}')
+            IPA=$(find templates/crorust.ruxt -type f -path "*/ios/*" -name "*.ipa" -print | awk 'NR==1{print}')
+            test -n "$APP_BUNDLE"
+            if [ "${RUNNER_OS:-}" = "Windows" ]; then
+              python - "$APP_BUNDLE" "staged_artifacts/ruxt-ios-${ARCH}.app.tar" <<'PY'
+        import os, plistlib, sys, tarfile
+        app_dir, out_tar = sys.argv[1], sys.argv[2]
+        app_name = os.path.basename(app_dir.rstrip("/\\"))
+        plist_path = os.path.join(app_dir, "Info.plist")
+        exec_rel = None
+        if os.path.isfile(plist_path):
+            with open(plist_path, "rb") as f:
+                exe = plistlib.load(f).get("CFBundleExecutable")
+            if exe:
+                exec_rel = exe
+        def _fix_mode(ti):
+            rel = ti.name[len(app_name) + 1:] if ti.name.startswith(app_name + "/") else ti.name
+            if exec_rel and rel == exec_rel:
+                ti.mode = 0o755
+            return ti
+        with tarfile.open(out_tar, "w") as tf:
+            tf.add(app_dir, arcname=app_name, filter=_fix_mode)
+        PY
+            else
+              tar -cf "staged_artifacts/ruxt-ios-${ARCH}.app.tar" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
+            fi
+            test -n "$IPA"
+            cp "$IPA" "staged_artifacts/ruxt-ios-${ARCH}.ipa"
             ;;
           linux)
-            APPDIR=$(find templates/crorust.ruxt -type d -name "*AppDir" 2>/dev/null | head -n 1)
-            if [ -n "$APPDIR" ]; then
-              cp -rL "$APPDIR" "${{ github.workspace }}/staged_artifacts/ruxt-linux-${ARCH}.AppDir"
-            fi
-            find templates/crorust.ruxt -type f -name "*.AppImage" -exec cp {} "${{ github.workspace }}/staged_artifacts/ruxt-linux-${ARCH}.AppImage" \; 2>/dev/null || true
+            APPDIR=$(find templates/crorust.ruxt -type d -name "*AppDir" -print | awk 'NR==1{print}')
+            APPIMAGE=$(find templates/crorust.ruxt -type f -name "*.AppImage" -print | awk 'NR==1{print}')
+            test -n "$APPDIR"
+            cp -a "$APPDIR" "${{ github.workspace }}/staged_artifacts/ruxt-linux-${ARCH}.AppDir"
+            test -n "$APPIMAGE"
+            cp "$APPIMAGE" "${{ github.workspace }}/staged_artifacts/ruxt-linux-${ARCH}.AppImage"
             ;;
         esac
 

@@ -44,15 +44,16 @@ pub mod portable;
 pub mod security;
 
 pub use mrm::{AssetVariantRecord, MrmPriPackage, MrmPriPackageBuilder};
+#[allow(deprecated)]
+pub use package::hash_payload_blocks_parallel;
 pub use package::{
-    assemble_windows_package, hash_payload_blocks_parallel, BlockRecord,
-    ManifestApplicationCollection, ManifestApplicationEntry, ManifestCapability,
-    ManifestDependencyCollection, ManifestResourceCollection, ManifestResourceLanguage,
-    ManifestVisualElements, MsixBlockMapBuilder, MsixBlockMapDescriptor, OpcContentTypesBuilder,
-    OpcContentTypesManifest, PackageDisplayProperties, PackageIdentityDescriptor,
-    PackageOutputDescriptor, TargetPlatformFamilyConstraint, WindowsPackageContainer,
-    WindowsPackageManifestDocument, WindowsPackageSpec, WindowsPayloadEntry, BLOCK_SIZE, DEBUG_PEM,
-    EMBEDDED_DEBUG_CERTIFICATE_PEM,
+    assemble_windows_package, BlockRecord, ManifestApplicationCollection, ManifestApplicationEntry,
+    ManifestCapability, ManifestDependencyCollection, ManifestResourceCollection,
+    ManifestResourceLanguage, ManifestVisualElements, MsixBlockMapBuilder, MsixBlockMapDescriptor,
+    OpcContentTypesBuilder, OpcContentTypesManifest, PackageDisplayProperties,
+    PackageIdentityDescriptor, PackageOutputDescriptor, TargetPlatformFamilyConstraint,
+    WindowsPackageContainer, WindowsPackageManifestDocument, WindowsPackageSpec,
+    WindowsPayloadEntry, BLOCK_SIZE, DEBUG_PEM, EMBEDDED_DEBUG_CERTIFICATE_PEM,
 };
 pub use security::{
     compute_authenticode_envelope, parse_authenticode_signature, read_p7x_from_archive,

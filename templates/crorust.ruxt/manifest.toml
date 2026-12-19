@@ -76,7 +76,7 @@ offline = false
 # Targets Android APK and AAB packages. Standalone Tier 2 pipeline is active by default.
 [android]
 # Android SDK API levels:
-min_sdk = 21                # Minimum Android version supported (API 21 = Android 5.0 Lollipop).
+min_sdk = 23                # Minimum Android version supported (API 23 = Android 6.0 Marshmallow).
 target_sdk = 34             # Target Android version tested against (API 34 = Android 14).
 compile_sdk = 35            # Compilation platform SDK level (API 35 = Android 15).
 
@@ -181,16 +181,17 @@ assets = [
 
 # Android Binary XML (AXML) Manifest descriptor:
 [android.manifest]
+# ns_android = "http://schemas.android.com/apk/res/android" # XML namespace URI (defaults to Android schema).
 package = "crorust.ruxt"    # Android application package ID (applicationId).
 # version_code = 1          # Overrides root version_code if specified.
 # version_name = "0.1.0"    # Overrides root version if specified.
 # compile_sdk_version = 35
-# compile_sdk_version_codename = 35
+# compile_sdk_version_codename = "15"
 # platform_build_version_code = 35
-# platform_build_version_name = 35
+# platform_build_version_name = "15"
 
 [android.manifest.sdk]
-min_sdk_version = 21
+min_sdk_version = 23
 target_sdk_version = 34
 # max_sdk_version = 35
 
@@ -226,6 +227,7 @@ theme = "@style/Theme.AppCompat.NoActionBar" # Application style theme.
 [[android.manifest.application.meta_data]]
 name = "android.app.category"
 value = "productivity"
+# resource = "@xml/file_paths" # Optional resource reference instead of literal value.
 
 # Informs Android OS / Google Play that this application is categorized as a productivity/utility
 # tool rather than a game, despite utilizing GameActivity for low-latency rendering and input events.
@@ -243,6 +245,7 @@ value = "false"
 # [[android.manifest.application.providers.meta_data]]
 # name = "androidx.lifecycle.ProcessLifecycleInitializer"
 # value = "androidx.startup"
+# resource = "@xml/file_paths" # Optional resource reference (e.g. FileProvider paths).
 
 # Primary Android Activity entrypoint:
 # References `kotlin/MainActivity.kt`, which subclasses Google's `GameActivity` and bridges
@@ -250,6 +253,7 @@ value = "false"
 # If omitted or left at default, crorust automatically defaults to `com.google.androidgamesdk.GameActivity`.
 [[android.manifest.application.activities]]
 name = "crorust.ruxt.MainActivity"
+# label = "Activity Label"              # Optional activity-specific label override.
 theme = "@style/Theme.AppCompat.NoActionBar"
 exported = true
 hardware_accelerated = true
@@ -258,6 +262,12 @@ config_changes = "orientation|keyboardHidden|keyboard|screenSize|smallestScreenS
 # launch_mode = "singleTop"             # Options: "standard", "singleTop", "singleTask", "singleInstance"
 # orientation = "unspecified"           # Options: "unspecified", "portrait", "landscape", "sensor"
 # color_mode = "default"                # Options: "default", "wideColorGamut", "hdr"
+
+# Optional activity-scoped metadata entries:
+# [[android.manifest.application.activities.meta_data]]
+# name = "android.app.lib_name"
+# value = "ruxt"
+# resource = "@xml/activity_meta"
 
 [[android.manifest.application.activities.intent_filters]]
 actions = ["android.intent.action.MAIN"]
@@ -270,7 +280,10 @@ categories = ["android.intent.category.LAUNCHER"]
 # [[android.manifest.application.activities.intent_filters.data]]
 # scheme = "https"
 # host = "crorust.com"
+# port = "8080"
+# path = "/exact"
 # path_prefix = "/app"
+# path_pattern = "/item/.*"
 # mime_type = "application/json"
 
 
@@ -289,8 +302,8 @@ libc = "gnu"
 # squashfs_backend = "auto"
 
 # AppImage SquashFS compression algorithm:
-# - "gzip" (default): Ultra-fast decompression and universal runtime compatibility.
-# - "xz": Higher compression ratio for smaller binary footprint.
+# - "gzip" (default): Required for compatibility with the embedded pure-Rust gzip runtime stub.
+#   ("xz" is rejected as incompatible with the embedded runtime stub.)
 # compression = "gzip"
 
 
@@ -306,6 +319,7 @@ bundle_identifier = "crorust.ruxt" # Apple reverse-DNS bundle identifier (CFBund
 
 # Optional Info.plist property overrides and custom keys:
 # [macos.info]
+# CFBundleIdentifier = "crorust.ruxt"
 # CFBundleDisplayName = "ruxt"
 # CFBundleName = "ruxt"
 # CFBundleExecutable = "ruxt-app"
@@ -341,7 +355,17 @@ simulator = false
 
 # Optional Info.plist property overrides and mobile capabilities:
 # [ios.info]
+# CFBundleIdentifier = "crorust.ruxt"
+# CFBundleName = "ruxt"
 # CFBundleDisplayName = "ruxt"
+# CFBundleExecutable = "ruxt-app"
+# CFBundlePackageType = "APPL"
+# CFBundleShortVersionString = "0.1.0"
+# CFBundleVersion = "0.1.0"
+# CFBundleIconFile = "AppIcon"
+# CFBundleIconFiles = ["AppIcon"]
+# CFBundleSupportedPlatforms = ["iPhoneOS"]
+# CFBundleDevelopmentRegion = "en"
 # MinimumOSVersion = "15.0"
 # LSRequiresIPhoneOS = true
 # UIDeviceFamily = [1, 2] # 1: iPhone, 2: iPad
@@ -370,6 +394,11 @@ publisher = "CN=crorust"           # Publisher certificate subject DN for Authen
 # sdk = "C:\\Program Files (x86)\\Windows Kits\\10"
 
 # Windows MSIX AppxManifest.xml specification:
+# [windows.manifest]
+# ns = "http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+# ns_uap = "http://schemas.microsoft.com/appx/manifest/uap/windows10"
+# ns_rescap = "http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+#
 # [windows.manifest.identity]
 # name = "crorust.ruxt"
 # version = "0.1.0.0"

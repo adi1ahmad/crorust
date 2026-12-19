@@ -84,3 +84,167 @@ fn test_unpack_rejects_symlink_escape_parent() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn test_dangling_symlink_in_dest_dir_rejected() -> Result<()> {
+    let temp = TempDir::new()?;
+    let dest = temp.path().join("dest");
+    std::fs::create_dir_all(&dest)?;
+
+    let outside_target = temp.path().join("must_not_be_created.txt");
+    std::os::unix::fs::symlink(&outside_target, dest.join("payload.txt"))?;
+
+    let zip_path = temp.path().join("dangling.zip");
+    {
+        let file = std::fs::File::create(&zip_path)?;
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("payload.txt", zip::write::FileOptions::default())?;
+        std::io::Write::write_all(&mut zip, b"evil")?;
+        zip.finish()?;
+    }
+
+    let err = crorust_common::unpack_archive_stream(&zip_path, &dest)
+        .expect_err("must reject pre-existing dangling symlink destination");
+    assert!(err.to_string().contains("pre-existing symlink"));
+    assert!(
+        !outside_target.exists(),
+        "dangling symlink target outside dest must never be created"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_oversized_alignment_rejected() -> Result<()> {
+    let temp = TempDir::new()?;
+    let zip_path = temp.path().join("align.zip");
+    let mut sink = crorust_common::boundary_archive::AlignedArchiveSink::create_target(&zip_path)?;
+    let err = sink
+        .write_entry(
+            "foo.bin",
+            b"data",
+            crorust_common::boundary_archive::EntryCompressionStrategy::StoredBoundaryAligned(
+                70_000,
+            ),
+        )
+        .expect_err("alignment > u16::MAX must error instead of truncating");
+    assert!(err.to_string().contains("exceeds maximum u16 alignment"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_zip_extract_rejects_preexisting_symlink_parent_without_creating_outside_dir() -> Result<()>
+{
+    let temp = TempDir::new()?;
+    let dest = temp.path().join("dest");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&dest)?;
+    std::fs::create_dir_all(&outside)?;
+
+    std::os::unix::fs::symlink(&outside, dest.join("link_out"))?;
+
+    let zip_path = temp.path().join("parent_escape.zip");
+    {
+        let file = std::fs::File::create(&zip_path)?;
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file(
+            "link_out/created_outside/pwn.txt",
+            zip::write::FileOptions::default(),
+        )?;
+        std::io::Write::write_all(&mut zip, b"evil")?;
+        zip.finish()?;
+    }
+
+    let err = crorust_common::unpack_archive_stream(&zip_path, &dest)
+        .expect_err("must reject entry traversing pre-existing escaping symlink parent");
+    assert!(
+        err.to_string().contains("Security violation"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !outside.join("created_outside").exists(),
+        "must not create subdirectory outside extraction root before rejecting"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_verify_extracted_symlinks_cleans_up_all_escaping_links() -> Result<()> {
+    let temp = TempDir::new()?;
+    let root = dunce::canonicalize(temp.path())?;
+    let link1 = root.join("esc1");
+    let link2 = root.join("esc2");
+    std::os::unix::fs::symlink("../outside1", &link1)?;
+    std::os::unix::fs::symlink("../outside2", &link2)?;
+
+    let created = vec![
+        (std::path::PathBuf::from("../outside1"), link1.clone()),
+        (std::path::PathBuf::from("../outside2"), link2.clone()),
+    ];
+    let err =
+        crorust_common::boundary_archive::verify_extracted_symlinks_contained(&root, &created)
+            .expect_err("must reject escaping symlinks");
+    assert!(err.to_string().contains("Security violation"));
+    assert!(
+        std::fs::symlink_metadata(&link1).is_err(),
+        "first escaping symlink must be removed"
+    );
+    assert!(
+        std::fs::symlink_metadata(&link2).is_err(),
+        "second escaping symlink must also be removed"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_zip_extract_rejects_dangling_symlink_ancestor() -> Result<()> {
+    let temp = TempDir::new()?;
+    let dest = temp.path().join("dest");
+    std::fs::create_dir_all(&dest)?;
+    std::os::unix::fs::symlink(
+        temp.path().join("nonexistent_outside"),
+        dest.join("dangling"),
+    )?;
+
+    let zip_path = temp.path().join("dangling_parent.zip");
+    {
+        let file = std::fs::File::create(&zip_path)?;
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("dangling/sub/file.txt", zip::write::FileOptions::default())?;
+        std::io::Write::write_all(&mut zip, b"evil")?;
+        zip.finish()?;
+    }
+
+    let err = crorust_common::unpack_archive_stream(&zip_path, &dest)
+        .expect_err("must reject entry traversing dangling symlink ancestor");
+    assert!(err.to_string().contains("Security violation"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_copy_dir_all_preserves_non_cyclic_sibling_directory_symlinks() -> Result<()> {
+    let temp = TempDir::new()?;
+    let src = temp.path().join("My.framework");
+    let dst = temp.path().join("My.framework.copy");
+    std::fs::create_dir_all(src.join("Versions/A/Headers"))?;
+    std::fs::write(src.join("Versions/A/Headers/foo.h"), b"int foo();")?;
+    std::os::unix::fs::symlink("A", src.join("Versions/Current"))?;
+    // Also add a second real directory that copies from the same canonical target via copy_dir_all
+    std::os::unix::fs::symlink("Versions/Current/Headers", src.join("Headers"))?;
+
+    crorust_common::symlink::copy_dir_all(&src, &dst)?;
+    assert_eq!(
+        std::fs::read(dst.join("Versions/A/Headers/foo.h"))?,
+        b"int foo();"
+    );
+    assert_eq!(
+        std::fs::read(dst.join("Versions/Current/Headers/foo.h"))?,
+        b"int foo();"
+    );
+    assert_eq!(std::fs::read(dst.join("Headers/foo.h"))?, b"int foo();");
+    Ok(())
+}

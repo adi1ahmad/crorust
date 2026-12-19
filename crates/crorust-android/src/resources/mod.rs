@@ -1,4 +1,5 @@
 pub mod attribute_index;
+pub(crate) mod framework_ids_gen;
 pub mod symbol_catalog;
 pub mod table_compiler;
 

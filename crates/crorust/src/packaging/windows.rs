@@ -33,7 +33,9 @@ impl PlatformPackager for WindowsPackager {
     ) -> Result<(IncrementalDecision, PackagingStamp)> {
         let target = env.build_target().iter_compile_targets().next().unwrap();
         let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
-        let stamp_path = arch_dir.join(PackagingStamp::FILE_NAME);
+        let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
+            env.build_target().package_format(),
+        ));
         let out = arch_dir.join(format!(
             "{}.{}",
             env.app_name(),
@@ -99,86 +101,87 @@ impl PlatformPackager for WindowsPackager {
             asset_roots.push(project_assets);
         }
 
+        let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
+            env.build_target().package_format(),
+        ));
+
         match env.build_target().package_format() {
             PackageFormat::Exe => {
                 std::fs::copy(&main, &out)?;
+                stamp.save(&stamp_path)?;
             }
-            PackageFormat::Msix => {
-                let stamp_path = arch_dir.join(PackagingStamp::FILE_NAME);
-
-                match decision {
-                    IncrementalDecision::SkipAll => {
-                        tracing::debug!("Windows MSIX up to date; skipping packaging");
+            PackageFormat::Msix => match decision {
+                IncrementalDecision::SkipAll => {
+                    tracing::debug!("Windows MSIX up to date; skipping packaging");
+                }
+                IncrementalDecision::FastPathBinaryOnly => {
+                    tracing::info!("Executing fast-path binary update for Windows MSIX");
+                    let mut repack_bins = vec![(&main, format!("{}.exe", env.app_name()))];
+                    if let Some(ref lib) = cdylib {
+                        let lib_file_name = lib.file_name().with_context(|| {
+                            format!(
+                                "Dynamic library path `{}` is missing a filename component",
+                                lib.display()
+                            )
+                        })?;
+                        repack_bins.push((lib, lib_file_name.to_string_lossy().to_string()));
                     }
-                    IncrementalDecision::FastPathBinaryOnly => {
-                        tracing::info!("Executing fast-path binary update for Windows MSIX");
-                        let mut repack_bins = vec![(&main, format!("{}.exe", env.app_name()))];
-                        if let Some(ref lib) = cdylib {
-                            let lib_file_name = lib.file_name().with_context(|| {
-                                format!(
-                                    "Dynamic library path `{}` is missing a filename component",
-                                    lib.display()
-                                )
-                            })?;
-                            repack_bins.push((lib, lib_file_name.to_string_lossy().to_string()));
-                        }
-                        let binaries_slice: Vec<(&Path, String)> = repack_bins
-                            .iter()
-                            .map(|(p, s)| (p.as_path(), s.clone()))
-                            .collect();
-                        WindowsPackageContainer::repackage_binaries(
-                            &out,
-                            &binaries_slice,
-                            env.build_target().target_signer().cloned(),
-                            target.optimization_profile() != TargetOpt::Debug,
-                        )?;
-                        let _ = stamp.save(&stamp_path);
+                    let binaries_slice: Vec<(&Path, String)> = repack_bins
+                        .iter()
+                        .map(|(p, s)| (p.as_path(), s.clone()))
+                        .collect();
+                    WindowsPackageContainer::repackage_binaries(
+                        &out,
+                        &binaries_slice,
+                        env.build_target().target_signer().cloned(),
+                        target.optimization_profile() != TargetOpt::Debug,
+                    )?;
+                    let _ = stamp.save(&stamp_path);
+                }
+                IncrementalDecision::FullRebuild => {
+                    let mut msix = WindowsPackageContainer::new(
+                        out.clone(),
+                        env.manifest_config()
+                            .windows_platform_config()
+                            .manifest
+                            .clone(),
+                        target.optimization_profile() != TargetOpt::Debug,
+                    )?;
+                    msix.set_icon_cache_dir(env.icon_cache_dir());
+                    if let Some(icon) = env.app_icon_path() {
+                        msix.embed_application_icon(icon)?;
                     }
-                    IncrementalDecision::FullRebuild => {
-                        let mut msix = WindowsPackageContainer::new(
-                            out.clone(),
-                            env.manifest_config()
-                                .windows_platform_config()
-                                .manifest
-                                .clone(),
-                            target.optimization_profile() != TargetOpt::Debug,
-                        )?;
-                        msix.set_icon_cache_dir(env.icon_cache_dir());
-                        if let Some(icon) = env.app_icon_path() {
-                            msix.embed_application_icon(icon)?;
-                        }
 
-                        for asset_dir in &asset_roots {
-                            if asset_dir.is_dir() {
-                                msix.add_assets_dir(asset_dir, Path::new("assets"))?;
-                            }
+                    for asset_dir in &asset_roots {
+                        if asset_dir.is_dir() {
+                            msix.add_assets_dir(asset_dir, Path::new("assets"))?;
                         }
+                    }
 
+                    msix.embed_file(
+                        &main,
+                        format!("{}.exe", env.app_name()).as_ref(),
+                        ArchiveEntryOptions::Compressed,
+                    )?;
+
+                    if let Some(lib) = cdylib {
+                        let lib_file_name = lib.file_name().with_context(|| {
+                            format!(
+                                "Dynamic library path `{}` is missing a filename component",
+                                lib.display()
+                            )
+                        })?;
                         msix.embed_file(
-                            &main,
-                            format!("{}.exe", env.app_name()).as_ref(),
+                            &lib,
+                            Path::new(lib_file_name),
                             ArchiveEntryOptions::Compressed,
                         )?;
-
-                        if let Some(lib) = cdylib {
-                            let lib_file_name = lib.file_name().with_context(|| {
-                                format!(
-                                    "Dynamic library path `{}` is missing a filename component",
-                                    lib.display()
-                                )
-                            })?;
-                            msix.embed_file(
-                                &lib,
-                                Path::new(lib_file_name),
-                                ArchiveEntryOptions::Compressed,
-                            )?;
-                        }
-
-                        msix.finalize_package(env.build_target().target_signer().cloned())?;
-                        let _ = stamp.save(&stamp_path);
                     }
+
+                    msix.finalize_package(env.build_target().target_signer().cloned())?;
+                    let _ = stamp.save(&stamp_path);
                 }
-            }
+            },
             _ => {
                 anyhow::bail!(
                     "Unsupported Windows format: {}",

@@ -1,10 +1,24 @@
 use anyhow::{ensure, Context, Result};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::collections::BTreeMap;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
 pub const MRM_MAGIC_HEADER: &[u8; 8] = b"mrm_pri2";
 pub const MRM_MAGIC_FOOTER: &[u8; 8] = b"mrm_pri2";
+
+pub const DEFFILE_SECTION_TRAILER: u32 = 0xDEF5_FADE;
+pub const DEFFILE_FILE_TRAILER: u32 = 0xDEFF_FADE;
+
+pub const SECTION_PRI_DESCRIPTOR: &[u8; 16] = b"[mrm_pridescex] ";
+pub const SECTION_HSCHEMA: &[u8; 16] = b"[mrm_hschemaex] ";
+pub const SECTION_DECISION_INFO: &[u8; 16] = b"[mrm_decn_info] ";
+pub const SECTION_RESOURCE_MAP: &[u8; 16] = b"[mrm_res_map2_] ";
+pub const SECTION_DATA_ITEM: &[u8; 16] = b"[mrm_dataitem]  ";
+
+const DEFFILE_HEADER_SIZE: u32 = 48;
+const TOC_ENTRY_SIZE: u32 = 32;
+const SECTION_HEADER_SIZE: u32 = 32;
+const DEFFILE_TRAILER_SIZE: u32 = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetVariantRecord {
@@ -26,101 +40,436 @@ impl MrmPriPackage {
         }
     }
 
+    /// Internal/experimental MRM PRI container serializer.
+    ///
+    /// Note: Windows `MrmCoreR.dll` expects a 30-byte `DEFFILE_HEADER` and full
+    /// hierarchical scope/qualifier/decision-tree schemas. Until full MakePri binary
+    /// parity is implemented, this format is kept opt-in and is not bundled by default
+    /// into `.msix` packages.
     pub fn write(&self, writer: &mut impl Write) -> Result<()> {
-        let mut body = Vec::new();
-
-        let pkg_bytes = self.package_identity.as_bytes();
-        body.write_u16::<LittleEndian>(pkg_bytes.len() as u16)?;
-        body.write_all(pkg_bytes)?;
-        pad_to_boundary(&mut body, 8)?;
-
-        body.write_u32::<LittleEndian>(self.resources.len() as u32)?;
-
-        for (name, variants) in &self.resources {
-            let name_bytes = name.as_bytes();
-            body.write_u16::<LittleEndian>(name_bytes.len() as u16)?;
-            body.write_all(name_bytes)?;
-            body.write_u16::<LittleEndian>(variants.len() as u16)?;
-
-            for variant in variants {
-                body.write_u32::<LittleEndian>(variant.qualifier_scale)?;
-                let path_bytes = variant.target_relative_path.as_bytes();
-                body.write_u16::<LittleEndian>(path_bytes.len() as u16)?;
-                body.write_all(path_bytes)?;
+        let mut scales: Vec<u32> = Vec::new();
+        for variants in self.resources.values() {
+            for v in variants {
+                if !scales.contains(&v.qualifier_scale) {
+                    scales.push(v.qualifier_scale);
+                }
             }
         }
-        pad_to_boundary(&mut body, 8)?;
+        scales.sort_unstable();
+        if scales.is_empty() {
+            scales.push(100);
+        }
 
-        let total_length = (16 + body.len() + 16) as u32;
+        // Collect all data items (NUL-terminated UTF-16LE relative paths)
+        let mut data_items: Vec<Vec<u8>> = Vec::new();
+        let mut resource_map_entries: Vec<(u16, Vec<(u16, u16)>)> = Vec::new();
+        for (item_idx, variants) in self.resources.values().enumerate() {
+            let mut candidates = Vec::new();
+            for v in variants {
+                let scale_idx = u16::try_from(
+                    scales
+                        .iter()
+                        .position(|&s| s == v.qualifier_scale)
+                        .unwrap_or(0),
+                )
+                .context("MRM PRI scale index exceeds u16")?;
+                let data_idx = u16::try_from(data_items.len())
+                    .context("MRM PRI data item count exceeds u16")?;
+                let mut utf16 = Vec::with_capacity((v.target_relative_path.len() + 1) * 2);
+                for code_unit in v.target_relative_path.encode_utf16() {
+                    utf16.write_u16::<LittleEndian>(code_unit)?;
+                }
+                utf16.write_u16::<LittleEndian>(0)?;
+                data_items.push(utf16);
+                candidates.push((scale_idx, data_idx));
+            }
+            let item_idx_u16 =
+                u16::try_from(item_idx).context("MRM PRI resource map index exceeds u16")?;
+            resource_map_entries.push((item_idx_u16, candidates));
+        }
 
+        // Section 0: [mrm_pridescex]  (Primary Resource Descriptor referencing sections 1..=4)
+        let mut pridesc = Vec::new();
+        pridesc.write_u16::<LittleEndian>(0)?; // pri_flags
+        pridesc.write_u16::<LittleEndian>(1)?; // included_file_list_count = 1
+        pridesc.write_u16::<LittleEndian>(1)?; // num_schemas
+        pridesc.write_u16::<LittleEndian>(1)?; // num_decision_infos
+        pridesc.write_u16::<LittleEndian>(1)?; // num_resource_maps
+        pridesc.write_u16::<LittleEndian>(1)?; // num_referenced_files / data items
+        pridesc.write_u16::<LittleEndian>(1)?; // schema section index
+        pridesc.write_u16::<LittleEndian>(2)?; // decision info section index
+        pridesc.write_u16::<LittleEndian>(3)?; // resource map section index
+        pridesc.write_u16::<LittleEndian>(4)?; // data item section index
+
+        // Section 1: [mrm_hschemaex]  (Hierarchical Schema with UTF-16LE package identity & resource names)
+        let mut hschema = Vec::new();
+        let pkg_utf16: Vec<u16> = self.package_identity.encode_utf16().collect();
+        hschema.write_u16::<LittleEndian>(1)?; // hschema major
+        hschema.write_u16::<LittleEndian>(0)?; // hschema minor
+        hschema.write_u32::<LittleEndian>(pkg_utf16.len() as u32)?;
+        hschema.write_u32::<LittleEndian>(self.resources.len() as u32)?;
+        for cu in &pkg_utf16 {
+            hschema.write_u16::<LittleEndian>(*cu)?;
+        }
+        hschema.write_u16::<LittleEndian>(0)?; // NUL
+        for name in self.resources.keys() {
+            let name_utf16: Vec<u16> = name.encode_utf16().collect();
+            let name_len =
+                u16::try_from(name_utf16.len()).context("MRM PRI resource name exceeds u16")?;
+            hschema.write_u16::<LittleEndian>(name_len)?;
+            for cu in &name_utf16 {
+                hschema.write_u16::<LittleEndian>(*cu)?;
+            }
+            hschema.write_u16::<LittleEndian>(0)?;
+        }
+
+        // Section 2: [mrm_decn_info]  (Decision Info: Scale qualifiers)
+        let mut decn = Vec::new();
+        let scales_count =
+            u16::try_from(scales.len()).context("MRM PRI scale count exceeds u16")?;
+        decn.write_u16::<LittleEndian>(scales_count)?; // distinct qualifiers
+        decn.write_u16::<LittleEndian>(scales_count)?; // qualifier sets
+        decn.write_u16::<LittleEndian>(1)?; // decisions
+        decn.write_u16::<LittleEndian>(0)?; // reserved
+        for &scale in &scales {
+            decn.write_u16::<LittleEndian>(5)?; // QualifierType::Scale = 5
+            decn.write_u16::<LittleEndian>(0)?; // priority
+            decn.write_u32::<LittleEndian>(scale)?;
+        }
+
+        // Section 3: [mrm_res_map2_]  (Resource Map v2: item -> (qualifier_set, data_item))
+        let mut resmap = Vec::new();
+        resmap.write_u16::<LittleEndian>(1)?; // schema_section_index
+        resmap.write_u16::<LittleEndian>(2)?; // decision_info_section_index
+        resmap.write_u32::<LittleEndian>(resource_map_entries.len() as u32)?;
+        for (item_idx, candidates) in &resource_map_entries {
+            resmap.write_u16::<LittleEndian>(*item_idx)?;
+            let candidates_count =
+                u16::try_from(candidates.len()).context("MRM PRI candidate count exceeds u16")?;
+            resmap.write_u16::<LittleEndian>(candidates_count)?;
+            for &(scale_idx, data_idx) in candidates {
+                resmap.write_u16::<LittleEndian>(scale_idx)?;
+                resmap.write_u16::<LittleEndian>(data_idx)?;
+            }
+        }
+
+        // Section 4: [mrm_dataitem]   (UTF-16LE relative asset file paths)
+        let mut dataitem = Vec::new();
+        dataitem.write_u32::<LittleEndian>(data_items.len() as u32)?;
+        let mut blob_offset = 0u32;
+        for blob in &data_items {
+            dataitem.write_u32::<LittleEndian>(blob_offset)?;
+            dataitem.write_u32::<LittleEndian>(blob.len() as u32)?;
+            blob_offset += blob.len() as u32;
+        }
+        for blob in &data_items {
+            dataitem.extend_from_slice(blob);
+        }
+
+        let sections: [(&[u8; 16], Vec<u8>); 5] = [
+            (SECTION_PRI_DESCRIPTOR, pridesc),
+            (SECTION_HSCHEMA, hschema),
+            (SECTION_DECISION_INFO, decn),
+            (SECTION_RESOURCE_MAP, resmap),
+            (SECTION_DATA_ITEM, dataitem),
+        ];
+
+        let mut framed_sections: Vec<(&[u8; 16], Vec<u8>)> = Vec::with_capacity(sections.len());
+        for (sec_id, payload) in sections {
+            let mut block = Vec::with_capacity(SECTION_HEADER_SIZE as usize + payload.len() + 16);
+            let mut padded_payload = payload;
+            pad_to_boundary(&mut padded_payload, 8);
+            let total_sec_len = SECTION_HEADER_SIZE + padded_payload.len() as u32 + 8;
+
+            block.write_all(sec_id)?;
+            block.write_u32::<LittleEndian>(0)?; // qualifier
+            block.write_u16::<LittleEndian>(0)?; // flags
+            block.write_u16::<LittleEndian>(0)?; // section_flags
+            block.write_u32::<LittleEndian>(total_sec_len)?;
+            block.write_u32::<LittleEndian>(0)?; // metadata
+            block.write_all(&padded_payload)?;
+            block.write_u32::<LittleEndian>(0)?; // reserved
+            block.write_u32::<LittleEndian>(DEFFILE_SECTION_TRAILER)?;
+
+            framed_sections.push((sec_id, block));
+        }
+
+        let section_count = framed_sections.len() as u16;
+        let toc_offset = DEFFILE_HEADER_SIZE;
+        let section_data_offset = toc_offset + (section_count as u32) * TOC_ENTRY_SIZE;
+        let total_section_bytes: u32 = framed_sections.iter().map(|(_, b)| b.len() as u32).sum();
+        let total_file_size = section_data_offset + total_section_bytes + DEFFILE_TRAILER_SIZE;
+
+        // 1. DEFFILE_HEADER (48 bytes)
         writer.write_all(MRM_MAGIC_HEADER)?;
-        writer.write_u16::<LittleEndian>(2)?;
-        writer.write_u16::<LittleEndian>(0)?;
-        writer.write_u32::<LittleEndian>(total_length)?;
+        writer.write_u16::<LittleEndian>(0)?; // version_minor
+        writer.write_u16::<LittleEndian>(1)?; // version_major
+        writer.write_u32::<LittleEndian>(total_file_size)?;
+        writer.write_u32::<LittleEndian>(toc_offset)?;
+        writer.write_u32::<LittleEndian>(section_data_offset)?;
+        writer.write_u16::<LittleEndian>(section_count)?;
+        writer.write_u16::<LittleEndian>(0)?; // pri_flags
+        writer.write_all(&[0u8; 20])?; // reserved
 
-        writer.write_all(&body)?;
+        // 2. Section TOC (5 * 32 bytes)
+        let mut rel_offset = 0u32;
+        for (sec_id, block) in &framed_sections {
+            writer.write_all(*sec_id)?;
+            writer.write_u16::<LittleEndian>(0)?; // flags
+            writer.write_u16::<LittleEndian>(0)?; // section_flags
+            writer.write_u32::<LittleEndian>(0)?; // qualifier
+            writer.write_u32::<LittleEndian>(rel_offset)?;
+            writer.write_u32::<LittleEndian>(block.len() as u32)?;
+            rel_offset += block.len() as u32;
+        }
 
-        writer.write_u32::<LittleEndian>(total_length)?;
-        writer.write_u16::<LittleEndian>(2)?;
-        writer.write_u16::<LittleEndian>(0)?;
+        // 3. Framed Section Data Blocks
+        for (_, block) in &framed_sections {
+            writer.write_all(block)?;
+        }
+
+        // 4. DEFFILE_TRAILER (16 bytes)
+        writer.write_u32::<LittleEndian>(DEFFILE_FILE_TRAILER)?;
+        writer.write_u32::<LittleEndian>(total_file_size)?;
         writer.write_all(MRM_MAGIC_FOOTER)?;
 
         Ok(())
     }
 
     pub fn read(reader: &mut (impl Read + Seek)) -> Result<Self> {
+        let mut raw = Vec::new();
+        reader.seek(SeekFrom::Start(0))?;
+        reader.read_to_end(&mut raw)?;
+
+        ensure!(
+            raw.len() >= (DEFFILE_HEADER_SIZE + DEFFILE_TRAILER_SIZE) as usize,
+            "MRM PRI buffer too small"
+        );
+
+        let mut cur = Cursor::new(raw.as_slice());
         let mut magic = [0u8; 8];
-        reader.read_exact(&mut magic)?;
+        cur.read_exact(&mut magic)?;
         ensure!(
             &magic == MRM_MAGIC_HEADER || &magic == b"mrm_pri0",
-            "Invalid MRM PRI magic header: {:?}",
+            "Invalid MRM PRI header magic: {:?}",
             magic
         );
 
-        let _major = reader.read_u16::<LittleEndian>()?;
-        let _minor = reader.read_u16::<LittleEndian>()?;
-        let total_length = reader.read_u32::<LittleEndian>()?;
+        let _ver_minor = cur.read_u16::<LittleEndian>()?;
+        let _ver_major = cur.read_u16::<LittleEndian>()?;
+        let total_file_size = cur.read_u32::<LittleEndian>()?;
+        let toc_offset = cur.read_u32::<LittleEndian>()?;
+        let section_data_offset = cur.read_u32::<LittleEndian>()?;
+        let section_count = cur.read_u16::<LittleEndian>()?;
+        let _pri_flags = cur.read_u16::<LittleEndian>()?;
+
         ensure!(
-            total_length >= 32,
-            "PRI total length too small: {}",
-            total_length
+            total_file_size as usize == raw.len(),
+            "MRM PRI total_file_size ({total_file_size}) does not match buffer length ({})",
+            raw.len()
         );
 
-        let pkg_len = reader.read_u16::<LittleEndian>()? as usize;
-        let mut pkg_buf = vec![0u8; pkg_len];
-        reader.read_exact(&mut pkg_buf)?;
-        let package_identity =
-            String::from_utf8(pkg_buf).context("Invalid UTF-8 package identity")?;
+        // Validate DEFFILE_TRAILER
+        let trailer_pos = raw.len() - DEFFILE_TRAILER_SIZE as usize;
+        let mut tcur = Cursor::new(&raw[trailer_pos..]);
+        let trailer_magic = tcur.read_u32::<LittleEndian>()?;
+        let trailer_size = tcur.read_u32::<LittleEndian>()?;
+        let mut footer_magic = [0u8; 8];
+        tcur.read_exact(&mut footer_magic)?;
+        ensure!(
+            trailer_magic == DEFFILE_FILE_TRAILER
+                && trailer_size == total_file_size
+                && footer_magic == magic,
+            "Invalid MRM PRI DEFFILE_TRAILER"
+        );
 
-        align_reader(reader, 8)?;
+        // Read Section TOC
+        let mut sections: BTreeMap<[u8; 16], &[u8]> = BTreeMap::new();
+        cur.seek(SeekFrom::Start(toc_offset as u64))?;
+        for _ in 0..section_count {
+            let mut sec_id = [0u8; 16];
+            cur.read_exact(&mut sec_id)?;
+            let _flags = cur.read_u16::<LittleEndian>()?;
+            let _sec_flags = cur.read_u16::<LittleEndian>()?;
+            let _qual = cur.read_u32::<LittleEndian>()?;
+            let rel_off = cur.read_u32::<LittleEndian>()?;
+            let sec_len = cur.read_u32::<LittleEndian>()?;
 
-        let resource_count = reader.read_u32::<LittleEndian>()? as usize;
+            let start = (section_data_offset as usize)
+                .checked_add(rel_off as usize)
+                .context("MRM PRI section offset overflow")?;
+            let end = start
+                .checked_add(sec_len as usize)
+                .context("MRM PRI section end overflow")?;
+            ensure!(
+                end <= trailer_pos && sec_len >= SECTION_HEADER_SIZE + 8,
+                "MRM PRI section bounds out of range"
+            );
+
+            let sec_slice = raw
+                .get(start..end)
+                .context("MRM PRI section slice out of bounds")?;
+            let trailer_start = sec_slice
+                .len()
+                .checked_sub(4)
+                .context("MRM PRI section too short for trailer")?;
+            let sec_trailer = u32::from_le_bytes(sec_slice[trailer_start..].try_into()?);
+            ensure!(
+                sec_trailer == DEFFILE_SECTION_TRAILER,
+                "MRM PRI section {:?} missing 0xDEF5FADE trailer",
+                std::str::from_utf8(&sec_id)
+            );
+            let payload_end = sec_slice
+                .len()
+                .checked_sub(8)
+                .context("MRM PRI section too short for payload")?;
+            sections.insert(
+                sec_id,
+                sec_slice
+                    .get(SECTION_HEADER_SIZE as usize..payload_end)
+                    .context("MRM PRI section payload out of bounds")?,
+            );
+        }
+
+        // Parse [mrm_hschemaex]
+        let hs_bytes = *sections
+            .get(SECTION_HSCHEMA)
+            .context("MRM PRI missing [mrm_hschemaex] section")?;
+        let mut hcur = Cursor::new(hs_bytes);
+        let _hs_maj = hcur.read_u16::<LittleEndian>()?;
+        let _hs_min = hcur.read_u16::<LittleEndian>()?;
+        let pkg_len = hcur.read_u32::<LittleEndian>()? as usize;
+        let res_count = hcur.read_u32::<LittleEndian>()? as usize;
+        ensure!(
+            pkg_len.saturating_mul(2) <= hs_bytes.len(),
+            "MRM PRI package identity length exceeds section bounds"
+        );
+        let mut pkg_u16 = Vec::with_capacity(pkg_len.min(4096));
+        for _ in 0..pkg_len {
+            pkg_u16.push(hcur.read_u16::<LittleEndian>()?);
+        }
+        let _nul = hcur.read_u16::<LittleEndian>()?;
+        let package_identity = String::from_utf16(&pkg_u16)?;
+
+        ensure!(
+            res_count <= hs_bytes.len() / 2,
+            "MRM PRI resource count exceeds section bounds"
+        );
+        let mut res_names = Vec::with_capacity(res_count.min(4096));
+        for _ in 0..res_count {
+            let nlen = hcur.read_u16::<LittleEndian>()? as usize;
+            ensure!(
+                nlen.saturating_mul(2) <= hs_bytes.len(),
+                "MRM PRI resource name length exceeds section bounds"
+            );
+            let mut u16buf = Vec::with_capacity(nlen.min(1024));
+            for _ in 0..nlen {
+                u16buf.push(hcur.read_u16::<LittleEndian>()?);
+            }
+            let _nul = hcur.read_u16::<LittleEndian>()?;
+            res_names.push(String::from_utf16(&u16buf)?);
+        }
+
+        // Parse [mrm_decn_info]
+        let decn_bytes = *sections
+            .get(SECTION_DECISION_INFO)
+            .context("MRM PRI missing [mrm_decn_info] section")?;
+        let mut dcur = Cursor::new(decn_bytes);
+        let num_quals = dcur.read_u16::<LittleEndian>()? as usize;
+        let _num_sets = dcur.read_u16::<LittleEndian>()?;
+        let _num_decs = dcur.read_u16::<LittleEndian>()?;
+        let _res = dcur.read_u16::<LittleEndian>()?;
+        ensure!(
+            num_quals.saturating_mul(8) <= decn_bytes.len(),
+            "MRM PRI qualifier count exceeds section bounds"
+        );
+        let mut scales = Vec::with_capacity(num_quals.min(4096));
+        for _ in 0..num_quals {
+            let _qtype = dcur.read_u16::<LittleEndian>()?;
+            let _prio = dcur.read_u16::<LittleEndian>()?;
+            scales.push(dcur.read_u32::<LittleEndian>()?);
+        }
+
+        // Parse [mrm_dataitem]
+        let di_bytes = *sections
+            .get(SECTION_DATA_ITEM)
+            .context("MRM PRI missing [mrm_dataitem] section")?;
+        let mut icur = Cursor::new(di_bytes);
+        let num_items = icur.read_u32::<LittleEndian>()? as usize;
+        ensure!(
+            num_items.saturating_mul(8) <= di_bytes.len(),
+            "MRM PRI dataitem count exceeds section bounds"
+        );
+        let mut spans = Vec::with_capacity(num_items.min(4096));
+        for _ in 0..num_items {
+            let off = icur.read_u32::<LittleEndian>()? as usize;
+            let len = icur.read_u32::<LittleEndian>()? as usize;
+            spans.push((off, len));
+        }
+        let blob_base = icur.position() as usize;
+        let mut decoded_paths = Vec::with_capacity(num_items.min(4096));
+        for (off, len) in spans {
+            let start = blob_base
+                .checked_add(off)
+                .context("MRM dataitem offset overflow")?;
+            let end = start
+                .checked_add(len)
+                .context("MRM dataitem slice overflow")?;
+            let slice = di_bytes
+                .get(start..end)
+                .context("MRM dataitem slice out of bounds")?;
+            let mut u16s = Vec::with_capacity((len / 2).min(4096));
+            for chunk in slice.chunks_exact(2) {
+                let cu = u16::from_le_bytes([chunk[0], chunk[1]]);
+                if cu == 0 {
+                    break;
+                }
+                u16s.push(cu);
+            }
+            decoded_paths.push(String::from_utf16(&u16s)?);
+        }
+
+        // Parse [mrm_res_map2_]
+        let rm_bytes = *sections
+            .get(SECTION_RESOURCE_MAP)
+            .context("MRM PRI missing [mrm_res_map2_] section")?;
+        let mut rcur = Cursor::new(rm_bytes);
+        let _schema_idx = rcur.read_u16::<LittleEndian>()?;
+        let _decn_idx = rcur.read_u16::<LittleEndian>()?;
+        let map_count = rcur.read_u32::<LittleEndian>()? as usize;
+        ensure!(
+            map_count.saturating_mul(4) <= rm_bytes.len(),
+            "MRM PRI resource map count exceeds section bounds"
+        );
         let mut resources = BTreeMap::new();
-
-        for _ in 0..resource_count {
-            let name_len = reader.read_u16::<LittleEndian>()? as usize;
-            let mut name_buf = vec![0u8; name_len];
-            reader.read_exact(&mut name_buf)?;
-            let name = String::from_utf8(name_buf).context("Invalid UTF-8 resource name")?;
-
-            let variant_count = reader.read_u16::<LittleEndian>()? as usize;
-            let mut variants = Vec::with_capacity(variant_count);
-
-            for _ in 0..variant_count {
-                let qualifier_scale = reader.read_u32::<LittleEndian>()?;
-                let path_len = reader.read_u16::<LittleEndian>()? as usize;
-                let mut path_buf = vec![0u8; path_len];
-                reader.read_exact(&mut path_buf)?;
-                let target_relative_path =
-                    String::from_utf8(path_buf).context("Invalid UTF-8 target path")?;
-
+        for _ in 0..map_count {
+            let item_idx = rcur.read_u16::<LittleEndian>()? as usize;
+            let cand_count = rcur.read_u16::<LittleEndian>()? as usize;
+            ensure!(
+                cand_count.saturating_mul(4) <= rm_bytes.len(),
+                "MRM PRI candidate count exceeds section bounds"
+            );
+            let mut variants = Vec::with_capacity(cand_count.min(1024));
+            for _ in 0..cand_count {
+                let scale_idx = rcur.read_u16::<LittleEndian>()? as usize;
+                let data_idx = rcur.read_u16::<LittleEndian>()? as usize;
+                let qualifier_scale = *scales
+                    .get(scale_idx)
+                    .context("MRM PRI scale index out of bounds")?;
+                let target_relative_path = decoded_paths
+                    .get(data_idx)
+                    .context("MRM PRI dataitem index out of bounds")?
+                    .clone();
                 variants.push(AssetVariantRecord {
                     qualifier_scale,
                     target_relative_path,
                 });
             }
-
-            resources.insert(name, variants);
+            let res_name = res_names
+                .get(item_idx)
+                .context("MRM PRI resource name index out of bounds")?
+                .clone();
+            resources.insert(res_name, variants);
         }
 
         Ok(Self {
@@ -148,21 +497,22 @@ impl MrmPriPackageBuilder {
         item_name: &str,
         variants: &[(u32, String)],
     ) {
-        let key = if scope.is_empty() {
-            format!("Files/{}", item_name)
+        let normalized_scope = scope.replace('\\', "/");
+        let trimmed_scope = normalized_scope
+            .strip_prefix("Files/")
+            .unwrap_or(&normalized_scope);
+        let key = if trimmed_scope.is_empty() {
+            format!("Files/{item_name}")
         } else {
-            format!("Files/{}/{}", scope.replace('\\', "/"), item_name)
+            format!("Files/{trimmed_scope}/{item_name}")
         };
-
-        let entry_variants = variants
-            .iter()
-            .map(|(scale, path)| AssetVariantRecord {
+        let list = self.file.resources.entry(key).or_default();
+        for (scale, target_path) in variants {
+            list.push(AssetVariantRecord {
                 qualifier_scale: *scale,
-                target_relative_path: path.clone(),
-            })
-            .collect();
-
-        self.file.resources.insert(key, entry_variants);
+                target_relative_path: target_path.clone(),
+            });
+        }
     }
 
     pub fn finish(self) -> Result<MrmPriPackage> {
@@ -170,20 +520,10 @@ impl MrmPriPackageBuilder {
     }
 }
 
-fn pad_to_boundary(buf: &mut Vec<u8>, align: usize) -> Result<()> {
-    let remainder = buf.len() % align;
+fn pad_to_boundary(buffer: &mut Vec<u8>, alignment: usize) {
+    let remainder = buffer.len() % alignment;
     if remainder != 0 {
-        let padding = align - remainder;
-        buf.resize(buf.len() + padding, 0);
+        let padding = alignment - remainder;
+        buffer.extend(std::iter::repeat_n(0u8, padding));
     }
-    Ok(())
-}
-
-fn align_reader(reader: &mut (impl Read + Seek), align: u64) -> Result<()> {
-    let current = reader.stream_position()?;
-    let remainder = current % align;
-    if remainder != 0 {
-        reader.seek(SeekFrom::Current((align - remainder) as i64))?;
-    }
-    Ok(())
 }

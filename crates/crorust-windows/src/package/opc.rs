@@ -2,12 +2,35 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub const OPC_CONTENT_TYPES_XMLNS: &str =
+    "http://schemas.openxmlformats.org/package/2006/content-types";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename = "Types")]
 pub struct OpcContentTypesManifest {
+    #[serde(rename = "@xmlns")]
+    pub xmlns: String,
     #[serde(rename = "Default", default)]
     pub defaults: Vec<DefaultContentType>,
     #[serde(rename = "Override", default)]
     pub overrides: Vec<OverrideContentType>,
+}
+
+impl Default for OpcContentTypesManifest {
+    fn default() -> Self {
+        Self {
+            xmlns: OPC_CONTENT_TYPES_XMLNS.to_string(),
+            defaults: Vec::new(),
+            overrides: Vec::new(),
+        }
+    }
+}
+
+impl OpcContentTypesManifest {
+    pub fn to_xml_string(&self) -> anyhow::Result<String> {
+        let body = quick_xml::se::to_string(self)?;
+        Ok(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>{body}"))
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -102,6 +125,15 @@ impl OpcContentTypesBuilder {
             self.extensions
                 .entry(ext_lower.clone())
                 .or_insert_with(|| guess_opc_content_type(&ext_lower).to_string());
+        } else {
+            let normalized = path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string();
+            if !normalized.is_empty() {
+                self.register_override(&normalized, "application/octet-stream");
+            }
         }
     }
 
@@ -125,6 +157,7 @@ impl OpcContentTypesBuilder {
             .collect();
 
         OpcContentTypesManifest {
+            xmlns: OPC_CONTENT_TYPES_XMLNS.to_string(),
             defaults,
             overrides,
         }

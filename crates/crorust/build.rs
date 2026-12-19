@@ -7,6 +7,7 @@ use tar::{Builder, Header};
 
 fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CRORUST_REFRESH_TEMPLATE_ARCHIVE");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
 
@@ -30,11 +31,19 @@ fn main() -> Result<()> {
         zstd_file.flush()?;
         drop(zstd_file);
 
-        // Also refresh the bundled asset inside crates/crorust/assets/ for crates.io packaging:
-        if let Some(parent) = bundled_archive.parent() {
-            let _ = fs::create_dir_all(parent);
+        // Never mutate git-tracked source files during normal `cargo build` or `cargo package`.
+        // Only refresh crates/crorust/assets/template.tar.zst when explicitly requested.
+        if env::var("CRORUST_REFRESH_TEMPLATE_ARCHIVE").as_deref() == Ok("1") {
+            if let Some(parent) = bundled_archive.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&archive_path, &bundled_archive).with_context(|| {
+                format!(
+                    "Failed to refresh bundled template archive at '{}'",
+                    bundled_archive.display()
+                )
+            })?;
         }
-        let _ = fs::copy(&archive_path, &bundled_archive);
     } else if bundled_archive.is_file() {
         println!("cargo:rerun-if-changed={}", bundled_archive.display());
         fs::copy(&bundled_archive, &archive_path).with_context(|| {

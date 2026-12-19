@@ -311,14 +311,25 @@ impl ToolCatalog {
         }
     }
 
-    pub fn get_ndk() -> ToolArtifact {
-        let (platform_slug, sha1_sum) =
-            match TargetPlatform::detect_host().unwrap_or(TargetPlatform::Linux) {
-                TargetPlatform::Linux => ("linux", "fcdad75a765a46a9cf6560353f480db251d14765"),
-                TargetPlatform::Macos => ("darwin", "cebe7af9bdadc67b8f919d549e9ab269831fd2c9"),
-                TargetPlatform::Windows => ("windows", "c7ea35ffe916082876611da1a6d5618d15430c29"),
-                _ => ("linux", "fcdad75a765a46a9cf6560353f480db251d14765"),
-            };
+    pub fn get_ndk_for_platform(platform: TargetPlatform) -> ToolArtifact {
+        let (platform_slug, checksum) = match platform {
+            TargetPlatform::Linux => (
+                "linux",
+                // Verified SHA-256 of official Google android-ndk-r26d-linux.zip
+                "eefeafe7ccf177de7cc57158da585e7af119bb7504a63604ad719e4b2a328b54",
+            ),
+            TargetPlatform::Macos => (
+                "darwin",
+                // Verified SHA-256 of official Google android-ndk-r26d-darwin.zip
+                "ee2d0531685a69164fc0a66705d3a30109223f6fc01f1008ca5d8bc3a32d628d",
+            ),
+            TargetPlatform::Windows => (
+                "windows",
+                // Verified SHA-256 of official Google android-ndk-r26d-windows.zip
+                "9b285da57a36818cb65ea5b93ec74f8138f48a40182ff2994f6aade4580ed597",
+            ),
+            _ => return Self::get_ndk_for_platform(TargetPlatform::Linux),
+        };
 
         ToolArtifact {
             category: ToolCategory::Ndk,
@@ -332,12 +343,16 @@ impl ToolCatalog {
                 }
                 _ => "https://dl.google.com/android/repository/android-ndk-r26d-linux.zip",
             },
-            sha256: sha1_sum,
+            sha256: checksum,
             archive_kind: ArchiveKind::Zip,
             strip_components: 1,
             binary_rel_paths: &[],
             extraction_policy: ExtractionPolicy::default(),
         }
+    }
+
+    pub fn get_ndk() -> ToolArtifact {
+        Self::get_ndk_for_platform(TargetPlatform::detect_host().unwrap_or(TargetPlatform::Linux))
     }
 
     pub fn get_sysroot(name: &str) -> Option<ToolArtifact> {
@@ -439,7 +454,13 @@ impl ToolCatalog {
         if let Some(desugar_cfg) = Self::get_desugar_jdk_libs_config("2.1.4") {
             list.push(desugar_cfg);
         }
-        list.push(Self::get_ndk());
+        for p in [
+            TargetPlatform::Linux,
+            TargetPlatform::Macos,
+            TargetPlatform::Windows,
+        ] {
+            list.push(Self::get_ndk_for_platform(p));
+        }
         for api in [34, 35] {
             if let Some(platform) = Self::get_android_platform(api) {
                 list.push(platform);
@@ -602,5 +623,58 @@ mod tests {
             ToolCatalog::expected_sha256_for_filename("platform-34-ext7_r03.zip"),
             Some("16fdb74c55e59ae3ef52def135aec713508467bd56d7dabcd8c9be31fa8b20f3")
         );
+    }
+
+    #[test]
+    fn test_all_catalog_digests_are_valid_64_char_sha256() {
+        let artifacts = ToolCatalog::all_known_artifacts();
+        assert!(!artifacts.is_empty());
+        for art in &artifacts {
+            if art.sha256.is_empty() {
+                continue;
+            }
+            assert_eq!(
+                art.sha256.len(),
+                64,
+                "Artifact {} ({}) must use a 64-char SHA-256 digest, got len {}: {}",
+                art.name,
+                art.archive_filename(),
+                art.sha256.len(),
+                art.sha256
+            );
+            assert!(
+                art.sha256.chars().all(|c| c.is_ascii_hexdigit()),
+                "Artifact {} has non-hex digest {}",
+                art.name,
+                art.sha256
+            );
+        }
+        // All NDK r26d host variants carry verified 64-char SHA-256 digests
+        for (platform, filename) in [
+            (TargetPlatform::Linux, "android-ndk-r26d-linux.zip"),
+            (TargetPlatform::Macos, "android-ndk-r26d-darwin.zip"),
+            (TargetPlatform::Windows, "android-ndk-r26d-windows.zip"),
+        ] {
+            let ndk = ToolCatalog::get_ndk_for_platform(platform);
+            assert_eq!(ndk.sha256.len(), 64);
+            assert_eq!(
+                ToolCatalog::expected_sha256_for_filename(filename),
+                Some(ndk.sha256)
+            );
+        }
+    }
+
+    #[test]
+    fn test_canonical_install_dir_ndk_and_sysroot_alignment() {
+        let root = std::path::Path::new("/tmp/crorust-cache");
+        let host = "x86_64-unknown-linux-gnu";
+        let ndk = ToolCatalog::get_ndk_for_platform(TargetPlatform::Linux);
+        let dir =
+            crate::download::manager::ToolManager::canonical_install_dir_for_root(root, host, &ndk);
+        assert_eq!(
+            dir,
+            crate::download::manager::ToolManager::canonical_ndk_dir(root, host, ndk.version)
+        );
+        assert!(dir.ends_with("tools/x86_64-unknown-linux-gnu/ndk/26.3.11579264"));
     }
 }

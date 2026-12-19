@@ -1,17 +1,19 @@
-use super::block_map::MsixBlockMapBuilder;
+use super::block_map::{deflate_blocks_sync_flush, MsixBlockMapBuilder};
 use super::manifest::WindowsPackageManifestDocument;
+use super::msix_zip::{MsixZipWriter, ZIP_METHOD_DEFLATED, ZIP_METHOD_STORED};
 use super::opc::OpcContentTypesBuilder;
 use crate::mrm::MrmPriPackageBuilder;
 use crate::security::{compute_authenticode_envelope, AuthenticodeDigests};
 use anyhow::{Context, Result};
 use crorust_common::identity_keypair::DEFAULT_DEBUG_PEM;
 use crorust_common::{
-    ArchiveEntryOptions, BoundaryZipArchive, CentralDirectoryLocator, IdentityKeypair,
+    atomic_replace_file, normalize_zip_entry_path, ArchiveEntryOptions, BoundaryZipArchive,
+    IdentityKeypair, TempPathGuard,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
@@ -87,11 +89,12 @@ type IconVariantGroup = (String, String, Vec<ScaledIconEntry>);
 pub struct WindowsPackageContainer {
     manifest: WindowsPackageManifestDocument,
     path: PathBuf,
-    zip: Option<BoundaryZipArchive>,
+    zip: Option<MsixZipWriter>,
     content_types: OpcContentTypesBuilder,
     block_map: MsixBlockMapBuilder,
     icon_variants: Vec<IconVariantGroup>,
     has_pri: bool,
+    emit_experimental_pri: bool,
     compress: bool,
     icon_cache_dir: Option<PathBuf>,
 }
@@ -105,25 +108,28 @@ impl WindowsPackageContainer {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .with_context(|| format!("Failed to create MSIX file `{}`", path.display()))?;
+        let zip = MsixZipWriter::create(&path)?;
 
         Ok(Self {
             manifest,
-            zip: Some(BoundaryZipArchive::from_file(file, compress)),
+            zip: Some(zip),
             content_types: OpcContentTypesBuilder::default(),
             block_map: MsixBlockMapBuilder::new(),
             icon_variants: Vec::new(),
             has_pri: false,
+            emit_experimental_pri: false,
             path,
             compress,
             icon_cache_dir: None,
         })
+    }
+
+    /// Opt-in flag to emit the experimental pure-Rust `resources.pri` container during
+    /// finalization. Disabled by default so Windows `AppXDeployment-Server` resolves
+    /// single-scale assets via relative paths in `AppxManifest.xml` instead of rejecting
+    /// a non-MakePri PRI table.
+    pub fn set_emit_experimental_pri(&mut self, emit: bool) {
+        self.emit_experimental_pri = emit;
     }
 
     pub fn set_icon_cache_dir(&mut self, dir: impl Into<PathBuf>) {
@@ -181,6 +187,17 @@ impl WindowsPackageContainer {
             jobs.into_iter().zip(rendered)
         {
             self.add_data(&relative_dest, &png_bytes, ArchiveEntryOptions::Compressed)?;
+            // Without `resources.pri`, Windows `AppXDeployment-Server` resolves logo paths
+            // in `AppxManifest.xml` literally (e.g. `Assets\StoreLogo.png`), so also emit
+            // the 100% scale bitmap at the unqualified filename.
+            if scale_percent == 100 {
+                let unqualified_dest = Path::new("Assets").join(format!("{group_name}.png"));
+                self.add_data(
+                    &unqualified_dest,
+                    &png_bytes,
+                    ArchiveEntryOptions::Compressed,
+                )?;
+            }
             let win_rel_path = relative_dest.to_string_lossy().replace('/', "\\");
             groups
                 .entry(group_name)
@@ -192,7 +209,7 @@ impl WindowsPackageContainer {
             candidates.sort_by_key(|(s, _)| *s);
             let pri_slot = format!("{group_name}.png");
             self.icon_variants
-                .push(("Files/Assets".to_string(), pri_slot, candidates));
+                .push(("Assets".to_string(), pri_slot, candidates));
         }
 
         Ok(())
@@ -208,7 +225,7 @@ impl WindowsPackageContainer {
         Ok(())
     }
 
-    fn generate_pri(&mut self) -> Result<()> {
+    pub fn generate_pri(&mut self) -> Result<()> {
         let mut builder = MrmPriPackageBuilder::new("App");
         for (scope, file_name, candidates) in &self.icon_variants {
             builder.add_asset_scale_variants(scope, file_name, candidates);
@@ -225,27 +242,27 @@ impl WindowsPackageContainer {
         dest: &Path,
         opts: ArchiveEntryOptions,
     ) -> Result<()> {
-        if dest == Path::new("resources.pri") {
-            self.has_pri = true;
-        }
-        self.content_types.register_path(dest);
-        self.block_map.add_file(dest, source)?;
-        self.zip
-            .as_mut()
-            .context("zip is closed")?
-            .write_file_entry(source, dest, opts)
+        let data = std::fs::read(source)
+            .with_context(|| format!("Failed reading MSIX payload file `{}`", source.display()))?;
+        self.add_data(dest, &data, opts)
     }
 
     pub fn add_data(&mut self, dest: &Path, data: &[u8], opts: ArchiveEntryOptions) -> Result<()> {
-        if dest == Path::new("resources.pri") {
+        let zip_name = normalize_zip_entry_path(dest)?;
+        let norm_path = Path::new(&zip_name);
+        if norm_path == Path::new("resources.pri") {
             self.has_pri = true;
         }
-        self.content_types.register_path(dest);
-        self.block_map.add_data(dest, data);
-        self.zip
-            .as_mut()
-            .context("zip is closed")?
-            .create_file(dest, opts, data)
+        self.content_types.register_path(norm_path);
+        let zip = self.zip.as_mut().context("MSIX archive sink is closed")?;
+        let compress = self.compress && opts == ArchiveEntryOptions::Compressed;
+        write_msix_entry(
+            zip,
+            &zip_name,
+            data,
+            compress,
+            Some((&mut self.block_map, norm_path)),
+        )
     }
 
     pub fn embed_directory(
@@ -328,7 +345,7 @@ impl WindowsPackageContainer {
     }
 
     pub fn finalize_package(mut self, signer: Option<IdentityKeypair>) -> Result<()> {
-        if !self.has_pri && !self.icon_variants.is_empty() {
+        if self.emit_experimental_pri && !self.has_pri && !self.icon_variants.is_empty() {
             self.generate_pri()?;
         }
 
@@ -340,40 +357,44 @@ impl WindowsPackageContainer {
 
         let mut archive = self.zip.take().context("MSIX archive sink is closed")?;
 
-        let manifest_bytes = quick_xml::se::to_string(&self.manifest)?;
+        let manifest_xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>{}",
+            quick_xml::se::to_string(&self.manifest)?
+        );
         let manifest_path = Path::new(PACKAGE_MANIFEST_PART);
         self.content_types.register_path(manifest_path);
-        self.block_map
-            .add_data(manifest_path, manifest_bytes.as_bytes());
-        archive.create_file(
-            manifest_path,
-            ArchiveEntryOptions::Compressed,
-            manifest_bytes.as_bytes(),
+        write_msix_entry(
+            &mut archive,
+            PACKAGE_MANIFEST_PART,
+            manifest_xml.as_bytes(),
+            self.compress,
+            Some((&mut self.block_map, manifest_path)),
         )?;
 
-        let ct_bytes = quick_xml::se::to_string(&self.content_types.finish())?;
-        let ct_digest = Sha256::digest(ct_bytes.as_bytes());
-        let ct_path = Path::new(OPC_CONTENT_TYPES_PART);
-        self.block_map.add_data(ct_path, ct_bytes.as_bytes());
-        archive.create_file(
-            ct_path,
-            ArchiveEntryOptions::Compressed,
-            ct_bytes.as_bytes(),
-        )?;
-
-        let bm_bytes = quick_xml::se::to_string(&self.block_map.finish())?;
+        // Per Microsoft's APPX/MSIX spec, [Content_Types].xml is authenticated via AXCT
+        // and MUST NOT be listed in AppxBlockMap.xml.
+        let bm_bytes = self.block_map.finish().to_xml_string()?;
         let bm_digest = Sha256::digest(bm_bytes.as_bytes());
-        let bm_path = Path::new(PACKAGE_BLOCK_MAP_PART);
-        archive.create_file(
-            bm_path,
-            ArchiveEntryOptions::Compressed,
+        write_msix_entry(
+            &mut archive,
+            PACKAGE_BLOCK_MAP_PART,
             bm_bytes.as_bytes(),
+            self.compress,
+            None,
         )?;
 
-        let mut handle = archive.finish_into_inner()?;
+        let ct_bytes = self.content_types.finish().to_xml_string()?;
+        let ct_digest = Sha256::digest(ct_bytes.as_bytes());
+        write_msix_entry(
+            &mut archive,
+            OPC_CONTENT_TYPES_PART,
+            ct_bytes.as_bytes(),
+            self.compress,
+            None,
+        )?;
 
-        sign_container_handle(
-            &mut handle,
+        sign_and_finish_writer(
+            archive,
             &signing_key,
             bm_digest.into(),
             ct_digest.into(),
@@ -388,6 +409,7 @@ impl WindowsPackageContainer {
         compress: bool,
     ) -> Result<()> {
         let staging_path = msix_path.with_extension(format!("msix.repack.{}", std::process::id()));
+        let mut staging_guard = TempPathGuard::new(staging_path.clone());
         {
             let src_file = File::open(msix_path).with_context(|| {
                 format!("Failed to open existing MSIX `{}`", msix_path.display())
@@ -395,10 +417,13 @@ impl WindowsPackageContainer {
             let mut archive = ZipArchive::new(src_file)?;
             let mut new_zip = BoundaryZipArchive::new(&staging_path, compress)?;
 
-            let updated_names: std::collections::HashSet<String> = updated_binaries
-                .iter()
-                .map(|(_, name)| name.clone())
-                .collect();
+            let mut updated_names =
+                std::collections::HashSet::with_capacity(updated_binaries.len());
+            for (_, name) in updated_binaries {
+                let slash_name = name.replace('\\', "/");
+                let norm = normalize_zip_entry_path(Path::new(&slash_name))?;
+                updated_names.insert(norm);
+            }
 
             for i in 0..archive.len() {
                 let name = {
@@ -419,18 +444,17 @@ impl WindowsPackageContainer {
             }
 
             for (src_path, dest_name) in updated_binaries {
-                new_zip.add_file(
-                    src_path,
-                    Path::new(dest_name),
-                    ArchiveEntryOptions::Compressed,
-                )?;
+                let slash_name = dest_name.replace('\\', "/");
+                let norm = normalize_zip_entry_path(Path::new(&slash_name))?;
+                new_zip.add_file(src_path, Path::new(&norm), ArchiveEntryOptions::Compressed)?;
             }
 
             new_zip.finish()?;
         }
 
         Self::sign_package_file(&staging_path, signer, compress)?;
-        std::fs::rename(&staging_path, msix_path)?;
+        atomic_replace_file(&staging_path, msix_path)?;
+        staging_guard.disarm();
         Ok(())
     }
 
@@ -446,10 +470,11 @@ impl WindowsPackageContainer {
         };
 
         let staging_path = path.with_extension(format!("msix.resign.{}", std::process::id()));
+        let mut staging_guard = TempPathGuard::new(staging_path.clone());
         {
             let src_file = File::open(path)?;
             let mut archive = ZipArchive::new(src_file)?;
-            let mut new_zip = BoundaryZipArchive::new(&staging_path, compress)?;
+            let mut new_zip = MsixZipWriter::create(&staging_path)?;
             let mut content_types = OpcContentTypesBuilder::default();
             let mut block_map = MsixBlockMapBuilder::new();
 
@@ -472,34 +497,40 @@ impl WindowsPackageContainer {
                         let mut entry = archive.by_index(i)?;
                         entry.read_to_end(&mut data)?;
                     }
-                    content_types.register_path(Path::new(&name));
-                    block_map.add_data(Path::new(&name), &data);
+                    let entry_path = Path::new(&name);
+                    content_types.register_path(entry_path);
+                    write_msix_entry(
+                        &mut new_zip,
+                        &name,
+                        &data,
+                        compress,
+                        Some((&mut block_map, entry_path)),
+                    )?;
                 }
-
-                let entry = archive.by_index_raw(i)?;
-                new_zip.add_zip_file(entry)?;
             }
 
-            let ct_xml = quick_xml::se::to_string(&content_types.finish())?;
-            let ct_digest = Sha256::digest(ct_xml.as_bytes());
-            block_map.add_data(Path::new(OPC_CONTENT_TYPES_PART), ct_xml.as_bytes());
-            new_zip.create_file(
-                Path::new(OPC_CONTENT_TYPES_PART),
-                ArchiveEntryOptions::Compressed,
-                ct_xml.as_bytes(),
-            )?;
-
-            let bm_xml = quick_xml::se::to_string(&block_map.finish())?;
+            let bm_xml = block_map.finish().to_xml_string()?;
             let bm_digest = Sha256::digest(bm_xml.as_bytes());
-            new_zip.create_file(
-                Path::new(PACKAGE_BLOCK_MAP_PART),
-                ArchiveEntryOptions::Compressed,
+            write_msix_entry(
+                &mut new_zip,
+                PACKAGE_BLOCK_MAP_PART,
                 bm_xml.as_bytes(),
+                compress,
+                None,
             )?;
 
-            let mut handle = new_zip.finish_into_inner()?;
-            sign_container_handle(
-                &mut handle,
+            let ct_xml = content_types.finish().to_xml_string()?;
+            let ct_digest = Sha256::digest(ct_xml.as_bytes());
+            write_msix_entry(
+                &mut new_zip,
+                OPC_CONTENT_TYPES_PART,
+                ct_xml.as_bytes(),
+                compress,
+                None,
+            )?;
+
+            sign_and_finish_writer(
+                new_zip,
                 &signing_key,
                 bm_digest.into(),
                 ct_digest.into(),
@@ -507,48 +538,72 @@ impl WindowsPackageContainer {
             )?;
         }
 
-        std::fs::rename(&staging_path, path)?;
+        atomic_replace_file(&staging_path, path)?;
+        staging_guard.disarm();
         Ok(())
     }
 }
 
-fn sign_container_handle(
-    file: &mut File,
+fn write_msix_entry(
+    archive: &mut MsixZipWriter,
+    zip_name: &str,
+    data: &[u8],
+    compress: bool,
+    block_map: Option<(&mut MsixBlockMapBuilder, &Path)>,
+) -> Result<()> {
+    let uncompressed_len = u32::try_from(data.len()).context("MSIX entry exceeds ZIP32 limits")?;
+    if compress {
+        let (deflated, crc32, blocks) = deflate_blocks_sync_flush(data)?;
+        let lfh_size = archive.write_raw_entry(
+            zip_name,
+            ZIP_METHOD_DEFLATED,
+            crc32,
+            uncompressed_len,
+            &deflated,
+        )?;
+        if let Some((bm, dest)) = block_map {
+            bm.add_compressed_entry(dest, data.len() as u64, lfh_size, blocks);
+        }
+    } else {
+        let mut crc_hasher = flate2::Crc::new();
+        crc_hasher.update(data);
+        let crc32 = crc_hasher.sum();
+        let lfh_size =
+            archive.write_raw_entry(zip_name, ZIP_METHOD_STORED, crc32, uncompressed_len, data)?;
+        if let Some((bm, dest)) = block_map {
+            bm.add_stored_entry(dest, data, lfh_size);
+        }
+    }
+    Ok(())
+}
+
+fn sign_and_finish_writer(
+    mut writer: MsixZipWriter,
     signer: &IdentityKeypair,
     block_map_hash: [u8; 32],
     content_types_hash: [u8; 32],
     compress: bool,
 ) -> Result<()> {
-    let zip_meta = CentralDirectoryLocator::new(&mut *file)?;
-    file.rewind()?;
-
-    let mut hasher = Sha256::new();
-    let mut payload_reader = (&mut *file).take(zip_meta.cd_start);
-    std::io::copy(&mut payload_reader, &mut hasher)?;
-    let payload_hash = hasher.finalize_reset();
-
-    hasher.reset();
-    std::io::copy(file, &mut hasher)?;
-    let central_dir_hash = hasher.finalize();
+    let (axpc, axcd) = writer.compute_axpc_axcd()?;
 
     let digest_spec = AuthenticodeDigests {
-        axpc: payload_hash.into(),
-        axcd: central_dir_hash.into(),
+        axpc,
+        axcd,
         axct: content_types_hash,
         axbm: block_map_hash,
-        axci: [0u8; 32],
+        axci: None,
     };
 
     let p7x_envelope = compute_authenticode_envelope(signer, &digest_spec)
         .context("failed to generate MSIX AppxSignature.p7x block")?;
 
-    let mut re_zip = BoundaryZipArchive::append_file(file.try_clone()?, compress)?;
-    re_zip.create_file(
-        Path::new(PACKAGE_SIGNATURE_PART),
-        ArchiveEntryOptions::Compressed,
+    write_msix_entry(
+        &mut writer,
+        PACKAGE_SIGNATURE_PART,
         &p7x_envelope,
+        compress,
+        None,
     )?;
-    re_zip.finish()?;
-
+    writer.finish_into_file()?;
     Ok(())
 }

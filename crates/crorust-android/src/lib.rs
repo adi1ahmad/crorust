@@ -58,8 +58,8 @@ pub use package::{
     assemble_android_package, build_axml_tree, compute_apk_digest_parallel, find_entry_point,
     inspect_signing_block_envelope, sign_apk_file, verify_apk_boundary_alignments,
     verify_apk_signature, AndroidPackageContainer, AndroidPackageSpec, AppEntryPoint,
-    AxmlAttribute, AxmlElement, NativeLibraryArtifact, PackageOutputDescriptor, RayonApkSigner,
-    ANDROID_DEX_ALIGNMENT, ANDROID_SO_ALIGNMENT,
+    AxmlAttribute, AxmlElement, NativeLibraryArtifact, PackageOutputDescriptor,
+    ANDROID_ARSC_ALIGNMENT, ANDROID_DEX_ALIGNMENT, ANDROID_SO_ALIGNMENT,
 };
 pub use protocol::{
     AndroidChunk, AndroidChunkTag, ChunkHeader, ChunkTag, ResourceIdentifier, ResourceValueType,

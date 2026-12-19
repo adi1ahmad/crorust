@@ -20,29 +20,42 @@ object RustBridge {
     // ── Kotlin → Rust callbacks ───────────────────────────────────────────────
 
     /**
+     * Caches a JNI GlobalRef to the RustBridge class on the Java main thread so
+     * native-attached Rust threads can invoke @JvmStatic methods without hitting
+     * Android ART's boot-classloader ClassNotFoundException.
+     */
+    @JvmStatic
+    external fun nativeInitBridge()
+
+    /**
      * Called when SAF multi-file picker result is available.
      * `paths` is null if the user cancelled, or an empty array if the user
      * dismissed the picker without selecting anything. Each non-null entry
      * is an absolute path to a local cache copy of the picked file's content
      * (created by FileDialogProxy.toPath).
      */
+    @JvmStatic
     external fun onFilesSelected(paths: Array<String>?)
 
     /** Called when SAF create-document picker result is available. null = cancelled. */
+    @JvmStatic
     external fun onSaveUri(uri: String?)
 
     /** Called when a runtime permission request completes. */
+    @JvmStatic
     external fun onPermissionResult(permission: String, granted: Boolean)
 
     /** Called when text input characters are committed from the soft keyboard / IME. */
+    @JvmStatic
     external fun onTextInputCommit(text: String)
 
     /** Called when a key action (such as Backspace or Enter) occurs. */
+    @JvmStatic
     external fun onKeyAction(keyCode: Int, isDown: Boolean)
 
     // ── Rust → Kotlin triggers ────────────────────────────────────────────────
 
-    /** Triggers the SAF file picker. Result delivered via onFileSelected. */
+    /** Triggers the SAF file picker. Result delivered via onFilesSelected. */
     @JvmStatic
     fun requestFilePicker(mimeType: String) {
         ActivityProvider.getActivity()?.runOnUiThread {

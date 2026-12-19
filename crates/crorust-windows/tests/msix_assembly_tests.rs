@@ -1,7 +1,9 @@
 use crorust_common::identity_keypair::IdentityKeypair;
+#[allow(deprecated)]
+use crorust_windows::package::hash_payload_blocks_parallel;
 use crorust_windows::package::{
-    assemble_windows_package, hash_payload_blocks_parallel, PackageIdentityDescriptor,
-    WindowsPackageManifestDocument, WindowsPackageSpec, WindowsPayloadEntry,
+    assemble_windows_package, PackageIdentityDescriptor, WindowsPackageManifestDocument,
+    WindowsPackageSpec, WindowsPayloadEntry,
 };
 use std::fs::File;
 use tempfile::tempdir;
@@ -77,6 +79,7 @@ fn test_assemble_windows_package_end_to_end() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn test_hash_payload_blocks_parallel_accuracy() {
     let buffer = vec![0x42u8; 200 * 1024];
     let hashes = hash_payload_blocks_parallel(&buffer);
@@ -85,6 +88,7 @@ fn test_hash_payload_blocks_parallel_accuracy() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn test_hash_file_blocks_streaming_parity() {
     use std::io::Write;
     let mut temp = tempfile::NamedTempFile::new().expect("tempfile");

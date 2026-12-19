@@ -3,11 +3,17 @@
   <h1>crorust</h1>
   <p><strong>Build, cross-compile, sign and ship Rust apps to Android, iOS, macOS, Windows and Linux, from any of them.</strong></p>
   <p>
+    <a href="https://crates.io/crates/crorust"><img src="https://img.shields.io/crates/v/crorust.svg?style=flat-square&color=orange" alt="crates.io" /></a>
+    <a href="https://docs.rs/crorust/0.0.2/crorust/"><img src="https://img.shields.io/docsrs/crorust/0.0.2?style=flat-square&label=docs.rs" alt="docs.rs" /></a>
+    <a href="https://crorust.com"><img src="https://img.shields.io/badge/website-crorust.com-blue?style=flat-square" alt="Website" /></a>
     <a href="https://github.com/adi1ahmad/crorust/actions"><img src="https://img.shields.io/github/actions/workflow/status/adi1ahmad/crorust/ci.yml?branch=main&label=CI&style=flat-square" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Platforms-Android%20%7C%20iOS%20%7C%20Linux%20%7C%20macOS%20%7C%20Windows-blue?style=flat-square" alt="Platforms" />
     <img src="https://img.shields.io/badge/License-AGPL--3.0--only-blue?style=flat-square" alt="License" />
   </p>
   <p>
+    <a href="https://crorust.com">Website</a> ·
+    <a href="https://crates.io/crates/crorust">Crates.io</a> ·
+    <a href="https://docs.rs/crorust/0.0.2/crorust/">API Docs (docs.rs)</a> ·
     <a href="#installation">Install</a> ·
     <a href="#quickstart">Quickstart</a> ·
     <a href="#what-can-build-what">Compatibility</a> ·
@@ -26,7 +32,7 @@
 - **Multi-host development.** Linux, macOS and Windows engineers use the same codebase and the same commands, with no host-specific wrapper scripts and no IDE lock-in.
 - **Cross-target deployment.** Any host can compile, package and sign production artifacts (`.apk`, `.app`, `.msix`, `.AppImage`) for every supported platform.
 
-Website: [crorust.com](https://crorust.com) · Repository: [github.com/adi1ahmad/crorust](https://github.com/adi1ahmad/crorust) · Author: Adil Ahmad <adilahmad@tuta.io>
+**Website:** [crorust.com](https://crorust.com) · **Crates.io:** [crates.io/crates/crorust](https://crates.io/crates/crorust) · **Docs.rs:** [docs.rs/crorust/0.0.2/crorust](https://docs.rs/crorust/0.0.2/crorust/) · **Repository:** [github.com/adi1ahmad/crorust](https://github.com/adi1ahmad/crorust) · **Author:** Adil Ahmad &lt;adilahmad@tuta.io&gt;
 
 ---
 
@@ -51,6 +57,11 @@ Shipping a Rust app to five platforms usually means five toolchains, and three o
 ---
 
 ## Installation
+
+**From Crates.io** (Recommended official release):
+```sh
+cargo install crorust
+```
 
 **Cargo, from source** (clone, enter, install):
 ```sh
@@ -285,7 +296,7 @@ offline = false
 # mirror_url = "https://artifactory.corp/mirrors"
 
 [android]
-min_sdk = 21
+min_sdk = 23
 target_sdk = 34
 compile_sdk = 35
 use_gradle = false                   # standalone pipeline (default) | legacy Gradle
@@ -506,6 +517,9 @@ Host packages, installed by your own package manager with `crorust i --fix --sys
 | | [crorust-android](docs/crates/android.md) · [crorust-apple](docs/crates/apple.md) | AXML/ARSC/APK v2 · `.app`, codesign, notarization |
 | | [crorust-windows](docs/crates/windows.md) · [crorust-linux](docs/crates/linux.md) | MSIX and block maps · AppDir and AppImage |
 | | [crorust-mvn](docs/crates/mvn.md) · [crorust-common](docs/crates/crorust-common.md) | Maven resolution · ZIP sinks, ELF parsing |
+| **Ecosystem** | [crorust.com](https://crorust.com) | Interactive guide, wgpu/egui showcase, and 7-layer engineering manual |
+| | [docs.rs/crorust/0.0.2/crorust/](https://docs.rs/crorust/0.0.2/crorust/) | Official published rustdoc API reference |
+| | [crates.io/crates/crorust](https://crates.io/crates/crorust) | Package metadata, release tarballs, and dependencies |
 
 ---
 

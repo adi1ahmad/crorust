@@ -17,7 +17,7 @@ fn windows_appx_rescap_namespace() -> String {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename = "Package")]
+#[serde(rename = "Package", deny_unknown_fields)]
 pub struct WindowsPackageManifestDocument {
     #[serde(
         rename(serialize = "@xmlns"),
@@ -70,6 +70,7 @@ impl Default for WindowsPackageManifestDocument {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PackageIdentityDescriptor {
     #[serde(rename(serialize = "@Name"), skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -91,6 +92,7 @@ pub struct PackageIdentityDescriptor {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PackageDisplayProperties {
     #[serde(rename(serialize = "DisplayName"))]
     pub display_name: Option<String>,
@@ -106,6 +108,7 @@ pub struct PackageDisplayProperties {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestResourceCollection {
     #[serde(
         rename(serialize = "Resource"),
@@ -116,12 +119,14 @@ pub struct ManifestResourceCollection {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestResourceLanguage {
     #[serde(rename(serialize = "@Language"), alias = "@Language")]
     pub language: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestDependencyCollection {
     #[serde(
         rename(serialize = "TargetDeviceFamily"),
@@ -132,6 +137,7 @@ pub struct ManifestDependencyCollection {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct TargetPlatformFamilyConstraint {
     #[serde(rename(serialize = "@Name"))]
     pub name: String,
@@ -152,6 +158,7 @@ impl Default for TargetPlatformFamilyConstraint {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub enum ManifestCapability {
     #[serde(rename(deserialize = "capability"))]
     Capability { name: String },
@@ -213,6 +220,7 @@ where
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestApplicationCollection {
     #[serde(
         rename(serialize = "Application"),
@@ -223,6 +231,7 @@ pub struct ManifestApplicationCollection {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestApplicationEntry {
     #[serde(rename(serialize = "@Id"), skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -244,6 +253,7 @@ pub struct ManifestApplicationEntry {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ManifestVisualElements {
     #[serde(
         rename(serialize = "@DisplayName"),

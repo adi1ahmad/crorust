@@ -32,9 +32,17 @@ object PermissionProxy {
     @JvmStatic
     fun handleResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         if (requestCode != RC_PERMISSION) return
-        val permission = pendingPermission ?: permissions.firstOrNull() ?: return
-        val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
+        val fallback = pendingPermission
         pendingPermission = null
-        RustBridge.onPermissionResult(permission, granted)
+        if (permissions.isEmpty()) {
+            if (fallback != null) {
+                RustBridge.onPermissionResult(fallback, false)
+            }
+            return
+        }
+        for (i in permissions.indices) {
+            val granted = grantResults.getOrNull(i) == PackageManager.PERMISSION_GRANTED
+            RustBridge.onPermissionResult(permissions[i], granted)
+        }
     }
 }

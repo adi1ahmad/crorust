@@ -71,6 +71,35 @@ impl ToolManager {
         })
     }
 
+    /// Computes the canonical installation directory for a catalog artifact under `cache_root`.
+    pub fn canonical_install_dir_for_root(
+        cache_root: &Path,
+        host_triple: &str,
+        artifact: &ToolArtifact,
+    ) -> PathBuf {
+        match artifact.category {
+            ToolCategory::Sysroot => cache_root
+                .join("sysroots")
+                .join(artifact.name)
+                .join(artifact.version),
+            ToolCategory::Ndk => Self::canonical_ndk_dir(cache_root, host_triple, artifact.version),
+            _ => cache_root
+                .join("tools")
+                .join(host_triple)
+                .join(artifact.name)
+                .join(artifact.version),
+        }
+    }
+
+    /// Computes the canonical installation directory for an Android NDK version.
+    pub fn canonical_ndk_dir(cache_root: &Path, host_triple: &str, version: &str) -> PathBuf {
+        cache_root
+            .join("tools")
+            .join(host_triple)
+            .join("ndk")
+            .join(version)
+    }
+
     pub fn canonical_install_dir(&self, artifact: &ToolArtifact) -> PathBuf {
         match artifact.category {
             ToolCategory::Sysroot => self
@@ -125,18 +154,6 @@ impl ToolManager {
             return Ok(target_dir.to_path_buf());
         }
 
-        if self.is_offline {
-            anyhow::bail!(
-                "Offline build failed: Required tool `{}` version `{}` is not cached locally.\n\
-                 Expected location: {}\n\
-                 Offline mode is enforced via manifest.toml (`toolchain.offline = true`) or `--offline` flag.\n\
-                 Please provision this tool on an internet-connected host or pre-seed the cache.",
-                artifact.name,
-                artifact.version,
-                target_dir.display()
-            );
-        }
-
         let mirror_base = self.mirror_url.as_deref();
         let download_url = artifact.resolved_url(mirror_base);
 
@@ -144,7 +161,40 @@ impl ToolManager {
         let archive_name = artifact.archive_filename();
         let archive_file = self.cache_download_dir.join(archive_name);
 
-        if !archive_file.exists() {
+        let mut needs_download = !archive_file.exists();
+        if !needs_download && !self.skip_artifact_verification && !artifact.sha256.is_empty() {
+            if let Err(err) =
+                super::http::verify_file_digest_streaming(&archive_file, artifact.sha256)
+            {
+                let _ = std::fs::remove_file(&archive_file);
+                if self.is_offline {
+                    anyhow::bail!(
+                        "Offline mode: cached archive `{}` failed digest verification: {err}",
+                        archive_file.display()
+                    );
+                }
+                tracing::warn!(
+                    archive = %archive_file.display(),
+                    error = %err,
+                    "Cached tool archive failed digest verification; re-downloading"
+                );
+                needs_download = true;
+            }
+        }
+
+        if needs_download {
+            if self.is_offline {
+                anyhow::bail!(
+                    "Offline build failed: Required tool `{}` version `{}` is not cached locally.\n\
+                     Expected location: {} (or pre-seeded archive: {})\n\
+                     Offline mode is enforced via manifest.toml (`toolchain.offline = true`) or `--offline` flag.\n\
+                     Please provision this tool on an internet-connected host or pre-seed the cache.",
+                    artifact.name,
+                    artifact.version,
+                    target_dir.display(),
+                    archive_file.display()
+                );
+            }
             let expected_sha = if self.skip_artifact_verification || artifact.sha256.is_empty() {
                 if self.skip_artifact_verification {
                     eprintln!(
@@ -165,11 +215,23 @@ impl ToolManager {
             target_dir,
             &lock_dir,
             artifact.name,
-            |archive, staging| self.unpack_archive(archive, staging, artifact),
+            |archive, staging| {
+                self.unpack_archive(archive, staging, artifact)?;
+                #[cfg(unix)]
+                self.apply_unix_permissions(staging, artifact)?;
+                for rel_binary in artifact.binary_rel_paths {
+                    let binary_path = staging.join(rel_binary);
+                    anyhow::ensure!(
+                        binary_path.exists(),
+                        "Required tool binary `{}` is missing from extracted archive for `{}` at: {}",
+                        rel_binary,
+                        artifact.name,
+                        binary_path.display()
+                    );
+                }
+                Ok(())
+            },
         )?;
-
-        #[cfg(unix)]
-        self.apply_unix_permissions(target_dir, artifact)?;
 
         self.verify_installed_tool(artifact, target_dir)?;
 
@@ -224,11 +286,13 @@ impl ToolManager {
             }
         }
 
-        anyhow::ensure!(
-            self.find_installed(artifact).is_some(),
-            "Cache lookup `find_installed` failed for `{}` despite physical files existing.",
-            artifact.name
-        );
+        if installed_dir == self.canonical_install_dir(artifact) {
+            anyhow::ensure!(
+                self.find_installed(artifact).is_some(),
+                "Cache lookup `find_installed` failed for `{}` despite physical files existing.",
+                artifact.name
+            );
+        }
 
         Ok(())
     }
@@ -369,10 +433,26 @@ pub fn unpack_tar_archive_with_strip<R: std::io::Read>(
     strip: usize,
     policy: ExtractionPolicy,
 ) -> Result<()> {
+    use anyhow::Context;
+    use std::path::Component;
+
+    std::fs::create_dir_all(staging_dir).with_context(|| {
+        format!(
+            "Failed creating TAR staging directory `{}`",
+            staging_dir.display()
+        )
+    })?;
+    let canonical_staging = dunce::canonicalize(staging_dir).with_context(|| {
+        format!(
+            "Failed canonicalizing TAR staging directory `{}`",
+            staging_dir.display()
+        )
+    })?;
+
     let skip_symlinks = policy.skip_symlinks_on_non_linux && !cfg!(target_os = "linux");
     let skip_colons = policy.skip_colons_on_windows && cfg!(target_os = "windows");
-    let mut deferred_symlinks = Vec::new();
-    let mut deferred_hardlinks = Vec::new();
+    let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut deferred_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
 
     for entry in archive.entries()? {
         let mut entry = entry?;
@@ -388,11 +468,40 @@ pub fn unpack_tar_archive_with_strip<R: std::io::Read>(
                 }
             }
         }
-        let stripped_path: PathBuf = path.components().skip(strip).collect();
+        let mut stripped_path = PathBuf::new();
+        for comp in path.components().skip(strip) {
+            match comp {
+                Component::Normal(seg) => stripped_path.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    anyhow::bail!(
+                        "Security violation: unsafe TAR entry path `{}` after stripping {} component(s)",
+                        path.display(),
+                        strip
+                    );
+                }
+            }
+        }
         if stripped_path.as_os_str().is_empty() {
             continue;
         }
-        let out_path = staging_dir.join(stripped_path);
+        let out_path = canonical_staging.join(&stripped_path);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+            let canon_parent = dunce::canonicalize(parent).with_context(|| {
+                format!(
+                    "Failed canonicalizing TAR parent directory `{}`",
+                    parent.display()
+                )
+            })?;
+            anyhow::ensure!(
+                canon_parent.starts_with(&canonical_staging),
+                "Security violation: TAR entry `{}` escapes staging directory `{}`",
+                path.display(),
+                canonical_staging.display()
+            );
+        }
+
         if entry_type.is_dir() {
             std::fs::create_dir_all(&out_path)?;
         } else if entry_type == tar::EntryType::Symlink {
@@ -404,16 +513,33 @@ pub fn unpack_tar_archive_with_strip<R: std::io::Read>(
                 deferred_hardlinks.push((out_path, target.into_owned()));
             }
         } else {
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             entry.unpack(&out_path)?;
         }
     }
 
     for (hardlink_path, target_rel) in deferred_hardlinks {
-        let stripped_target: PathBuf = target_rel.components().skip(strip).collect();
-        let resolved_target = staging_dir.join(stripped_target);
+        let mut stripped_target = PathBuf::new();
+        for comp in target_rel.components().skip(strip) {
+            match comp {
+                Component::Normal(seg) => stripped_target.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    anyhow::bail!(
+                        "Security violation: unsafe TAR hardlink target `{}` after stripping {} component(s)",
+                        target_rel.display(),
+                        strip
+                    );
+                }
+            }
+        }
+        let resolved_target = canonical_staging.join(&stripped_target);
+        if let Ok(canon_target) = dunce::canonicalize(&resolved_target) {
+            anyhow::ensure!(
+                canon_target.starts_with(&canonical_staging),
+                "Security violation: TAR hardlink target `{}` escapes staging directory",
+                canon_target.display()
+            );
+        }
         if let Some(parent) = hardlink_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -433,7 +559,14 @@ pub fn unpack_tar_archive_with_strip<R: std::io::Read>(
         }
     }
 
+    let mut created_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (symlink_path, target_rel) in deferred_symlinks {
+        let contained_target = crorust_common::boundary_archive::validate_contained_symlink_target(
+            &canonical_staging,
+            &symlink_path,
+            &target_rel,
+        )?;
+
         if let Some(parent) = symlink_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -450,11 +583,7 @@ pub fn unpack_tar_archive_with_strip<R: std::io::Read>(
                         .to_string_lossy()
                         .replace('/', std::path::MAIN_SEPARATOR_STR),
                 );
-                let resolved_target = symlink_path
-                    .parent()
-                    .unwrap_or(Path::new("."))
-                    .join(&normalized_rel);
-                if resolved_target.is_dir() {
+                if contained_target.is_dir() {
                     std::os::windows::fs::symlink_dir(&normalized_rel, &symlink_path).is_ok()
                 } else {
                     std::os::windows::fs::symlink_file(&normalized_rel, &symlink_path).is_ok()
@@ -467,6 +596,7 @@ pub fn unpack_tar_archive_with_strip<R: std::io::Read>(
         };
 
         if native_success {
+            created_symlinks.push((target_rel, symlink_path));
             continue;
         }
 
@@ -481,13 +611,14 @@ pub fn unpack_tar_archive_with_strip<R: std::io::Read>(
         };
 
         let base_parent = symlink_path.parent().unwrap_or(Path::new("."));
-        let direct_target = base_parent.join(&normalized_rel);
-        let resolved_target = if direct_target.exists() {
-            Some(direct_target)
-        } else if let Ok(canonical) = dunce::canonicalize(&direct_target) {
-            Some(canonical)
+        let resolved_target = if contained_target.exists() {
+            Some(contained_target)
         } else {
-            crorust_common::case_fold_lookup(base_parent, &normalized_rel)
+            crorust_common::case_fold_lookup(base_parent, &normalized_rel).filter(|p| {
+                dunce::canonicalize(p)
+                    .map(|c| c.starts_with(&canonical_staging))
+                    .unwrap_or(false)
+            })
         };
 
         if let Some(target) = resolved_target {
@@ -509,6 +640,11 @@ pub fn unpack_tar_archive_with_strip<R: std::io::Read>(
             );
         }
     }
+
+    crorust_common::boundary_archive::verify_extracted_symlinks_contained(
+        &canonical_staging,
+        &created_symlinks,
+    )?;
 
     Ok(())
 }
@@ -562,8 +698,17 @@ pub fn extract_any_archive_with_strip(
         // Fallback: try tar archive directly, or zip
         if let Ok(file) = File::open(archive_path) {
             let mut archive = Archive::new(BufReader::new(file));
-            if unpack_tar_archive_with_strip(&mut archive, staging_dir, strip, policy).is_ok() {
-                return Ok(());
+            match unpack_tar_archive_with_strip(&mut archive, staging_dir, strip, policy) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    if msg.contains("Security violation")
+                        || msg.contains("path traversal")
+                        || msg.contains("escapes extraction root")
+                    {
+                        return Err(err);
+                    }
+                }
             }
         }
         crorust_common::boundary_archive::unpack_archive_stream_with_strip(
@@ -571,5 +716,149 @@ pub fn extract_any_archive_with_strip(
             staging_dir,
             strip,
         )
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn build_raw_tar_entry(
+        path: &str,
+        entry_type: tar::EntryType,
+        link: Option<&str>,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        // Write path bytes directly into raw header name field so we can craft adversarial `..` paths
+        let raw = header.as_gnu_mut().unwrap();
+        let path_bytes = path.as_bytes();
+        raw.name[..path_bytes.len()].copy_from_slice(path_bytes);
+        if let Some(l) = link {
+            let lbytes = l.as_bytes();
+            raw.linkname[..lbytes.len()].copy_from_slice(lbytes);
+        }
+        header.set_cksum();
+
+        let mut out = Vec::new();
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+        // Two 512-byte zero blocks terminate a tar archive
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    #[test]
+    fn test_tar_rejects_post_strip_parent_dir_and_escaping_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        // Case A: post-strip `..` traversal
+        let tar_bytes = build_raw_tar_entry(
+            "top/../../escaped.txt",
+            tar::EntryType::Regular,
+            None,
+            b"evil",
+        );
+        let mut archive = Archive::new(Cursor::new(tar_bytes));
+        let err = unpack_tar_archive_with_strip(
+            &mut archive,
+            &dir.path().join("stage_a"),
+            1,
+            ExtractionPolicy::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Security violation"),
+            "unexpected error for Case A: {err}"
+        );
+
+        // Case B: escaping symlink
+        let sym_bytes = build_raw_tar_entry(
+            "top/link",
+            tar::EntryType::Symlink,
+            Some("../../etc/passwd"),
+            b"",
+        );
+        let mut sym_archive = Archive::new(Cursor::new(sym_bytes));
+        let err = unpack_tar_archive_with_strip(
+            &mut sym_archive,
+            &dir.path().join("stage_b"),
+            1,
+            ExtractionPolicy::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Security violation"),
+            "unexpected error for Case B: {err}"
+        );
+
+        // Case C: escaping hardlink
+        let hlink_bytes = build_raw_tar_entry(
+            "top/hlink",
+            tar::EntryType::Link,
+            Some("top/../../outside"),
+            b"",
+        );
+        let mut hlink_archive = Archive::new(Cursor::new(hlink_bytes));
+        let err = unpack_tar_archive_with_strip(
+            &mut hlink_archive,
+            &dir.path().join("stage_c"),
+            1,
+            ExtractionPolicy::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Security violation"),
+            "unexpected error for Case C: {err}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_installed_tool_accepts_custom_target_dir() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mgr = ToolManager::with_cache_dir(
+            dir.path().to_path_buf(),
+            "x86_64-unknown-linux-gnu",
+            None,
+            true,
+        )?;
+        let artifact = ToolArtifact {
+            category: ToolCategory::PlatformTools,
+            name: "platforms/android-dynamic",
+            version: "36",
+            url: "https://example.invalid/platform-36.zip",
+            sha256: "",
+            archive_kind: ArchiveKind::Zip,
+            strip_components: 1,
+            binary_rel_paths: &["android.jar"],
+            extraction_policy: ExtractionPolicy::default(),
+        };
+
+        let custom_dir = dir
+            .path()
+            .join("Android.sdk")
+            .join("platforms")
+            .join("android-36");
+        std::fs::create_dir_all(&custom_dir)?;
+        std::fs::write(custom_dir.join(".complete"), b"ok")?;
+        std::fs::write(custom_dir.join("android.jar"), b"jar")?;
+
+        mgr.verify_installed_tool(&artifact, &custom_dir)?;
+
+        // Missing binary must still fail
+        std::fs::remove_file(custom_dir.join("android.jar"))?;
+        assert!(mgr.verify_installed_tool(&artifact, &custom_dir).is_err());
+
+        Ok(())
     }
 }

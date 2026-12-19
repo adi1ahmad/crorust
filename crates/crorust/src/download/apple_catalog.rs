@@ -44,6 +44,13 @@ pub struct SucatalogPackage {
     pub digest: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedApplePackage {
+    pub url: String,
+    /// Optional hex digest from Apple's sucatalog (`Digest` field) or verified fallback SHA-256.
+    pub digest: Option<String>,
+}
+
 pub struct AppleCdnResolver;
 
 impl AppleCdnResolver {
@@ -139,15 +146,15 @@ impl AppleCdnResolver {
         }
     }
 
-    /// Resolves the latest macOS SDK package URL from Apple's public catalog.
+    /// Resolves the latest macOS SDK package URL and optional digest from Apple's public catalog.
     /// Exits early upon finding candidates in the latest catalog, sorting deterministically.
-    pub fn resolve_clt_sdk_package_url() -> Result<String> {
+    pub fn resolve_clt_sdk_package() -> Result<ResolvedApplePackage> {
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()?;
 
         for catalog_url in APPLE_SUCATALOG_URLS {
-            let mut candidates: Vec<(u64, String)> = Vec::new();
+            let mut candidates: Vec<(u64, String, Option<String>)> = Vec::new();
 
             if let Ok(resp) = client.get(*catalog_url).send() {
                 if resp.status().is_success() {
@@ -161,7 +168,14 @@ impl AppleCdnResolver {
                                                 .size
                                                 .unwrap_or(MINIMUM_MACOS_SDK_PKG_SIZE_BYTES);
                                             let score = Self::score_candidate_package(&pkg.url, sz);
-                                            candidates.push((score, pkg.url));
+                                            let digest = pkg.digest.filter(|d| {
+                                                let trimmed = d.trim();
+                                                (trimmed.len() == 40 || trimmed.len() == 64)
+                                                    && trimmed
+                                                        .chars()
+                                                        .all(|c| c.is_ascii_hexdigit())
+                                            });
+                                            candidates.push((score, pkg.url, digest));
                                         }
                                     }
                                 }
@@ -174,13 +188,24 @@ impl AppleCdnResolver {
             // If this catalog yielded candidates, sort deterministically (score descending, URL ascending)
             if !candidates.is_empty() {
                 candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                if let Some((_, best_url)) = candidates.into_iter().next() {
-                    return Ok(best_url);
+                if let Some((_, best_url, best_digest)) = candidates.into_iter().next() {
+                    return Ok(ResolvedApplePackage {
+                        url: best_url,
+                        digest: best_digest,
+                    });
                 }
             }
         }
 
-        // Return verified official Apple CDN direct package link
-        Ok(VERIFIED_FALLBACK_APPLE_SDK_URL.to_string())
+        // Return verified official Apple CDN direct package link with pinned SHA-256
+        Ok(ResolvedApplePackage {
+            url: VERIFIED_FALLBACK_APPLE_SDK_URL.to_string(),
+            digest: Some(VERIFIED_FALLBACK_APPLE_SDK_SHA256.to_string()),
+        })
+    }
+
+    /// Resolves the latest macOS SDK package URL from Apple's public catalog.
+    pub fn resolve_clt_sdk_package_url() -> Result<String> {
+        Ok(Self::resolve_clt_sdk_package()?.url)
     }
 }

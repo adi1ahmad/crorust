@@ -117,7 +117,7 @@ The 3x6 dogfood matrix cannot cache every toolchain and target directory, so the
   create PR-scoped duplicates.
 - **Prune raw downloads** (`<cache>/download`) before saving; extracted tools keep their
   `.complete` marker and remain valid.
-- Cache keys include `catalog.rs`, `i.rs` and `manifest.toml`, so tool/version changes
+- Cache keys include `catalog.rs`, `commands/i/` and `manifest.toml`, so tool/version changes
   invalidate the cache instead of silently reusing stale SDKs.
 
 ```yaml
@@ -129,7 +129,7 @@ steps:
     id: tools
     with:
       path: ${{ env.CRORUST_CACHE_DIR }}
-      key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/download/catalog.rs', 'crates/crorust/src/commands/i.rs', 'templates/crorust.ruxt/manifest.toml') }}
+      key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/download/catalog.rs', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
       restore-keys: |
         crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-
 

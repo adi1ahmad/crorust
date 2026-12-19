@@ -27,8 +27,8 @@ flowchart TB
     end
 
     subgraph Assembly["APK Assembly & Cryptography"]
-        Zip["apk_container.rs<br/><i>Aligned ZIP stream</i>"]
-        Sig["authenticity.rs & rayon_merkle.rs<br/><i>APK Signature Scheme v2</i>"]
+        Zip["crates/crorust-android/src/package/container.rs<br/><i>Aligned ZIP stream</i>"]
+        Sig["authenticity.rs<br/><i>APK Signature Scheme v2</i>"]
     end
 
     XML & AAR --> Merge --> AXML

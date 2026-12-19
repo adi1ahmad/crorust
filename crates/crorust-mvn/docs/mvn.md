@@ -17,7 +17,7 @@ flowchart TB
     end
 
     subgraph Parsing["POM & Interval Parsing"]
-        POM["model::StreamingPomReader<br/><i>quick-xml event parser</i>"]
+        POM["model::ProjectObjectModel<br/><i>quick-xml event parser</i>"]
         Interval["interval::IntervalParser<br/><i>Mathematical range solver</i>"]
     end
 

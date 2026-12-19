@@ -96,6 +96,7 @@ fn test_msix_container_with_mrm_and_authenticode() -> Result<()> {
         });
 
     let mut msix = WindowsPackageContainer::new(msix_path.clone(), manifest, true)?;
+    msix.set_emit_experimental_pri(true);
     msix.embed_application_icon(&icon_path)?;
     msix.embed_file(
         &exe_path,

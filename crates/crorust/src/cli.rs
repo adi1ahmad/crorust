@@ -268,7 +268,12 @@ impl CliSubcommand {
                 commands::run(&env, &launch_args)?;
             }
             Self::Debug { args } => {
-                let env = SessionExecutionContext::new(args)?;
+                let env = SessionExecutionContext::new_with_mode(args, crate::BuildMode::Debug)?;
+                if env.build_target().target_device().is_none() {
+                    anyhow::bail!(
+                        "No target device found for debugging. Connect a device or pass `--device <id>`."
+                    );
+                }
                 commands::build(&env)?;
                 commands::debug(&env)?;
             }

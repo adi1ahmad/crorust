@@ -13,7 +13,7 @@ flowchart TB
     end
 
     subgraph AppDir["AppDir Filesystem Construction"]
-        Layout["appdir::AppDirFilesystemLayout"]
+        Layout["appimage::AppImageContainerBuilder"]
         AppRun["AppRun launcher script"]
         Desktop[".desktop Freedesktop entry"]
         DirIcon[".DirIcon thumbnail"]

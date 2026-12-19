@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 
-pub const MACOS_ICON_SIZES: [u32; 6] = [16, 32, 64, 128, 256, 512];
+pub const MACOS_ICON_SIZES: [u32; 7] = [16, 32, 64, 128, 256, 512, 1024];
 pub const IOS_ICON_SIZES: [u32; 7] = [58, 76, 80, 120, 152, 167, 1024];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +29,11 @@ pub struct AppBundleDirector {
 }
 
 impl AppBundleDirector {
-    pub fn new(output_dir: &Path, plist: DarwinPropertyList) -> Result<Self> {
+    fn init_bundle(
+        output_dir: &Path,
+        plist: DarwinPropertyList,
+        clean_existing: bool,
+    ) -> Result<Self> {
         let name = plist
             .bundle_name
             .as_deref()
@@ -42,7 +46,9 @@ impl AppBundleDirector {
         };
 
         let appdir = output_dir.join(bundle_folder);
-        let _ = std::fs::remove_dir_all(&appdir);
+        if clean_existing {
+            let _ = std::fs::remove_dir_all(&appdir);
+        }
         std::fs::create_dir_all(&appdir).with_context(|| {
             format!("Failed to create bundle directory at {}", appdir.display())
         })?;
@@ -63,37 +69,21 @@ impl AppBundleDirector {
         })
     }
 
+    pub fn new(output_dir: &Path, plist: DarwinPropertyList) -> Result<Self> {
+        Self::init_bundle(output_dir, plist, true)
+    }
+
     pub fn open_or_new(output_dir: &Path, plist: DarwinPropertyList) -> Result<Self> {
-        let name = plist
-            .bundle_name
-            .as_deref()
-            .context("PropertyList missing CFBundleName")?;
+        Self::init_bundle(output_dir, plist, false)
+    }
 
-        let bundle_folder = if name.ends_with(".app") {
-            name.to_string()
-        } else {
-            format!("{name}.app")
-        };
+    pub fn with_development_signing(mut self, is_development: bool) -> Self {
+        self.is_development = is_development;
+        self
+    }
 
-        let appdir = output_dir.join(bundle_folder);
-        std::fs::create_dir_all(&appdir).with_context(|| {
-            format!("Failed to create bundle directory at {}", appdir.display())
-        })?;
-
-        let platform = if plist.is_ios() {
-            DarwinPlatform::Ios
-        } else {
-            DarwinPlatform::MacOs
-        };
-
-        Ok(Self {
-            appdir,
-            plist,
-            platform,
-            entitlements: None,
-            is_development: false,
-            icon_cache_dir: None,
-        })
+    pub fn set_development_signing(&mut self, is_development: bool) {
+        self.is_development = is_development;
     }
 
     pub fn bundle_appdir(&self) -> &Path {
@@ -265,11 +255,13 @@ impl AppBundleDirector {
         Ok(())
     }
 
-    pub fn write_embedded_provisioning_profile(&mut self, profile_der_bytes: &[u8]) -> Result<()> {
-        let cms_info = rasn::der::decode::<ContentInfo>(profile_der_bytes)
-            .map_err(|err| anyhow::anyhow!("ASN.1 DER decode error: {err}"))?;
-        let signed_data = rasn::der::decode::<SignedData>(cms_info.content.as_bytes())
-            .map_err(|err| anyhow::anyhow!("CMS SignedData decode error: {err}"))?;
+    pub fn write_embedded_provisioning_profile(&mut self, profile_cms_bytes: &[u8]) -> Result<()> {
+        // Apple Developer Portal `.mobileprovision` CMS envelopes use BER (often with
+        // indefinite-length encodings), which strict DER decoding rejects.
+        let cms_info = rasn::ber::decode::<ContentInfo>(profile_cms_bytes)
+            .map_err(|err| anyhow::anyhow!("ASN.1 BER decode error: {err}"))?;
+        let signed_data = rasn::ber::decode::<SignedData>(cms_info.content.as_bytes())
+            .map_err(|err| anyhow::anyhow!("CMS SignedData BER decode error: {err}"))?;
 
         let raw_xml = signed_data
             .encap_content_info
@@ -293,12 +285,43 @@ impl AppBundleDirector {
         self.entitlements = Some(entitlements);
 
         let out_path = self.appdir.join("embedded.mobileprovision");
-        std::fs::write(out_path, profile_der_bytes)?;
+        std::fs::write(out_path, profile_cms_bytes)?;
         Ok(())
     }
 
     pub fn set_entitlements(&mut self, entitlements: Value) {
         self.entitlements = Some(entitlements);
+    }
+
+    pub fn is_development(&self) -> bool {
+        self.is_development
+    }
+
+    fn main_executable_is_macho(&self) -> bool {
+        use std::io::Read;
+        let Some(exe_name) = self.plist.executable_name.as_deref() else {
+            return false;
+        };
+        let exe_path = match self.platform {
+            DarwinPlatform::MacOs => self.contents_dir().join("MacOS").join(exe_name),
+            DarwinPlatform::Ios => self.appdir.join(exe_name),
+        };
+        let Ok(mut f) = File::open(exe_path) else {
+            return false;
+        };
+        let mut magic = [0u8; 4];
+        if f.read_exact(&mut magic).is_err() {
+            return false;
+        }
+        matches!(
+            magic,
+            [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xce]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+        )
     }
 
     pub fn seal_and_sign(&self, signer: Option<IdentityKeypair>) -> Result<()> {
@@ -316,6 +339,18 @@ impl AppBundleDirector {
             std::fs::write(pkg_info, b"APPL????")?;
         }
 
+        let has_identity = signer.is_some();
+        if !has_identity && !self.main_executable_is_macho() {
+            tracing::debug!(
+                bundle = %self.appdir.display(),
+                "Skipping ad-hoc codesign for non-Mach-O bundle executable"
+            );
+            return Ok(());
+        }
+
+        let key_holder;
+        let mut settings = SigningSettings::default();
+
         if let Some(signer) = signer {
             let bundle_id = self
                 .plist
@@ -323,31 +358,43 @@ impl AppBundleDirector {
                 .as_deref()
                 .context("Cannot sign Darwin bundle without CFBundleIdentifier")?;
 
-            tracing::info!(bundle = %self.appdir.display(), bundle_id = %bundle_id, "Signing Darwin AppBundle");
+            tracing::info!(
+                bundle = %self.appdir.display(),
+                bundle_id = %bundle_id,
+                development = self.is_development,
+                "Signing Darwin AppBundle"
+            );
 
-            let mut settings = SigningSettings::default();
             let (key, cert) = prepare_signing_key_and_cert(&signer)?;
-            settings.set_signing_key(&key, cert);
+            key_holder = key;
+            settings.set_signing_key(&key_holder, cert);
+            settings.chain_apple_certificates();
             let _ = settings.set_team_id_from_signing_certificate();
 
-            if self.is_development {
+            // Apple Notarization & App Store distribution require an RFC 3161 secure timestamp.
+            if !self.is_development {
                 settings.set_time_stamp_url("http://timestamp.apple.com/ts01")?;
             }
-
-            if let Some(entitlements) = &self.entitlements {
-                let mut buf = Vec::new();
-                entitlements.to_writer_xml(&mut buf)?;
-                let ent_str = std::str::from_utf8(&buf)?;
-                settings.set_entitlements_xml(SettingsScope::Main, ent_str)?;
-            }
-
-            if matches!(self.platform, DarwinPlatform::MacOs) {
-                settings.set_code_signature_flags(SettingsScope::Main, CodeSignatureFlags::RUNTIME);
-            }
-
-            let bundle_signer = BundleSigner::new_from_path(&self.appdir)?;
-            bundle_signer.write_signed_bundle(&self.appdir, &settings)?;
+        } else {
+            tracing::info!(
+                bundle = %self.appdir.display(),
+                "Applying ad-hoc code signature for Apple Silicon / Simulator compatibility"
+            );
         }
+
+        if let Some(entitlements) = &self.entitlements {
+            let mut buf = Vec::new();
+            entitlements.to_writer_xml(&mut buf)?;
+            let ent_str = std::str::from_utf8(&buf)?;
+            settings.set_entitlements_xml(SettingsScope::Main, ent_str)?;
+        }
+
+        if matches!(self.platform, DarwinPlatform::MacOs) && has_identity {
+            settings.set_code_signature_flags(SettingsScope::Main, CodeSignatureFlags::RUNTIME);
+        }
+
+        let bundle_signer = BundleSigner::new_from_path(&self.appdir)?;
+        bundle_signer.write_signed_bundle(&self.appdir, &settings)?;
 
         Ok(())
     }

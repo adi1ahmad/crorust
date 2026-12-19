@@ -133,6 +133,10 @@ impl PackagingStamp {
 
     pub const FILE_NAME: &'static str = ".packaging_stamp.toml";
 
+    pub fn file_name_for_format(format: impl std::fmt::Display) -> String {
+        format!(".packaging_stamp.{format}.toml")
+    }
+
     pub fn load(stamp_path: &Path) -> Option<Self> {
         if stamp_path.exists() {
             if let Ok(content) = std::fs::read_to_string(stamp_path) {
@@ -204,9 +208,16 @@ pub struct AndroidBytecodeStamp {
     pub desugar_enabled: bool,
     #[serde(default)]
     pub desugar_rules_hash: Option<String>,
+    #[serde(default)]
+    pub root_package: String,
+    #[serde(default)]
+    pub jvm_target: String,
+    #[serde(default)]
+    pub kotlin_version: String,
 }
 
 impl AndroidBytecodeStamp {
+    #[allow(clippy::too_many_arguments)]
     pub fn compute(
         source_dirs: &[PathBuf],
         maven_deps: &[String],
@@ -215,6 +226,9 @@ impl AndroidBytecodeStamp {
         compile_sdk: u32,
         desugar_enabled: bool,
         desugar_rules_hash: Option<String>,
+        root_package: &str,
+        jvm_target: &str,
+        kotlin_version: &str,
     ) -> Result<Self> {
         let mut sources = BTreeMap::new();
         for dir in source_dirs {
@@ -233,6 +247,9 @@ impl AndroidBytecodeStamp {
             compile_sdk,
             desugar_enabled,
             desugar_rules_hash,
+            root_package: root_package.to_string(),
+            jvm_target: jvm_target.to_string(),
+            kotlin_version: kotlin_version.to_string(),
         })
     }
 

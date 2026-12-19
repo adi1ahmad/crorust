@@ -8,7 +8,7 @@ fn android_manifest_default_namespace() -> String {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename = "manifest")]
+#[serde(rename = "manifest", deny_unknown_fields)]
 pub struct AndroidXmlManifestDescriptor {
     #[serde(
         rename(serialize = "@xmlns:android"),
@@ -39,7 +39,7 @@ pub struct AndroidXmlManifestDescriptor {
         rename(serialize = "@android:compileSdkVersionCodename"),
         skip_serializing_if = "Option::is_none"
     )]
-    pub compile_sdk_version_codename: Option<u32>,
+    pub compile_sdk_version_codename: Option<String>,
     #[serde(
         rename(serialize = "@platformBuildVersionCode"),
         skip_serializing_if = "Option::is_none"
@@ -49,7 +49,7 @@ pub struct AndroidXmlManifestDescriptor {
         rename(serialize = "@platformBuildVersionName"),
         skip_serializing_if = "Option::is_none"
     )]
-    pub platform_build_version_name: Option<u32>,
+    pub platform_build_version_name: Option<String>,
     #[serde(rename(serialize = "uses-sdk"), default)]
     pub sdk: AndroidSdkDescriptor,
     #[serde(
@@ -102,6 +102,7 @@ impl std::fmt::Display for AndroidXmlManifestDescriptor {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AndroidSdkDescriptor {
     #[serde(
         rename(serialize = "@android:minSdkVersion"),
@@ -121,6 +122,7 @@ pub struct AndroidSdkDescriptor {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AndroidFeatureDescriptor {
     #[serde(
         rename(serialize = "@android:name"),
@@ -139,12 +141,30 @@ pub struct AndroidFeatureDescriptor {
     pub version: Option<u32>,
     #[serde(
         rename(serialize = "@android:glEsVersion"),
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opengles_version"
     )]
     pub opengles_version: Option<(u16, u16)>,
 }
 
+fn serialize_opengles_version<S>(
+    version: &Option<(u16, u16)>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match version {
+        Some((maj, min)) => {
+            let formatted = format!("0x{:04x}{:04x}", maj, min);
+            serializer.serialize_str(&formatted)
+        }
+        None => serializer.serialize_none(),
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AndroidCustomPermissionDescriptor {
     #[serde(
         rename(serialize = "@android:name"),
@@ -159,6 +179,7 @@ pub struct AndroidCustomPermissionDescriptor {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AndroidPermissionDescriptor {
     #[serde(
         rename(serialize = "@android:name"),
@@ -173,6 +194,7 @@ pub struct AndroidPermissionDescriptor {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AndroidApplicationDescriptor {
     #[serde(
         rename(serialize = "@android:debuggable"),
@@ -230,6 +252,7 @@ pub struct AndroidApplicationDescriptor {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ActivityComponentDescriptor {
     #[serde(
         rename(serialize = "@android:name"),
@@ -296,6 +319,7 @@ pub struct ActivityComponentDescriptor {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AndroidIntentFilterDescriptor {
     #[serde(
         rename(serialize = "action"),
@@ -364,6 +388,7 @@ where
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AndroidIntentFilterDataDescriptor {
     #[serde(
         rename(serialize = "@android:scheme"),
@@ -403,6 +428,7 @@ pub struct AndroidIntentFilterDataDescriptor {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AndroidMetaDataDescriptor {
     #[serde(
         rename(serialize = "@android:name"),
@@ -422,6 +448,7 @@ pub struct AndroidMetaDataDescriptor {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AndroidProviderDescriptor {
     #[serde(
         rename(serialize = "@android:name"),

@@ -62,17 +62,21 @@ fn test_generate_settings_gradle_custom_maven_with_env_credentials() {
     assert!(output.contains("maven { url 'https://jitpack.io' }"));
 
     assert!(output.contains("url 'https://nexus.internal.company/repository/maven-releases/'"));
-    assert!(output.contains("username = 'svc_account_deployer'"));
-    assert!(output.contains("password = 'n3xus_s3cr3t_t0k3n'"));
+    assert!(output.contains("username = System.getenv('TEST_NEXUS_USER') ?: ''"));
+    assert!(output.contains("password = System.getenv('TEST_NEXUS_TOKEN') ?: ''"));
+    assert!(
+        !output.contains("svc_account_deployer") && !output.contains("n3xus_s3cr3t_t0k3n"),
+        "Plaintext credentials must never be persisted to settings.gradle"
+    );
 }
 
 #[test]
 fn test_generate_gradle_properties_custom_jvm_args() {
     let gradle_cfg = GradleConfig {
         enabled: None,
-        version: "8.8".to_string(),
+        version: Some("8.8".to_string()),
         distribution_url: None,
-        jvm_args: "-Xmx8192m -XX:+UseG1GC".to_string(),
+        jvm_args: Some("-Xmx8192m -XX:+UseG1GC".to_string()),
     };
 
     let output = generate_gradle_properties(Some(&gradle_cfg));

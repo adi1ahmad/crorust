@@ -75,7 +75,6 @@ pub struct ArchiveEntryOffset {
 
 pub struct AlignedArchiveSink<W: Write + Seek> {
     archive_writer: ZipWriter<W>,
-    recorded_offsets: Vec<ArchiveEntryOffset>,
 }
 
 impl AlignedArchiveSink<File> {
@@ -100,9 +99,10 @@ impl AlignedArchiveSink<File> {
         opts: ArchiveEntryOptions,
     ) -> Result<()> {
         let normalized = normalize_zip_entry_path(dest)?;
-        let content_bytes = std::fs::read(source)
-            .with_context(|| format!("failed reading entry source file {}", source.display()))?;
-        self.write_entry(&normalized, &content_bytes, opts.into())
+        let mut handle = File::open(source)
+            .with_context(|| format!("failed opening entry source file {}", source.display()))?;
+        self.write_entry_reader(&normalized, &mut handle, opts.into())?;
+        Ok(())
     }
 
     pub fn write_directory_entry(
@@ -143,13 +143,85 @@ impl AlignedArchiveSink<File> {
         }
         collected.sort_by(|x, y| x.0.cmp(&y.0));
         for (name, path) in collected {
-            let payload = std::fs::read(&path).with_context(|| {
+            let mut handle = File::open(&path).with_context(|| {
                 format!(
-                    "failed reading archive source payload at {}",
+                    "failed opening archive source payload at {}",
                     path.display()
                 )
             })?;
-            self.write_entry(&name, &payload, opts.into())?;
+            self.write_entry_reader(&name, &mut handle, opts.into())?;
+        }
+        Ok(())
+    }
+
+    /// Recursively archives `source_dir` under `prefix` WITHOUT following symlinks,
+    /// preserving `.framework` symlinks (as ZIP `0o120000` symlink entries) and Unix
+    /// executable permissions (`0o755` for executables and Mach-O binaries, `0o644` otherwise).
+    pub fn ingest_directory_preserving_unix_metadata(
+        &mut self,
+        prefix: &str,
+        source_dir: &Path,
+        opts: ArchiveEntryOptions,
+        executable_relpaths: &[&str],
+    ) -> Result<()> {
+        if !source_dir.is_dir() {
+            return Ok(());
+        }
+        let mut entries: Vec<(String, PathBuf, std::fs::FileType)> = Vec::new();
+        for item in walkdir::WalkDir::new(source_dir).follow_links(false) {
+            let item = item?;
+            let disk_path = item.path().to_path_buf();
+            if disk_path == source_dir {
+                continue;
+            }
+            let ftype = item.file_type();
+            if ftype.is_symlink() || ftype.is_file() {
+                let relative_name = disk_path
+                    .strip_prefix(source_dir)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let qualified_name = if prefix.is_empty() {
+                    relative_name
+                } else {
+                    format!("{prefix}/{relative_name}")
+                };
+                entries.push((qualified_name, disk_path, ftype));
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let method = EntryCompressionStrategy::from(opts).resolved_compression_method();
+        for (name, path, ftype) in entries {
+            if ftype.is_symlink() {
+                let target = std::fs::read_link(&path).with_context(|| {
+                    format!("failed reading symlink target at {}", path.display())
+                })?;
+                let target_str = target.to_string_lossy().replace('\\', "/");
+                let sym_opts = FileOptions::default().compression_method(CompressionMethod::Stored);
+                self.archive_writer
+                    .add_symlink(&name, target_str, sym_opts)
+                    .with_context(|| format!("failed adding symlink entry '{name}' to archive"))?;
+            } else {
+                let rel_in_dir = path
+                    .strip_prefix(source_dir)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let is_explicit_exec = executable_relpaths
+                    .iter()
+                    .any(|&e| rel_in_dir == e || rel_in_dir.ends_with(&format!("/{e}")));
+                let unix_mode = detect_unix_mode_for_bundle_file(&path, is_explicit_exec);
+                let file_opts = FileOptions::default()
+                    .compression_method(method)
+                    .unix_permissions(unix_mode);
+                self.archive_writer
+                    .start_file(&name, file_opts)
+                    .with_context(|| format!("failed creating zip entry '{name}'"))?;
+                let mut handle = File::open(&path).with_context(|| {
+                    format!("failed opening file payload at {}", path.display())
+                })?;
+                std::io::copy(&mut handle, &mut self.archive_writer)
+                    .with_context(|| format!("failed streaming payload for '{name}'"))?;
+            }
         }
         Ok(())
     }
@@ -185,27 +257,27 @@ impl<W: Write + Seek> AlignedArchiveSink<W> {
     pub fn new(writer: W) -> Self {
         Self {
             archive_writer: ZipWriter::new(writer),
-            recorded_offsets: Vec::new(),
         }
     }
 
-    pub fn recorded_offsets(&self) -> &[ArchiveEntryOffset] {
-        &self.recorded_offsets
-    }
-
-    pub fn write_entry(
+    pub fn write_entry_reader<R: Read>(
         &mut self,
         name: &str,
-        data: &[u8],
+        reader: &mut R,
         strategy: EntryCompressionStrategy,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let align_val = strategy.boundary_alignment();
         let method_kind = strategy.resolved_compression_method();
         let entry_opts = FileOptions::default().compression_method(method_kind);
 
         if align_val > 1 {
+            let align_u16 = u16::try_from(align_val).with_context(|| {
+                format!(
+                    "ZIP entry '{name}' alignment {align_val} exceeds maximum u16 alignment (65535)"
+                )
+            })?;
             self.archive_writer
-                .start_file_aligned(name, entry_opts, align_val as u16)
+                .start_file_aligned(name, entry_opts, align_u16)
                 .with_context(|| {
                     format!("failed creating aligned zip item '{name}' boundary={align_val}")
                 })?;
@@ -215,10 +287,19 @@ impl<W: Write + Seek> AlignedArchiveSink<W> {
                 .with_context(|| format!("failed creating zip entry '{name}'"))?;
         }
 
-        self.archive_writer
-            .write_all(data)
-            .with_context(|| format!("failed writing payload for '{name}'"))?;
+        let written = std::io::copy(reader, &mut self.archive_writer)
+            .with_context(|| format!("failed streaming payload for '{name}'"))?;
+        Ok(written)
+    }
 
+    pub fn write_entry(
+        &mut self,
+        name: &str,
+        data: &[u8],
+        strategy: EntryCompressionStrategy,
+    ) -> Result<()> {
+        let mut cursor = std::io::Cursor::new(data);
+        self.write_entry_reader(name, &mut cursor, strategy)?;
         Ok(())
     }
 
@@ -239,12 +320,12 @@ impl<W: Write + Seek> AlignedArchiveSink<W> {
                 } else {
                     format!("{prefix}/{rel}")
                 };
-                let raw_data = std::fs::read(current).with_context(|| {
-                    format!("failed reading file payload at {}", current.display())
+                let mut handle = File::open(current).with_context(|| {
+                    format!("failed opening file payload at {}", current.display())
                 })?;
-                self.write_entry(
+                self.write_entry_reader(
                     &qualified,
-                    &raw_data,
+                    &mut handle,
                     EntryCompressionStrategy::CompressedDeflate,
                 )?;
             }
@@ -295,8 +376,36 @@ pub fn unpack_archive_stream_with_strip(
 
         let output_destination = destination_dir.join(&stripped);
 
-        // Security: Ensure parent directory exists and resides strictly within canonical destination
+        // Security: Verify existing ancestor directories are strictly contained BEFORE
+        // create_dir_all so a pre-existing escaping symlink cannot create directories outside root.
         if let Some(parent) = output_destination.parent() {
+            let mut existing = parent;
+            while std::fs::symlink_metadata(existing).is_err() {
+                match existing.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => existing = p,
+                    _ => break,
+                }
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(existing) {
+                if meta.file_type().is_symlink() {
+                    anyhow::bail!(
+                        "Security violation: Zip Slip path traversal detected for '{name_string}' via pre-existing symlink ancestor `{}`",
+                        existing.display()
+                    );
+                }
+                let canon_existing = dunce::canonicalize(existing).with_context(|| {
+                    format!(
+                        "Failed to canonicalize existing ancestor `{}` during extraction",
+                        existing.display()
+                    )
+                })?;
+                if !canon_existing.starts_with(&canonical_dest) {
+                    anyhow::bail!(
+                        "Security violation: Zip Slip path traversal detected for '{name_string}' via pre-existing symlink ancestor `{}`",
+                        canon_existing.display()
+                    );
+                }
+            }
             std::fs::create_dir_all(parent)?;
             let canon_parent = dunce::canonicalize(parent).with_context(|| {
                 format!(
@@ -312,7 +421,16 @@ pub fn unpack_archive_stream_with_strip(
             }
         }
 
-        // Security: If destination path already exists on disk (e.g. symlink), ensure it does not escape
+        // Security: Reject pre-existing symlinks (including dangling ones) so File::create
+        // cannot follow a dangling symlink outside canonical_dest.
+        if let Ok(meta) = std::fs::symlink_metadata(&output_destination) {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!(
+                    "Security violation: destination `{}` is a pre-existing symlink",
+                    output_destination.display()
+                );
+            }
+        }
         if let Ok(canon_path) = dunce::canonicalize(&output_destination) {
             if !canon_path.starts_with(&canonical_dest) {
                 anyhow::bail!(
@@ -328,9 +446,17 @@ pub fn unpack_archive_stream_with_strip(
         }
 
         if let Some(unix_mode) = entry_file.unix_mode() {
-            if (unix_mode & 0o120000) == 0o120000 {
+            if (unix_mode & 0o170000) == 0o120000 {
+                const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
                 let mut link_target = Vec::new();
-                entry_file.read_to_end(&mut link_target)?;
+                entry_file
+                    .take(MAX_SYMLINK_TARGET_BYTES + 1)
+                    .read_to_end(&mut link_target)?;
+                if link_target.len() as u64 > MAX_SYMLINK_TARGET_BYTES {
+                    anyhow::bail!(
+                        "Security violation: symlink target in '{name_string}' exceeds {MAX_SYMLINK_TARGET_BYTES} bytes"
+                    );
+                }
                 let link_str = std::str::from_utf8(&link_target)?;
                 pending_symlinks.push((PathBuf::from(link_str), output_destination));
                 continue;
@@ -344,28 +470,158 @@ pub fn unpack_archive_stream_with_strip(
         {
             use std::os::unix::fs::PermissionsExt;
             if let Some(unix_mode) = entry_file.unix_mode() {
-                if (unix_mode & 0o120000) != 0o120000 && output_destination.exists() {
+                if (unix_mode & 0o170000) != 0o120000 && output_destination.exists() {
                     let _ = std::fs::set_permissions(
                         &output_destination,
-                        std::fs::Permissions::from_mode(unix_mode),
+                        std::fs::Permissions::from_mode(unix_mode & 0o7777),
                     );
                 }
             }
         }
     }
 
-    for (target_path, link_path) in pending_symlinks {
-        let resolved_src = if target_path.is_relative() {
-            link_path
-                .parent()
-                .map(|p| p.join(&target_path))
-                .unwrap_or_else(|| target_path.clone())
-        } else {
-            target_path.clone()
-        };
-        crate::symlink::copy_symlink_entry(&target_path, &resolved_src, &link_path)?;
+    for (target_path, link_path) in &pending_symlinks {
+        let resolved_src =
+            validate_contained_symlink_target(&canonical_dest, link_path, target_path)?;
+        crate::symlink::copy_symlink_entry(target_path, &resolved_src, link_path)?;
     }
 
+    verify_extracted_symlinks_contained(&canonical_dest, &pending_symlinks)?;
+
+    Ok(())
+}
+
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Resolves `start_dir` + `rel_target` step by step, following any existing
+/// symlinks on disk (up to `MAX_SYMLINK_HOPS`) before applying `..` so
+/// chained symlinks cannot bypass lexical containment.
+fn resolve_contained_path(
+    canonical_root: &Path,
+    start_dir: &Path,
+    rel_target: &Path,
+    hops: &mut usize,
+) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let mut current = start_dir.to_path_buf();
+    for comp in rel_target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                current.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&current) {
+                    if meta.file_type().is_symlink() {
+                        *hops += 1;
+                        anyhow::ensure!(
+                            *hops <= MAX_SYMLINK_HOPS,
+                            "Security violation: symlink loop exceeded {MAX_SYMLINK_HOPS} hops at `{}`",
+                            current.display()
+                        );
+                        let link_dest = std::fs::read_link(&current)?;
+                        anyhow::ensure!(
+                            !link_dest.is_absolute(),
+                            "Security violation: chained symlink `{}` points to absolute path `{}`",
+                            current.display(),
+                            link_dest.display()
+                        );
+                        let parent = current.parent().unwrap_or(canonical_root).to_path_buf();
+                        current =
+                            resolve_contained_path(canonical_root, &parent, &link_dest, hops)?;
+                    }
+                }
+            }
+            Component::ParentDir => {
+                let popped = current.pop();
+                anyhow::ensure!(
+                    popped && current.starts_with(canonical_root),
+                    "Security violation: link target `{}` escapes extraction root `{}`",
+                    rel_target.display(),
+                    canonical_root.display()
+                );
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!(
+                    "Security violation: non-relative link target `{}` is prohibited",
+                    rel_target.display()
+                );
+            }
+        }
+    }
+
+    anyhow::ensure!(
+        current.starts_with(canonical_root),
+        "Security violation: resolved link target `{}` escapes extraction root `{}`",
+        current.display(),
+        canonical_root.display()
+    );
+    Ok(current)
+}
+
+/// Validates that a symlink or hardlink at `link_path` pointing to `target`
+/// remains strictly inside `canonical_root` both lexically and after resolving
+/// any existing on-disk symlinks.
+pub fn validate_contained_symlink_target(
+    canonical_root: &Path,
+    link_path: &Path,
+    target: &Path,
+) -> Result<PathBuf> {
+    anyhow::ensure!(
+        !target.is_absolute(),
+        "Security violation: absolute link target `{}` is prohibited in archive extraction",
+        target.display()
+    );
+
+    let link_parent = link_path.parent().unwrap_or(canonical_root);
+    let canon_parent =
+        dunce::canonicalize(link_parent).unwrap_or_else(|_| link_parent.to_path_buf());
+    anyhow::ensure!(
+        canon_parent.starts_with(canonical_root),
+        "Security violation: link parent `{}` escapes extraction root `{}`",
+        canon_parent.display(),
+        canonical_root.display()
+    );
+
+    let mut hops = 0usize;
+    let resolved = resolve_contained_path(canonical_root, &canon_parent, target, &mut hops)?;
+
+    if let Ok(canon_resolved) = dunce::canonicalize(&resolved) {
+        anyhow::ensure!(
+            canon_resolved.starts_with(canonical_root),
+            "Security violation: canonical link target `{}` escapes extraction root `{}`",
+            canon_resolved.display(),
+            canonical_root.display()
+        );
+        return Ok(canon_resolved);
+    }
+
+    Ok(resolved)
+}
+
+/// Post-extraction pass over all created symlinks to catch reverse-order
+/// symlink chains (`escape` created before `link1`).
+pub fn verify_extracted_symlinks_contained(
+    canonical_root: &Path,
+    created_links: &[(PathBuf, PathBuf)], // (target, link_path)
+) -> Result<()> {
+    let mut first_err: Option<anyhow::Error> = None;
+    for (target, link_path) in created_links {
+        if let Err(err) = validate_contained_symlink_target(canonical_root, link_path, target) {
+            if let Ok(meta) = std::fs::symlink_metadata(link_path) {
+                if meta.file_type().is_dir() {
+                    let _ = std::fs::remove_dir_all(link_path);
+                } else if std::fs::remove_file(link_path).is_err() {
+                    let _ = std::fs::remove_dir(link_path);
+                }
+            }
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -382,7 +638,11 @@ pub fn unpack_single_entry_secure(archive_path: &Path, entry_name: &str) -> Resu
             archive_path.display()
         )
     })?;
-    let mut buffer = Vec::with_capacity(entry.size() as usize);
+    const MAX_PREALLOC_BYTES: usize = 16 * 1024 * 1024;
+    let initial_cap = usize::try_from(entry.size())
+        .unwrap_or(MAX_PREALLOC_BYTES)
+        .min(MAX_PREALLOC_BYTES);
+    let mut buffer = Vec::with_capacity(initial_cap);
     entry.read_to_end(&mut buffer)?;
     Ok(buffer)
 }
@@ -509,7 +769,6 @@ impl BoundaryZipArchive {
     pub fn append_file(file: File, _compress: bool) -> Result<Self> {
         Ok(Self(AlignedArchiveSink {
             archive_writer: ZipWriter::new_append(file)?,
-            recorded_offsets: Vec::new(),
         }))
     }
 
@@ -590,6 +849,22 @@ impl BoundaryZipArchive {
         self.0.write_directory_entry(source, dest, opts)
     }
 
+    pub fn add_directory_preserving_unix_metadata(
+        &mut self,
+        source: &Path,
+        dest: &Path,
+        opts: ArchiveEntryOptions,
+        executable_relpaths: &[&str],
+    ) -> Result<()> {
+        let normalized_prefix = normalize_zip_entry_path(dest)?;
+        self.0.ingest_directory_preserving_unix_metadata(
+            &normalized_prefix,
+            source,
+            opts,
+            executable_relpaths,
+        )
+    }
+
     pub fn finish(self) -> Result<()> {
         self.finalize_archive()
     }
@@ -610,5 +885,229 @@ impl Write for BoundaryZipArchive {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.0.flush()
+    }
+}
+
+fn detect_unix_mode_for_bundle_file(path: &Path, is_explicit_exec: bool) -> u32 {
+    if is_explicit_exec {
+        return 0o755;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode != 0 {
+                return mode;
+            }
+        }
+    }
+    // Host-agnostic Mach-O / universal binary detection so Windows hosts also set 0o755
+    if let Ok(mut f) = File::open(path) {
+        let mut header = [0u8; 8];
+        if f.read_exact(&mut header).is_ok() {
+            let magic = [header[0], header[1], header[2], header[3]];
+            let is_macho = match magic {
+                [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xbe, 0xba, 0xfe, 0xca] => true,
+                // 0xCAFEBABE is shared by Mach-O universal fat headers (nfat_arch < 32)
+                // and Java .class files (major version >= 45 in bytes 6..8).
+                [0xca, 0xfe, 0xba, 0xbe] => {
+                    let nfat_arch =
+                        u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+                    nfat_arch > 0 && nfat_arch < 32
+                }
+                _ => false,
+            };
+            if is_macho {
+                return 0o755;
+            }
+        }
+    }
+    0o644
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    fn write_symlink_zip(zip_path: &Path, entries: &[(&str, bool, &[u8])]) -> Result<()> {
+        let f = File::create(zip_path)?;
+        let mut w = ZipWriter::new(f);
+        for &(name, is_symlink, content) in entries {
+            if is_symlink {
+                let opts = FileOptions::default().compression_method(CompressionMethod::Stored);
+                w.add_symlink(name, std::str::from_utf8(content)?, opts)?;
+            } else {
+                let opts = FileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .unix_permissions(0o644);
+                w.start_file(name, opts)?;
+                w.write_all(content)?;
+            }
+        }
+        w.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_zip_rejects_absolute_and_parent_escaping_symlinks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let abs_zip = dir.path().join("abs.zip");
+        write_symlink_zip(&abs_zip, &[("evil_abs", true, b"/etc/passwd")])?;
+        let out_abs = dir.path().join("out_abs");
+        let err = unpack_archive_stream_with_strip(&abs_zip, &out_abs, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("Security violation"),
+            "unexpected error: {err}"
+        );
+        assert!(!out_abs.join("evil_abs").exists());
+
+        let rel_zip = dir.path().join("rel.zip");
+        write_symlink_zip(&rel_zip, &[("sub/evil_rel", true, b"../../../outside.txt")])?;
+        let out_rel = dir.path().join("out_rel");
+        let err = unpack_archive_stream_with_strip(&rel_zip, &out_rel, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("Security violation"),
+            "unexpected error: {err}"
+        );
+        assert!(!out_rel.join("sub/evil_rel").exists());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_zip_allows_valid_internal_relative_symlink() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ok_zip = dir.path().join("ok.zip");
+        write_symlink_zip(
+            &ok_zip,
+            &[
+                ("dir/target.txt", false, b"ok-content"),
+                ("dir/link.txt", true, b"target.txt"),
+                ("dir/sub/up.txt", true, b"../target.txt"),
+            ],
+        )?;
+        let out = dir.path().join("out_ok");
+        unpack_archive_stream_with_strip(&ok_zip, &out, 0)?;
+
+        assert_eq!(
+            std::fs::read_to_string(out.join("dir/link.txt"))?,
+            "ok-content"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("dir/sub/up.txt"))?,
+            "ok-content"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_zip_rejects_chained_symlink_escape_forward_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let zip_path = dir.path().join("chained_forward.zip");
+        write_symlink_zip(
+            &zip_path,
+            &[
+                ("a/b/c/d/link1", true, b"../../../.."),
+                ("escape", true, b"a/b/c/d/link1/../../../../etc/passwd"),
+            ],
+        )?;
+        let out = dir.path().join("out_forward");
+        let err = unpack_archive_stream_with_strip(&zip_path, &out, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("Security violation"),
+            "expected security violation, got: {err}"
+        );
+        assert!(std::fs::symlink_metadata(out.join("escape")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_zip_rejects_chained_symlink_escape_reverse_order() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let zip_path = dir.path().join("chained_reverse.zip");
+        write_symlink_zip(
+            &zip_path,
+            &[
+                ("escape", true, b"a/b/c/d/link1/../../../../etc/passwd"),
+                ("a/b/c/d/link1", true, b"../../../.."),
+            ],
+        )?;
+        let out = dir.path().join("out_reverse");
+        let err = unpack_archive_stream_with_strip(&zip_path, &out, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("Security violation"),
+            "expected security violation, got: {err}"
+        );
+        assert!(
+            std::fs::symlink_metadata(out.join("escape")).is_err(),
+            "escaping symlink must be removed after post-extraction check fails"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_zip_rejects_symlink_loop_without_overflow() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let zip_path = dir.path().join("loop.zip");
+        write_symlink_zip(&zip_path, &[("a", true, b"b"), ("b", true, b"a")])?;
+        let out = dir.path().join("out_loop");
+        let err = unpack_archive_stream_with_strip(&zip_path, &out, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink loop"),
+            "expected symlink loop error, got: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_write_file_entry_streaming_alignment() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dex_src = dir.path().join("classes.dex");
+        let so_src = dir.path().join("libapp.so");
+        std::fs::write(&dex_src, b"dex\n035\0payload-for-4-byte-alignment")?;
+        std::fs::write(&so_src, vec![0x7f; 2048])?;
+
+        let apk_path = dir.path().join("aligned.apk");
+        let mut sink = AlignedArchiveSink::create_target(&apk_path)?;
+        sink.write_entry(
+            "AndroidManifest.xml",
+            b"small-unaligned-prefix",
+            EntryCompressionStrategy::CompressedDeflate,
+        )?;
+        sink.write_file_entry(
+            &dex_src,
+            Path::new("classes.dex"),
+            ArchiveEntryOptions::Aligned(4),
+        )?;
+        sink.write_file_entry(
+            &so_src,
+            Path::new("lib/arm64-v8a/libapp.so"),
+            ArchiveEntryOptions::Aligned(16384),
+        )?;
+        sink.finalize_archive()?;
+
+        let mut reader = ZipArchive::new(File::open(&apk_path)?)?;
+        let dex_entry = reader.by_name("classes.dex")?;
+        assert_eq!(dex_entry.compression(), CompressionMethod::Stored);
+        assert_eq!(
+            dex_entry.data_start() % 4,
+            0,
+            "DEX entry must be 4-byte aligned"
+        );
+        drop(dex_entry);
+
+        let so_entry = reader.by_name("lib/arm64-v8a/libapp.so")?;
+        assert_eq!(so_entry.compression(), CompressionMethod::Stored);
+        assert_eq!(
+            so_entry.data_start() % 16384,
+            0,
+            "Native .so entry must be 16 KiB page-aligned"
+        );
+        Ok(())
     }
 }

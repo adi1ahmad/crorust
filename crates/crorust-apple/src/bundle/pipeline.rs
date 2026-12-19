@@ -26,13 +26,16 @@ pub struct PackageOutputDescriptor {
 }
 
 pub fn assemble_darwin_package(spec: &DarwinPackageSpec) -> Result<PackageOutputDescriptor> {
-    let mut bundle = AppleBundleContainer::new(spec.output_dir, spec.metadata.clone())
-        .with_context(|| {
-            format!(
-                "failed to initialize Darwin app bundle at {}",
-                spec.output_dir.display()
-            )
-        })?;
+    let mut metadata = spec.metadata.clone();
+    if metadata.bundle_name.is_none() && !spec.bundle_name.is_empty() {
+        metadata.bundle_name = Some(spec.bundle_name.to_string());
+    }
+    let mut bundle = AppleBundleContainer::new(spec.output_dir, metadata).with_context(|| {
+        format!(
+            "failed to initialize Darwin app bundle at {}",
+            spec.output_dir.display()
+        )
+    })?;
 
     bundle
         .stage_executable_binary(spec.executable_binary)
@@ -58,6 +61,16 @@ pub fn assemble_darwin_package(spec: &DarwinPackageSpec) -> Result<PackageOutput
         })?;
     }
 
+    if let Some(profile_path) = spec.provisioning_profile {
+        let profile_bytes = std::fs::read(profile_path).with_context(|| {
+            format!(
+                "failed reading provisioning profile `{}`",
+                profile_path.display()
+            )
+        })?;
+        bundle.install_provisioning_profile(&profile_bytes)?;
+    }
+
     bundle
         .finalize_bundle(spec.signing_identity.cloned())
         .context("failed to codesign and finalize Darwin app bundle")?;
@@ -68,19 +81,43 @@ pub fn assemble_darwin_package(spec: &DarwinPackageSpec) -> Result<PackageOutput
     let mut total_size = 0u64;
     let mut buffer = [0u8; 131072];
 
-    for entry in walkdir::WalkDir::new(&appdir).into_iter().flatten() {
-        if entry.path().is_file() {
-            if let Ok(mut f) = std::fs::File::open(entry.path()) {
-                if let Ok(meta) = f.metadata() {
-                    total_size += meta.len();
-                }
-                while let Ok(n) = f.read(&mut buffer) {
-                    if n == 0 {
-                        break;
-                    }
-                    hasher.update(&buffer[..n]);
-                }
+    let mut file_paths: Vec<PathBuf> = Vec::new();
+    for entry in walkdir::WalkDir::new(&appdir) {
+        let entry = entry.with_context(|| {
+            format!(
+                "failed walking Darwin bundle directory `{}`",
+                appdir.display()
+            )
+        })?;
+        if entry.file_type().is_file() {
+            file_paths.push(entry.into_path());
+        }
+    }
+    file_paths.sort();
+
+    for path in file_paths {
+        let rel = path.strip_prefix(&appdir).unwrap_or(&path);
+        let normalized = rel.to_string_lossy().replace('\\', "/");
+        hasher.update(normalized.as_bytes());
+        hasher.update([0u8]);
+        let mut f = std::fs::File::open(&path).with_context(|| {
+            format!(
+                "failed opening bundled file `{}` for hashing",
+                path.display()
+            )
+        })?;
+        total_size += f.metadata()?.len();
+        loop {
+            let n = f.read(&mut buffer).with_context(|| {
+                format!(
+                    "failed reading bundled file `{}` for hashing",
+                    path.display()
+                )
+            })?;
+            if n == 0 {
+                break;
             }
+            hasher.update(&buffer[..n]);
         }
     }
     let digest_hex = hex::encode(hasher.finalize());

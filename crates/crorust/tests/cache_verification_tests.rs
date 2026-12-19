@@ -102,3 +102,25 @@ fn test_verify_installed_tool_succeeds_when_complete_and_binaries_present() {
     let res = mgr.verify_installed_tool(&artifact, &tool_dir);
     assert!(res.is_ok(), "Verification should succeed: {:?}", res.err());
 }
+
+#[test]
+fn test_clean_cache_preserves_unversioned_complete_sysroot() {
+    let temp = TempDir::new().unwrap();
+    let cache_root = temp.path().join("cache");
+    let macos_sdk = cache_root.join("sysroots").join("MacOSX.sdk");
+    fs::create_dir_all(macos_sdk.join("usr/include")).unwrap();
+    fs::write(macos_sdk.join(".complete"), b"ok\n").unwrap();
+    let header = macos_sdk.join("usr/include/stdio.h");
+    fs::write(&header, b"// stdio").unwrap();
+
+    let (removed, _freed) = crorust::commands::i::audit_and_clean_cache(&cache_root, "test")
+        .expect("cache audit succeeds");
+    assert_eq!(
+        removed, 0,
+        "unversioned complete SDK must not be treated as incomplete version subdirs"
+    );
+    assert!(
+        header.is_file(),
+        "SDK contents under usr/ must be preserved"
+    );
+}

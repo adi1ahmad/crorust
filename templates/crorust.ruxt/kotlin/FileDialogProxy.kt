@@ -33,6 +33,13 @@ class SafeOpenMultipleDocuments : ActivityResultContracts.OpenMultipleDocuments(
 object FileDialogProxy {
 
     private var launcher: ActivityResultLauncher<Array<String>>? = null
+    private val ioExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    private fun sanitizeDisplayName(raw: String?): String {
+        val base = raw?.substringAfterLast('/')?.substringAfterLast('\\')?.trim()
+        val cleaned = base?.replace(Regex("[^A-Za-z0-9._-]"), "_")?.trimStart('.')
+        return if (cleaned.isNullOrEmpty()) "picked_file" else cleaned
+    }
 
     /** Call from MainActivity.onCreate() before super.onCreate(). */
     @JvmStatic
@@ -41,10 +48,23 @@ object FileDialogProxy {
             SafeOpenMultipleDocuments()
         ) { uris: List<Uri> ->
             android.util.Log.i("FileDialogProxy", "onFilesSelected uris count: ${uris.size}")
-            val paths: Array<String> = uris.mapNotNull { toPath(it) }.toTypedArray()
-            android.util.Log.i("FileDialogProxy", "materialized paths count: ${paths.size}")
-            RustBridge.onFilesSelected(paths)
+            if (uris.isEmpty()) {
+                RustBridge.onFilesSelected(emptyArray())
+                return@registerForActivityResult
+            }
+            ioExecutor.execute {
+                val paths: Array<String> = uris.mapNotNull { toPath(it) }.toTypedArray()
+                android.util.Log.i("FileDialogProxy", "materialized paths count: ${paths.size}")
+                RustBridge.onFilesSelected(paths)
+            }
         }
+    }
+
+    /** Call from MainActivity.onDestroy() to release the Activity reference. */
+    @JvmStatic
+    fun unregisterLauncher() {
+        launcher?.unregister()
+        launcher = null
     }
 
     @JvmStatic
@@ -78,13 +98,16 @@ object FileDialogProxy {
                 android.util.Log.e("FileDialogProxy", "toPath: openInputStream returned null")
                 return null
             }
-            val name = ctx.contentResolver.query(uri, null, null, null, null)?.use {
+            val rawName = ctx.contentResolver.query(uri, null, null, null, null)?.use {
                 if (it.moveToFirst()) {
                     val idx = it.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
                     if (idx >= 0) it.getString(idx) else null
                 } else null
-            } ?: "picked_file"
-            val out = java.io.File(ctx.cacheDir, name)
+            }
+            val safeName = sanitizeDisplayName(rawName)
+            val uniqueDir = java.io.File(ctx.cacheDir, "picked_${java.util.UUID.randomUUID()}")
+            uniqueDir.mkdirs()
+            val out = java.io.File(uniqueDir, safeName)
             input.use { inStream ->
                 out.outputStream().use { inStream.copyTo(it) }
             }

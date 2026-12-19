@@ -77,7 +77,27 @@ impl PlatformPackager for AndroidPackager {
             {
                 lib_paths.push(lib);
             }
+            let current_abi = target.android_target_abi().as_str();
+            for runtime_rel_path in env
+                .manifest_config()
+                .external_runtime_libs(env.build_target().target_platform())
+            {
+                let candidate_dir = env
+                    .cargo_session()
+                    .package_root_path()
+                    .join(runtime_rel_path)
+                    .join(current_abi);
+                if let Ok(dir_iter) = std::fs::read_dir(&candidate_dir) {
+                    for entry in dir_iter.flatten() {
+                        let p = entry.path();
+                        if p.is_file() && p.extension() == Some(OsStr::new("so")) {
+                            lib_paths.push(p);
+                        }
+                    }
+                }
+            }
         }
+        lib_paths.sort();
 
         let kotlin_src_dir = env.cargo_session().package_root_path().join("kotlin");
         let min_sdk = env
@@ -102,19 +122,23 @@ impl PlatformPackager for AndroidPackager {
         let unpacked_aars_dir = ctx.platform_dir.join("unpacked_aars");
         let r_concat = collect_unpacked_r_symbols(&unpacked_aars_dir);
 
+        let deps_for_stamp = crate::android::compiler::deps_with_lockfile(
+            &env.manifest_config().android_platform_config().dependencies,
+            env.cargo_session().package_root_path(),
+        );
+        let android_cfg = env.manifest_config().android_platform_config();
+        let root_package = android_cfg.manifest.package.as_deref().unwrap_or("app");
         let dex_stamp = AndroidBytecodeStamp::compute(
             std::slice::from_ref(&kotlin_src_dir),
-            &env.manifest_config().android_platform_config().dependencies,
+            &deps_for_stamp,
             &r_concat,
             min_sdk,
-            env.manifest_config()
-                .android_platform_config()
-                .manifest
-                .sdk
-                .target_sdk_version
-                .unwrap_or(34),
+            android_cfg.manifest.sdk.target_sdk_version.unwrap_or(34),
             desugar_enabled,
             desugar_rules_hash,
+            root_package,
+            android_cfg.jvm_target(),
+            android_cfg.kotlin_version(),
         )?;
 
         let prev_stamp = PackagingStamp::load(&stamp_path);
@@ -126,7 +150,9 @@ impl PlatformPackager for AndroidPackager {
             Some(dex_stamp.fingerprint()),
             prev_stamp.as_ref(),
         )?;
-        let decision = if env.build_target().package_format() == PackageFormat::Apk {
+        let decision = if env.build_target().package_format() == PackageFormat::Apk
+            && !env.build_target().is_android_gradle_enabled()
+        {
             current_stamp.evaluate(prev_stamp.as_ref(), &out)
         } else {
             IncrementalDecision::FullRebuild
@@ -273,6 +299,7 @@ impl PlatformPackager for AndroidPackager {
         }
 
         if env.build_target().is_android_gradle_enabled() {
+            let _ = std::fs::remove_file(ctx.platform_dir.join(PackagingStamp::FILE_NAME));
             crate::android::gradle::build(env, libraries.clone(), &out)?;
             return Ok(PackagingOutput::single(out));
         }
@@ -290,6 +317,24 @@ impl PlatformPackager for AndroidPackager {
                 tracing::debug!(
                     "Fast-path Android repackaging: cloning non-lib APK entries and updating native libraries"
                 );
+                if !env
+                    .manifest_config()
+                    .android_platform_config()
+                    .dependencies
+                    .is_empty()
+                {
+                    let target_abis: HashSet<_> = env
+                        .build_target()
+                        .iter_compile_targets()
+                        .map(|t| t.android_target_abi())
+                        .collect();
+                    let unpacked_aars_dir = env.target_platform_dir().join("unpacked_aars");
+                    for (abi, lib_path) in
+                        collect_cached_aar_native_libs(&unpacked_aars_dir, &target_abis)
+                    {
+                        libraries.push((abi, lib_path));
+                    }
+                }
                 AndroidPackageContainer::repackage_libs(
                     &out,
                     &libraries,
@@ -324,7 +369,7 @@ impl PlatformPackager for AndroidPackager {
                 }
 
                 let kotlin_src_dir = env.cargo_session().package_root_path().join("kotlin");
-                let mut asset_roots: Vec<PathBuf> = env
+                let project_asset_roots: Vec<PathBuf> = env
                     .manifest_config()
                     .android_platform_config()
                     .assets
@@ -335,14 +380,18 @@ impl PlatformPackager for AndroidPackager {
                             .join(a.source_path())
                     })
                     .collect();
+                let mut asset_roots = project_asset_roots.clone();
                 asset_roots.extend(resolved_deps.asset_dirs.iter().cloned());
                 let has_user_kotlin = kotlin_src_dir.exists()
-                    && kotlin_src_dir.read_dir()?.filter_map(|e| e.ok()).any(|e| {
-                        let p = e.path();
-                        p.is_file()
-                            && p.extension()
-                                .is_some_and(|ext| ext == "kt" || ext == "java")
-                    });
+                    && walkdir::WalkDir::new(&kotlin_src_dir)
+                        .into_iter()
+                        .filter_map(|e| e.ok())
+                        .any(|e| {
+                            e.file_type().is_file()
+                                && e.path()
+                                    .extension()
+                                    .is_some_and(|ext| ext == "kt" || ext == "java")
+                        });
 
                 let (dex_paths, mut resource_symbols): (
                     Vec<PathBuf>,
@@ -423,8 +472,42 @@ impl PlatformPackager for AndroidPackager {
                 if env.build_target().package_format() == PackageFormat::Aab {
                     let mut aab = Aab::new(out.clone(), manifest)?;
                     aab.add_bundle_config()?;
-                    aab.add_manifest()?;
+                    aab.add_manifest_with_symbols(resource_symbols.as_ref())?;
                     aab.add_resources(env.app_icon_path(), resource_symbols.as_ref())?;
+
+                    if !aar_files.is_empty() {
+                        let mut res_table = crorust_android::ResourceCatalogTable::default();
+                        res_table.import_apk(&env.resolve_android_jar())?;
+                        for (src_path, apk_rel_path) in aar_files.values() {
+                            let dest = Path::new(apk_rel_path);
+                            if !is_raw_res_path(apk_rel_path)
+                                && src_path.extension().is_some_and(|e| e == "xml")
+                            {
+                                let xml_content =
+                                    std::fs::read_to_string(src_path).with_context(|| {
+                                        format!(
+                                            "Failed reading AAR XML resource `{}` for AAB compilation",
+                                            src_path.display()
+                                        )
+                                    })?;
+                                let proto_bytes =
+                                    crorust_android::aab::proto::encode_xml_resource_proto(
+                                        &xml_content,
+                                        &res_table,
+                                        resource_symbols.as_ref(),
+                                    )
+                                    .with_context(|| {
+                                        format!(
+                                            "Failed compiling AAR XML resource `{}` to proto-XML for AAB",
+                                            src_path.display()
+                                        )
+                                    })?;
+                                aab.add_resource_bytes(dest, proto_bytes)?;
+                                continue;
+                            }
+                            aab.add_resource_file(src_path, dest)?;
+                        }
+                    }
 
                     for (idx, dex_path) in dex_paths.iter().enumerate() {
                         aab.add_dex(dex_path, idx)?;
@@ -487,6 +570,9 @@ impl PlatformPackager for AndroidPackager {
 
                     aab.finish(env.build_target().target_signer().cloned())?;
                 } else {
+                    let default_theme =
+                        resolve_apk_default_theme(manifest.application.theme.as_deref())
+                            .map(str::to_string);
                     let mut apk = AndroidPackageContainer::new(
                         out.clone(),
                         manifest,
@@ -496,7 +582,7 @@ impl PlatformPackager for AndroidPackager {
                     apk.bundle_resources_with_symbols(
                         env.app_icon_path(),
                         &env.resolve_android_jar(),
-                        Some("Theme.AppCompat.NoActionBar"),
+                        default_theme.as_deref(),
                         resource_symbols.as_ref(),
                     )?;
 
@@ -505,7 +591,9 @@ impl PlatformPackager for AndroidPackager {
 
                     for (src_path, apk_rel_path) in aar_files.values() {
                         let dest = Path::new(apk_rel_path);
-                        if src_path.extension().is_some_and(|e| e == "xml") {
+                        if !is_raw_res_path(apk_rel_path)
+                            && src_path.extension().is_some_and(|e| e == "xml")
+                        {
                             if let Ok(xml_content) = std::fs::read_to_string(src_path) {
                                 match crorust_android::compile_xml_with_symbols(
                                     &xml_content,
@@ -516,11 +604,17 @@ impl PlatformPackager for AndroidPackager {
                                         let mut axml_bytes = Vec::new();
                                         let mut cursor = std::io::Cursor::new(&mut axml_bytes);
                                         if chunk.write(&mut cursor).is_ok() {
-                                            let _ = apk.add_raw_file(
+                                            apk.add_raw_file(
                                                 dest,
                                                 ArchiveEntryOptions::Compressed,
                                                 &axml_bytes,
-                                            );
+                                            )
+                                            .with_context(|| {
+                                                format!(
+                                                    "Failed adding compiled AAR XML resource `{}` to APK",
+                                                    dest.display()
+                                                )
+                                            })?;
                                             continue;
                                         }
                                     }
@@ -534,7 +628,13 @@ impl PlatformPackager for AndroidPackager {
                                 }
                             }
                         }
-                        let _ = apk.add_file_at(src_path, dest, ArchiveEntryOptions::Compressed);
+                        apk.add_file_at(src_path, dest, ArchiveEntryOptions::Compressed)
+                            .with_context(|| {
+                                format!(
+                                    "Failed adding AAR resource `{}` to APK",
+                                    src_path.display()
+                                )
+                            })?;
                     }
 
                     for dex_path in &dex_paths {
@@ -613,25 +713,49 @@ impl PlatformPackager for AndroidPackager {
                         ) {
                             lib_paths.push(lib);
                         }
+                        let current_abi = target.android_target_abi().as_str();
+                        for runtime_rel_path in env
+                            .manifest_config()
+                            .external_runtime_libs(env.build_target().target_platform())
+                        {
+                            let candidate_dir = env
+                                .cargo_session()
+                                .package_root_path()
+                                .join(runtime_rel_path)
+                                .join(current_abi);
+                            if let Ok(dir_iter) = std::fs::read_dir(&candidate_dir) {
+                                for entry in dir_iter.flatten() {
+                                    let p = entry.path();
+                                    if p.is_file() && p.extension() == Some(OsStr::new("so")) {
+                                        lib_paths.push(p);
+                                    }
+                                }
+                            }
+                        }
                     }
+                    lib_paths.sort();
+                    let final_deps_for_stamp = crate::android::compiler::deps_with_lockfile(
+                        &env.manifest_config().android_platform_config().dependencies,
+                        env.cargo_session().package_root_path(),
+                    );
+                    let android_cfg = env.manifest_config().android_platform_config();
+                    let root_package = android_cfg.manifest.package.as_deref().unwrap_or("app");
                     let final_dex_stamp = AndroidBytecodeStamp::compute(
                         std::slice::from_ref(&kotlin_src_dir),
-                        &env.manifest_config().android_platform_config().dependencies,
+                        &final_deps_for_stamp,
                         &final_r_concat,
                         min_sdk,
-                        env.manifest_config()
-                            .android_platform_config()
-                            .manifest
-                            .sdk
-                            .target_sdk_version
-                            .unwrap_or(34),
+                        android_cfg.manifest.sdk.target_sdk_version.unwrap_or(34),
                         desugar_enabled,
                         desugar_rules_hash,
+                        root_package,
+                        android_cfg.jvm_target(),
+                        android_cfg.kotlin_version(),
                     )?;
                     let post_stamp = PackagingStamp::compute_incremental(
                         &ctx.config_bytes,
                         env.app_icon_path(),
-                        &asset_roots,
+                        &project_asset_roots,
                         &lib_paths,
                         Some(final_dex_stamp.fingerprint()),
                         Some(&stamp),
@@ -646,13 +770,132 @@ impl PlatformPackager for AndroidPackager {
 
     fn verify(&self, artifact: &Path) -> Result<()> {
         if artifact.extension() == Some(OsStr::new("apk")) {
-            if let Ok(certs) = AndroidPackageContainer::verify_apk_target(artifact) {
-                tracing::debug!(
-                    "APK signature verified successfully with {} certificate(s)",
-                    certs.len()
-                );
-            }
+            let certs =
+                AndroidPackageContainer::verify_apk_target(artifact).with_context(|| {
+                    format!(
+                        "APK signature verification failed for {}",
+                        artifact.display()
+                    )
+                })?;
+            tracing::debug!(
+                "APK signature verified successfully with {} certificate(s)",
+                certs.len()
+            );
+            crorust_android::verify_apk_boundary_alignments(artifact).with_context(|| {
+                format!(
+                    "APK alignment verification failed for {}",
+                    artifact.display()
+                )
+            })?;
         }
         Ok(())
+    }
+}
+
+/// Resolves the theme name to pass to `AndroidPackageContainer::bundle_resources_with_symbols`.
+///
+/// - When the user did not configure a theme, default to `"Theme.AppCompat.NoActionBar"`.
+/// - When the user configured a local style (`@style/<Name>`), pass `<Name>` so the theme bag
+///   is synthesized without clobbering their choice.
+/// - When the user configured a framework theme (e.g. `@android:style/Theme.Material.NoActionBar`),
+///   return `None` so `bundle_resources_with_symbols` does not overwrite `manifest.application.theme`.
+pub fn resolve_apk_default_theme(configured_theme: Option<&str>) -> Option<&str> {
+    match configured_theme {
+        None => Some("Theme.AppCompat.NoActionBar"),
+        Some(existing) if existing.starts_with("@style/") => {
+            Some(existing.trim_start_matches("@style/"))
+        }
+        Some(_) => None,
+    }
+}
+
+/// Scans already-unpacked AAR directories (`<unpacked_aars_dir>/*/jni/<abi>/*.so`) for
+/// native libraries matching `target_abis` so `FastPathBinaryOnly` preserves AAR `.so` files.
+fn collect_cached_aar_native_libs(
+    unpacked_aars_dir: &Path,
+    target_abis: &HashSet<crorust_android::AndroidAbi>,
+) -> Vec<(crorust_android::AndroidAbi, PathBuf)> {
+    let mut libs = Vec::new();
+    let Ok(aar_entries) = std::fs::read_dir(unpacked_aars_dir) else {
+        return libs;
+    };
+    let mut aar_dirs: Vec<PathBuf> = aar_entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    aar_dirs.sort();
+
+    for aar_dir in aar_dirs {
+        let jni_dir = aar_dir.join("jni");
+        let Ok(abi_entries) = std::fs::read_dir(&jni_dir) else {
+            continue;
+        };
+        let mut abi_dirs: Vec<PathBuf> = abi_entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        abi_dirs.sort();
+
+        for abi_dir in abi_dirs {
+            let Some(abi_name) = abi_dir.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let abi = match abi_name {
+                "arm64-v8a" => crorust_android::AndroidAbi::Arm64V8a,
+                "armeabi-v7a" => crorust_android::AndroidAbi::ArmV7a,
+                "x86_64" => crorust_android::AndroidAbi::X86_64,
+                "x86" => crorust_android::AndroidAbi::X86,
+                _ => continue,
+            };
+            if !target_abis.contains(&abi) {
+                continue;
+            }
+            let Ok(so_entries) = std::fs::read_dir(&abi_dir) else {
+                continue;
+            };
+            let mut so_paths: Vec<PathBuf> = so_entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "so"))
+                .collect();
+            so_paths.sort();
+            for so in so_paths {
+                libs.push((abi, so));
+            }
+        }
+    }
+    libs
+}
+
+/// Returns true for Android `res/raw/` and `res/raw-<config>/` resource paths,
+/// which must be stored verbatim without AXML/proto-XML compilation.
+fn is_raw_res_path(apk_rel_path: &str) -> bool {
+    apk_rel_path.starts_with("res/raw/") || apk_rel_path.starts_with("res/raw-")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_collect_cached_aar_native_libs_preserves_target_abis_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let arm64 = tmp.path().join("games-activity/jni/arm64-v8a");
+        let x86 = tmp.path().join("games-activity/jni/x86");
+        std::fs::create_dir_all(&arm64).unwrap();
+        std::fs::create_dir_all(&x86).unwrap();
+        let arm64_so = arm64.join("libgame.so");
+        std::fs::write(&arm64_so, b"ELF").unwrap();
+        std::fs::write(x86.join("libgame.so"), b"ELF").unwrap();
+
+        let mut abis = HashSet::new();
+        abis.insert(crorust_android::AndroidAbi::Arm64V8a);
+        let found = collect_cached_aar_native_libs(tmp.path(), &abis);
+        assert_eq!(
+            found,
+            vec![(crorust_android::AndroidAbi::Arm64V8a, arm64_so)]
+        );
     }
 }

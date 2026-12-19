@@ -294,3 +294,1361 @@ fn test_parallel_batch_artifact_download_and_aar_jar_extraction() -> Result<()> 
 
     Ok(())
 }
+
+struct InMemoryMavenRepo {
+    files: std::collections::HashMap<String, Vec<u8>>,
+}
+
+impl Download for InMemoryMavenRepo {
+    fn download(&self, url: &str, dest: &Path) -> Result<()> {
+        if let Some(bytes) = self.files.get(url) {
+            std::fs::write(dest, bytes)?;
+            Ok(())
+        } else {
+            anyhow::bail!("404 Not Found: {url}")
+        }
+    }
+}
+
+#[test]
+fn test_parent_pom_bom_exclusions_scopes_and_kmp_gradle_module() -> Result<()> {
+    let base = "https://repo.test/maven2";
+    let mut files = std::collections::HashMap::new();
+
+    // Parent POM defining property and importing BOM
+    files.insert(
+        format!("{base}/com/example/parent/1.0.0/parent-1.0.0.pom"),
+        br#"<project>
+            <groupId>com.example</groupId>
+            <artifactId>parent</artifactId>
+            <version>1.0.0</version>
+            <packaging>pom</packaging>
+            <properties>
+                <bom.ver>2.0.0</bom.ver>
+            </properties>
+            <dependencyManagement>
+                <dependencies>
+                    <dependency>
+                        <groupId>com.example</groupId>
+                        <artifactId>my-bom</artifactId>
+                        <version>${bom.ver}</version>
+                        <type>pom</type>
+                        <scope>import</scope>
+                    </dependency>
+                </dependencies>
+            </dependencyManagement>
+        </project>"#
+            .to_vec(),
+    );
+
+    // BOM managing com.example:managed-leaf:3.1.0
+    files.insert(
+        format!("{base}/com/example/my-bom/2.0.0/my-bom-2.0.0.pom"),
+        br#"<project>
+            <groupId>com.example</groupId>
+            <artifactId>my-bom</artifactId>
+            <version>2.0.0</version>
+            <packaging>pom</packaging>
+            <dependencyManagement>
+                <dependencies>
+                    <dependency>
+                        <groupId>com.example</groupId>
+                        <artifactId>managed-leaf</artifactId>
+                        <version>3.1.0</version>
+                    </dependency>
+                </dependencies>
+            </dependencyManagement>
+        </project>"#
+            .to_vec(),
+    );
+
+    // Child lib inheriting from parent:
+    // - depends on managed-leaf (version omitted -> comes from BOM!)
+    // - depends on provided-only (scope=provided -> must NOT propagate transitively!)
+    // - depends on excluded-dep (excluded by app -> must NOT resolve!)
+    // - depends on kmp-root:1.0.0 (has Gradle .module redirecting to kmp-jvm:1.0.0!)
+    files.insert(
+        format!("{base}/com/example/child/maven-metadata.xml"),
+        b"<metadata><versioning><versions><version>1.0.0</version></versions></versioning></metadata>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/example/child/1.0.0/child-1.0.0.pom"),
+        br#"<project>
+            <parent>
+                <groupId>com.example</groupId>
+                <artifactId>parent</artifactId>
+                <version>1.0.0</version>
+            </parent>
+            <artifactId>child</artifactId>
+            <dependencies>
+                <dependency>
+                    <groupId>com.example</groupId>
+                    <artifactId>managed-leaf</artifactId>
+                </dependency>
+                <dependency>
+                    <groupId>com.example</groupId>
+                    <artifactId>provided-only</artifactId>
+                    <version>1.0.0</version>
+                    <scope>provided</scope>
+                </dependency>
+                <dependency>
+                    <groupId>com.example</groupId>
+                    <artifactId>excluded-dep</artifactId>
+                    <version>1.0.0</version>
+                </dependency>
+                <dependency>
+                    <groupId>com.example</groupId>
+                    <artifactId>kmp-root</artifactId>
+                    <version>1.0.0</version>
+                </dependency>
+            </dependencies>
+        </project>"#
+            .to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/example/child/1.0.0/child-1.0.0.jar"),
+        b"child-jar".to_vec(),
+    );
+
+    // managed-leaf:3.1.0
+    files.insert(
+        format!("{base}/com/example/managed-leaf/maven-metadata.xml"),
+        b"<metadata><versioning><versions><version>3.1.0</version></versions></versioning></metadata>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/example/managed-leaf/3.1.0/managed-leaf-3.1.0.pom"),
+        b"<project><groupId>com.example</groupId><artifactId>managed-leaf</artifactId><version>3.1.0</version></project>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/example/managed-leaf/3.1.0/managed-leaf-3.1.0.jar"),
+        b"leaf-jar".to_vec(),
+    );
+
+    // kmp-root:1.0.0 (packaging=pom + published-with-gradle-metadata + .module redirecting to kmp-jvm)
+    files.insert(
+        format!("{base}/com/example/kmp-root/maven-metadata.xml"),
+        b"<metadata><versioning><versions><version>1.0.0</version></versions></versioning></metadata>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/example/kmp-root/1.0.0/kmp-root-1.0.0.pom"),
+        b"<!-- do_not_remove: published-with-gradle-metadata --><project><groupId>com.example</groupId><artifactId>kmp-root</artifactId><version>1.0.0</version><packaging>pom</packaging></project>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/example/kmp-root/1.0.0/kmp-root-1.0.0.module"),
+        br#"{
+            "formatVersion": "1.1",
+            "variants": [{
+                "name": "jvmRuntimeElements-published",
+                "attributes": {
+                    "org.gradle.category": "library",
+                    "org.gradle.usage": "java-runtime",
+                    "org.jetbrains.kotlin.platform.type": "jvm"
+                },
+                "available-at": {
+                    "url": "../../kmp-jvm/1.0.0/kmp-jvm-1.0.0.module",
+                    "group": "com.example",
+                    "module": "kmp-jvm",
+                    "version": "1.0.0"
+                }
+            }]
+        }"#
+        .to_vec(),
+    );
+
+    // kmp-jvm:1.0.0
+    files.insert(
+        format!("{base}/com/example/kmp-jvm/maven-metadata.xml"),
+        b"<metadata><versioning><versions><version>1.0.0</version></versions></versioning></metadata>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/example/kmp-jvm/1.0.0/kmp-jvm-1.0.0.pom"),
+        b"<project><groupId>com.example</groupId><artifactId>kmp-jvm</artifactId><version>1.0.0</version></project>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/example/kmp-jvm/1.0.0/kmp-jvm-1.0.0.jar"),
+        b"kmp-jvm-jar".to_vec(),
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let mut client = RepositoryClient::new(tmp.path().to_path_buf(), InMemoryMavenRepo { files })?;
+    client.add_repository(base);
+
+    let root_pkg = MavenCoordinates::new("com.example", "app");
+    let root_ver = SemverVersion::from_str("1.0.0")?;
+    let mut child_req = DependencyRequirement::from_str("com.example:child:[1.0.0]")?;
+    child_req
+        .exclusions
+        .exclusions
+        .push(crorust_mvn::DependencyExclusion {
+            group: "com.example".into(),
+            name: "excluded-dep".into(),
+        });
+    client.add_package(root_pkg.clone(), root_ver.clone(), vec![child_req])?;
+
+    let resolved = client.resolve_detailed(root_pkg, root_ver)?;
+    let names: Vec<String> = resolved
+        .iter()
+        .map(|a| format!("{}:{}", a.coordinate, a.version))
+        .collect();
+
+    assert!(names.contains(&"com.example:child:1.0.0".to_string()));
+    assert!(names.contains(&"com.example:managed-leaf:3.1.0".to_string()));
+    assert!(names.contains(&"com.example:kmp-jvm:1.0.0".to_string()));
+    assert!(!names.iter().any(|n| n.contains("provided-only")));
+    assert!(!names.iter().any(|n| n.contains("excluded-dep")));
+
+    Ok(())
+}
+
+struct PanicDownload;
+
+impl Download for PanicDownload {
+    fn download(&self, url: &str, _dest: &Path) -> Result<()> {
+        panic!("Offline lockfile replay must NOT hit network (tried {url})");
+    }
+}
+
+#[test]
+fn test_lockfile_roundtrip_and_offline_zero_network_replay() -> Result<()> {
+    let base = "https://repo.test/maven2";
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        format!("{base}/com/acme/widget/maven-metadata.xml"),
+        b"<metadata><versioning><versions><version>1.2.3</version></versions></versioning></metadata>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/widget/1.2.3/widget-1.2.3.pom"),
+        b"<project><groupId>com.acme</groupId><artifactId>widget</artifactId><version>1.2.3</version></project>".to_vec(),
+    );
+    let jar_bytes = b"deterministic-widget-jar-bytes".to_vec();
+    files.insert(
+        format!("{base}/com/acme/widget/1.2.3/widget-1.2.3.jar"),
+        jar_bytes,
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let cache_dir = tmp.path().join("mvn-cache");
+    let lock_path = tmp.path().join(crorust_mvn::MAVEN_LOCKFILE_NAME);
+
+    // 1. Resolve online and save lockfile
+    let mut client = RepositoryClient::new(cache_dir.clone(), InMemoryMavenRepo { files })?;
+    client.add_repository(base);
+    let root_pkg = MavenCoordinates::new("com.acme", "app");
+    let root_ver = SemverVersion::from_str("1.0.0")?;
+    client.add_package(
+        root_pkg.clone(),
+        root_ver.clone(),
+        vec![DependencyRequirement::from_str("com.acme:widget:1.2.3")?],
+    )?;
+    let resolved = client.resolve_detailed(root_pkg, root_ver)?;
+    assert_eq!(resolved.len(), 1);
+    assert!(resolved[0].sha256.as_ref().is_some_and(|h| h.len() == 64));
+
+    let fp = crorust_mvn::MavenLockfile::compute_root_fingerprint(
+        &["com.acme:widget:1.2.3".to_string()],
+        &[base.to_string()],
+        "2.1.0",
+    );
+    let mut lock = crorust_mvn::MavenLockfile::from_resolved(fp.clone(), &resolved);
+    lock.save(&lock_path)?;
+
+    // 2. Reload lockfile and replay offline with PanicDownload -> 0 network calls!
+    let loaded = crorust_mvn::MavenLockfile::load(&lock_path)?.expect("lockfile must exist");
+    assert_eq!(loaded.root_fingerprint, fp);
+    let offline_client = RepositoryClient::new(cache_dir, PanicDownload)?.with_offline(true);
+    let replayed = offline_client.materialize_locked(&loaded)?;
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].sha256, resolved[0].sha256);
+    Ok(())
+}
+
+#[test]
+fn test_checksum_mismatch_rejects_tampered_artifact() -> Result<()> {
+    let base = "https://repo.test/maven2";
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        format!("{base}/com/acme/tampered/maven-metadata.xml"),
+        b"<metadata><versioning><versions><version>1.0.0</version></versions></versioning></metadata>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/tampered/1.0.0/tampered-1.0.0.pom"),
+        b"<project><groupId>com.acme</groupId><artifactId>tampered</artifactId><version>1.0.0</version></project>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/tampered/1.0.0/tampered-1.0.0.jar"),
+        b"corrupted-payload".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/tampered/1.0.0/tampered-1.0.0.jar.sha256"),
+        b"0000000000000000000000000000000000000000000000000000000000000000  tampered-1.0.0.jar"
+            .to_vec(),
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let mut client = RepositoryClient::new(tmp.path().to_path_buf(), InMemoryMavenRepo { files })?;
+    client.add_repository(base);
+    let root_pkg = MavenCoordinates::new("com.acme", "app");
+    let root_ver = SemverVersion::from_str("1.0.0")?;
+    client.add_package(
+        root_pkg.clone(),
+        root_ver.clone(),
+        vec![DependencyRequirement::from_str("com.acme:tampered:1.0.0")?],
+    )?;
+
+    let err = client
+        .resolve_detailed(root_pkg, root_ver)
+        .expect_err("tampered artifact must fail checksum verification");
+    assert!(
+        format!("{err:#}").contains("SHA-256 mismatch"),
+        "expected SHA-256 mismatch error, got: {err:#}"
+    );
+    Ok(())
+}
+
+struct UnauthorizedDownload;
+
+impl Download for UnauthorizedDownload {
+    fn download(&self, url: &str, _dest: &Path) -> Result<()> {
+        anyhow::bail!("HTTP 401 Unauthorized fetching {url}")
+    }
+}
+
+#[test]
+fn test_auth_error_401_propagates_instead_of_swallowing() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut client = RepositoryClient::new(tmp.path().to_path_buf(), UnauthorizedDownload)?;
+    client.add_repository("https://private.corp/maven2");
+    let root_pkg = MavenCoordinates::new("com.acme", "app");
+    let root_ver = SemverVersion::from_str("1.0.0")?;
+    client.add_package(
+        root_pkg.clone(),
+        root_ver.clone(),
+        vec![DependencyRequirement::from_str("com.acme:secret:[1.0.0]")?],
+    )?;
+
+    let err = client
+        .resolve_detailed(root_pkg, root_ver)
+        .expect_err("401 Unauthorized must propagate instead of returning empty POM");
+    assert!(
+        format!("{err:#}").contains("401"),
+        "expected 401 error propagation, got: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_sibling_isolated_and_multihop_exclusions() -> Result<()> {
+    let base = "https://repo.test/maven2";
+    let mut files = std::collections::HashMap::new();
+
+    let add_artifact = |files: &mut std::collections::HashMap<String, Vec<u8>>,
+                        g: &str,
+                        a: &str,
+                        v: &str,
+                        deps: &[(&str, &str, &str)]| {
+        let gp = g.replace('.', "/");
+        files.insert(
+            format!("{base}/{gp}/{a}/maven-metadata.xml"),
+            format!("<metadata><versioning><versions><version>{v}</version></versions></versioning></metadata>").into_bytes(),
+        );
+        let deps_xml: String = deps
+            .iter()
+            .map(|(dg, da, dv)| {
+                format!("<dependency><groupId>{dg}</groupId><artifactId>{da}</artifactId><version>{dv}</version></dependency>")
+            })
+            .collect();
+        files.insert(
+            format!("{base}/{gp}/{a}/{v}/{a}-{v}.pom"),
+            format!("<project><groupId>{g}</groupId><artifactId>{a}</artifactId><version>{v}</version><dependencies>{deps_xml}</dependencies></project>").into_bytes(),
+        );
+        files.insert(
+            format!("{base}/{gp}/{a}/{v}/{a}-{v}.jar"),
+            format!("{g}:{a}:{v}").into_bytes(),
+        );
+    };
+
+    // dep-a -> com.mid:mid -> org.x:only-a (should be excluded multi-hop) + org.z:kept-a (kept)
+    add_artifact(
+        &mut files,
+        "com.app",
+        "dep-a",
+        "1.0.0",
+        &[("com.mid", "mid", "[1.0.0]")],
+    );
+    add_artifact(
+        &mut files,
+        "com.mid",
+        "mid",
+        "1.0.0",
+        &[
+            ("org.x", "only-a", "[1.0.0]"),
+            ("org.z", "kept-a", "[1.0.0]"),
+        ],
+    );
+    add_artifact(&mut files, "org.x", "only-a", "1.0.0", &[]);
+    add_artifact(&mut files, "org.z", "kept-a", "1.0.0", &[]);
+
+    // dep-b -> org.x:lib -> org.y:trans (must NOT be affected by dep-a's exclusion on org.x:*)
+    add_artifact(
+        &mut files,
+        "com.app",
+        "dep-b",
+        "1.0.0",
+        &[("org.x", "lib", "[1.0.0]")],
+    );
+    add_artifact(
+        &mut files,
+        "org.x",
+        "lib",
+        "1.0.0",
+        &[("org.y", "trans", "[1.0.0]")],
+    );
+    add_artifact(&mut files, "org.y", "trans", "1.0.0", &[]);
+
+    let tmp = tempfile::tempdir()?;
+    let mut client = RepositoryClient::new(tmp.path().to_path_buf(), InMemoryMavenRepo { files })?;
+    client.add_repository(base);
+
+    let root_pkg = MavenCoordinates::new("com.app", "root");
+    let root_ver = SemverVersion::from_str("1.0.0")?;
+    let mut dep_a = DependencyRequirement::from_str("com.app:dep-a:[1.0.0]")?;
+    dep_a
+        .exclusions
+        .exclusions
+        .push(crorust_mvn::DependencyExclusion {
+            group: "org.x".into(),
+            name: "*".into(),
+        });
+    let dep_b = DependencyRequirement::from_str("com.app:dep-b:[1.0.0]")?;
+    client.add_package(root_pkg.clone(), root_ver.clone(), vec![dep_a, dep_b])?;
+
+    let resolved = client.resolve_detailed(root_pkg, root_ver)?;
+    let coords: Vec<String> = resolved.iter().map(|a| a.coordinate.to_string()).collect();
+
+    assert!(coords.contains(&"com.app:dep-a".to_string()));
+    assert!(coords.contains(&"com.mid:mid".to_string()));
+    assert!(coords.contains(&"org.z:kept-a".to_string()));
+    assert!(
+        !coords.contains(&"org.x:only-a".to_string()),
+        "multi-hop exclusion on dep-a must exclude org.x:only-a, got: {coords:?}"
+    );
+    assert!(
+        coords.contains(&"org.x:lib".to_string()),
+        "sibling dep-b must still receive org.x:lib, got: {coords:?}"
+    );
+    assert!(
+        coords.contains(&"org.y:trans".to_string()),
+        "sibling dep-b must still receive transitive org.y:trans, got: {coords:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_parent_dependencies_inherited_and_child_bom_overrides_parent_management() -> Result<()> {
+    let base = "https://repo.test/maven2";
+    let mut files = std::collections::HashMap::new();
+
+    // Parent POM with <dependencies> and <dependencyManagement>
+    files.insert(
+        format!("{base}/com/example/parent/1.0.0/parent-1.0.0.pom"),
+        br#"<project>
+            <groupId>com.example</groupId>
+            <artifactId>parent</artifactId>
+            <version>1.0.0</version>
+            <packaging>pom</packaging>
+            <dependencyManagement>
+                <dependencies>
+                    <dependency>
+                        <groupId>com.example</groupId>
+                        <artifactId>managed-lib</artifactId>
+                        <version>[1.0.0]</version>
+                    </dependency>
+                </dependencies>
+            </dependencyManagement>
+            <dependencies>
+                <dependency>
+                    <groupId>com.example</groupId>
+                    <artifactId>parent-dep</artifactId>
+                    <version>[1.0.0]</version>
+                </dependency>
+                <dependency>
+                    <groupId>com.example</groupId>
+                    <artifactId>overridden-dep</artifactId>
+                    <version>[1.0.0]</version>
+                </dependency>
+            </dependencies>
+        </project>"#
+            .to_vec(),
+    );
+
+    // Child BOM managing managed-lib at [2.0.0] (must override parent's [1.0.0])
+    files.insert(
+        format!("{base}/com/example/child-bom/1.0.0/child-bom-1.0.0.pom"),
+        br#"<project>
+            <groupId>com.example</groupId>
+            <artifactId>child-bom</artifactId>
+            <version>1.0.0</version>
+            <packaging>pom</packaging>
+            <dependencyManagement>
+                <dependencies>
+                    <dependency>
+                        <groupId>com.example</groupId>
+                        <artifactId>managed-lib</artifactId>
+                        <version>[2.0.0]</version>
+                    </dependency>
+                </dependencies>
+            </dependencyManagement>
+        </project>"#
+            .to_vec(),
+    );
+
+    // Child POM
+    files.insert(
+        format!("{base}/com/example/child/maven-metadata.xml"),
+        b"<metadata><versioning><versions><version>1.0.0</version></versions></versioning></metadata>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/example/child/1.0.0/child-1.0.0.pom"),
+        br#"<project>
+            <parent>
+                <groupId>com.example</groupId>
+                <artifactId>parent</artifactId>
+                <version>1.0.0</version>
+            </parent>
+            <artifactId>child</artifactId>
+            <dependencyManagement>
+                <dependencies>
+                    <dependency>
+                        <groupId>com.example</groupId>
+                        <artifactId>child-bom</artifactId>
+                        <version>1.0.0</version>
+                        <type>pom</type>
+                        <scope>import</scope>
+                    </dependency>
+                </dependencies>
+            </dependencyManagement>
+            <dependencies>
+                <dependency>
+                    <groupId>com.example</groupId>
+                    <artifactId>managed-lib</artifactId>
+                </dependency>
+                <dependency>
+                    <groupId>com.example</groupId>
+                    <artifactId>overridden-dep</artifactId>
+                    <version>[2.0.0]</version>
+                </dependency>
+            </dependencies>
+        </project>"#
+            .to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/example/child/1.0.0/child-1.0.0.jar"),
+        b"child".to_vec(),
+    );
+
+    for (name, versions) in [
+        ("parent-dep", vec!["1.0.0"]),
+        ("overridden-dep", vec!["1.0.0", "2.0.0"]),
+        ("managed-lib", vec!["1.0.0", "2.0.0"]),
+    ] {
+        let vers_xml: String = versions
+            .iter()
+            .map(|v| format!("<version>{v}</version>"))
+            .collect();
+        files.insert(
+            format!("{base}/com/example/{name}/maven-metadata.xml"),
+            format!(
+                "<metadata><versioning><versions>{vers_xml}</versions></versioning></metadata>"
+            )
+            .into_bytes(),
+        );
+        for v in versions {
+            files.insert(
+                format!("{base}/com/example/{name}/{v}/{name}-{v}.pom"),
+                format!("<project><groupId>com.example</groupId><artifactId>{name}</artifactId><version>{v}</version></project>").into_bytes(),
+            );
+            files.insert(
+                format!("{base}/com/example/{name}/{v}/{name}-{v}.jar"),
+                format!("{name}-{v}").into_bytes(),
+            );
+        }
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let mut client = RepositoryClient::new(tmp.path().to_path_buf(), InMemoryMavenRepo { files })?;
+    client.add_repository(base);
+
+    let root_pkg = MavenCoordinates::new("com.example", "app");
+    let root_ver = SemverVersion::from_str("1.0.0")?;
+    client.add_package(
+        root_pkg.clone(),
+        root_ver.clone(),
+        vec![DependencyRequirement::from_str(
+            "com.example:child:[1.0.0]",
+        )?],
+    )?;
+
+    let resolved = client.resolve_detailed(root_pkg, root_ver)?;
+    let coords: Vec<String> = resolved
+        .iter()
+        .map(|a| format!("{}:{}", a.coordinate, a.version))
+        .collect();
+
+    assert!(
+        coords.contains(&"com.example:parent-dep:1.0.0".to_string()),
+        "parent <dependencies> must be inherited, got: {coords:?}"
+    );
+    assert!(
+        coords.contains(&"com.example:overridden-dep:2.0.0".to_string()),
+        "child dependency must override parent dependency, got: {coords:?}"
+    );
+    assert!(
+        coords.contains(&"com.example:managed-lib:2.0.0".to_string()),
+        "child BOM must override parent <dependencyManagement>, got: {coords:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_cache_poisoning_two_call_regression() -> Result<()> {
+    let base = "https://repo.test/maven2";
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        format!("{base}/com/acme/tampered/maven-metadata.xml"),
+        b"<metadata><versioning><versions><version>1.0.0</version></versions></versioning></metadata>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/tampered/1.0.0/tampered-1.0.0.pom"),
+        b"<project><groupId>com.acme</groupId><artifactId>tampered</artifactId><version>1.0.0</version></project>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/tampered/1.0.0/tampered-1.0.0.jar"),
+        b"corrupted-payload".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/tampered/1.0.0/tampered-1.0.0.jar.sha256"),
+        b"0000000000000000000000000000000000000000000000000000000000000000  tampered-1.0.0.jar"
+            .to_vec(),
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let cache_dir = tmp.path().to_path_buf();
+    let expected_jar = cache_dir.join("com.acme-tampered-1.0.0.jar");
+
+    for attempt in 1..=2 {
+        let mut client = RepositoryClient::new(
+            cache_dir.clone(),
+            InMemoryMavenRepo {
+                files: files.clone(),
+            },
+        )?;
+        client.add_repository(base);
+        let root_pkg = MavenCoordinates::new("com.acme", "app");
+        let root_ver = SemverVersion::from_str("1.0.0")?;
+        client.add_package(
+            root_pkg.clone(),
+            root_ver.clone(),
+            vec![DependencyRequirement::from_str(
+                "com.acme:tampered:[1.0.0]",
+            )?],
+        )?;
+
+        let err = client
+            .resolve_detailed(root_pkg, root_ver)
+            .expect_err(&format!(
+                "attempt {attempt} must fail checksum verification"
+            ));
+        assert!(
+            format!("{err:#}").contains("SHA-256 mismatch"),
+            "attempt {attempt}: expected SHA-256 mismatch, got: {err:#}"
+        );
+        assert!(
+            !expected_jar.exists(),
+            "attempt {attempt}: tampered jar must be deleted from cache"
+        );
+    }
+    Ok(())
+}
+
+struct RecordingErrorDownload {
+    status_err: String,
+    requested_urls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Download for RecordingErrorDownload {
+    fn download(&self, url: &str, _dest: &Path) -> Result<()> {
+        self.requested_urls.lock().unwrap().push(url.to_string());
+        anyhow::bail!("{} fetching {url}", self.status_err)
+    }
+}
+
+#[test]
+fn test_http_500_and_non_singleton_401_propagate_without_0_lowest() -> Result<()> {
+    for (status_err, expected_token, range) in [
+        ("HTTP 500 Internal Server Error", "500", "[1.0.0,2.0.0)"),
+        ("HTTP 401 Unauthorized", "401", "[1.0.0,2.0.0)"),
+        ("HTTP 404 Not Found", "404", "(,2.0.0)"),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let requested_urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut client = RepositoryClient::new(
+            tmp.path().to_path_buf(),
+            RecordingErrorDownload {
+                status_err: status_err.to_string(),
+                requested_urls: requested_urls.clone(),
+            },
+        )?;
+        client.add_repository("https://repo.test/maven2");
+
+        let root_pkg = MavenCoordinates::new("com.acme", "app");
+        let root_ver = SemverVersion::from_str("1.0.0")?;
+        client.add_package(
+            root_pkg.clone(),
+            root_ver.clone(),
+            vec![DependencyRequirement::from_str(&format!(
+                "com.acme:lib:{range}"
+            ))?],
+        )?;
+
+        let err = client
+            .resolve_detailed(root_pkg, root_ver)
+            .expect_err(&format!("{status_err} on {range} must return Err"));
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(expected_token),
+            "expected `{expected_token}` in error for {status_err} on {range}, got: {msg}"
+        );
+        let urls = requested_urls.lock().unwrap();
+        assert!(
+            !urls.iter().any(|u| u.contains("0-lowest")),
+            "must never request sentinel 0-lowest URL, got: {urls:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_pom_parent_cycle_returns_explicit_error() -> Result<()> {
+    let base = "https://repo.test/maven2";
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        format!("{base}/com/acme/cyclic/maven-metadata.xml"),
+        b"<metadata><versioning><versions><version>1.0.0</version></versions></versioning></metadata>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/cyclic/1.0.0/cyclic-1.0.0.pom"),
+        br#"<project>
+            <parent>
+                <groupId>com.acme</groupId>
+                <artifactId>cyclic</artifactId>
+                <version>1.0.0</version>
+            </parent>
+            <groupId>com.acme</groupId>
+            <artifactId>cyclic</artifactId>
+            <version>1.0.0</version>
+        </project>"#
+            .to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/cyclic/1.0.0/cyclic-1.0.0.jar"),
+        b"cyclic-jar".to_vec(),
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let mut client = RepositoryClient::new(tmp.path().to_path_buf(), InMemoryMavenRepo { files })?;
+    client.add_repository(base);
+
+    let root_pkg = MavenCoordinates::new("com.acme", "app");
+    let root_ver = SemverVersion::from_str("1.0.0")?;
+    client.add_package(
+        root_pkg.clone(),
+        root_ver.clone(),
+        vec![DependencyRequirement::from_str("com.acme:cyclic:[1.0.0]")?],
+    )?;
+
+    let err = client
+        .resolve_detailed(root_pkg, root_ver)
+        .expect_err("self-referencing parent POM must fail with cycle error");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("cycle") && msg.contains("com.acme:cyclic:1.0.0"),
+        "expected cycle error with path, got: {msg}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_warm_vs_cold_lockfile_determinism() -> Result<()> {
+    let base = "https://repo.test/maven2";
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        format!("{base}/com/acme/widget/maven-metadata.xml"),
+        b"<metadata><versioning><versions><version>1.2.3</version></versions></versioning></metadata>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/widget/1.2.3/widget-1.2.3.pom"),
+        b"<project><groupId>com.acme</groupId><artifactId>widget</artifactId><version>1.2.3</version></project>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/widget/1.2.3/widget-1.2.3.jar"),
+        b"deterministic-widget-jar-bytes".to_vec(),
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let cache_dir = tmp.path().join("mvn-cache");
+    let lock_a_path = tmp.path().join("cold.lock");
+    let lock_b_path = tmp.path().join("warm.lock");
+    let fp = crorust_mvn::MavenLockfile::compute_root_fingerprint(
+        &["com.acme:widget:[1.2.3]".to_string()],
+        &[base.to_string()],
+        "2.1.0",
+    );
+
+    // Cold cache resolution
+    {
+        let mut client = RepositoryClient::new(
+            cache_dir.clone(),
+            InMemoryMavenRepo {
+                files: files.clone(),
+            },
+        )?;
+        client.add_repository(base);
+        let root_pkg = MavenCoordinates::new("com.acme", "app");
+        let root_ver = SemverVersion::from_str("1.0.0")?;
+        client.add_package(
+            root_pkg.clone(),
+            root_ver.clone(),
+            vec![DependencyRequirement::from_str("com.acme:widget:[1.2.3]")?],
+        )?;
+        let resolved = client.resolve_detailed(root_pkg, root_ver)?;
+        assert!(resolved[0].source_url.is_some());
+        let mut lock = crorust_mvn::MavenLockfile::from_resolved(fp.clone(), &resolved);
+        lock.save(&lock_a_path)?;
+    }
+
+    // Warm cache resolution
+    {
+        let mut client = RepositoryClient::new(cache_dir, InMemoryMavenRepo { files })?;
+        client.add_repository(base);
+        let root_pkg = MavenCoordinates::new("com.acme", "app");
+        let root_ver = SemverVersion::from_str("1.0.0")?;
+        client.add_package(
+            root_pkg.clone(),
+            root_ver.clone(),
+            vec![DependencyRequirement::from_str("com.acme:widget:[1.2.3]")?],
+        )?;
+        let resolved = client.resolve_detailed(root_pkg, root_ver)?;
+        assert!(resolved[0].source_url.is_some());
+        let mut lock = crorust_mvn::MavenLockfile::from_resolved(fp, &resolved);
+        lock.save(&lock_b_path)?;
+    }
+
+    let cold_bytes = std::fs::read_to_string(&lock_a_path)?;
+    let warm_bytes = std::fs::read_to_string(&lock_b_path)?;
+    assert_eq!(
+        cold_bytes, warm_bytes,
+        "warm and cold caches must produce byte-identical lockfiles"
+    );
+    assert!(
+        cold_bytes.contains("url = "),
+        "lockfile must include source url"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_sha1_sidecar_verification_and_offline_lockfile_missing_artifact() -> Result<()> {
+    let base = "https://repo.test/maven2";
+    let jar_bytes = b"verified-sha1-jar-payload".to_vec();
+    let expected_sha1 = {
+        use sha1::{Digest, Sha1};
+        hex::encode(Sha1::digest(&jar_bytes))
+    };
+
+    // 1. Valid .sha1 sidecar succeeds
+    {
+        let mut files = std::collections::HashMap::new();
+        files.insert(
+            format!("{base}/com/acme/sha1ok/maven-metadata.xml"),
+            b"<metadata><versioning><versions><version>1.0.0</version></versions></versioning></metadata>".to_vec(),
+        );
+        files.insert(
+            format!("{base}/com/acme/sha1ok/1.0.0/sha1ok-1.0.0.pom"),
+            b"<project><groupId>com.acme</groupId><artifactId>sha1ok</artifactId><version>1.0.0</version></project>".to_vec(),
+        );
+        files.insert(
+            format!("{base}/com/acme/sha1ok/1.0.0/sha1ok-1.0.0.jar"),
+            jar_bytes.clone(),
+        );
+        files.insert(
+            format!("{base}/com/acme/sha1ok/1.0.0/sha1ok-1.0.0.jar.sha1"),
+            expected_sha1.as_bytes().to_vec(),
+        );
+
+        let tmp = tempfile::tempdir()?;
+        let mut client =
+            RepositoryClient::new(tmp.path().to_path_buf(), InMemoryMavenRepo { files })?;
+        client.add_repository(base);
+        let root_pkg = MavenCoordinates::new("com.acme", "app");
+        let root_ver = SemverVersion::from_str("1.0.0")?;
+        client.add_package(
+            root_pkg.clone(),
+            root_ver.clone(),
+            vec![DependencyRequirement::from_str("com.acme:sha1ok:[1.0.0]")?],
+        )?;
+
+        let resolved = client.resolve_detailed(root_pkg, root_ver)?;
+        assert_eq!(resolved.len(), 1);
+
+        // 3. Offline lockfile replay with missing artifact on disk must fail cleanly
+        let lock = crorust_mvn::MavenLockfile::from_resolved("fp".to_string(), &resolved);
+        let empty_cache = tempfile::tempdir()?;
+        let offline_client =
+            RepositoryClient::new(empty_cache.path().to_path_buf(), PanicDownload)?
+                .with_offline(true);
+        let err = offline_client
+            .materialize_locked(&lock)
+            .expect_err("offline materialize_locked with missing artifact must fail");
+        assert!(
+            format!("{err:#}").contains("Offline mode enabled"),
+            "expected offline mode error, got: {err:#}"
+        );
+    }
+
+    // 2. Mismatched .sha1 sidecar fails and deletes tampered file
+    {
+        let mut files = std::collections::HashMap::new();
+        files.insert(
+            format!("{base}/com/acme/sha1bad/maven-metadata.xml"),
+            b"<metadata><versioning><versions><version>1.0.0</version></versions></versioning></metadata>".to_vec(),
+        );
+        files.insert(
+            format!("{base}/com/acme/sha1bad/1.0.0/sha1bad-1.0.0.pom"),
+            b"<project><groupId>com.acme</groupId><artifactId>sha1bad</artifactId><version>1.0.0</version></project>".to_vec(),
+        );
+        files.insert(
+            format!("{base}/com/acme/sha1bad/1.0.0/sha1bad-1.0.0.jar"),
+            jar_bytes,
+        );
+        files.insert(
+            format!("{base}/com/acme/sha1bad/1.0.0/sha1bad-1.0.0.jar.sha1"),
+            b"0000000000000000000000000000000000000000".to_vec(),
+        );
+
+        let tmp = tempfile::tempdir()?;
+        let mut client =
+            RepositoryClient::new(tmp.path().to_path_buf(), InMemoryMavenRepo { files })?;
+        client.add_repository(base);
+        let root_pkg = MavenCoordinates::new("com.acme", "app");
+        let root_ver = SemverVersion::from_str("1.0.0")?;
+        client.add_package(
+            root_pkg.clone(),
+            root_ver.clone(),
+            vec![DependencyRequirement::from_str("com.acme:sha1bad:[1.0.0]")?],
+        )?;
+
+        let err = client
+            .resolve_detailed(root_pkg, root_ver)
+            .expect_err("mismatched SHA-1 sidecar must fail");
+        assert!(
+            format!("{err:#}").contains("SHA-1 mismatch"),
+            "expected SHA-1 mismatch error, got: {err:#}"
+        );
+        assert!(
+            !tmp.path().join("com.acme-sha1bad-1.0.0.jar").exists(),
+            "tampered jar failing SHA-1 must be deleted"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_diamond_exclusion_preserves_unexcluded_branch_and_dual_scopes() -> Result<()> {
+    use crorust_mvn::DependencyScopeKind;
+    use std::collections::HashMap;
+    let base = "https://repo.example.test/m2";
+    let mut files = HashMap::new();
+
+    // Diamond exclusion: Root -> A (excludes X) -> C -> X, and Root -> B -> C -> X.
+    // X must survive because B -> C -> X does not exclude X.
+    // Also: Root --(provided)--> P --(compile)--> P_dep (both must stay Provided).
+    // Also: Root --(provided)--> Common AND Root --(compile)--> B -> Common (Common must be Compile).
+    let poms = [
+        (
+            "a",
+            "<project><groupId>com.acme</groupId><artifactId>a</artifactId><version>1.0.0</version><dependencies><dependency><groupId>com.acme</groupId><artifactId>c</artifactId><version>[1.0.0]</version></dependency></dependencies></project>",
+        ),
+        (
+            "b",
+            "<project><groupId>com.acme</groupId><artifactId>b</artifactId><version>1.0.0</version><dependencies><dependency><groupId>com.acme</groupId><artifactId>c</artifactId><version>[1.0.0]</version></dependency><dependency><groupId>com.acme</groupId><artifactId>common</artifactId><version>[1.0.0]</version></dependency></dependencies></project>",
+        ),
+        (
+            "c",
+            "<project><groupId>com.acme</groupId><artifactId>c</artifactId><version>1.0.0</version><dependencies><dependency><groupId>com.acme</groupId><artifactId>x</artifactId><version>[1.0.0]</version></dependency></dependencies></project>",
+        ),
+        (
+            "x",
+            "<project><groupId>com.acme</groupId><artifactId>x</artifactId><version>1.0.0</version></project>",
+        ),
+        (
+            "p",
+            "<project><groupId>com.acme</groupId><artifactId>p</artifactId><version>1.0.0</version><dependencies><dependency><groupId>com.acme</groupId><artifactId>p-dep</artifactId><version>[1.0.0]</version></dependency></dependencies></project>",
+        ),
+        (
+            "p-dep",
+            "<project><groupId>com.acme</groupId><artifactId>p-dep</artifactId><version>1.0.0</version></project>",
+        ),
+        (
+            "common",
+            "<project><groupId>com.acme</groupId><artifactId>common</artifactId><version>1.0.0</version></project>",
+        ),
+    ];
+
+    for (name, pom_xml) in poms {
+        files.insert(
+            format!("{base}/com/acme/{name}/1.0.0/{name}-1.0.0.pom"),
+            pom_xml.as_bytes().to_vec(),
+        );
+        files.insert(
+            format!("{base}/com/acme/{name}/1.0.0/{name}-1.0.0.jar"),
+            format!("jar-{name}").into_bytes(),
+        );
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let mut client = RepositoryClient::new(tmp.path().to_path_buf(), InMemoryMavenRepo { files })?;
+    client.add_repository(base);
+
+    let root_pkg = MavenCoordinates::new("com.acme", "app");
+    let root_ver = SemverVersion::from_str("1.0.0")?;
+
+    let mut req_a = DependencyRequirement::from_str("com.acme:a:[1.0.0]")?;
+    req_a
+        .exclusions
+        .exclusions
+        .push(crorust_mvn::DependencyExclusion {
+            group: "com.acme".to_string(),
+            name: "x".to_string(),
+        });
+    let req_b = DependencyRequirement::from_str("com.acme:b:[1.0.0]")?;
+    let mut req_p = DependencyRequirement::from_str("com.acme:p:[1.0.0]")?;
+    req_p.scope = Some("provided".to_string());
+    let mut req_common = DependencyRequirement::from_str("com.acme:common:[1.0.0]")?;
+    req_common.scope = Some("provided".to_string());
+
+    client.add_package(
+        root_pkg.clone(),
+        root_ver.clone(),
+        vec![req_a, req_b, req_p, req_common],
+    )?;
+
+    let resolved = client.resolve_detailed(root_pkg, root_ver)?;
+    let by_name: HashMap<String, DependencyScopeKind> = resolved
+        .iter()
+        .map(|a| (a.coordinate.artifact_id().to_string(), a.scope))
+        .collect();
+
+    assert_eq!(
+        by_name.get("x"),
+        Some(&DependencyScopeKind::Compile),
+        "Diamond exclusion on A must not drop X required via B -> C -> X"
+    );
+    assert_eq!(
+        by_name.get("p"),
+        Some(&DependencyScopeKind::Provided),
+        "Direct provided dependency P must be Provided"
+    );
+    assert_eq!(
+        by_name.get("p-dep"),
+        Some(&DependencyScopeKind::Provided),
+        "Transitive of provided dependency P must stay Provided (not leak into Compile)"
+    );
+    assert_eq!(
+        by_name.get("common"),
+        Some(&DependencyScopeKind::Compile),
+        "Dual-scoped dependency (provided at root, compile via B) must resolve as Compile"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_batch_checksum_failure_purges_all_corrupted_artifacts() -> Result<()> {
+    use std::collections::HashMap;
+    let base = "https://repo.example.test/m2";
+    let mut files = HashMap::new();
+
+    for name in ["bad1", "bad2"] {
+        files.insert(
+            format!("{base}/com/acme/{name}/1.0.0/{name}-1.0.0.pom"),
+            format!("<project><groupId>com.acme</groupId><artifactId>{name}</artifactId><version>1.0.0</version></project>").into_bytes(),
+        );
+        files.insert(
+            format!("{base}/com/acme/{name}/1.0.0/{name}-1.0.0.jar"),
+            b"tampered".to_vec(),
+        );
+        files.insert(
+            format!("{base}/com/acme/{name}/1.0.0/{name}-1.0.0.jar.sha256"),
+            b"0000000000000000000000000000000000000000000000000000000000000000".to_vec(),
+        );
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let mut client = RepositoryClient::new(tmp.path().to_path_buf(), InMemoryMavenRepo { files })?;
+    client.add_repository(base);
+
+    let root_pkg = MavenCoordinates::new("com.acme", "app");
+    let root_ver = SemverVersion::from_str("1.0.0")?;
+    client.add_package(
+        root_pkg.clone(),
+        root_ver.clone(),
+        vec![
+            DependencyRequirement::from_str("com.acme:bad1:[1.0.0]")?,
+            DependencyRequirement::from_str("com.acme:bad2:[1.0.0]")?,
+        ],
+    )?;
+
+    let err = client
+        .resolve_detailed(root_pkg, root_ver)
+        .expect_err("corrupted batch must fail");
+    assert!(format!("{err:#}").contains("SHA-256 mismatch"));
+    assert!(
+        !tmp.path().join("com.acme-bad1-1.0.0.jar").exists(),
+        "bad1 must be purged from cache"
+    );
+    assert!(
+        !tmp.path().join("com.acme-bad2-1.0.0.jar").exists(),
+        "bad2 must also be purged from cache (not left behind by early return)"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_dependency_management_propagates_managed_scope() -> Result<()> {
+    use std::collections::HashMap;
+    let base = "https://repo.example.test/m2";
+    let mut files = HashMap::new();
+
+    // Parent declares dep-test as scope=test in dependencyManagement; child declares dep-test without scope.
+    // Because managed scope is test, child must not propagate dep-test transitively!
+    files.insert(
+        format!("{base}/com/acme/parent/1.0.0/parent-1.0.0.pom"),
+        br#"<project>
+            <groupId>com.acme</groupId><artifactId>parent</artifactId><version>1.0.0</version>
+            <packaging>pom</packaging>
+            <dependencyManagement><dependencies>
+                <dependency>
+                    <groupId>com.acme</groupId><artifactId>managed-test</artifactId>
+                    <version>[1.0.0]</version><scope>test</scope>
+                </dependency>
+            </dependencies></dependencyManagement>
+        </project>"#
+            .to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/child/1.0.0/child-1.0.0.pom"),
+        br#"<project>
+            <parent><groupId>com.acme</groupId><artifactId>parent</artifactId><version>1.0.0</version></parent>
+            <groupId>com.acme</groupId><artifactId>child</artifactId><version>1.0.0</version>
+            <dependencies>
+                <dependency><groupId>com.acme</groupId><artifactId>managed-test</artifactId></dependency>
+            </dependencies>
+        </project>"#.to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/child/1.0.0/child-1.0.0.jar"),
+        b"child-jar".to_vec(),
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let mut client = RepositoryClient::new(tmp.path().to_path_buf(), InMemoryMavenRepo { files })?;
+    client.add_repository(base);
+
+    let root_pkg = MavenCoordinates::new("com.acme", "app");
+    let root_ver = SemverVersion::from_str("1.0.0")?;
+    client.add_package(
+        root_pkg.clone(),
+        root_ver.clone(),
+        vec![DependencyRequirement::from_str("com.acme:child:[1.0.0]")?],
+    )?;
+
+    let resolved = client.resolve_detailed(root_pkg, root_ver)?;
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].coordinate.artifact_id(), "child");
+    Ok(())
+}
+
+#[test]
+fn test_missing_metadata_backtracking_does_not_loop_or_resolve_excluded_bound() -> Result<()> {
+    use std::collections::HashMap;
+    let base = "https://repo.example.test/m2";
+    let mut files = HashMap::new();
+
+    // `com.acme:nometa` has NO maven-metadata.xml (404), and 1.0.0 depends on a missing artifact
+    // forcing PubGrub to backtrack and exclude 1.0.0 (>= 1.0.0.bump()).
+    files.insert(
+        format!("{base}/com/acme/nometa/1.0.0/nometa-1.0.0.pom"),
+        br#"<project>
+            <groupId>com.acme</groupId><artifactId>nometa</artifactId><version>1.0.0</version>
+            <dependencies>
+                <dependency><groupId>com.acme</groupId><artifactId>missing</artifactId><version>[9.9.9]</version></dependency>
+            </dependencies>
+        </project>"#.to_vec(),
+    );
+
+    // 1. Backtracking after conflict must terminate immediately with Err (no infinite bump loop).
+    {
+        let tmp = tempfile::tempdir()?;
+        let mut client = RepositoryClient::new(
+            tmp.path().to_path_buf(),
+            InMemoryMavenRepo {
+                files: files.clone(),
+            },
+        )?;
+        client.add_repository(base);
+        let root_pkg = MavenCoordinates::new("com.acme", "app");
+        let root_ver = SemverVersion::from_str("1.0.0")?;
+        client.add_package(
+            root_pkg.clone(),
+            root_ver.clone(),
+            vec![DependencyRequirement::from_str("com.acme:nometa:1.0.0")?],
+        )?;
+        assert!(
+            client.resolve_detailed(root_pkg, root_ver).is_err(),
+            "backtracking on 404 metadata must fail cleanly without looping"
+        );
+    }
+
+    // 2. Exclusive lower bound `(1.0.0, 2.0.0)` with 404 metadata must NOT resolve `1.0.0`.
+    {
+        let mut files2 = HashMap::new();
+        files2.insert(
+            format!("{base}/com/acme/excl/1.0.0/excl-1.0.0.pom"),
+            b"<project><groupId>com.acme</groupId><artifactId>excl</artifactId><version>1.0.0</version></project>".to_vec(),
+        );
+        files2.insert(
+            format!("{base}/com/acme/excl/1.0.0/excl-1.0.0.jar"),
+            b"excl-jar".to_vec(),
+        );
+
+        let tmp = tempfile::tempdir()?;
+        let mut client = RepositoryClient::new(
+            tmp.path().to_path_buf(),
+            InMemoryMavenRepo { files: files2 },
+        )?;
+        client.add_repository(base);
+        let root_pkg = MavenCoordinates::new("com.acme", "app");
+        let root_ver = SemverVersion::from_str("1.0.0")?;
+        client.add_package(
+            root_pkg.clone(),
+            root_ver.clone(),
+            vec![DependencyRequirement::from_str(
+                "com.acme:excl:(1.0.0,2.0.0)",
+            )?],
+        )?;
+        assert!(
+            client.resolve_detailed(root_pkg, root_ver).is_err(),
+            "exclusive lower bound (1.0.0, 2.0.0) must not resolve excluded 1.0.0"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_osgi_bundle_packaging_resolves_as_jar() -> Result<()> {
+    use std::collections::HashMap;
+    let base = "https://repo.example.test/m2";
+    let mut files = HashMap::new();
+
+    files.insert(
+        format!("{base}/com/acme/osgi-lib/1.0.0/osgi-lib-1.0.0.pom"),
+        b"<project><groupId>com.acme</groupId><artifactId>osgi-lib</artifactId><version>1.0.0</version><packaging>bundle</packaging></project>".to_vec(),
+    );
+    files.insert(
+        format!("{base}/com/acme/osgi-lib/1.0.0/osgi-lib-1.0.0.jar"),
+        b"osgi-jar-bytes".to_vec(),
+    );
+
+    let tmp = tempfile::tempdir()?;
+    let mut client = RepositoryClient::new(tmp.path().to_path_buf(), InMemoryMavenRepo { files })?;
+    client.add_repository(base);
+
+    let root_pkg = MavenCoordinates::new("com.acme", "app");
+    let root_ver = SemverVersion::from_str("1.0.0")?;
+    client.add_package(
+        root_pkg.clone(),
+        root_ver.clone(),
+        vec![DependencyRequirement::from_str(
+            "com.acme:osgi-lib:[1.0.0]",
+        )?],
+    )?;
+
+    let resolved = client.resolve_detailed(root_pkg, root_ver)?;
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].packaging, "jar");
+    assert_eq!(std::fs::read(&resolved[0].path)?, b"osgi-jar-bytes");
+    Ok(())
+}
+
+#[test]
+fn test_maven_cache_rejects_path_traversal_in_version_and_lockfile() -> Result<()> {
+    // 1. SemverVersion rejects path separators and parent-dir segments
+    assert!(SemverVersion::from_str("../../evil").is_err());
+    assert!(SemverVersion::from_str("1.0/../../evil").is_err());
+    assert!(SemverVersion::from_str("1.0\\evil").is_err());
+    assert!(SemverVersion::from_str("C:1.0").is_err());
+
+    // 2. RepositoryClient::materialize_locked rejects traversal in group/name/packaging
+    let tmp = tempfile::tempdir()?;
+    let client = RepositoryClient::new(
+        tmp.path().to_path_buf(),
+        InMemoryMavenRepo {
+            files: std::collections::HashMap::new(),
+        },
+    )?;
+
+    let malicious_lock = crorust_mvn::MavenLockfile {
+        version: crorust_mvn::MAVEN_LOCKFILE_VERSION,
+        root_fingerprint: "fp".to_string(),
+        artifacts: vec![crorust_mvn::LockedMavenArtifact {
+            group: "../../escape".to_string(),
+            name: "pwn".to_string(),
+            version: "1.0.0".to_string(),
+            packaging: "jar".to_string(),
+            scope: "compile".to_string(),
+            sha256: String::new(),
+            url: Some("https://repo.example.test/pwn.jar".to_string()),
+        }],
+    };
+    let err = client
+        .materialize_locked(&malicious_lock)
+        .expect_err("traversal group in lockfile must be rejected");
+    assert!(
+        format!("{err:#}").contains("Security Violation"),
+        "expected Security Violation error, got: {err:#}"
+    );
+
+    let malicious_pkg_lock = crorust_mvn::MavenLockfile {
+        version: crorust_mvn::MAVEN_LOCKFILE_VERSION,
+        root_fingerprint: "fp".to_string(),
+        artifacts: vec![crorust_mvn::LockedMavenArtifact {
+            group: "com.acme".to_string(),
+            name: "ok".to_string(),
+            version: "1.0.0".to_string(),
+            packaging: "jar/../../pwn".to_string(),
+            scope: "compile".to_string(),
+            sha256: String::new(),
+            url: Some("https://repo.example.test/pwn.jar".to_string()),
+        }],
+    };
+    let err = client
+        .materialize_locked(&malicious_pkg_lock)
+        .expect_err("traversal packaging in lockfile must be rejected");
+    assert!(
+        format!("{err:#}").contains("Security Violation"),
+        "expected Security Violation error, got: {err:#}"
+    );
+    Ok(())
+}

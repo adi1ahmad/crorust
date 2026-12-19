@@ -24,6 +24,7 @@ class MainActivity : GameActivity() {
         // Kotlin-side init MUST happen before super.onCreate(), which triggers
         // the native C glue → android_main(). Rust may call back via JNI immediately.
         ActivityProvider.setActivity(this)
+        crorust.ruxt.bridge.RustBridge.nativeInitBridge()
         FileDialogProxy.registerLauncher(this)
         SaveDialogProxy.registerLauncher(this)
         materializeSampleFiles()
@@ -33,6 +34,12 @@ class MainActivity : GameActivity() {
 
         // Safe after super.onCreate(): DecorView is now attached and initialized
         hideSystemUI()
+    }
+
+    override fun onDestroy() {
+        FileDialogProxy.unregisterLauncher()
+        SaveDialogProxy.unregisterLauncher()
+        super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -108,48 +115,78 @@ class MainActivity : GameActivity() {
 
     override fun stateChanged(state: com.google.androidgamesdk.gametextinput.State?, reset: Boolean) {
         super.stateChanged(state, reset)
-        if (state == null) return
-        val currentText = state.text ?: ""
+        val currentText = state?.text ?: ""
         if (reset) {
             lastStateText = currentText
             return
         }
-        if (currentText != lastStateText) {
-            if (currentText.startsWith(lastStateText)) {
-                val appended = currentText.substring(lastStateText.length)
-                if (appended.isNotEmpty()) {
-                    crorust.ruxt.bridge.RustBridge.onTextInputCommit(appended)
-                }
-            } else if (lastStateText.startsWith(currentText)) {
-                val deletedCount = lastStateText.length - currentText.length
-                for (i in 0 until deletedCount) {
-                    crorust.ruxt.bridge.RustBridge.onKeyAction(android.view.KeyEvent.KEYCODE_DEL, true)
-                }
-            } else {
-                for (i in 0 until lastStateText.length) {
-                    crorust.ruxt.bridge.RustBridge.onKeyAction(android.view.KeyEvent.KEYCODE_DEL, true)
-                }
-                if (currentText.isNotEmpty()) {
-                    crorust.ruxt.bridge.RustBridge.onTextInputCommit(currentText)
-                }
-            }
-            lastStateText = currentText
+        if (currentText == lastStateText) return
+
+        // Find common prefix on UTF-16 code-point boundaries (never splitting a surrogate pair).
+        var prefix = 0
+        val minLen = minOf(lastStateText.length, currentText.length)
+        while (prefix < minLen && lastStateText[prefix] == currentText[prefix]) {
+            prefix++
         }
+        if (prefix > 0 && prefix < lastStateText.length && Character.isLowSurrogate(lastStateText[prefix])) {
+            prefix--
+        }
+
+        val deletedCodePoints = lastStateText.codePointCount(prefix, lastStateText.length)
+        repeat(deletedCodePoints) {
+            crorust.ruxt.bridge.RustBridge.onKeyAction(android.view.KeyEvent.KEYCODE_DEL, true)
+            crorust.ruxt.bridge.RustBridge.onKeyAction(android.view.KeyEvent.KEYCODE_DEL, false)
+        }
+
+        if (prefix < currentText.length) {
+            val inserted = currentText.substring(prefix)
+            if (inserted.isNotEmpty()) {
+                crorust.ruxt.bridge.RustBridge.onTextInputCommit(inserted)
+            }
+        }
+        lastStateText = currentText
     }
 
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        // Intercept soft keyboard / hardware key events
-        if (event.action == android.view.KeyEvent.ACTION_DOWN) {
+        val isDown = when (event.action) {
+            android.view.KeyEvent.ACTION_DOWN -> true
+            android.view.KeyEvent.ACTION_UP -> false
+            else -> return super.dispatchKeyEvent(event)
+        }
+
+        val isControlKey = when (event.keyCode) {
+            android.view.KeyEvent.KEYCODE_ENTER,
+            android.view.KeyEvent.KEYCODE_TAB,
+            android.view.KeyEvent.KEYCODE_ESCAPE,
+            android.view.KeyEvent.KEYCODE_FORWARD_DEL,
+            android.view.KeyEvent.KEYCODE_DPAD_UP,
+            android.view.KeyEvent.KEYCODE_DPAD_DOWN,
+            android.view.KeyEvent.KEYCODE_DPAD_LEFT,
+            android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> true
+            android.view.KeyEvent.KEYCODE_DEL -> {
+                // Only forward Backspace directly when the IME buffer is empty (e.g. hardware
+                // keyboard or deleting prior text); otherwise stateChanged() handles it once.
+                lastStateText.isEmpty()
+            }
+            else -> false
+        }
+
+        if (isControlKey) {
+            crorust.ruxt.bridge.RustBridge.onKeyAction(event.keyCode, isDown)
+            return true
+        }
+
+        // Do not forward printable characters here when virtual IME stateChanged() owns them;
+        // only forward physical hardware keyboard printable characters.
+        if (isDown && event.deviceId != android.view.KeyCharacterMap.VIRTUAL_KEYBOARD) {
             val unicodeChar = event.unicodeChar
             if (unicodeChar > 0 && unicodeChar != 10 && unicodeChar != 13) {
                 val chars = String(Character.toChars(unicodeChar))
                 crorust.ruxt.bridge.RustBridge.onTextInputCommit(chars)
-            } else if (event.keyCode == android.view.KeyEvent.KEYCODE_DEL) {
-                crorust.ruxt.bridge.RustBridge.onKeyAction(event.keyCode, true)
-            } else if (event.keyCode == android.view.KeyEvent.KEYCODE_ENTER) {
-                crorust.ruxt.bridge.RustBridge.onTextInputCommit("\n")
+                return true
             }
         }
+
         return super.dispatchKeyEvent(event)
     }
 

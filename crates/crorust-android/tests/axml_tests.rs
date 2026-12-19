@@ -757,3 +757,166 @@ fn test_lookup_framework_resource_static() {
     );
     assert_eq!(lookup_framework_resource("unknown", "foo"), None);
 }
+
+#[test]
+fn test_compile_vector_drawable_encodes_official_width_height_ids_and_dimensions() {
+    let vector_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+        android:width="24dp"
+        android:height="24dp"
+        android:viewportHeight="24.0"
+        android:viewportWidth="24.0">
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M20,11L7.8,11z"/>
+</vector>"#;
+
+    let table = ResourceCatalogTable::new();
+    let chunk = compile_xml(vector_xml, &table).expect("compile_xml must succeed on vector XML");
+
+    let AndroidChunk::Xml(children) = chunk else {
+        panic!("expected AndroidChunk::Xml");
+    };
+
+    let strings = children
+        .iter()
+        .find_map(|c| match c {
+            AndroidChunk::StringPool(s, _) => Some(s),
+            _ => None,
+        })
+        .expect("missing StringPool");
+
+    let res_map = children
+        .iter()
+        .find_map(|c| match c {
+            AndroidChunk::XmlResourceMap(ids) => Some(ids),
+            _ => None,
+        })
+        .expect("missing XmlResourceMap");
+
+    let id_for = |attr: &str| -> u32 {
+        let idx = strings
+            .iter()
+            .position(|s| s == attr)
+            .unwrap_or_else(|| panic!("missing attr '{attr}' in string pool"));
+        res_map[idx]
+    };
+
+    assert_eq!(
+        id_for("width"),
+        0x0101_0159,
+        "android:width must be 0x01010159"
+    );
+    assert_eq!(
+        id_for("height"),
+        0x0101_0155,
+        "android:height must be 0x01010155"
+    );
+    assert_eq!(id_for("viewportWidth"), 0x0101_0402);
+    assert_eq!(id_for("viewportHeight"), 0x0101_0403);
+    assert_eq!(id_for("fillColor"), 0x0101_0404);
+    assert_eq!(id_for("pathData"), 0x0101_0405);
+
+    let vector_attrs = children
+        .iter()
+        .find_map(|c| match c {
+            AndroidChunk::XmlStartElement(_, elem, attrs)
+                if strings[elem.element_name_index as usize] == "vector" =>
+            {
+                Some(attrs)
+            }
+            _ => None,
+        })
+        .expect("missing <vector> start element");
+
+    for attr in vector_attrs {
+        let name = &strings[attr.attribute_name_index as usize];
+        match name.as_str() {
+            "width" | "height" => {
+                assert_eq!(
+                    attr.typed_value_entry.data_type_tag,
+                    ResourceValueType::Dimension as u8
+                );
+                assert_eq!(attr.typed_value_entry.data_payload, 0x0000_1801); // 24dp
+            }
+            "viewportWidth" | "viewportHeight" => {
+                assert_eq!(
+                    attr.typed_value_entry.data_type_tag,
+                    ResourceValueType::Float as u8
+                );
+                assert_eq!(attr.typed_value_entry.data_payload, 24.0_f32.to_bits());
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn test_axml_non_ascii_hash_attribute_does_not_panic() {
+    let xml = r##"<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+        package="com.example.utf8">
+        <application android:label="#éa" android:description="#éé" />
+    </manifest>"##;
+    let table = ResourceCatalogTable::default();
+    let chunk = crorust_android::compile_xml_with_symbols(xml, &table, None)
+        .expect("non-ASCII #-prefixed attribute must not panic");
+    let AndroidChunk::Xml(children) = chunk else {
+        panic!("expected Xml");
+    };
+    let Some(AndroidChunk::StringPool(strings, _)) = children.first() else {
+        panic!("expected StringPool");
+    };
+    assert!(strings.iter().any(|s| s == "#éa"));
+    assert!(strings.iter().any(|s| s == "#éé"));
+}
+
+#[test]
+fn test_opengles_version_serializes_and_compiles_as_int_hex() {
+    let mut manifest = AndroidXmlManifestDescriptor {
+        package: Some("com.example.gles".to_string()),
+        ..Default::default()
+    };
+    manifest
+        .uses_feature
+        .push(crorust_android::manifest::AndroidFeatureDescriptor {
+            opengles_version: Some((3, 0)),
+            required: Some(true),
+            ..Default::default()
+        });
+
+    let xml = quick_xml::se::to_string(&manifest).expect("serialize manifest XML");
+    assert!(
+        xml.contains(r#"android:glEsVersion="0x00030000""#),
+        "opengles_version (3, 0) must serialize as 0x00030000, got: {xml}"
+    );
+
+    let bytes = compile_manifest(&manifest).expect("compile_manifest should succeed");
+    let mut cursor = Cursor::new(&bytes);
+    let chunk = AndroidChunk::parse(&mut cursor).expect("parse compiled AXML");
+    let AndroidChunk::Xml(children) = chunk else {
+        panic!("expected Xml");
+    };
+    let Some(AndroidChunk::StringPool(strings, _)) = children.first() else {
+        panic!("expected StringPool");
+    };
+
+    let mut found = false;
+    for child in &children {
+        if let AndroidChunk::XmlStartElement(_, start, attrs) = child {
+            if strings[start.element_name_index as usize] == "uses-feature" {
+                for attr in attrs {
+                    if strings[attr.attribute_name_index as usize] == "glEsVersion" {
+                        found = true;
+                        assert_eq!(
+                            attr.typed_value_entry.data_type_tag,
+                            ResourceValueType::IntHex as u8,
+                            "glEsVersion must compile as IntHex"
+                        );
+                        assert_eq!(attr.typed_value_entry.data_payload, 0x0003_0000);
+                    }
+                }
+            }
+        }
+    }
+    assert!(found, "glEsVersion attribute not found in compiled AXML");
+}

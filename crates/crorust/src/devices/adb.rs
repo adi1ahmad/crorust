@@ -318,14 +318,14 @@ impl AndroidDebugBridgeController {
         self.push_file(serial, lldb_server)?;
         let remote_server_bin = Path::new("./lldb-server");
 
-        let mut server_process = self
+        let server_process = self
             .shell_cmd(serial, None)
             .args([
                 "cd",
                 "/data/local/tmp",
                 "&&",
                 "chmod",
-                "777",
+                "755",
                 remote_server_bin.to_str().unwrap(),
                 "&&",
                 remote_server_bin.to_str().unwrap(),
@@ -338,21 +338,53 @@ impl AndroidDebugBridgeController {
             .spawn()
             .context("Failed to launch remote lldb-server on device")?;
 
+        struct AdbDebugCleanup<'a> {
+            adb: &'a AndroidDebugBridgeController,
+            serial: &'a str,
+            local_port: Option<u16>,
+            server_process: std::process::Child,
+        }
+        impl Drop for AdbDebugCleanup<'_> {
+            fn drop(&mut self) {
+                let _ = self.server_process.kill();
+                let _ = self.server_process.wait();
+                if let Some(port) = self.local_port {
+                    let _ = self
+                        .adb
+                        .adb_cmd(self.serial)
+                        .args(["forward", "--remove", &format!("tcp:{port}")])
+                        .output();
+                }
+                let _ = self
+                    .adb
+                    .shell_cmd(self.serial, None)
+                    .args(["pkill", "-f", "lldb-server"])
+                    .output();
+            }
+        }
+        let mut cleanup = AdbDebugCleanup {
+            adb: self,
+            serial,
+            local_port: None,
+            server_process,
+        };
+
         std::thread::sleep(Duration::from_millis(150));
-        self.forward_tcp_port(serial, 10086)?;
+        let local_port = self.forward_tcp_port(serial, 10086)?;
+        cleanup.local_port = Some(local_port);
 
         let lldb_session = Command::new("lldb")
             .args([
                 "-O",
                 "platform select remote-android",
                 "-O",
-                &format!("platform connect connect://{serial}:10086"),
+                &format!("platform connect connect://127.0.0.1:{local_port}"),
             ])
             .arg(executable)
             .status()
             .context("Failed executing host LLDB debugger")?;
 
-        let _ = server_process.kill();
+        drop(cleanup);
         if !lldb_session.success() {
             bail!(
                 "LLDB debugging session exited with error code {:?}",

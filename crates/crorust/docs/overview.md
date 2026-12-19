@@ -120,23 +120,23 @@ sequenceDiagram
 
 ---
 
-## 4. Key Architectural Contracts
+## 4. Key Architectural Responsibilities
 
-The codebase relies on four foundational traits defined in [`crates/crorust/src/core/contracts.rs`](../crates/crorust/src/core/contracts.rs):
+The orchestrator cleanly separates three core responsibilities across `crates/crorust`:
 
-### 1. `ToolchainProvider`
-Defines how platform SDKs and sysroots are located:
-- `resolve_android_ndk()`: Finds or downloads the Android NDK sysroot headers and cross-compilers.
-- `resolve_apple_sdk(platform)`: Locates `MacOSX.sdk` or `iPhoneOS.sdk`.
-- `resolve_windows_sdk()`: Provides CRT headers and UCRT import libraries.
+### 1. Toolchain & Sysroot Resolution (`core/env` + `download/manager`)
+Locates or downloads platform SDKs and sysroots:
+- Android NDK sysroot headers and cross-compilers.
+- Apple `MacOSX.sdk` / `iPhoneOS.sdk` / `iPhoneSimulator.sdk`.
+- Windows CRT headers and UCRT import libraries.
 
-### 2. `BuildEnvironmentSynthesizer`
-Generates compiler environment variables:
+### 2. Build Environment Synthesis (`cargo`)
+`CargoCompilationEnvironment` generates compiler environment variables:
 - Injects `-Clink-arg=-fuse-ld=lld` or `-Clinker=rust-lld`.
 - Injects sysroot header search paths so C dependencies (`cc-rs`, `cmake-rs`) find cross-headers.
 
-### 3. `PackageAssembler`
-Accepts compiled binaries and manifest configurations, generating the final container format.
+### 3. Platform Packaging (`packaging` + `crorust-*`)
+Accepts compiled binaries and manifest configurations, generating the final container format (`.apk`, `.aab`, `.app`, `.dmg`, `.ipa`, `.msix`, `.AppImage`).
 
 ---
 

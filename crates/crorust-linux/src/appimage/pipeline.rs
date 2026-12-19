@@ -39,6 +39,7 @@ pub fn assemble_linux_package(spec: &LinuxPackageSpec) -> Result<PackageOutputDe
         let _ = std::fs::remove_dir_all(&staging_dir);
     }
     std::fs::create_dir_all(&staging_dir)?;
+    let _staging_guard = crorust_common::TempPathGuard::new(staging_dir.clone());
 
     let app = AppImageContainerBuilder::new(
         &staging_dir,
@@ -51,8 +52,6 @@ pub fn assemble_linux_package(spec: &LinuxPackageSpec) -> Result<PackageOutputDe
             staging_dir.display()
         )
     })?;
-
-    app.configure_apprun_entrypoint()?;
 
     if let Some(desktop_content) = spec.desktop_file_content {
         let desktop_name = format!("{}.desktop", spec.application_name);
@@ -71,6 +70,12 @@ pub fn assemble_linux_package(spec: &LinuxPackageSpec) -> Result<PackageOutputDe
         let filename = lib.file_name().context("invalid library path")?;
         let dest = Path::new("usr").join("lib").join(filename);
         app.install_file(lib, &dest)?;
+    }
+
+    if !spec.shared_libraries.is_empty() {
+        app.configure_apprun_wrapper()?;
+    } else {
+        app.configure_apprun_entrypoint()?;
     }
 
     let options = spec.options.unwrap_or_default();

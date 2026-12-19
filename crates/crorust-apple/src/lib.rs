@@ -51,7 +51,7 @@ pub use codesign::{
     extract_bundle_identifier_from_package, prepare_signing_key_and_cert,
     submit_artifact_for_apple_notarization, NOTARIZE_TIMEOUT,
 };
-pub use dmg::sign_disk_image;
+pub use dmg::{create_disk_image, sign_disk_image};
 pub use ipa::create_ipa;
 pub use plist::DarwinPropertyList;
 

@@ -32,7 +32,7 @@ fn test_compile_resources_table() {
     let attr_id = table
         .lookup_attribute_id("windowNoTitle")
         .expect("windowNoTitle lookup");
-    assert_eq!(attr_id, 0x01010058);
+    assert_eq!(attr_id, 0x0101_0056);
 }
 
 #[test]
