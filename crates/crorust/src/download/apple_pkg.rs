@@ -43,7 +43,7 @@ impl ApplePkgExtractor {
             })?;
 
             // Security guard: ensure symlink target does not escape staging root
-            if !canon.starts_with(&canonical_staging) {
+            if !crorust_common::boundary_archive::is_path_contained(&canon, &canonical_staging) {
                 bail!(
                     "Malicious or invalid SDK symlink target outside staging: `{}` -> `{}`",
                     raw_sdk_source.display(),
@@ -540,7 +540,10 @@ impl ApplePkgExtractor {
                     let canonical_staging = dunce::canonicalize(&staging)?;
                     let real_sdk_src = dunce::canonicalize(&sdk_src)?;
                     anyhow::ensure!(
-                        real_sdk_src.starts_with(&canonical_staging),
+                        crorust_common::boundary_archive::is_path_contained(
+                            &real_sdk_src,
+                            &canonical_staging
+                        ),
                         "Security violation: extracted SDK `{}` resolves outside staging root `{}`",
                         real_sdk_src.display(),
                         canonical_staging.display()
@@ -959,7 +962,12 @@ impl CpioExtractor {
                 } else {
                     crorust_common::case_fold_lookup(base_parent, &target_clean).filter(|p| {
                         dunce::canonicalize(p)
-                            .map(|c| c.starts_with(canonical_dest))
+                            .map(|c| {
+                                crorust_common::boundary_archive::is_path_contained(
+                                    &c,
+                                    canonical_dest,
+                                )
+                            })
                             .unwrap_or(false)
                     })
                 };
@@ -1016,7 +1024,10 @@ impl CpioExtractor {
                             dunce::canonicalize(base_parent),
                             dunce::canonicalize(&target),
                         ) {
-                            if canon_parent.starts_with(&canon_target) {
+                            if crorust_common::boundary_archive::is_path_contained(
+                                &canon_parent,
+                                &canon_target,
+                            ) {
                                 continue;
                             }
                         }
@@ -1284,7 +1295,7 @@ impl YaaExtractor {
                     return None;
                 }
                 let full = canonical_dest.join(clean);
-                if full.starts_with(&canonical_dest) {
+                if crorust_common::boundary_archive::is_path_contained(&full, &canonical_dest) {
                     Some(full)
                 } else {
                     None
@@ -1304,7 +1315,10 @@ impl YaaExtractor {
                             std::fs::create_dir_all(parent)?;
                             let canon_parent = dunce::canonicalize(parent)?;
                             anyhow::ensure!(
-                                canon_parent.starts_with(&canonical_dest),
+                                crorust_common::boundary_archive::is_path_contained(
+                                    &canon_parent,
+                                    &canonical_dest
+                                ),
                                 "Security violation: YAA1 entry escapes extraction root via parent `{}`",
                                 canon_parent.display()
                             );

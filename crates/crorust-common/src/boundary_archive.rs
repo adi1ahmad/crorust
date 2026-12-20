@@ -399,7 +399,7 @@ pub fn unpack_archive_stream_with_strip(
                         existing.display()
                     )
                 })?;
-                if !canon_existing.starts_with(&canonical_dest) {
+                if !is_path_contained(&canon_existing, &canonical_dest) {
                     anyhow::bail!(
                         "Security violation: Zip Slip path traversal detected for '{name_string}' via pre-existing symlink ancestor `{}`",
                         canon_existing.display()
@@ -413,7 +413,7 @@ pub fn unpack_archive_stream_with_strip(
                     parent.display()
                 )
             })?;
-            if !canon_parent.starts_with(&canonical_dest) {
+            if !is_path_contained(&canon_parent, &canonical_dest) {
                 anyhow::bail!(
                     "Security violation: Zip Slip path traversal detected for '{name_string}' via parent directory `{}`",
                     canon_parent.display()
@@ -432,7 +432,7 @@ pub fn unpack_archive_stream_with_strip(
             }
         }
         if let Ok(canon_path) = dunce::canonicalize(&output_destination) {
-            if !canon_path.starts_with(&canonical_dest) {
+            if !is_path_contained(&canon_path, &canonical_dest) {
                 anyhow::bail!(
                     "Security violation: Zip Slip path traversal detected for '{name_string}' escaping to `{}`",
                     canon_path.display()
@@ -493,6 +493,32 @@ pub fn unpack_archive_stream_with_strip(
 
 const MAX_SYMLINK_HOPS: usize = 40;
 
+/// Strips Windows verbatim prefixes (`\\?\` and `\\?\UNC\`) for path
+/// containment comparisons so a long canonical path (`>= 260` chars, where
+/// `dunce::canonicalize` preserves `\\?\`) matches a short canonical root
+/// (where `dunce::canonicalize` stripped `\\?\`).
+///
+/// Only use the normalized path for prefix checks; keep the original path
+/// for filesystem I/O so long-path syscalls continue to work on Windows.
+pub fn normalize_for_containment(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if let Some(s) = path.to_str() {
+        if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
+            return std::borrow::Cow::Owned(PathBuf::from(format!(r"\\{unc_rest}")));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return std::borrow::Cow::Borrowed(Path::new(rest));
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// Returns `true` if `candidate` is equal to or strictly inside `root`,
+/// tolerating Windows `\\?\` / `\\?\UNC\` verbatim-prefix asymmetry between
+/// short (`< 260` chars) and long (`>= 260` chars) canonical paths.
+pub fn is_path_contained(candidate: &Path, root: &Path) -> bool {
+    normalize_for_containment(candidate).starts_with(normalize_for_containment(root))
+}
+
 /// Resolves `start_dir` + `rel_target` step by step, following any existing
 /// symlinks on disk (up to `MAX_SYMLINK_HOPS`) before applying `..` so
 /// chained symlinks cannot bypass lexical containment.
@@ -534,7 +560,7 @@ fn resolve_contained_path(
             Component::ParentDir => {
                 let popped = current.pop();
                 anyhow::ensure!(
-                    popped && current.starts_with(canonical_root),
+                    popped && is_path_contained(&current, canonical_root),
                     "Security violation: link target `{}` escapes extraction root `{}`",
                     rel_target.display(),
                     canonical_root.display()
@@ -550,7 +576,7 @@ fn resolve_contained_path(
     }
 
     anyhow::ensure!(
-        current.starts_with(canonical_root),
+        is_path_contained(&current, canonical_root),
         "Security violation: resolved link target `{}` escapes extraction root `{}`",
         current.display(),
         canonical_root.display()
@@ -576,7 +602,7 @@ pub fn validate_contained_symlink_target(
     let canon_parent =
         dunce::canonicalize(link_parent).unwrap_or_else(|_| link_parent.to_path_buf());
     anyhow::ensure!(
-        canon_parent.starts_with(canonical_root),
+        is_path_contained(&canon_parent, canonical_root),
         "Security violation: link parent `{}` escapes extraction root `{}`",
         canon_parent.display(),
         canonical_root.display()
@@ -587,7 +613,7 @@ pub fn validate_contained_symlink_target(
 
     if let Ok(canon_resolved) = dunce::canonicalize(&resolved) {
         anyhow::ensure!(
-            canon_resolved.starts_with(canonical_root),
+            is_path_contained(&canon_resolved, canonical_root),
             "Security violation: canonical link target `{}` escapes extraction root `{}`",
             canon_resolved.display(),
             canonical_root.display()
@@ -1108,6 +1134,71 @@ mod security_tests {
             0,
             "Native .so entry must be 16 KiB page-aligned"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_normalize_for_containment_strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            normalize_for_containment(Path::new(r"\\?\D:\a\b\c")).as_ref(),
+            Path::new(r"D:\a\b\c")
+        );
+        assert_eq!(
+            normalize_for_containment(Path::new(r"\\?\UNC\server\share\dir")).as_ref(),
+            Path::new(r"\\server\share\dir")
+        );
+        assert_eq!(
+            normalize_for_containment(Path::new("/tmp/sdk/unpacked")).as_ref(),
+            Path::new("/tmp/sdk/unpacked")
+        );
+    }
+
+    #[test]
+    fn test_is_path_contained_handles_verbatim_prefix_asymmetry() {
+        // Long canonical child (verbatim \\?\ prefix preserved by dunce) inside short root
+        assert!(is_path_contained(
+            Path::new(r"\\?\D:/a/crorust/staging/unpacked/SDKs/libLAPACK.tbd"),
+            Path::new("D:/a/crorust/staging/unpacked"),
+        ));
+        // Reverse asymmetry (verbatim root, non-verbatim child)
+        assert!(is_path_contained(
+            Path::new("D:/a/crorust/staging/unpacked/sub"),
+            Path::new(r"\\?\D:/a/crorust/staging/unpacked"),
+        ));
+        // Sibling directory with shared string prefix must NOT pass
+        assert!(!is_path_contained(
+            Path::new(r"\\?\D:/a/crorust/staging/unpacked_evil/file"),
+            Path::new("D:/a/crorust/staging/unpacked"),
+        ));
+        // Parent escape must NOT pass
+        assert!(!is_path_contained(
+            Path::new(r"\\?\D:/a/crorust/staging/outside"),
+            Path::new("D:/a/crorust/staging/unpacked"),
+        ));
+    }
+
+    #[test]
+    fn test_validate_contained_symlink_target_deep_path_over_max_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        // Build a nested directory path well past Windows MAX_PATH (260 chars)
+        let mut deep_dir = root.clone();
+        for i in 0..10 {
+            deep_dir.push(format!("FrameworkLevel{i}_LongDirectorySegmentName"));
+        }
+        std::fs::create_dir_all(&deep_dir)?;
+        let target_file = deep_dir.join("libLAPACK.tbd");
+        std::fs::write(&target_file, b"tbd")?;
+        assert!(
+            target_file.to_string_lossy().len() > 260,
+            "expected test path > 260 chars, got {}",
+            target_file.to_string_lossy().len()
+        );
+
+        let link_path = deep_dir.join("libLAPACK_alias.tbd");
+        let resolved =
+            validate_contained_symlink_target(&root, &link_path, Path::new("libLAPACK.tbd"))?;
+        assert!(is_path_contained(&resolved, &root));
         Ok(())
     }
 }

@@ -448,7 +448,9 @@ runs:
       shell: bash
       run: |
         case "${{ inputs.platform }}" in
-          android) NEED=unzip ;;
+          android)
+            if [ "${{ runner.os }}" = "Windows" ]; then NEED=python; else NEED=python3; fi
+            ;;
           web)     NEED="" ;;
           *)       NEED=file ;;
         esac
@@ -539,10 +541,15 @@ runs:
         SIZE=$(stat -c%s "$APK_FILE" 2>/dev/null || stat -f%z "$APK_FILE")
         echo "Android APK Size: $SIZE bytes ($APK_FILE)"
         test "$SIZE" -gt 500000
-        unzip -tq "$APK_FILE"
-        unzip -l "$APK_FILE" | grep -E "classes\.dex"
-        unzip -l "$APK_FILE" | grep -E "AndroidManifest\.xml"
-        unzip -l "$APK_FILE" | grep -E "resources\.arsc"
+        if [ "${{ runner.os }}" = "Windows" ]; then PYTHON=python; else PYTHON=python3; fi
+        "$PYTHON" -c "import sys, zipfile
+        with zipfile.ZipFile(sys.argv[1], 'r') as zf:
+            bad = zf.testzip()
+            assert bad is None, f'Corrupt ZIP entry: {bad}'
+            names = set(zf.namelist())
+            for req in ('classes.dex', 'AndroidManifest.xml', 'resources.arsc'):
+                assert req in names, f'Missing {req} in APK'
+        print(f'Verified APK ZIP integrity ({len(names)} entries) and required core entries.')" "$APK_FILE"
         echo "Android APK verified successfully at $APK_FILE." >> "$GITHUB_STEP_SUMMARY"
 
     - name: Verify Generated Artifact (Windows Executable / MSIX)

@@ -495,7 +495,10 @@ pub fn unpack_tar_archive_with_strip<R: std::io::Read>(
                 )
             })?;
             anyhow::ensure!(
-                canon_parent.starts_with(&canonical_staging),
+                crorust_common::boundary_archive::is_path_contained(
+                    &canon_parent,
+                    &canonical_staging
+                ),
                 "Security violation: TAR entry `{}` escapes staging directory `{}`",
                 path.display(),
                 canonical_staging.display()
@@ -535,7 +538,10 @@ pub fn unpack_tar_archive_with_strip<R: std::io::Read>(
         let resolved_target = canonical_staging.join(&stripped_target);
         if let Ok(canon_target) = dunce::canonicalize(&resolved_target) {
             anyhow::ensure!(
-                canon_target.starts_with(&canonical_staging),
+                crorust_common::boundary_archive::is_path_contained(
+                    &canon_target,
+                    &canonical_staging
+                ),
                 "Security violation: TAR hardlink target `{}` escapes staging directory",
                 canon_target.display()
             );
@@ -616,7 +622,9 @@ pub fn unpack_tar_archive_with_strip<R: std::io::Read>(
         } else {
             crorust_common::case_fold_lookup(base_parent, &normalized_rel).filter(|p| {
                 dunce::canonicalize(p)
-                    .map(|c| c.starts_with(&canonical_staging))
+                    .map(|c| {
+                        crorust_common::boundary_archive::is_path_contained(&c, &canonical_staging)
+                    })
                     .unwrap_or(false)
             })
         };
