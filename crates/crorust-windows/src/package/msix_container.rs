@@ -349,11 +349,38 @@ impl WindowsPackageContainer {
             self.generate_pri()?;
         }
 
+        // If no application icon was embedded, synthesize minimal valid transparent PNGs
+        // for any default Assets\*.png logo slots referenced by AppxManifest.xml so
+        // MakeAppx / AppXDeployment-Server never fail on missing referenced visual assets.
+        if self.icon_variants.is_empty() {
+            let mut needed_logos: Vec<(&str, u32, u32)> = Vec::new();
+            if self.manifest.properties.logo.as_deref() == Some("Assets\\StoreLogo.png") {
+                needed_logos.push(("Assets/StoreLogo.png", 50, 50));
+            }
+            if let Some(app) = self.manifest.applications.application.first() {
+                if let Some(ve) = &app.visual_elements {
+                    if ve.square_150x150_logo.as_deref() == Some("Assets\\Square150x150Logo.png") {
+                        needed_logos.push(("Assets/Square150x150Logo.png", 150, 150));
+                    }
+                    if ve.square_44x44_logo.as_deref() == Some("Assets\\Square44x44Logo.png") {
+                        needed_logos.push(("Assets/Square44x44Logo.png", 44, 44));
+                    }
+                }
+            }
+            for (rel_path, w, h) in needed_logos {
+                let png = synthesize_transparent_png(w, h)?;
+                self.add_data(Path::new(rel_path), &png, ArchiveEntryOptions::Compressed)?;
+            }
+        }
+
         let signing_key = match signer {
             Some(s) => s,
             None => IdentityKeypair::new(DEBUG_PEM)
                 .context("Failed initializing embedded debug signer")?,
         };
+
+        let cert_dn = signing_key.subject_dn().to_string();
+        self.manifest.identity.publisher.get_or_insert(cert_dn);
 
         let mut archive = self.zip.take().context("MSIX archive sink is closed")?;
 
@@ -606,4 +633,15 @@ fn sign_and_finish_writer(
     )?;
     writer.finish_into_file()?;
     Ok(())
+}
+
+fn synthesize_transparent_png(width: u32, height: u32) -> Result<Vec<u8>> {
+    let img = image::RgbaImage::new(width, height);
+    let mut buf = Vec::new();
+    img.write_to(
+        &mut std::io::Cursor::new(&mut buf),
+        image::ImageOutputFormat::Png,
+    )
+    .context("Failed encoding fallback transparent PNG for MSIX logo")?;
+    Ok(buf)
 }

@@ -370,6 +370,12 @@ impl ManifestConfig {
         {
             self.windows.manifest.ns_rescap = incoming.windows.manifest.ns_rescap;
         }
+        if !incoming.windows.manifest.ignorable_namespaces.is_empty()
+            && incoming.windows.manifest.ignorable_namespaces != "uap rescap"
+        {
+            self.windows.manifest.ignorable_namespaces =
+                incoming.windows.manifest.ignorable_namespaces;
+        }
         let dst_id = &mut self.windows.manifest.identity;
         let src_id = incoming.windows.manifest.identity;
         if src_id.name.is_some() {

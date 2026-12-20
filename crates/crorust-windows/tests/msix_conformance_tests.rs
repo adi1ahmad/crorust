@@ -561,3 +561,73 @@ fn test_embed_application_icon_writes_unqualified_assets_for_pri_free_msix() -> 
     }
     Ok(())
 }
+
+#[test]
+fn test_finalize_package_sets_publisher_dn_matching_signer_and_embeds_fallback_logos() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let msix_path = dir.path().join("auto_publisher_and_logos.msix");
+
+    let mut manifest = WindowsPackageManifestDocument::default();
+    manifest.identity.name = Some("com.crorust.test".to_string());
+    manifest.identity.version = Some("0.1.0.0".to_string());
+    manifest.identity.processor_architecture = Some("x64".to_string());
+    manifest.properties.display_name = Some("TestApp".to_string());
+    manifest.properties.publisher_display_name = Some("CroRust".to_string());
+    manifest.properties.logo = Some(r"Assets\StoreLogo.png".to_string());
+    manifest
+        .applications
+        .application
+        .push(crorust_windows::ManifestApplicationEntry {
+            id: Some("App".to_string()),
+            executable: Some("test-app.exe".to_string()),
+            entry_point: Some("Windows.FullTrustApplication".to_string()),
+            visual_elements: Some(crorust_windows::ManifestVisualElements {
+                display_name: Some("TestApp".to_string()),
+                description: Some("TestApp".to_string()),
+                background_color: Some("transparent".to_string()),
+                square_150x150_logo: Some(r"Assets\Square150x150Logo.png".to_string()),
+                square_44x44_logo: Some(r"Assets\Square44x44Logo.png".to_string()),
+            }),
+        });
+
+    let mut pkg = WindowsPackageContainer::new(msix_path.clone(), manifest, true)?;
+    pkg.add_data(
+        std::path::Path::new("test-app.exe"),
+        b"MZ-fake-pe",
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    pkg.finalize_package(None)?;
+
+    let mut zip = ZipArchive::new(std::fs::File::open(&msix_path)?)?;
+    let mut manifest_xml = String::new();
+    zip.by_name("AppxManifest.xml")?
+        .read_to_string(&mut manifest_xml)?;
+    assert!(
+        manifest_xml.contains(r#"IgnorableNamespaces="uap rescap""#),
+        "AppxManifest.xml missing IgnorableNamespaces: {manifest_xml}"
+    );
+    assert!(
+        manifest_xml
+            .contains(r#"Publisher="CN=CroRust Debug Certificate, O=CroRust Development, C=US""#),
+        "AppxManifest.xml Identity/@Publisher must match built-in debug cert Subject DN: {manifest_xml}"
+    );
+
+    for rel in [
+        "Assets/StoreLogo.png",
+        "Assets/Square150x150Logo.png",
+        "Assets/Square44x44Logo.png",
+    ] {
+        let mut bytes = Vec::new();
+        zip.by_name(rel)?.read_to_end(&mut bytes)?;
+        assert!(
+            bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+            "Fallback logo `{rel}` must be a valid PNG"
+        );
+    }
+
+    let mut p7x = Vec::new();
+    zip.by_name("AppxSignature.p7x")?.read_to_end(&mut p7x)?;
+    assert_eq!(&p7x[..4], b"PKCX");
+    Ok(())
+}

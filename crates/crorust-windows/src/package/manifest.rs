@@ -16,6 +16,10 @@ fn windows_appx_rescap_namespace() -> String {
     )
 }
 
+fn windows_appx_ignorable_namespaces() -> String {
+    String::from("uap rescap")
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename = "Package", deny_unknown_fields)]
 pub struct WindowsPackageManifestDocument {
@@ -34,6 +38,12 @@ pub struct WindowsPackageManifestDocument {
         default = "windows_appx_rescap_namespace"
     )]
     pub ns_rescap: String,
+    #[serde(
+        rename(serialize = "@IgnorableNamespaces"),
+        default = "windows_appx_ignorable_namespaces",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub ignorable_namespaces: String,
     #[serde(rename(serialize = "Identity"), default)]
     pub identity: PackageIdentityDescriptor,
     #[serde(rename(serialize = "Properties"), default)]
@@ -59,6 +69,7 @@ impl Default for WindowsPackageManifestDocument {
             ns: windows_appx_default_namespace(),
             ns_uap: windows_appx_uap_namespace(),
             ns_rescap: windows_appx_rescap_namespace(),
+            ignorable_namespaces: windows_appx_ignorable_namespaces(),
             identity: PackageIdentityDescriptor::default(),
             properties: PackageDisplayProperties::default(),
             resources: ManifestResourceCollection::default(),
@@ -151,7 +162,7 @@ impl Default for TargetPlatformFamilyConstraint {
     fn default() -> Self {
         Self {
             name: "Windows.Desktop".to_string(),
-            min_version: "10.0.0.0".to_string(),
+            min_version: "10.0.17763.0".to_string(),
             max_version: "10.0.22621.0".to_string(),
         }
     }

@@ -118,7 +118,12 @@ impl ManifestConfig {
             &effective_version,
         );
 
-        self.harmonize_windows_manifest(&effective_display_name, &effective_version, &pkg_desc);
+        self.harmonize_windows_manifest(
+            manifest_package,
+            &effective_display_name,
+            &effective_version,
+            &pkg_desc,
+        );
 
         Ok(())
     }
@@ -321,23 +326,147 @@ impl ManifestConfig {
         }
     }
 
-    fn harmonize_windows_manifest(&mut self, display_name: &str, version: &str, description: &str) {
-        self.windows
-            .manifest
-            .properties
-            .display_name
-            .get_or_insert_with(|| display_name.to_string());
-        self.windows
-            .manifest
-            .identity
+    fn harmonize_windows_manifest(
+        &mut self,
+        pkg: &CargoPackageSection,
+        display_name: &str,
+        version: &str,
+        description: &str,
+    ) {
+        let default_identity_name = sanitize_msix_identity_name(
+            self.macos
+                .bundle_identifier
+                .as_deref()
+                .or(self.ios.bundle_identifier.as_deref())
+                .or(self.android.manifest.package.as_deref())
+                .unwrap_or(&pkg.name),
+        );
+
+        let publisher_display = self
+            .windows
+            .publisher
+            .as_deref()
+            .map(|dn| {
+                dn.split(',')
+                    .find_map(|part| part.trim().strip_prefix("CN="))
+                    .unwrap_or(dn)
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "CroRust".to_string());
+
+        let m = &mut self.windows.manifest;
+
+        m.identity.name.get_or_insert(default_identity_name);
+        m.identity
             .version
             .get_or_insert_with(|| normalize_msix_version(version));
-        self.windows
-            .manifest
-            .properties
-            .description
-            .get_or_insert_with(|| description.to_string());
+
+        m.properties
+            .display_name
+            .get_or_insert_with(|| display_name.to_string());
+        m.properties
+            .publisher_display_name
+            .get_or_insert(publisher_display);
+        m.properties
+            .logo
+            .get_or_insert_with(|| "Assets\\StoreLogo.png".to_string());
+        if !description.is_empty() {
+            m.properties
+                .description
+                .get_or_insert_with(|| description.to_string());
+        }
+
+        if m.resources.resource.is_empty() {
+            m.resources
+                .resource
+                .push(crorust_windows::ManifestResourceLanguage {
+                    language: "en-US".to_string(),
+                });
+        }
+
+        if m.dependencies.target_device_family.is_empty() {
+            m.dependencies
+                .target_device_family
+                .push(crorust_windows::TargetPlatformFamilyConstraint::default());
+        }
+
+        let has_full_trust = m.capabilities.iter().any(|c| {
+            matches!(
+                c,
+                crorust_windows::ManifestCapability::Restricted { name } if name == "runFullTrust"
+            )
+        });
+        if !has_full_trust {
+            m.capabilities
+                .push(crorust_windows::ManifestCapability::Restricted {
+                    name: "runFullTrust".to_string(),
+                });
+        }
+
+        if m.applications.application.is_empty() {
+            m.applications
+                .application
+                .push(crorust_windows::ManifestApplicationEntry::default());
+        }
+        let app_entry = &mut m.applications.application[0];
+        app_entry.id.get_or_insert_with(|| "App".to_string());
+        app_entry
+            .entry_point
+            .get_or_insert_with(|| "Windows.FullTrustApplication".to_string());
+
+        let visual = app_entry
+            .visual_elements
+            .get_or_insert_with(crorust_windows::ManifestVisualElements::default);
+        visual
+            .display_name
+            .get_or_insert_with(|| display_name.to_string());
+        visual.description.get_or_insert_with(|| {
+            if description.is_empty() {
+                display_name.to_string()
+            } else {
+                description.to_string()
+            }
+        });
+        visual
+            .background_color
+            .get_or_insert_with(|| "transparent".to_string());
+        visual
+            .square_150x150_logo
+            .get_or_insert_with(|| "Assets\\Square150x150Logo.png".to_string());
+        visual
+            .square_44x44_logo
+            .get_or_insert_with(|| "Assets\\Square44x44Logo.png".to_string());
     }
+}
+
+/// Sanitizes an arbitrary package or bundle identifier into a schema-valid Windows MSIX
+/// `Identity/@Name` (`[-.A-Za-z0-9]{3,50}`).
+fn sanitize_msix_identity_name(raw: &str) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim_matches(['.', '-']).to_string();
+    if cleaned.len() < 3 {
+        if cleaned.is_empty() {
+            cleaned = "crorust.app".to_string();
+        } else {
+            cleaned.push_str("-app");
+        }
+    }
+    if cleaned.len() > 50 {
+        cleaned.truncate(50);
+        cleaned = cleaned.trim_end_matches(['.', '-']).to_string();
+    }
+    cleaned
 }
 
 /// Normalizes a SemVer string (e.g. `"2.3.4"` or `"2.3.4-rc.1"`) into the 4-part

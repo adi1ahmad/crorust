@@ -999,3 +999,104 @@ required = false
     assert_eq!(parent.android.manifest.permission.len(), 2);
     assert_eq!(parent.android.manifest.uses_feature.len(), 2);
 }
+
+#[test]
+fn test_harmonize_windows_manifest_populates_all_required_msix_fields() {
+    use crorust::cargo::manifest::{CargoPackageSection, WorkspaceInheritable};
+    use crorust::core::target::TargetOpt;
+
+    let manifest_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/crorust.ruxt/manifest.toml");
+    let raw = std::fs::read_to_string(&manifest_path).expect("read template manifest.toml");
+    let mut cfg: ManifestConfig = toml::from_str(&raw).expect("parse template manifest.toml");
+
+    let pkg = CargoPackageSection {
+        name: "ruxt_app".to_string(),
+        version: WorkspaceInheritable::Value("0.1.0".to_string()),
+        description: Some(WorkspaceInheritable::Value(
+            "ruxt cross-platform app".to_string(),
+        )),
+        default_run: None,
+    };
+
+    cfg.harmonize_with_cargo_package(&pkg, None, TargetOpt::Release, Path::new("."), None)
+        .unwrap();
+
+    let xml = quick_xml::se::to_string(&cfg.windows.manifest)
+        .expect("serialize harmonized AppxManifest.xml");
+
+    assert!(
+        xml.contains(r#"IgnorableNamespaces="uap rescap""#),
+        "Package must declare IgnorableNamespaces: {xml}"
+    );
+    let id_name = cfg
+        .windows
+        .manifest
+        .identity
+        .name
+        .as_deref()
+        .expect("Identity/@Name must be populated");
+    assert!(
+        (3..=50).contains(&id_name.len())
+            && id_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'),
+        "Identity/@Name `{id_name}` must satisfy MSIX XSD pattern"
+    );
+    assert_eq!(
+        cfg.windows.manifest.identity.version.as_deref(),
+        Some("0.1.0.0")
+    );
+    assert!(
+        cfg.windows.manifest.identity.publisher.is_none(),
+        "Identity/@Publisher stays None until packager binds active signing cert Subject DN"
+    );
+    assert_eq!(
+        cfg.windows
+            .manifest
+            .properties
+            .publisher_display_name
+            .as_deref(),
+        Some("crorust")
+    );
+    assert_eq!(
+        cfg.windows.manifest.properties.logo.as_deref(),
+        Some(r"Assets\StoreLogo.png")
+    );
+    assert_eq!(cfg.windows.manifest.resources.resource.len(), 1);
+    assert_eq!(cfg.windows.manifest.resources.resource[0].language, "en-US");
+    assert_eq!(
+        cfg.windows.manifest.dependencies.target_device_family.len(),
+        1
+    );
+    assert_eq!(
+        cfg.windows.manifest.dependencies.target_device_family[0].name,
+        "Windows.Desktop"
+    );
+    assert!(
+        xml.contains(r#"<rescap:Capability Name="runFullTrust"/>"#),
+        "Desktop MSIX manifest must include runFullTrust capability: {xml}"
+    );
+    assert_eq!(cfg.windows.manifest.applications.application.len(), 1);
+    let app = &cfg.windows.manifest.applications.application[0];
+    assert_eq!(app.id.as_deref(), Some("App"));
+    assert_eq!(
+        app.entry_point.as_deref(),
+        Some("Windows.FullTrustApplication")
+    );
+    let ve = app
+        .visual_elements
+        .as_ref()
+        .expect("uap:VisualElements must be populated");
+    assert!(ve.display_name.is_some());
+    assert!(ve.description.is_some());
+    assert_eq!(ve.background_color.as_deref(), Some("transparent"));
+    assert_eq!(
+        ve.square_150x150_logo.as_deref(),
+        Some(r"Assets\Square150x150Logo.png")
+    );
+    assert_eq!(
+        ve.square_44x44_logo.as_deref(),
+        Some(r"Assets\Square44x44Logo.png")
+    );
+}

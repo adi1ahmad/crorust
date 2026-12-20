@@ -130,15 +130,20 @@ pub fn compute_apk_digest_parallel<R: Read + Seek>(
     Ok(merkle_root)
 }
 
+/// Signs an APK with **both** v1 (JAR signing in `META-INF/` with `X-Android-APK-Signed: 2`)
+/// and v2 (APK Signature Scheme v2 in `APK Sig Block 42`), supporting Android 5.0 (API 21)
+/// through Android 15+ (API 35+).
 pub fn sign_apk_file(target_path: &Path, identity: Option<&IdentityKeypair>) -> Result<()> {
-    let debug_fallback;
-    let keypair = match identity {
-        Some(k) => k,
-        None => {
-            debug_fallback = IdentityKeypair::debug_identity().clone();
-            &debug_fallback
-        }
-    };
+    let keypair = identity.unwrap_or_else(|| IdentityKeypair::debug_identity());
+    crate::package::jar_sign::inject_v1_jar_signature(target_path, keypair, true)?;
+    sign_apk_v2_only(target_path, Some(keypair))
+}
+
+/// Applies APK Signature Scheme v2 (`APK Sig Block 42`) to an already-finalized APK archive.
+/// Callers that already wrote v1 `META-INF/*` entries (such as `finalize_apk` and `repackage_libs`)
+/// call this directly to avoid rewriting the ZIP archive a second time.
+pub fn sign_apk_v2_only(target_path: &Path, identity: Option<&IdentityKeypair>) -> Result<()> {
+    let keypair = identity.unwrap_or_else(|| IdentityKeypair::debug_identity());
 
     let mut apk_reader = BufReader::new(File::open(target_path).with_context(|| {
         format!(
@@ -297,7 +302,49 @@ pub fn verify_apk_signature(path: &Path) -> Result<Vec<Certificate>> {
             certs.push(c);
         }
     }
+
+    // If v1 JAR signature metadata is present, verify its integrity and signer consistency
+    // alongside v2 so stale or tampered META-INF entries cannot go undetected.
+    let has_v1 = File::open(path)
+        .ok()
+        .and_then(|f| zip::ZipArchive::new(f).ok())
+        .map(|mut a| a.by_name("META-INF/MANIFEST.MF").is_ok())
+        .unwrap_or(false);
+    if has_v1 {
+        verify_v1_matches_v2(path, &certs)?;
+    }
+
     Ok(certs)
+}
+
+/// Strictly verifies that an APK carries **both** a valid v1 JAR signature (with
+/// `X-Android-APK-Signed: 2` downgrade protection) and a valid v2 APK Signing Block,
+/// signed by the exact same X.509 certificate.
+pub fn verify_apk_v1_and_v2(path: &Path) -> Result<Vec<Certificate>> {
+    let v2_certs = verify_apk_signature(path)?;
+    verify_v1_matches_v2(path, &v2_certs)?;
+    Ok(v2_certs)
+}
+
+fn verify_v1_matches_v2(path: &Path, v2_certs: &[Certificate]) -> Result<()> {
+    let v1 = crate::package::jar_sign::verify_jar_signature_archive(path)?;
+    anyhow::ensure!(
+        v1.x_android_apk_signed.contains(&2),
+        "APK v1 CERT.SF missing `X-Android-APK-Signed: 2` downgrade protection header"
+    );
+    let first_v2_der = v2_certs
+        .first()
+        .map(|c| {
+            rasn::der::encode(c)
+                .map_err(|e| anyhow::anyhow!("failed DER-encoding v2 certificate: {e}"))
+        })
+        .transpose()?
+        .context("APK v2 signature contains no certificates")?;
+    anyhow::ensure!(
+        v1.certificate_der == first_v2_der,
+        "APK v1 signer certificate does not match APK v2 signer certificate"
+    );
+    Ok(())
 }
 
 #[derive(Debug, Default)]

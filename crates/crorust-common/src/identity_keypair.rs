@@ -64,7 +64,7 @@ impl IdentityKeypair {
             .subject_public_key
             .as_raw_slice()
             .to_vec();
-        let subject_distinguished_name = format!("{:?}", cert.tbs_certificate.subject);
+        let subject_distinguished_name = format_x509_name_rfc4514(&cert.tbs_certificate.subject);
 
         Ok(Self {
             valid_span_utc: (0, 0),
@@ -77,6 +77,10 @@ impl IdentityKeypair {
             rsa_pubkey_pkcs1_der,
             cert,
         })
+    }
+
+    pub fn subject_dn(&self) -> &str {
+        &self.subject_distinguished_name
     }
 
     pub fn load_identity_or_default(path: Option<&Path>, default_pem: &str) -> Result<Self> {
@@ -249,9 +253,69 @@ gubxDfSt3tMzvhbKR8cI5Fo=
 -----END PRIVATE KEY-----
 "#;
 
+fn format_x509_name_rfc4514(name: &rasn_pkix::Name) -> String {
+    let rasn_pkix::Name::RdnSequence(rdns) = name;
+    let mut parts = Vec::new();
+    // RFC 4514 & Windows CertNameToStr list RDNs from most-specific (CN) to least-specific (C).
+    for rdn in rdns.iter().rev() {
+        let mut rdn_attrs = Vec::new();
+        for atv in rdn.iter() {
+            let oid_arcs: &[u32] = atv.r#type.as_ref();
+            let attr_key = match oid_arcs {
+                [2, 5, 4, 3] => "CN".to_string(),
+                [2, 5, 4, 10] => "O".to_string(),
+                [2, 5, 4, 11] => "OU".to_string(),
+                [2, 5, 4, 7] => "L".to_string(),
+                [2, 5, 4, 8] => "S".to_string(),
+                [2, 5, 4, 6] => "C".to_string(),
+                other => other
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("."),
+            };
+            let attr_val = decode_x509_directory_string(atv.value.as_bytes());
+            rdn_attrs.push(format!("{attr_key}={attr_val}"));
+        }
+        if !rdn_attrs.is_empty() {
+            parts.push(rdn_attrs.join("+"));
+        }
+    }
+    parts.join(", ")
+}
+
+fn decode_x509_directory_string(der: &[u8]) -> String {
+    if let Ok(s) = rasn::der::decode::<rasn::types::Utf8String>(der) {
+        return s;
+    }
+    if let Ok(s) = rasn::der::decode::<rasn::types::PrintableString>(der) {
+        return String::from_utf8_lossy(s.as_bytes()).into_owned();
+    }
+    if let Ok(s) = rasn::der::decode::<rasn::types::Ia5String>(der) {
+        return String::from_utf8_lossy(s.as_bytes()).into_owned();
+    }
+    if let Ok(s) = rasn::der::decode::<rasn::types::BmpString>(der) {
+        return s.to_string();
+    }
+    // Fallback: strip simple DER tag+length if it's an unrecognized string type.
+    if der.len() >= 2 && (der[1] as usize) + 2 == der.len() {
+        return String::from_utf8_lossy(&der[2..]).into_owned();
+    }
+    String::from_utf8_lossy(der).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_debug_identity_subject_dn_rfc4514() {
+        let kp = IdentityKeypair::debug_identity();
+        assert_eq!(
+            kp.subject_dn(),
+            "CN=CroRust Debug Certificate, O=CroRust Development, C=US"
+        );
+    }
 
     #[test]
     fn test_pkcs1_rsa_private_key_wraps_to_pkcs8_and_signs() -> Result<()> {

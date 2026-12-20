@@ -398,17 +398,18 @@ publisher = "CN=crorust"           # Publisher certificate subject DN for Authen
 # ns = "http://schemas.microsoft.com/appx/manifest/foundation/windows10"
 # ns_uap = "http://schemas.microsoft.com/appx/manifest/uap/windows10"
 # ns_rescap = "http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+# ignorable_namespaces = "uap rescap" # Space-separated XML namespace prefixes ignored by older Windows versions (default: "uap rescap").
 #
 # [windows.manifest.identity]
 # name = "crorust.ruxt"
 # version = "0.1.0.0"
-# publisher = "CN=crorust"
+# publisher = "CN=CroRust Debug Certificate, O=CroRust Development, C=US" # Defaults to signing cert Subject DN when omitted.
 # processor_architecture = "x64" # Options: "x64", "x86", "arm64", "neutral"
 #
 # [windows.manifest.properties]
 # display_name = "ruxt"
 # publisher_display_name = "crorust"
-# logo = "Assets\\Logo.png"
+# logo = "Assets\\StoreLogo.png"
 # description = "ruxt cross-platform native application"
 #
 # [[windows.manifest.resources.resource]]
@@ -416,12 +417,23 @@ publisher = "CN=crorust"           # Publisher certificate subject DN for Authen
 #
 # [[windows.manifest.dependencies.target_device_family]]
 # name = "Windows.Desktop"
-# min_version = "10.0.0.0"
+# min_version = "10.0.17763.0"
 # max_version = "10.0.22621.0"
 #
 # [[windows.manifest.capabilities]]
 # capability = { name = "internetClient" } # Variants: capability, restricted, device
 # # restricted = { name = "runFullTrust" }
+#
+# [[windows.manifest.applications.application]]
+# id = "App"
+# executable = "ruxt.exe"
+# entry_point = "Windows.FullTrustApplication"
+# [windows.manifest.applications.application.visual_elements]
+# display_name = "ruxt"
+# description = "ruxt cross-platform native application"
+# background_color = "transparent"
+# square_150x150_logo = "Assets\\Square150x150Logo.png"
+# square_44x44_logo = "Assets\\Square44x44Logo.png"
 # # device = { name = "location" }
 #
 # [[windows.manifest.applications.application]]

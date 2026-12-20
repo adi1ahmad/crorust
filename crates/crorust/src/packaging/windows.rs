@@ -139,12 +139,27 @@ impl PlatformPackager for WindowsPackager {
                     let _ = stamp.save(&stamp_path);
                 }
                 IncrementalDecision::FullRebuild => {
+                    let mut manifest = env
+                        .manifest_config()
+                        .windows_platform_config()
+                        .manifest
+                        .clone();
+                    let msix_arch = match target.target_arch() {
+                        crate::core::target::TargetArch::X64 => "x64",
+                        crate::core::target::TargetArch::Arm64 => "arm64",
+                    };
+                    manifest
+                        .identity
+                        .processor_architecture
+                        .get_or_insert_with(|| msix_arch.to_string());
+                    let exe_name = format!("{}.exe", env.app_name());
+                    if let Some(app_entry) = manifest.applications.application.first_mut() {
+                        app_entry.executable.get_or_insert_with(|| exe_name.clone());
+                    }
+
                     let mut msix = WindowsPackageContainer::new(
                         out.clone(),
-                        env.manifest_config()
-                            .windows_platform_config()
-                            .manifest
-                            .clone(),
+                        manifest,
                         target.optimization_profile() != TargetOpt::Debug,
                     )?;
                     msix.set_icon_cache_dir(env.icon_cache_dir());
