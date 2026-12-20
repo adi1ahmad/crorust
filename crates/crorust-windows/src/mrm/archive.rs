@@ -419,8 +419,8 @@ impl MrmPriPackage {
                 .get(start..end)
                 .context("MRM dataitem slice out of bounds")?;
             let mut u16s = Vec::with_capacity((len / 2).min(4096));
-            for chunk in slice.chunks_exact(2) {
-                let cu = u16::from_le_bytes([chunk[0], chunk[1]]);
+            for chunk in slice.as_chunks::<2>().0 {
+                let cu = u16::from_le_bytes(*chunk);
                 if cu == 0 {
                     break;
                 }
