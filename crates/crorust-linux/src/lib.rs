@@ -273,7 +273,8 @@ mod tests {
         let mut apprun_contents = None;
         let mut found_lib = false;
         for node in sqfs.files() {
-            let p = node.fullpath.to_string_lossy();
+            // backhand builds `fullpath` as a native PathBuf, so Windows uses `\` separators
+            let p = node.fullpath.to_string_lossy().replace('\\', "/");
             if p == "/AppRun" {
                 if let InnerNode::File(ref file_reader) = node.inner {
                     let mut buf = String::new();
