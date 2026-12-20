@@ -535,8 +535,10 @@ mod tests {
 
     #[test]
     fn test_debug_mode_resolves_device_and_debug_opt() -> Result<()> {
+        let host_platform = TargetPlatform::detect_host()
+            .expect("host platform must be detectable on supported CI/dev hosts");
         let args = PlatformTargetArguments {
-            platform: Some(TargetPlatform::Linux),
+            platform: Some(host_platform),
             device: Some("host".to_string()),
             ..Default::default()
         };
@@ -544,11 +546,30 @@ mod tests {
         let config = ManifestConfig::default();
         let target = args.build_target_with_mode(&config, BuildMode::Debug)?;
         assert_eq!(target.optimization_profile(), TargetOpt::Debug);
+        assert_eq!(target.target_platform(), host_platform);
         assert!(
             target.device.is_some(),
             "BuildMode::Debug should resolve the specified target device"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_debug_mode_rejects_mismatched_host_device_platform() {
+        let args = PlatformTargetArguments {
+            platform: Some(TargetPlatform::Android),
+            device: Some("host".to_string()),
+            ..Default::default()
+        };
+        let config = ManifestConfig::default();
+        let err = args
+            .build_target_with_mode(&config, BuildMode::Debug)
+            .expect_err("host device must conflict with --platform android");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("conflicts with `--platform android`"),
+            "unexpected error message: {msg}"
+        );
     }
 
     #[test]

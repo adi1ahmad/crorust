@@ -282,9 +282,11 @@ impl<'a> SdkToolchainFetcher<'a> {
             .unwrap_or_else(|_| apple_catalog::ResolvedApplePackage {
                 url: apple_catalog::VERIFIED_FALLBACK_APPLE_SDK_URL.to_string(),
                 digest: Some(apple_catalog::VERIFIED_FALLBACK_APPLE_SDK_SHA256.to_string()),
+                expected_size: Some(58_513_026),
             });
         let package_url = resolved_pkg.url;
         let expected_digest = resolved_pkg.digest;
+        let expected_size = resolved_pkg.expected_size;
 
         let raw_filename = package_url
             .rsplit_once('/')
@@ -299,9 +301,11 @@ impl<'a> SdkToolchainFetcher<'a> {
         if pkg_path.exists() {
             let mut should_remove = false;
             if let Ok(meta) = pkg_path.metadata() {
-                if meta.len() < apple_catalog::MINIMUM_MACOS_SDK_PKG_SIZE_BYTES {
+                if meta.len() < apple_catalog::MINIMUM_MACOS_SDK_PKG_SIZE_BYTES
+                    || expected_size.is_some_and(|expected_len| meta.len() != expected_len)
+                {
                     tracing::warn!(
-                        "Removing truncated or stub package from cache: {} ({} bytes)",
+                        "Removing truncated or size-mismatched package from cache: {} ({} bytes)",
                         pkg_path.display(),
                         meta.len()
                     );
@@ -331,7 +335,7 @@ impl<'a> SdkToolchainFetcher<'a> {
             let client = create_hardened_http_client()?;
             verifier.download(&client, &pkg_path)?;
 
-            // Post-download validation: enforce minimum file size
+            // Post-download validation: enforce minimum file size, catalog size, and XAR magic
             let downloaded_len = pkg_path.metadata()?.len();
             if downloaded_len < apple_catalog::MINIMUM_MACOS_SDK_PKG_SIZE_BYTES {
                 let _ = std::fs::remove_file(&pkg_path);
@@ -339,6 +343,29 @@ impl<'a> SdkToolchainFetcher<'a> {
                     "Downloaded macOS SDK package is invalid or truncated: {} bytes (expected >= {} bytes)",
                     downloaded_len,
                     apple_catalog::MINIMUM_MACOS_SDK_PKG_SIZE_BYTES
+                );
+            }
+            if let Some(expected_len) = expected_size {
+                if downloaded_len != expected_len {
+                    let _ = std::fs::remove_file(&pkg_path);
+                    anyhow::bail!(
+                        "Downloaded macOS SDK package size mismatch: got {} bytes, catalog declared {} bytes",
+                        downloaded_len,
+                        expected_len
+                    );
+                }
+            }
+            let mut magic = [0u8; 4];
+            {
+                use std::io::Read;
+                let mut f = std::fs::File::open(&pkg_path)?;
+                f.read_exact(&mut magic)?;
+            }
+            if &magic != b"xar!" {
+                let _ = std::fs::remove_file(&pkg_path);
+                anyhow::bail!(
+                    "Downloaded macOS SDK package is not a valid XAR archive (magic: {:02x?})",
+                    magic
                 );
             }
         }

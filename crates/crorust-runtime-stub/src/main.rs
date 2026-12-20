@@ -210,6 +210,7 @@ fn create_exclusive_mount_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
 
     for attempt in 0u32..64 {
         let candidate = base.join(format!(".mount_{pid}_{nanos}_{attempt}"));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -456,6 +457,7 @@ fn materialize_and_validate_symlinks(
     canonical_out: &Path,
     pending_symlinks: &[(PathBuf, PathBuf)],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut created_symlinks: Vec<&Path> = Vec::with_capacity(pending_symlinks.len());
     for (link_path, target) in pending_symlinks {
         if let Err(err) = validate_contained_symlink(canonical_out, link_path, target) {

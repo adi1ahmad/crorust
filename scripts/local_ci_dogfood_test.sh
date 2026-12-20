@@ -121,6 +121,7 @@ Options:
   --skip-clippy       Skip 'cargo clippy' in Tier 1
   --skip-tests        Skip 'cargo test' in Tier 1
   --cache-dir <DIR>   Toolchain cache directory (default: .cache/crorust-tools)
+  --cold-cache        Use a fresh temporary toolchain cache dir to test cold acquisition
   --stage-dir <DIR>   Stage compiled dogfood artifacts into DIR (like CI)
   --clean             Clean target and intermediate caches before starting
   --keep-going        Continue subsequent legs even if one fails (default: fail-fast)
@@ -447,6 +448,18 @@ run_tier1() {
     if [ "$SKIP_CLIPPY" != "true" ]; then
         run_step "T1" "Workspace Clippy Lints (-D warnings)" \
             cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+        if [ "$HOST_OS" != "windows" ]; then
+            if rustup target list --installed | grep -q "^x86_64-pc-windows-msvc$"; then
+                run_step "T1" "Cross-Target Windows Clippy (crorust-runtime-stub)" \
+                    cargo clippy -p crorust-runtime-stub --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+            elif rustup target list --installed | grep -q "^x86_64-pc-windows-gnu$"; then
+                run_step "T1" "Cross-Target Windows Clippy (crorust-runtime-stub)" \
+                    cargo clippy -p crorust-runtime-stub --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+            else
+                log_warn "No Windows rustup target installed; skipping cross-target Windows Clippy check (run 'rustup target add x86_64-pc-windows-msvc')."
+            fi
+        fi
     fi
 
     if [ "$SKIP_TESTS" != "true" ]; then
@@ -553,12 +566,34 @@ verify_artifact() {
 
     case "$platform" in
         linux)
-            local appdir
+            local appdir apprun_type app_bin
             appdir=$(find "$template_dir" -type d -name "*AppDir" 2>/dev/null | head -n 1)
             test -n "$appdir" && test -d "$appdir" || { echo "AppDir directory missing"; return 1; }
-            test -f "$appdir/AppRun" || { echo "AppRun missing in $appdir"; return 1; }
+            test -f "$appdir/AppRun" || { echo "AppRun missing in $appdir"; ls -la "$appdir"; return 1; }
             chmod +x "$appdir/AppRun" || true
-            file -L "$appdir/AppRun" | grep -E "ELF 64-bit" || { echo "AppRun is not ELF 64-bit"; return 1; }
+            apprun_type=$(file -L "$appdir/AppRun")
+            if echo "$apprun_type" | grep -qE "ELF 64-bit"; then
+                echo "AppRun points directly to an ELF 64-bit binary."
+            else
+                echo "$apprun_type" | grep -qE "POSIX shell script|shell script" || {
+                    echo "AppRun is neither ELF 64-bit nor shell wrapper: $apprun_type"
+                    return 1
+                }
+                app_bin=$(basename "$appdir" .AppDir)
+                test -f "$appdir/$app_bin" || {
+                    echo "Expected ELF binary '$app_bin' missing in $appdir"
+                    ls -la "$appdir"
+                    return 1
+                }
+                file -L "$appdir/$app_bin" | grep -E "ELF 64-bit" || {
+                    echo "Binary $appdir/$app_bin is not ELF 64-bit"
+                    return 1
+                }
+                grep -q "$app_bin" "$appdir/AppRun" || {
+                    echo "AppRun wrapper does not reference $app_bin"
+                    return 1
+                }
+            fi
 
             if [ "$HOST_OS" = "linux" ] && command -v xvfb-run >/dev/null 2>&1; then
                 LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe \
@@ -660,6 +695,29 @@ stage_dogfood_artifact() {
     esac
 }
 
+check_xwin_crates_io_not_yanked() {
+    local req
+    req=$(grep -E 'pub const XWIN_VERSION_REQ' "${WORKSPACE_ROOT}/crates/crorust/src/download/xwin.rs" | sed -E 's/.*"([^"]+)".*/\1/')
+    if [ -z "$req" ]; then
+        log_warn "Could not extract XWIN_VERSION_REQ from xwin.rs"
+        return 0
+    fi
+    local stripped="${req#^}"
+    if command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        curl -fsSL -H "User-Agent: crorust-local-ci" https://crates.io/api/v1/crates/xwin | python3 -c "
+import sys, json
+req = sys.argv[1]
+major_minor = '.'.join(req.split('.')[:2])
+data = json.load(sys.stdin)
+matching = [v for v in data['versions'] if not v['yanked'] and v['num'].startswith(major_minor + '.')]
+if not matching:
+    print(f'ERROR: No non-yanked xwin version matches ^{req}', file=sys.stderr)
+    sys.exit(1)
+print(f'Verified xwin ^{req} resolves to non-yanked version {matching[0][\"num\"]}')
+" "$stripped"
+    fi
+}
+
 run_tier4() {
     log_info "===================================================================="
     log_info "Tier 4: Multi-Host Cross-Platform Matrix Dogfooding"
@@ -700,6 +758,11 @@ run_tier4() {
         log_info "--------------------------------------------------------"
         log_info "Dogfood Target Leg: ${platform} (${arch}) -> ${rust_target}"
         log_info "--------------------------------------------------------"
+
+        if [ "$platform" = "windows" ]; then
+            run_step "T4" "Verify xwin version constraint on crates.io" \
+                check_xwin_crates_io_not_yanked
+        fi
 
         # Pre-diagnostics check
         run_step "T4" "Toolchain check (${platform})" \
@@ -836,6 +899,11 @@ while [[ $# -gt 0 ]]; do
         --cache-dir)
             CACHE_DIR="$2"
             shift 2
+            ;;
+        --cold-cache)
+            CACHE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/crorust-cold-cache.XXXXXX")"
+            log_info "Using fresh cold toolchain cache directory: ${CACHE_DIR}"
+            shift
             ;;
         --stage-dir)
             STAGE_DIR="$2"

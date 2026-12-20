@@ -147,3 +147,31 @@ fn test_fallback_url_constants_are_valid() {
         "Fallback Apple SDK package URL must satisfy genuine package criteria"
     );
 }
+
+#[test]
+fn test_build_resolved_package_uses_pinned_sha256_for_known_url() {
+    let resolved = AppleCdnResolver::build_resolved_package(
+        VERIFIED_FALLBACK_APPLE_SDK_URL.to_string(),
+        Some(58_513_026),
+    );
+    assert_eq!(
+        resolved.digest.as_deref(),
+        Some(VERIFIED_FALLBACK_APPLE_SDK_SHA256),
+        "Known fallback URL must use pinned 64-char SHA-256 instead of Apple's 40-char sucatalog Digest"
+    );
+    assert_eq!(resolved.expected_size, Some(58_513_026));
+}
+
+#[test]
+fn test_build_resolved_package_omits_unverified_digest_for_unknown_url() {
+    let resolved = AppleCdnResolver::build_resolved_package(
+        "https://swcdn.apple.com/content/downloads/99/99/future/CLTools_macOSNMOS_SDK.pkg"
+            .to_string(),
+        Some(61_000_000),
+    );
+    assert!(
+        resolved.digest.is_none(),
+        "Dynamically discovered newer Apple URLs must not trust Apple's non-file 40-char sucatalog Digest"
+    );
+    assert_eq!(resolved.expected_size, Some(61_000_000));
+}

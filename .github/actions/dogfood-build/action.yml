@@ -465,15 +465,33 @@ runs:
         MESA_LOADER_DRIVER_OVERRIDE: "llvmpipe"
       run: |
         APPDIR=$(find templates/crorust.ruxt -type d -name "*AppDir" -print 2>/dev/null | awk 'NR==1{print}')
-        test -n "$APPDIR" && test -d "$APPDIR"
-        test -f "$APPDIR/AppRun"
+        if [ -z "$APPDIR" ] || [ ! -d "$APPDIR" ]; then
+          echo "::error::Linux AppDir not found under templates/crorust.ruxt"
+          exit 1
+        fi
+        if [ ! -f "$APPDIR/AppRun" ]; then
+          echo "::error::AppRun missing in $APPDIR"
+          ls -la "$APPDIR"
+          exit 1
+        fi
         chmod +x "$APPDIR/AppRun" || true
-        if file -L "$APPDIR/AppRun" | grep -qE "ELF 64-bit"; then
+        APPRUN_TYPE=$(file -L "$APPDIR/AppRun")
+        echo "AppRun type: $APPRUN_TYPE"
+        if echo "$APPRUN_TYPE" | grep -qE "ELF 64-bit"; then
           echo "AppRun points directly to an ELF 64-bit binary."
         else
-          file -L "$APPDIR/AppRun" | grep -qE "POSIX shell script|shell script"
-          test -f "$APPDIR/ruxt"
-          file -L "$APPDIR/ruxt" | grep -E "ELF 64-bit"
+          if ! echo "$APPRUN_TYPE" | grep -qE "POSIX shell script|shell script"; then
+            echo "::error::AppRun is neither an ELF 64-bit binary nor a shell wrapper: $APPRUN_TYPE"
+            exit 1
+          fi
+          APP_BIN=$(basename "$APPDIR" .AppDir)
+          if [ ! -f "$APPDIR/$APP_BIN" ]; then
+            echo "::error::Expected ELF binary '$APP_BIN' missing inside $APPDIR"
+            ls -la "$APPDIR"
+            exit 1
+          fi
+          file -L "$APPDIR/$APP_BIN" | grep -E "ELF 64-bit"
+          grep -q "$APP_BIN" "$APPDIR/AppRun"
         fi
         if [ "${{ runner.os }}" = "Linux" ]; then
           timeout 2s xvfb-run -a -s "-screen 0 1024x768x24 +extension GLX" "$APPDIR/AppRun" || [ $? -eq 124 ]

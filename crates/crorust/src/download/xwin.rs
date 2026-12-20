@@ -9,6 +9,11 @@ use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Semver requirement for automatic `cargo install xwin` provisioning.
+/// Uses a caret requirement (`^0.10.0` => `>=0.10.0, <0.11.0`) with `--locked`
+/// so patch releases remain eligible if an individual version is later yanked.
+pub const XWIN_VERSION_REQ: &str = "^0.10.0";
+
 pub struct XWinManager {
     target_dir: PathBuf,
     cache_download_dir: PathBuf,
@@ -176,14 +181,21 @@ impl XWinManager {
             );
         }
 
-        println!("==> `xwin` not found on PATH. Automatically installing via cargo...");
+        println!(
+            "==> `xwin` not found on PATH. Automatically installing xwin ({}) via cargo...",
+            XWIN_VERSION_REQ
+        );
         let status = Command::new("cargo")
-            .args(["install", "xwin", "--locked", "--version", "0.6.6"])
+            .args(["install", "xwin", "--locked", "--version", XWIN_VERSION_REQ])
             .status()
             .context("Failed to invoke `cargo install xwin`")?;
 
         if !status.success() {
-            bail!("Failed to automatically install `xwin` via cargo.");
+            bail!(
+                "Failed to automatically install `xwin` ({}) via cargo. \
+                 Verify network access to crates.io or install `xwin` manually on PATH.",
+                XWIN_VERSION_REQ
+            );
         }
 
         if let Ok(bin) = which::which("xwin") {
@@ -198,5 +210,22 @@ impl XWinManager {
         }
 
         bail!("`cargo install xwin` finished but `xwin` executable could not be located.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_xwin_version_req_is_not_yanked_0_6_series() {
+        assert!(
+            !XWIN_VERSION_REQ.contains("0.6.6") && !XWIN_VERSION_REQ.contains("0.6.7"),
+            "XWIN_VERSION_REQ must not reference yanked 0.6.6/0.6.7 releases"
+        );
+        assert!(
+            XWIN_VERSION_REQ.starts_with('^'),
+            "XWIN_VERSION_REQ should use a caret semver range so patch updates survive a yank"
+        );
     }
 }

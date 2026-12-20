@@ -47,8 +47,13 @@ pub struct SucatalogPackage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedApplePackage {
     pub url: String,
-    /// Optional hex digest from Apple's sucatalog (`Digest` field) or verified fallback SHA-256.
+    /// Verified whole-file SHA-256 hex digest when the URL matches a pinned
+    /// package. Apple's 40-char `sucatalog` `Digest` field is intentionally
+    /// excluded because it does not reliably equal the raw `.pkg` SHA-1.
     pub digest: Option<String>,
+    /// Expected package size in bytes from Apple's `sucatalog` `<key>Size</key>`,
+    /// used to detect truncated downloads even for newly published SDK trains.
+    pub expected_size: Option<u64>,
 }
 
 pub struct AppleCdnResolver;
@@ -146,6 +151,30 @@ impl AppleCdnResolver {
         }
     }
 
+    /// Returns a verified whole-file SHA-256 digest when `url` (ignoring any
+    /// query parameters) matches a known pinned Apple CDN package.
+    pub fn pinned_sha256_for_url(url: &str) -> Option<&'static str> {
+        let base_url = url.split('?').next().unwrap_or(url);
+        if base_url == VERIFIED_FALLBACK_APPLE_SDK_URL {
+            Some(VERIFIED_FALLBACK_APPLE_SDK_SHA256)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves the integrity metadata (`digest`, `expected_size`) for a chosen
+    /// `sucatalog` package. Intentionally ignores Apple's 40-char `Digest` field
+    /// (which does not match whole-file SHA-1 on Apple CDN `.pkg` files) and
+    /// applies our pinned SHA-256 whenever the URL matches a verified package.
+    pub fn build_resolved_package(url: String, size: Option<u64>) -> ResolvedApplePackage {
+        let digest = Self::pinned_sha256_for_url(&url).map(str::to_string);
+        ResolvedApplePackage {
+            url,
+            digest,
+            expected_size: size,
+        }
+    }
+
     /// Resolves the latest macOS SDK package URL and optional digest from Apple's public catalog.
     /// Exits early upon finding candidates in the latest catalog, sorting deterministically.
     pub fn resolve_clt_sdk_package() -> Result<ResolvedApplePackage> {
@@ -154,7 +183,7 @@ impl AppleCdnResolver {
             .build()?;
 
         for catalog_url in APPLE_SUCATALOG_URLS {
-            let mut candidates: Vec<(u64, String, Option<String>)> = Vec::new();
+            let mut candidates: Vec<(u64, String, Option<u64>)> = Vec::new();
 
             if let Ok(resp) = client.get(*catalog_url).send() {
                 if resp.status().is_success() {
@@ -168,14 +197,7 @@ impl AppleCdnResolver {
                                                 .size
                                                 .unwrap_or(MINIMUM_MACOS_SDK_PKG_SIZE_BYTES);
                                             let score = Self::score_candidate_package(&pkg.url, sz);
-                                            let digest = pkg.digest.filter(|d| {
-                                                let trimmed = d.trim();
-                                                (trimmed.len() == 40 || trimmed.len() == 64)
-                                                    && trimmed
-                                                        .chars()
-                                                        .all(|c| c.is_ascii_hexdigit())
-                                            });
-                                            candidates.push((score, pkg.url, digest));
+                                            candidates.push((score, pkg.url, pkg.size));
                                         }
                                     }
                                 }
@@ -188,11 +210,8 @@ impl AppleCdnResolver {
             // If this catalog yielded candidates, sort deterministically (score descending, URL ascending)
             if !candidates.is_empty() {
                 candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                if let Some((_, best_url, best_digest)) = candidates.into_iter().next() {
-                    return Ok(ResolvedApplePackage {
-                        url: best_url,
-                        digest: best_digest,
-                    });
+                if let Some((_, best_url, best_size)) = candidates.into_iter().next() {
+                    return Ok(Self::build_resolved_package(best_url, best_size));
                 }
             }
         }
@@ -201,6 +220,7 @@ impl AppleCdnResolver {
         Ok(ResolvedApplePackage {
             url: VERIFIED_FALLBACK_APPLE_SDK_URL.to_string(),
             digest: Some(VERIFIED_FALLBACK_APPLE_SDK_SHA256.to_string()),
+            expected_size: Some(58_513_026),
         })
     }
 
