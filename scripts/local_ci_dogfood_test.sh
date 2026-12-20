@@ -425,6 +425,29 @@ run_step() {
     return $exit_code
 }
 
+find_cached_windows_sdk() {
+    local search_roots=(
+        "${CACHE_DIR}/sysroots/Windows.sdk"
+        "${WORKSPACE_ROOT}/.cache/crorust/sysroots/Windows.sdk"
+        "${HOME}/.cache/crorust/sysroots/Windows.sdk"
+    )
+    local root candidate
+    for root in "${search_roots[@]}"; do
+        [ -d "$root" ] || continue
+        for candidate in "$root"/*; do
+            if [ -f "${candidate}/.complete" ] \
+                && [ -d "${candidate}/crt/include" ] \
+                && [ -d "${candidate}/sdk/include/ucrt" ] \
+                && [ -d "${candidate}/sdk/include/um" ] \
+                && [ -d "${candidate}/sdk/include/shared" ]; then
+                echo "$candidate"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
 # ------------------------------------------------------------------------------
 # TIER 1: Code Quality & Workspace Tests
 # ------------------------------------------------------------------------------
@@ -451,8 +474,25 @@ run_tier1() {
 
         if [ "$HOST_OS" != "windows" ]; then
             if rustup target list --installed | grep -q "^x86_64-pc-windows-msvc$"; then
-                run_step "T1" "Cross-Target Windows Clippy (crorust-runtime-stub)" \
-                    cargo clippy -p crorust-runtime-stub --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+                local win_sdk=""
+                if command -v clang-cl >/dev/null 2>&1 \
+                    && command -v llvm-lib >/dev/null 2>&1 \
+                    && win_sdk="$(find_cached_windows_sdk)"; then
+                    local win_cflags="/imsvc ${win_sdk}/crt/include /imsvc ${win_sdk}/sdk/include/ucrt /imsvc ${win_sdk}/sdk/include/um /imsvc ${win_sdk}/sdk/include/shared"
+                    if [ -f "${win_sdk}/.crorust_clang_vfs.yaml" ]; then
+                        win_cflags="${win_cflags} -Xclang -ivfsoverlay -Xclang ${win_sdk}/.crorust_clang_vfs.yaml"
+                    fi
+                    run_step "T1" "Cross-Target Windows Clippy (Full Workspace)" \
+                        env \
+                        CC_x86_64_pc_windows_msvc=clang-cl \
+                        AR_x86_64_pc_windows_msvc=llvm-lib \
+                        CFLAGS_x86_64_pc_windows_msvc="$win_cflags" \
+                        cargo clippy --workspace --all-targets --all-features --locked --target x86_64-pc-windows-msvc -- -D warnings
+                else
+                    log_warn "Full-workspace Windows Clippy requires clang-cl, llvm-lib, and a cached Windows.sdk sysroot; falling back to crorust-runtime-stub only."
+                    run_step "T1" "Cross-Target Windows Clippy (crorust-runtime-stub)" \
+                        cargo clippy -p crorust-runtime-stub --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+                fi
             elif rustup target list --installed | grep -q "^x86_64-pc-windows-gnu$"; then
                 run_step "T1" "Cross-Target Windows Clippy (crorust-runtime-stub)" \
                     cargo clippy -p crorust-runtime-stub --target x86_64-pc-windows-gnu --all-targets -- -D warnings

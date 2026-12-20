@@ -3,7 +3,6 @@ use crorust_apple::{create_disk_image, create_ipa, AppleBundleContainer, DarwinP
 use icns::{IconFamily, IconType};
 use image::{ImageBuffer, Rgba};
 use std::fs::File;
-use std::io::Read;
 use zip::ZipArchive;
 
 #[test]
@@ -72,6 +71,7 @@ fn test_ipa_preserves_executable_mode_and_framework_symlinks() -> Result<()> {
 
     #[cfg(unix)]
     {
+        use std::io::Read;
         let mut sym_entry =
             zip.by_name("Payload/MyApp.app/Frameworks/Foo.framework/Versions/Current")?;
         let mode = sym_entry.unix_mode().unwrap_or(0);
