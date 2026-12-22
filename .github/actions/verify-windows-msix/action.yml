@@ -13,16 +13,18 @@ inputs:
 runs:
   using: composite
   steps:
+    # Note: actions/download-artifact v8 extracts directly into `path` (no
+    # `<artifact-name>/` subdir) when `pattern` matches a single artifact.
     - name: Download staged Windows artifact (${{ inputs.host_slug }})
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         pattern: ruxt-windows-*-via-${{ inputs.host_slug }}
-        path: downloaded_artifacts
+        path: downloaded_artifacts/windows
 
     - name: Verify Windows MSIX package (via ${{ inputs.host_slug }})
       shell: pwsh
       run: |
-        $msixFiles = @(Get-ChildItem -Path downloaded_artifacts -Recurse -Filter "*.msix")
+        $msixFiles = @(Get-ChildItem -Path downloaded_artifacts/windows -Recurse -Filter "*.msix")
         if ($msixFiles.Count -ne 1) {
           throw "Expected 1 Windows .msix artifact for ${{ inputs.host_slug }}, found $($msixFiles.Count)!"
         }

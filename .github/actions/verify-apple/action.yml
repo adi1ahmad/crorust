@@ -9,46 +9,48 @@ inputs:
 runs:
   using: composite
   steps:
+    # Note: actions/download-artifact v8 extracts directly into `path` (no
+    # `<artifact-name>/` subdir) when `pattern` matches a single artifact.
     - name: Download staged macOS artifact (${{ inputs.host_slug }})
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         pattern: ruxt-macos-*-via-${{ inputs.host_slug }}
-        path: downloaded_artifacts
+        path: downloaded_artifacts/macos
 
     - name: Download staged iOS artifact (${{ inputs.host_slug }})
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         pattern: ruxt-ios-*-via-${{ inputs.host_slug }}
-        path: downloaded_artifacts
+        path: downloaded_artifacts/ios
 
     - name: Verify macOS bundle & DMG (via ${{ inputs.host_slug }})
       shell: bash
       run: |
         set -euo pipefail
-        shopt -s nullglob
-        dirs=(downloaded_artifacts/ruxt-macos-*-via-${{ inputs.host_slug }})
-        if [[ "${#dirs[@]}" -ne 1 ]]; then
-          echo "FAIL: Expected 1 macOS artifact directory for ${{ inputs.host_slug }}, found ${#dirs[@]}" >&2
+        tars=()
+        while IFS= read -r f; do
+          [ -n "$f" ] && tars+=("$f")
+        done < <(find downloaded_artifacts/macos -type f -name "*.app.tar" -print)
+        if [[ "${#tars[@]}" -ne 1 ]]; then
+          echo "FAIL: Expected 1 macOS .app.tar for ${{ inputs.host_slug }}, found ${#tars[@]}" >&2
           exit 1
         fi
-        for tar_file in "${dirs[0]}"/*.app.tar; do
-          test -f "$tar_file"
-          tar -xf "$tar_file" -C "${dirs[0]}"
-        done
-        bash scripts/verify-containers/verify_apple.sh macos "${dirs[0]}"
+        MACOS_DIR="$(dirname "${tars[0]}")"
+        tar -xf "${tars[0]}" -C "$MACOS_DIR"
+        bash scripts/verify-containers/verify_apple.sh macos "$MACOS_DIR"
 
     - name: Verify iOS bundle & IPA (via ${{ inputs.host_slug }})
       shell: bash
       run: |
         set -euo pipefail
-        shopt -s nullglob
-        dirs=(downloaded_artifacts/ruxt-ios-*-via-${{ inputs.host_slug }})
-        if [[ "${#dirs[@]}" -ne 1 ]]; then
-          echo "FAIL: Expected 1 iOS artifact directory for ${{ inputs.host_slug }}, found ${#dirs[@]}" >&2
+        tars=()
+        while IFS= read -r f; do
+          [ -n "$f" ] && tars+=("$f")
+        done < <(find downloaded_artifacts/ios -type f -name "*.app.tar" -print)
+        if [[ "${#tars[@]}" -ne 1 ]]; then
+          echo "FAIL: Expected 1 iOS .app.tar for ${{ inputs.host_slug }}, found ${#tars[@]}" >&2
           exit 1
         fi
-        for tar_file in "${dirs[0]}"/*.app.tar; do
-          test -f "$tar_file"
-          tar -xf "$tar_file" -C "${dirs[0]}"
-        done
-        bash scripts/verify-containers/verify_apple.sh ios "${dirs[0]}"
+        IOS_DIR="$(dirname "${tars[0]}")"
+        tar -xf "${tars[0]}" -C "$IOS_DIR"
+        bash scripts/verify-containers/verify_apple.sh ios "$IOS_DIR"

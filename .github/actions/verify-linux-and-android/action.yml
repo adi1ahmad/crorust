@@ -58,47 +58,46 @@ runs:
           "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VER}/bundletool-all-${BUNDLETOOL_VER}.jar"
         echo "${BUNDLETOOL_SHA256}  bundletool.jar" | sha256sum -c -
 
+    # Note: actions/download-artifact v8 extracts directly into `path` (no
+    # `<artifact-name>/` subdir) when `pattern` matches a single artifact.
     - name: Download staged Linux artifact (${{ inputs.host_slug }})
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         pattern: ruxt-linux-*-via-${{ inputs.host_slug }}
-        path: downloaded_artifacts
+        path: downloaded_artifacts/linux
 
     - name: Download staged Android artifact (${{ inputs.host_slug }})
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         pattern: ruxt-android-*-via-${{ inputs.host_slug }}
-        path: downloaded_artifacts
+        path: downloaded_artifacts/android
 
     - name: Verify Linux AppImage (via ${{ inputs.host_slug }})
       shell: bash
       run: |
         set -euo pipefail
-        shopt -s nullglob
-        dirs=(downloaded_artifacts/ruxt-linux-*-via-${{ inputs.host_slug }})
-        if [[ "${#dirs[@]}" -ne 1 ]]; then
-          echo "FAIL: Expected 1 Linux artifact directory for ${{ inputs.host_slug }}, found ${#dirs[@]}" >&2
+        mapfile -t appimages < <(find downloaded_artifacts/linux -type f -name "*.AppImage" -print)
+        if [[ "${#appimages[@]}" -ne 1 ]]; then
+          echo "FAIL: Expected 1 Linux AppImage for ${{ inputs.host_slug }}, found ${#appimages[@]}" >&2
           exit 1
         fi
-        APPIMAGE=$(find "${dirs[0]}" -maxdepth 2 -type f -name "*.AppImage" -print | awk 'NR==1{print}')
-        test -n "$APPIMAGE"
-        bash scripts/verify-containers/verify_appimage.sh "$APPIMAGE"
+        bash scripts/verify-containers/verify_appimage.sh "${appimages[0]}"
 
     - name: Verify Android APK and AAB (via ${{ inputs.host_slug }})
       shell: bash
       run: |
         set -euo pipefail
-        shopt -s nullglob
-        dirs=(downloaded_artifacts/ruxt-android-*-via-${{ inputs.host_slug }})
-        if [[ "${#dirs[@]}" -ne 1 ]]; then
-          echo "FAIL: Expected 1 Android artifact directory for ${{ inputs.host_slug }}, found ${#dirs[@]}" >&2
+        mapfile -t apks < <(find downloaded_artifacts/android -type f -name "*.apk" -print)
+        mapfile -t aabs < <(find downloaded_artifacts/android -type f -name "*.aab" -print)
+        if [[ "${#apks[@]}" -ne 1 ]]; then
+          echo "FAIL: Expected 1 Android APK for ${{ inputs.host_slug }}, found ${#apks[@]}" >&2
           exit 1
         fi
-        APK=$(find "${dirs[0]}" -maxdepth 2 -type f -name "*.apk" -print | awk 'NR==1{print}')
-        AAB=$(find "${dirs[0]}" -maxdepth 2 -type f -name "*.aab" -print | awk 'NR==1{print}')
-        test -n "$APK"
-        test -n "$AAB"
-        bash scripts/verify-containers/verify_android.sh "$APK" "$AAB" "$PWD/bundletool.jar"
+        if [[ "${#aabs[@]}" -ne 1 ]]; then
+          echo "FAIL: Expected 1 Android AAB for ${{ inputs.host_slug }}, found ${#aabs[@]}" >&2
+          exit 1
+        fi
+        bash scripts/verify-containers/verify_android.sh "${apks[0]}" "${aabs[0]}" "$PWD/bundletool.jar"
 
     - name: Verify signed OpenPGP v4 AppImage with real gpg
       if: inputs.run_signing_extras == 'true'
@@ -189,7 +188,7 @@ runs:
           --ks-pass pass:crorust --key-pass pass:crorust
 
         # Re-sign a real cross-built APK with the official apksigner-generated lineage.
-        SRC_APK=$(find downloaded_artifacts/ruxt-android-*-via-${{ inputs.host_slug }} -maxdepth 2 -type f -name "*.apk" -print | sort | awk 'NR==1{print}')
+        SRC_APK=$(find downloaded_artifacts/android -type f -name "*.apk" -print | sort | awk 'NR==1{print}')
         test -n "$SRC_APK"
         # cargo test runs the harness with cwd set to the crate root, so pass absolute paths.
         SRC_APK="$(cd "$(dirname "$SRC_APK")" && pwd)/$(basename "$SRC_APK")"

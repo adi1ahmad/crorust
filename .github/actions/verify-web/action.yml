@@ -15,22 +15,21 @@ runs:
         sudo apt-get update
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wabt
 
+    # Note: actions/download-artifact v8 extracts directly into `path` (no
+    # `<artifact-name>/` subdir) when `pattern` matches a single artifact.
     - name: Download staged Web artifact (${{ inputs.host_slug }})
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         pattern: ruxt-web-*-via-${{ inputs.host_slug }}
-        path: downloaded_artifacts
+        path: downloaded_artifacts/web
 
     - name: Verify Web bundle (wasm-validate + headless Chromium)
       shell: bash
       run: |
         set -euo pipefail
-        shopt -s nullglob
-        dirs=(downloaded_artifacts/ruxt-web-*-via-${{ inputs.host_slug }})
-        if [[ "${#dirs[@]}" -ne 1 ]]; then
-          echo "FAIL: Expected 1 Web artifact directory for ${{ inputs.host_slug }}, found ${#dirs[@]}" >&2
+        mapfile -t indexes < <(find downloaded_artifacts/web -type f -name "index.html" -print)
+        if [[ "${#indexes[@]}" -ne 1 ]]; then
+          echo "FAIL: Expected 1 Web index.html for ${{ inputs.host_slug }}, found ${#indexes[@]}" >&2
           exit 1
         fi
-        DIST_DIR=$(find "${dirs[0]}" -maxdepth 2 -type f -name "index.html" -exec dirname {} \; | awk 'NR==1{print}')
-        test -n "$DIST_DIR"
-        bash scripts/verify-containers/verify_web.sh "$DIST_DIR"
+        bash scripts/verify-containers/verify_web.sh "$(dirname "${indexes[0]}")"
