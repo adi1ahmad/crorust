@@ -243,14 +243,87 @@ fn test_linux_libc_enum_validation() {
 
 #[test]
 fn test_template_manifest_parses_successfully() {
-    let manifest_path =
+    // 1. Canonical Invariant 5 starter template manifest (`templates/minimal/manifest.toml`)
+    let minimal_manifest_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/minimal/manifest.toml");
+    assert!(
+        minimal_manifest_path.exists(),
+        "Canonical minimal template manifest must exist at '{}'.",
+        minimal_manifest_path.display()
+    );
+    let minimal_config = ManifestConfig::parse_file(&minimal_manifest_path)
+        .expect("templates/minimal/manifest.toml must parse cleanly against ManifestConfig schema");
+    assert_eq!(minimal_config.package_id(), Some("crorust-minimal"));
+    assert_eq!(minimal_config.app_name(), Some("crorust_minimal"));
+    assert_eq!(minimal_config.bin(), Some("crorust-minimal-app"));
+    assert_eq!(minimal_config.app_version(), Some("0.1.0"));
+    assert_eq!(minimal_config.app_version_code(), Some(1));
+    assert_eq!(
+        minimal_config.toolchain().cache_scope(),
+        CacheScope::Project
+    );
+    assert!(!minimal_config.toolchain().offline());
+    assert_eq!(minimal_config.android().target_sdk, Some(34));
+    assert_eq!(minimal_config.android().compile_sdk, Some(35));
+    assert!(!minimal_config.android().use_gradle());
+    assert!(minimal_config.android().game_activity());
+    assert_eq!(minimal_config.linux().libc, Some(LinuxLibcVariant::Gnu));
+    assert_eq!(
+        minimal_config.macos().bundle_identifier.as_deref(),
+        Some("com.example.minimal")
+    );
+    assert_eq!(
+        minimal_config.ios().bundle_identifier.as_deref(),
+        Some("com.example.minimal")
+    );
+    assert_eq!(
+        minimal_config.windows().publisher.as_deref(),
+        Some("CN=Example")
+    );
+    assert_eq!(minimal_config.web().port, Some(8080));
+    assert_eq!(minimal_config.web().open, Some(false));
+    assert_eq!(
+        minimal_config.web().dist.as_deref(),
+        Some(Path::new(".cache/web-static/dist"))
+    );
+    assert_eq!(minimal_config.web().address.as_deref(), Some("127.0.0.1"));
+
+    // Verify canonical minimal manifest documents Phase 2/3 fields without duplicate Windows app blocks
+    let minimal_raw = std::fs::read_to_string(&minimal_manifest_path).unwrap();
+    for required_doc in [
+        "[android.signing]",
+        "signing_scheme =",
+        "lineage_path =",
+        "legacy_v2_key_path =",
+        "rsa_pss =",
+        "rotation_min_sdk =",
+        "[[android.manifest.queries]]",
+        "[[android.manifest.application.services]]",
+        "[[android.manifest.application.receivers]]",
+        "timestamp_url =",
+    ] {
+        assert!(
+            minimal_raw.contains(required_doc),
+            "templates/minimal/manifest.toml must document `{required_doc}`"
+        );
+    }
+    assert_eq!(
+        minimal_raw
+            .matches("[[windows.manifest.applications.application]]")
+            .count(),
+        1,
+        "templates/minimal/manifest.toml must not contain duplicate [[windows.manifest.applications.application]] blocks"
+    );
+
+    // 2. Dogfood showcase manifest (`templates/crorust.ruxt/manifest.toml`)
+    let showcase_manifest_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/crorust.ruxt/manifest.toml");
     assert!(
-        manifest_path.exists(),
-        "Template manifest must exist at '{}'.",
-        manifest_path.display()
+        showcase_manifest_path.exists(),
+        "Showcase template manifest must exist at '{}'.",
+        showcase_manifest_path.display()
     );
-    let config = ManifestConfig::parse_file(&manifest_path).expect(
+    let config = ManifestConfig::parse_file(&showcase_manifest_path).expect(
         "templates/crorust.ruxt/manifest.toml must parse cleanly against ManifestConfig schema",
     );
     assert_eq!(config.package_id(), Some("ruxt"));
@@ -1005,98 +1078,410 @@ fn test_harmonize_windows_manifest_populates_all_required_msix_fields() {
     use crorust::cargo::manifest::{CargoPackageSection, WorkspaceInheritable};
     use crorust::core::target::TargetOpt;
 
-    let manifest_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/crorust.ruxt/manifest.toml");
-    let raw = std::fs::read_to_string(&manifest_path).expect("read template manifest.toml");
-    let mut cfg: ManifestConfig = toml::from_str(&raw).expect("parse template manifest.toml");
+    for (rel, expected_pub) in [
+        ("../../templates/minimal/manifest.toml", "Example"),
+        ("../../templates/crorust.ruxt/manifest.toml", "crorust"),
+    ] {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let raw = std::fs::read_to_string(&manifest_path).expect("read template manifest.toml");
+        let mut cfg: ManifestConfig = toml::from_str(&raw).expect("parse template manifest.toml");
 
-    let pkg = CargoPackageSection {
-        name: "ruxt_app".to_string(),
-        version: WorkspaceInheritable::Value("0.1.0".to_string()),
-        description: Some(WorkspaceInheritable::Value(
-            "ruxt cross-platform app".to_string(),
-        )),
-        default_run: None,
-    };
+        let pkg = CargoPackageSection {
+            name: "ruxt_app".to_string(),
+            version: WorkspaceInheritable::Value("0.1.0".to_string()),
+            description: Some(WorkspaceInheritable::Value(
+                "ruxt cross-platform app".to_string(),
+            )),
+            default_run: None,
+        };
 
-    cfg.harmonize_with_cargo_package(&pkg, None, TargetOpt::Release, Path::new("."), None)
-        .unwrap();
+        cfg.harmonize_with_cargo_package(&pkg, None, TargetOpt::Release, Path::new("."), None)
+            .unwrap();
 
-    let xml = quick_xml::se::to_string(&cfg.windows.manifest)
-        .expect("serialize harmonized AppxManifest.xml");
+        let xml = quick_xml::se::to_string(&cfg.windows.manifest)
+            .expect("serialize harmonized AppxManifest.xml");
 
-    assert!(
-        xml.contains(r#"IgnorableNamespaces="uap rescap""#),
-        "Package must declare IgnorableNamespaces: {xml}"
-    );
-    let id_name = cfg
-        .windows
-        .manifest
-        .identity
-        .name
-        .as_deref()
-        .expect("Identity/@Name must be populated");
-    assert!(
-        (3..=50).contains(&id_name.len())
-            && id_name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'),
-        "Identity/@Name `{id_name}` must satisfy MSIX XSD pattern"
-    );
-    assert_eq!(
-        cfg.windows.manifest.identity.version.as_deref(),
-        Some("0.1.0.0")
-    );
-    assert!(
-        cfg.windows.manifest.identity.publisher.is_none(),
-        "Identity/@Publisher stays None until packager binds active signing cert Subject DN"
-    );
-    assert_eq!(
-        cfg.windows
+        assert!(
+            xml.contains(r#"IgnorableNamespaces="uap rescap""#),
+            "Package must declare IgnorableNamespaces for {rel}: {xml}"
+        );
+        let id_name = cfg
+            .windows
             .manifest
-            .properties
-            .publisher_display_name
+            .identity
+            .name
+            .as_deref()
+            .expect("Identity/@Name must be populated");
+        assert!(
+            (3..=50).contains(&id_name.len())
+                && id_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'),
+            "Identity/@Name `{id_name}` must satisfy MSIX XSD pattern for {rel}"
+        );
+        assert_eq!(
+            cfg.windows.manifest.identity.version.as_deref(),
+            Some("0.1.0.0")
+        );
+        assert!(
+            cfg.windows.manifest.identity.publisher.is_none(),
+            "Identity/@Publisher stays None until packager binds active signing cert Subject DN"
+        );
+        assert_eq!(
+            cfg.windows
+                .manifest
+                .properties
+                .publisher_display_name
+                .as_deref(),
+            Some(expected_pub)
+        );
+        assert_eq!(
+            cfg.windows.manifest.properties.logo.as_deref(),
+            Some(r"Assets\StoreLogo.png")
+        );
+        assert_eq!(cfg.windows.manifest.resources.resource.len(), 1);
+        assert_eq!(cfg.windows.manifest.resources.resource[0].language, "en-US");
+        assert_eq!(
+            cfg.windows.manifest.dependencies.target_device_family.len(),
+            1
+        );
+        assert_eq!(
+            cfg.windows.manifest.dependencies.target_device_family[0].name,
+            "Windows.Desktop"
+        );
+        assert!(
+            xml.contains(r#"<rescap:Capability Name="runFullTrust"/>"#),
+            "Desktop MSIX manifest must include runFullTrust capability: {xml}"
+        );
+        assert_eq!(cfg.windows.manifest.applications.application.len(), 1);
+        let app = &cfg.windows.manifest.applications.application[0];
+        assert_eq!(app.id.as_deref(), Some("App"));
+        assert_eq!(
+            app.entry_point.as_deref(),
+            Some("Windows.FullTrustApplication")
+        );
+        let ve = app
+            .visual_elements
+            .as_ref()
+            .expect("uap:VisualElements must be populated");
+        assert!(ve.display_name.is_some());
+        assert!(ve.description.is_some());
+        assert_eq!(ve.background_color.as_deref(), Some("transparent"));
+        assert_eq!(
+            ve.square_150x150_logo.as_deref(),
+            Some(r"Assets\Square150x150Logo.png")
+        );
+        assert_eq!(
+            ve.square_44x44_logo.as_deref(),
+            Some(r"Assets\Square44x44Logo.png")
+        );
+    }
+}
+
+#[test]
+fn test_android_services_receivers_queries_and_windows_timestamp_url_merge() {
+    let base_toml = r#"
+[windows]
+timestamp_url = "http://timestamp.digicert.com"
+
+[[android.manifest.queries]]
+packages = ["com.example.base"]
+
+[[android.manifest.application.services]]
+name = "com.example.SyncService"
+exported = false
+foreground_service_type = "dataSync"
+
+[[android.manifest.application.receivers]]
+name = "com.example.BootReceiver"
+exported = false
+"#;
+
+    let overlay_toml = r#"
+[windows]
+timestamp_url = "http://timestamp.sectigo.com"
+
+[[android.manifest.queries]]
+packages = ["com.example.partner"]
+providers = ["com.example.partner.files"]
+
+[[android.manifest.application.services]]
+name = "com.example.SyncService"
+exported = true
+foreground_service_type = "dataSync|location"
+
+[[android.manifest.application.receivers]]
+name = "com.example.PushReceiver"
+exported = true
+"#;
+
+    let mut base: ManifestConfig = toml::from_str(base_toml).expect("base config parses");
+    let overlay: ManifestConfig = toml::from_str(overlay_toml).expect("overlay config parses");
+
+    assert_eq!(
+        base.windows().timestamp_url.as_deref(),
+        Some("http://timestamp.digicert.com")
+    );
+    base.merge(overlay);
+
+    assert_eq!(
+        base.windows().timestamp_url.as_deref(),
+        Some("http://timestamp.sectigo.com")
+    );
+    assert_eq!(base.android().manifest.queries.len(), 2);
+    assert_eq!(base.android().manifest.application.services.len(), 1);
+    assert_eq!(
+        base.android().manifest.application.services[0].exported,
+        Some(true)
+    );
+    assert_eq!(
+        base.android().manifest.application.services[0]
+            .foreground_service_type
             .as_deref(),
-        Some("crorust")
+        Some("dataSync|location")
     );
-    assert_eq!(
-        cfg.windows.manifest.properties.logo.as_deref(),
-        Some(r"Assets\StoreLogo.png")
-    );
-    assert_eq!(cfg.windows.manifest.resources.resource.len(), 1);
-    assert_eq!(cfg.windows.manifest.resources.resource[0].language, "en-US");
-    assert_eq!(
-        cfg.windows.manifest.dependencies.target_device_family.len(),
-        1
-    );
-    assert_eq!(
-        cfg.windows.manifest.dependencies.target_device_family[0].name,
-        "Windows.Desktop"
-    );
-    assert!(
-        xml.contains(r#"<rescap:Capability Name="runFullTrust"/>"#),
-        "Desktop MSIX manifest must include runFullTrust capability: {xml}"
-    );
-    assert_eq!(cfg.windows.manifest.applications.application.len(), 1);
-    let app = &cfg.windows.manifest.applications.application[0];
-    assert_eq!(app.id.as_deref(), Some("App"));
-    assert_eq!(
-        app.entry_point.as_deref(),
-        Some("Windows.FullTrustApplication")
-    );
-    let ve = app
-        .visual_elements
+    assert_eq!(base.android().manifest.application.receivers.len(), 2);
+
+    // Unknown field on service must be rejected by deny_unknown_fields
+    let bad_toml = r#"
+[[android.manifest.application.services]]
+name = "com.example.Bad"
+bogus_key = true
+"#;
+    assert!(toml::from_str::<ManifestConfig>(bad_toml).is_err());
+}
+
+#[test]
+fn test_android_signing_config_serde_merge_and_deny_unknown_fields() {
+    use crorust::config::AndroidSigningSchemeConfig;
+
+    let base_toml = r#"
+package = "com.example.signing"
+
+[android.signing]
+signing_scheme = "v1-v2-v3"
+lineage_path = "signing/base.lineage"
+legacy_v2_key_path = "signing/legacy-v2.pem"
+rsa_pss = true
+rotation_min_sdk = 28
+"#;
+
+    let mut base: ManifestConfig = toml::from_str(base_toml).expect("android.signing must parse");
+    let signing = base
+        .android()
+        .signing
         .as_ref()
-        .expect("uap:VisualElements must be populated");
-    assert!(ve.display_name.is_some());
-    assert!(ve.description.is_some());
-    assert_eq!(ve.background_color.as_deref(), Some("transparent"));
+        .expect("signing table present");
     assert_eq!(
-        ve.square_150x150_logo.as_deref(),
-        Some(r"Assets\Square150x150Logo.png")
+        signing.signing_scheme,
+        Some(AndroidSigningSchemeConfig::V1V2V3)
     );
     assert_eq!(
-        ve.square_44x44_logo.as_deref(),
-        Some(r"Assets\Square44x44Logo.png")
+        signing.lineage_path.as_deref(),
+        Some(Path::new("signing/base.lineage"))
+    );
+    assert_eq!(
+        signing.legacy_v2_key_path.as_deref(),
+        Some(Path::new("signing/legacy-v2.pem"))
+    );
+    assert_eq!(signing.rsa_pss, Some(true));
+    assert_eq!(signing.rotation_min_sdk, Some(28));
+
+    // Verify all signing_scheme enum variants deserialize cleanly
+    for (raw, expected) in [
+        ("auto", AndroidSigningSchemeConfig::Auto),
+        ("v2-v3", AndroidSigningSchemeConfig::V2V3),
+        ("v1-v2-v3", AndroidSigningSchemeConfig::V1V2V3),
+        ("v3-only", AndroidSigningSchemeConfig::V3Only),
+        ("v2-only", AndroidSigningSchemeConfig::V2Only),
+    ] {
+        let cfg: ManifestConfig =
+            toml::from_str(&format!("[android.signing]\nsigning_scheme = \"{raw}\"\n"))
+                .expect("signing_scheme variant must parse");
+        assert_eq!(
+            cfg.android().signing.as_ref().unwrap().signing_scheme,
+            Some(expected)
+        );
+    }
+
+    // Verify partial overlay preserves sibling fields in ManifestConfig::merge
+    let overlay_toml = r#"
+[android.signing]
+signing_scheme = "v2-v3"
+rotation_min_sdk = 33
+"#;
+    let overlay: ManifestConfig = toml::from_str(overlay_toml).unwrap();
+    base.merge(overlay);
+    let merged = base.android().signing.as_ref().unwrap();
+    assert_eq!(
+        merged.signing_scheme,
+        Some(AndroidSigningSchemeConfig::V2V3)
+    );
+    assert_eq!(merged.rotation_min_sdk, Some(33));
+    assert_eq!(
+        merged.lineage_path.as_deref(),
+        Some(Path::new("signing/base.lineage"))
+    );
+    assert_eq!(
+        merged.legacy_v2_key_path.as_deref(),
+        Some(Path::new("signing/legacy-v2.pem"))
+    );
+    assert_eq!(merged.rsa_pss, Some(true));
+
+    // Verify deny_unknown_fields rejects typos inside [android.signing]
+    let bad_toml = r#"
+[android.signing]
+signing_schem = "auto"
+"#;
+    let err = toml::from_str::<ManifestConfig>(bad_toml).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown field `signing_schem`"),
+        "expected deny_unknown_fields error, got: {err}"
+    );
+}
+
+#[test]
+fn test_template_manifests_release_are_not_debuggable() {
+    use crorust::cargo::manifest::{CargoPackageSection, WorkspaceInheritable};
+    use crorust::TargetOpt;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for (rel, pkg_name) in [
+        ("templates/minimal/manifest.toml", "minimal"),
+        ("templates/crorust.ruxt/manifest.toml", "ruxt"),
+    ] {
+        let manifest_path = repo_root.join(rel);
+        let pkg_dir = manifest_path.parent().unwrap();
+        let cargo_pkg = CargoPackageSection {
+            name: pkg_name.to_string(),
+            version: WorkspaceInheritable::Value("0.1.0".to_string()),
+            description: None,
+            default_run: None,
+        };
+
+        let mut rel_cfg = ManifestConfig::parse_file(&manifest_path).unwrap();
+        rel_cfg
+            .harmonize_with_cargo_package(&cargo_pkg, None, TargetOpt::Release, pkg_dir, None)
+            .unwrap();
+        assert_eq!(
+            rel_cfg.android.manifest.application.debuggable,
+            Some(false),
+            "{rel} release must not be debuggable"
+        );
+
+        let mut dbg_cfg = ManifestConfig::parse_file(&manifest_path).unwrap();
+        dbg_cfg
+            .harmonize_with_cargo_package(&cargo_pkg, None, TargetOpt::Debug, pkg_dir, None)
+            .unwrap();
+        assert_eq!(
+            dbg_cfg.android.manifest.application.debuggable,
+            Some(true),
+            "{rel} debug should remain debuggable"
+        );
+    }
+}
+
+#[test]
+fn test_android_activity_and_game_activity_subfield_merge() {
+    // 1. Subfield merge on [android.activity] must preserve unspecified sibling fields.
+    let base_activity_toml = r#"
+[android.activity]
+type = "game"
+version = "3.0.5"
+name = "com.example.BaseActivity"
+"#;
+    let override_activity_toml = r#"
+[android.activity]
+name = "com.example.CustomActivity"
+"#;
+
+    let mut base: ManifestConfig = toml::from_str(base_activity_toml).unwrap();
+    let child: ManifestConfig = toml::from_str(override_activity_toml).unwrap();
+    base.merge(child);
+
+    let act = base
+        .android
+        .activity
+        .as_ref()
+        .expect("merged android.activity must be present");
+    assert_eq!(act.activity_type.as_deref(), Some("game"));
+    assert_eq!(act.version.as_deref(), Some("3.0.5"));
+    assert_eq!(act.name.as_deref(), Some("com.example.CustomActivity"));
+    assert!(base.android.game_activity());
+    assert_eq!(base.android.explicit_game_activity_version(), Some("3.0.5"));
+
+    // 2. Subfield merge on [android.game_activity]: toggling enabled preserves pinned version.
+    let base_ga_toml = r#"
+[android.game_activity]
+enabled = true
+version = "3.0.5"
+"#;
+    let override_ga_disable_toml = r#"
+[android.game_activity]
+enabled = false
+"#;
+    let override_ga_reenable_toml = r#"
+[android]
+game_activity = true
+"#;
+
+    let mut ga_cfg: ManifestConfig = toml::from_str(base_ga_toml).unwrap();
+    let ga_disable: ManifestConfig = toml::from_str(override_ga_disable_toml).unwrap();
+    ga_cfg.merge(ga_disable);
+    assert!(!ga_cfg.android.game_activity());
+    assert_eq!(
+        ga_cfg.android.explicit_game_activity_version(),
+        Some("3.0.5")
+    );
+
+    let ga_reenable: ManifestConfig = toml::from_str(override_ga_reenable_toml).unwrap();
+    ga_cfg.merge(ga_reenable);
+    assert!(ga_cfg.android.game_activity());
+    assert_eq!(
+        ga_cfg.android.explicit_game_activity_version(),
+        Some("3.0.5")
+    );
+
+    // 3. Explicit version override replaces the pinned version.
+    let override_ga_ver_toml = r#"
+[android.game_activity]
+version = "4.0.0"
+"#;
+    let ga_ver: ManifestConfig = toml::from_str(override_ga_ver_toml).unwrap();
+    ga_cfg.merge(ga_ver);
+    assert!(ga_cfg.android.game_activity());
+    assert_eq!(
+        ga_cfg.android.explicit_game_activity_version(),
+        Some("4.0.0")
+    );
+
+    // 4. Exhaustive AndroidApplicationDescriptor::merge preserves and overlays uses_library.
+    let base_lib_toml = r#"
+[[android.manifest.application.uses_library]]
+name = "org.apache.http.legacy"
+required = false
+"#;
+    let child_lib_toml = r#"
+[[android.manifest.application.uses_library]]
+name = "org.apache.http.legacy"
+required = true
+
+[[android.manifest.application.uses_library]]
+name = "androidx.window.extensions"
+required = false
+"#;
+    let mut lib_base: ManifestConfig = toml::from_str(base_lib_toml).unwrap();
+    let lib_child: ManifestConfig = toml::from_str(child_lib_toml).unwrap();
+    lib_base.merge(lib_child);
+    assert_eq!(lib_base.android.manifest.application.uses_library.len(), 2);
+    assert_eq!(
+        lib_base.android.manifest.application.uses_library[0].required,
+        Some(true)
+    );
+    assert_eq!(
+        lib_base.android.manifest.application.uses_library[1]
+            .name
+            .as_deref(),
+        Some("androidx.window.extensions")
     );
 }

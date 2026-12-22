@@ -85,7 +85,7 @@ fn test_zip_create_file_end_to_end_roundtrip() {
     let zip_path = dir.path().join("archive.zip");
 
     {
-        let mut zip = BoundaryZipArchive::new(&zip_path, false).expect("failed to create zip");
+        let mut zip = BoundaryZipArchive::new(&zip_path).expect("failed to create zip");
         zip.create_file(
             Path::new("/nested/deeply/config.json"),
             ArchiveEntryOptions::Unaligned,
@@ -116,13 +116,13 @@ fn test_zip_create_file_end_to_end_roundtrip() {
 
     {
         let entry0 = archive.by_index(0).expect("failed to read first entry");
-        assert_eq!(entry0.name(), "nested/deeply/config.json");
+        assert_eq!(entry0.name().unwrap(), "nested/deeply/config.json");
     }
 
     {
         let entry1 = archive.by_name("classes.dex").expect("classes.dex entry");
         assert_eq!(
-            entry1.data_start() % 4,
+            entry1.data_start().expect("classes.dex data_start") % 4,
             0,
             "DEX entry data must start on 4-byte boundary"
         );
@@ -133,7 +133,7 @@ fn test_zip_create_file_end_to_end_roundtrip() {
             .by_name("lib/arm64-v8a/libtest.so")
             .expect("libtest.so entry");
         assert_eq!(
-            entry2.data_start() % 16384,
+            entry2.data_start().expect("libtest.so data_start") % 16384,
             0,
             "Shared library entry data must start on 16KB page boundary"
         );
@@ -148,7 +148,7 @@ fn test_unpack_archive_stream_with_strip() {
 
     {
         let file = File::create(&zip_path).expect("failed to create zip file");
-        let mut zip = BoundaryZipArchive::from_file(file, false);
+        let mut zip = BoundaryZipArchive::from_file(file);
         zip.create_file(
             Path::new("root_folder/bin/tool"),
             ArchiveEntryOptions::Compressed,

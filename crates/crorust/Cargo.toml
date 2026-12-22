@@ -3,6 +3,7 @@ name = "crorust"
 description = "Cross-platform build, packaging and signing tool for Rust desktop & mobile apps without external toolchains."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -16,24 +17,8 @@ categories = ["development-tools::cargo-plugins", "development-tools::build-util
 all-features = true
 rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 
-[features]
-default = [
-    "platform-android",
-    "platform-apple",
-    "platform-windows",
-    "platform-linux",
-    "platform-web",
-]
-
-platform-android = []
-platform-apple = ["dep:serde_json", "dep:app-store-connect"]
-platform-windows = []
-platform-linux = []
-platform-web = []
-
 [dependencies]
 anyhow.workspace = true
-app-store-connect = { workspace = true, optional = true }
 base64.workspace = true
 brotli.workspace = true
 clap.workspace = true
@@ -41,7 +26,7 @@ clap_complete.workspace = true
 console.workspace = true
 crorust-android.workspace = true
 crorust-apple.workspace = true
-crorust-common.workspace = true
+crorust-common = { workspace = true, default-features = true, features = ["tar"] }
 crorust-linux.workspace = true
 crorust-mvn.workspace = true
 crorust-windows.workspace = true
@@ -54,13 +39,13 @@ hex.workspace = true
 indicatif.workspace = true
 log.workspace = true
 log-panics.workspace = true
-pem.workspace = true
 plist.workspace = true
 quick-xml.workspace = true
 rayon.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde = { workspace = true }
-serde_json = { workspace = true, optional = true }
+serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 shlex.workspace = true
@@ -71,14 +56,14 @@ tracing-log.workspace = true
 tracing-subscriber.workspace = true
 walkdir.workspace = true
 which.workspace = true
-x509-certificate.workspace = true
 xz2.workspace = true
+zeroize.workspace = true
 zip.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-cargo_metadata = "0.18"
+cargo_metadata.workspace = true
 backhand.workspace = true
 
 [build-dependencies]

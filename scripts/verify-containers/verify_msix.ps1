@@ -1,6 +1,8 @@
 param(
     [Parameter(Mandatory = $true)]
-    [string]$MsixPath
+    [string]$MsixPath,
+    [switch]$RequirePri,
+    [switch]$RequireTimestamp
 )
 
 $ErrorActionPreference = "Stop"
@@ -72,11 +74,20 @@ try {
                 throw "Spec violation: AppxBlockMap <File> missing mandatory @LfhSize for $($f.Name)"
             }
         }
+        if (-not $zip.GetEntry("AppxSignature.p7x")) {
+            throw "Missing required AppxSignature.p7x in MSIX"
+        }
     } finally {
         $zip.Dispose()
     }
 
-    # Verify resources.pri via Microsoft's MakePri dump
+    $manifestPath = Join-Path $unpackDir "AppxManifest.xml"
+    if (-not (Test-Path $manifestPath)) {
+        throw "Missing required AppxManifest.xml in unpacked MSIX: $manifestPath"
+    }
+
+    # Verify resources.pri via Microsoft's MakePri dump when present (or required via -RequirePri).
+    # Default MSIX packages intentionally omit experimental MRM PRI tables unless explicitly added.
     $priPath = Join-Path $unpackDir "resources.pri"
     if (Test-Path $priPath) {
         $priXmlOut = Join-Path $tempDir "pri_dump.xml"
@@ -85,6 +96,8 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "MakePri dump failed with exit code $LASTEXITCODE"
         }
+    } elseif ($RequirePri) {
+        throw "Missing required resources.pri in unpacked MSIX (-RequirePri set): $priPath"
     }
 
     # Verify Authenticode signature structure
@@ -95,7 +108,21 @@ try {
     }
     $allowed = @("Valid", "UnknownError") # UnknownError is expected for untrusted self-signed debug certs
     if ($allowed -notcontains $sig.Status.ToString()) {
+        Write-Host "==> Authenticode signature details:"
+        $sig | Format-List * | Out-String | Write-Host
+        $signTool = Join-Path $sdkBin "signtool.exe"
+        if (Test-Path $signTool) {
+            Write-Host "==> Running signtool verify /pa /v for diagnostic HRESULT:"
+            & $signTool verify /pa /v $MsixPath 2>&1 | Out-String | Write-Host
+        }
         throw "Unexpected Authenticode signature status: $($sig.Status) ($($sig.StatusMessage))"
+    }
+
+    if ($RequireTimestamp) {
+        if (-not $sig.TimeStamperCertificate) {
+            throw "MSIX is missing an RFC 3161 TimeStamperCertificate (-RequireTimestamp set)"
+        }
+        Write-Host "==> Verified RFC 3161 TimeStamperCertificate: $($sig.TimeStamperCertificate.Subject)"
     }
 
     Write-Host "PASS: MSIX verified ($MsixPath, Status=$($sig.Status))"

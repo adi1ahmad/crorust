@@ -1,9 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -253,24 +252,16 @@ impl AndroidBytecodeStamp {
         })
     }
 
-    pub fn fingerprint(&self) -> String {
-        let toml_str = toml::to_string(self).unwrap_or_default();
-        hex::encode(Sha256::digest(toml_str.as_bytes()))
+    pub fn fingerprint(&self) -> Result<String> {
+        let serialized = toml::to_string(self)
+            .context("Failed to serialize AndroidBytecodeStamp for cache fingerprint")?;
+        let digest = Sha256::digest(serialized.as_bytes());
+        Ok(hex::encode(digest))
     }
 }
 
 pub fn hash_file(path: &Path) -> Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 131072]; // 128 KiB buffer matches modern NVMe storage cluster sizes and halves read syscalls
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+    Ok(crorust_common::hash_file_streaming(path)?.0)
 }
 
 pub fn hash_file_entry(path: &Path, prev: Option<&FileMetadataStamp>) -> Result<FileMetadataStamp> {
@@ -346,10 +337,14 @@ fn collect_tree_digests(
     if current.is_dir() {
         for entry in std::fs::read_dir(current)? {
             let entry = entry?;
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
             let path = entry.path();
-            if path.is_dir() {
+            if ft.is_dir() {
                 collect_tree_digests(base, &path, out)?;
-            } else if path.is_file() {
+            } else if ft.is_file() {
                 let rel = path
                     .strip_prefix(base)
                     .unwrap_or(&path)

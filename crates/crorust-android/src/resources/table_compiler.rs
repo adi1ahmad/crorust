@@ -1,8 +1,15 @@
 use super::attribute_index::{
-    lookup_framework_attribute, ATTR_WINDOW_ACTION_BAR, ATTR_WINDOW_ACTION_BAR_OVERLAY,
-    ATTR_WINDOW_NO_TITLE,
+    lookup_framework_attribute, lookup_framework_resource, ATTR_WINDOW_ACTION_BAR,
+    ATTR_WINDOW_ACTION_BAR_OVERLAY, ATTR_WINDOW_NO_TITLE,
 };
+use super::config_qualifier::ResourceConfig;
 use super::symbol_catalog::{ResourceIdentifierReference, ResourceSymbols};
+use super::values_parser::{
+    effective_style_parent, res_make_array, AttrDefIr, ResourceValueIr, ATTR_TYPE_MAP_KEY,
+};
+use crate::manifest::typed_values::{
+    compile_attr_value, resolve_reference_id, CompiledAttrValue, Strictness,
+};
 use crate::protocol::chunk_stream::ResourceValueType;
 use crate::protocol::chunks::{
     AndroidChunk, ResourceIdentifier, ResourcePackageHeader, ResourceTableEntry,
@@ -10,11 +17,17 @@ use crate::protocol::chunks::{
     TypedResourceValue,
 };
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::Path;
 
-const ICON_DENSITIES: [(u16, u32); 5] = [(160, 48), (240, 72), (320, 96), (480, 144), (640, 192)];
+pub(crate) const ICON_DENSITIES: [(u16, u32, &str); 5] = [
+    (160, 48, "mdpi"),
+    (240, 72, "hdpi"),
+    (320, 96, "xhdpi"),
+    (480, 144, "xxhdpi"),
+    (640, 192, "xxxhdpi"),
+];
 
 #[derive(Clone, Debug)]
 pub struct MipmapResourceRecord {
@@ -27,7 +40,7 @@ impl MipmapResourceRecord {
         let icon = &self.icon_name;
         ICON_DENSITIES
             .iter()
-            .map(move |&(_dpi, size)| (format!("res/{icon}/{icon}{size}.png"), size))
+            .map(move |&(_dpi, size, qual)| (format!("res/mipmap-{qual}/{icon}.png"), size))
     }
 }
 
@@ -41,25 +54,155 @@ pub fn compile_mipmap_resources(
     })
 }
 
+fn compiled_value_to_arsc(
+    cv: &CompiledAttrValue,
+    get_or_add_global_string: &mut impl FnMut(&str) -> u32,
+) -> TypedResourceValue {
+    match cv {
+        CompiledAttrValue::Reference(id) => {
+            TypedResourceValue::new(ResourceValueType::Reference, *id)
+        }
+        CompiledAttrValue::Attribute(id) => {
+            TypedResourceValue::new(ResourceValueType::Attribute, *id)
+        }
+        CompiledAttrValue::String(s) => {
+            let idx = get_or_add_global_string(s);
+            TypedResourceValue::new(ResourceValueType::String, idx)
+        }
+        CompiledAttrValue::Float(f) => {
+            TypedResourceValue::new(ResourceValueType::Float, f.to_bits())
+        }
+        CompiledAttrValue::Dimension(d) => {
+            TypedResourceValue::new(ResourceValueType::Dimension, *d)
+        }
+        CompiledAttrValue::Fraction(f) => TypedResourceValue::new(ResourceValueType::Fraction, *f),
+        CompiledAttrValue::IntDec(n) => {
+            TypedResourceValue::new(ResourceValueType::IntDec, *n as u32)
+        }
+        CompiledAttrValue::IntHex(n) => TypedResourceValue::new(ResourceValueType::IntHex, *n),
+        CompiledAttrValue::IntBoolean(b) => TypedResourceValue::new(
+            ResourceValueType::IntBoolean,
+            if *b { 0xffff_ffff } else { 0 },
+        ),
+        CompiledAttrValue::ColorArgb8(c) => {
+            TypedResourceValue::new(ResourceValueType::IntColorArgb8, *c)
+        }
+        CompiledAttrValue::ColorRgb8(c) => {
+            TypedResourceValue::new(ResourceValueType::IntColorRgb8, *c)
+        }
+        CompiledAttrValue::ColorArgb4(c) => {
+            TypedResourceValue::new(ResourceValueType::IntColorArgb4, *c)
+        }
+        CompiledAttrValue::ColorRgb4(c) => {
+            TypedResourceValue::new(ResourceValueType::IntColorRgb4, *c)
+        }
+        CompiledAttrValue::NullUndefined => TypedResourceValue::new(ResourceValueType::Null, 0),
+        CompiledAttrValue::NullEmpty => TypedResourceValue::new(ResourceValueType::Null, 1),
+    }
+}
+
+pub(crate) fn resolve_style_parent_id(
+    style_name: &str,
+    explicit_parent: Option<&str>,
+    symbols: Option<&ResourceSymbols>,
+) -> u32 {
+    let Some(parent_raw) = effective_style_parent(style_name, explicit_parent) else {
+        return 0;
+    };
+    let parent_trimmed = parent_raw.trim();
+    if parent_trimmed.is_empty() {
+        return 0;
+    }
+
+    if let Some(android_style) = parent_trimmed
+        .strip_prefix("@android:style/")
+        .or_else(|| parent_trimmed.strip_prefix("android:style/"))
+        .or_else(|| parent_trimmed.strip_prefix("android:"))
+    {
+        return lookup_framework_resource("style", android_style)
+            .or_else(|| lookup_framework_resource("style", &android_style.replace('.', "_")))
+            .unwrap_or(0);
+    }
+
+    let stripped = parent_trimmed
+        .strip_prefix("@style/")
+        .unwrap_or(parent_trimmed);
+
+    if let Some(sym) = symbols {
+        if let Some(id) = sym
+            .get_resource_id("style", stripped)
+            .or_else(|| sym.get_resource_id("style", &stripped.replace('.', "_")))
+        {
+            return id;
+        }
+    }
+
+    lookup_framework_resource("style", stripped)
+        .or_else(|| lookup_framework_resource("style", &stripped.replace('.', "_")))
+        .unwrap_or(0)
+}
+
+pub(crate) fn resolve_style_attr_id(
+    attr_key: &str,
+    symbols: Option<&ResourceSymbols>,
+) -> Option<u32> {
+    if let Some(android_attr) = attr_key.strip_prefix("android:") {
+        lookup_framework_attribute(android_attr)
+    } else {
+        symbols
+            .and_then(|s| s.get_attribute_id(attr_key))
+            .or_else(|| lookup_framework_attribute(attr_key))
+    }
+}
+
+fn compute_spec_mask(cfgs: &[&ResourceConfig]) -> u32 {
+    let mut mask = 0u32;
+    let default_cfg = ResourceConfig::default();
+    if cfgs.len() == 1 {
+        return cfgs[0].diff(&default_cfg);
+    }
+    for i in 0..cfgs.len() {
+        for j in (i + 1)..cfgs.len() {
+            mask |= cfgs[i].diff(cfgs[j]);
+        }
+    }
+    mask
+}
+
+fn allocate_entry_slot(
+    name: &str,
+    entry_map: &mut BTreeMap<usize, (String, BTreeMap<ResourceConfig, ResourceValueIr>)>,
+    name_to_entry_idx: &mut BTreeMap<String, usize>,
+    max_entry_idx: &mut Option<usize>,
+) -> usize {
+    if let Some(&idx) = name_to_entry_idx.get(name) {
+        return idx;
+    }
+    if name.contains('.') {
+        let norm = name.replace('.', "_");
+        if let Some(&idx) = name_to_entry_idx.get(&norm) {
+            name_to_entry_idx.insert(name.to_string(), idx);
+            if let Some((slot_name, _)) = entry_map.get_mut(&idx) {
+                *slot_name = name.to_string();
+            }
+            return idx;
+        }
+    }
+    let idx = max_entry_idx.map_or(0, |m| m + 1);
+    *max_entry_idx = Some(idx);
+    name_to_entry_idx.insert(name.to_string(), idx);
+    entry_map.insert(idx, (name.to_string(), BTreeMap::new()));
+    idx
+}
+
 pub fn compile_resources(
     package_name: &str,
     icon_name: Option<&str>,
     theme_name: Option<&str>,
     symbols: Option<&ResourceSymbols>,
 ) -> Result<AndroidChunk> {
-    let mut global_strings: Vec<String> = if let Some(icon) = icon_name {
-        ICON_DENSITIES
-            .iter()
-            .map(|&(_dpi, size)| format!("res/{icon}/{icon}{size}.png"))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let mut global_string_map: BTreeMap<String, u32> = global_strings
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.clone(), i as u32))
-        .collect();
+    let mut global_strings: Vec<String> = Vec::new();
+    let mut global_string_map: BTreeMap<String, u32> = BTreeMap::new();
 
     let mut get_or_add_global_string = |val: &str| -> u32 {
         if let Some(&idx) = global_string_map.get(val) {
@@ -71,6 +214,12 @@ pub fn compile_resources(
             idx
         }
     };
+
+    if let Some(icon) = icon_name {
+        for &(_dpi, _size, qual) in &ICON_DENSITIES {
+            get_or_add_global_string(&format!("res/mipmap-{qual}/{icon}.png"));
+        }
+    }
 
     // Preserve exact 1-based type IDs from `symbols.id_map` (`0x7fTTNNNN`) so compiled
     // ARSC chunks always match the constants emitted into `R.class`.
@@ -92,6 +241,15 @@ pub fn compile_resources(
                 let next_tid = type_id_to_name.keys().copied().max().unwrap_or(0) + 1;
                 type_id_to_name.insert(next_tid, res_type.clone());
                 name_to_type_id.insert(res_type.clone(), next_tid);
+            }
+        }
+        if let Some(ref ir) = sym.table_ir {
+            for res_type in ir.entries.keys() {
+                if !name_to_type_id.contains_key(res_type) {
+                    let next_tid = type_id_to_name.keys().copied().max().unwrap_or(0) + 1;
+                    type_id_to_name.insert(next_tid, res_type.clone());
+                    name_to_type_id.insert(res_type.clone(), next_tid);
+                }
             }
         }
     }
@@ -145,13 +303,11 @@ pub fn compile_resources(
     get_or_add_key("windowNoTitle");
     get_or_add_key("windowActionBarOverlay");
 
-    let default_theme = "Theme_AppCompat_NoActionBar";
+    let default_theme = "Theme.AppCompat.NoActionBar";
     let active_theme = theme_name.unwrap_or(default_theme);
     let theme_norm = active_theme.replace('.', "_");
-    let theme_key = get_or_add_key(&theme_norm);
-    if active_theme.contains('.') {
-        get_or_add_key(active_theme);
-    }
+    // Preserve exact literal theme name (including `.`) in ARSC key_strings.
+    let theme_key = get_or_add_key(active_theme);
 
     if let Some(sym) = symbols {
         for (_, name) in sym.id_map.keys() {
@@ -160,8 +316,15 @@ pub fn compile_resources(
         for name in sym.string_values.keys() {
             get_or_add_key(name);
         }
-        for (_, name) in sym.file_resources.keys() {
+        for (_, _, name) in sym.file_resources.keys() {
             get_or_add_key(name);
+        }
+        if let Some(ref ir) = sym.table_ir {
+            for type_entries in ir.entries.values() {
+                for entry_name in type_entries.keys() {
+                    get_or_add_key(entry_name);
+                }
+            }
         }
     }
 
@@ -182,7 +345,7 @@ pub fn compile_resources(
     let win_no_title_id = resolve_app_attr("windowNoTitle", 2);
     let win_action_bar_overlay_id = resolve_app_attr("windowActionBarOverlay", 3);
 
-    let mut theme_bag = vec![
+    let mut default_theme_bag = vec![
         ResourceTableMapEntry {
             map_key_id: ATTR_WINDOW_NO_TITLE,
             entry_value: TypedResourceValue::new(ResourceValueType::IntBoolean, 0xffff_ffff),
@@ -208,132 +371,272 @@ pub fn compile_resources(
             entry_value: TypedResourceValue::new(ResourceValueType::IntBoolean, 0),
         },
     ];
-    // AOSP ResTable::lockBag binary-searches ResTable_map entries by ascending `name.ident`.
-    theme_bag.sort_by_key(|entry| entry.map_key_id);
-    theme_bag.dedup_by_key(|entry| entry.map_key_id);
+    default_theme_bag.sort_by_key(|entry| entry.map_key_id);
+    default_theme_bag.dedup_by_key(|entry| entry.map_key_id);
 
+    let empty_catalog = ResourceCatalogTable::default();
     let mut type_chunks = Vec::new();
 
     for (type_idx, type_name) in types.iter().enumerate() {
         let type_id = (type_idx + 1) as u8;
 
-        if type_name == "mipmap" {
-            let mut other_mipmaps: BTreeMap<usize, String> = BTreeMap::new();
-            let mut max_entry_idx: Option<usize> = None;
+        // Maps `entry_idx` -> `(literal_entry_name, BTreeMap<ResourceConfig, ResourceValueIr>)`
+        let mut entry_map: BTreeMap<usize, (String, BTreeMap<ResourceConfig, ResourceValueIr>)> =
+            BTreeMap::new();
+        let mut name_to_entry_idx: BTreeMap<String, usize> = BTreeMap::new();
+        let mut max_entry_idx: Option<usize> = None;
 
-            if let Some(sym) = symbols {
-                for ((res_type, name), &id) in &sym.id_map {
-                    if res_type == "mipmap" {
-                        let entry_idx = (id & 0xffff) as usize;
-                        max_entry_idx = Some(max_entry_idx.map_or(entry_idx, |m| m.max(entry_idx)));
-                        if name != "icon" || icon_name.is_none() {
-                            other_mipmaps.insert(entry_idx, name.clone());
-                        }
-                    }
+        // 1. Seed exact entry indices from `symbols.id_map` first so ARSC IDs match `R.class`.
+        if let Some(sym) = symbols {
+            for ((res_type, name), &id) in &sym.id_map {
+                if res_type == type_name {
+                    let entry_idx = (id & 0xffff) as usize;
+                    max_entry_idx = Some(max_entry_idx.map_or(entry_idx, |m| m.max(entry_idx)));
+                    name_to_entry_idx.insert(name.clone(), entry_idx);
+                    entry_map
+                        .entry(entry_idx)
+                        .or_insert_with(|| (name.clone(), BTreeMap::new()));
                 }
-                for (res_type, name) in sym.file_resources.keys() {
-                    if res_type == "mipmap"
-                        && (name != "icon" || icon_name.is_none())
-                        && !other_mipmaps.values().any(|n| n == name)
-                    {
-                        let idx = max_entry_idx.map_or(0, |m| m + 1);
-                        max_entry_idx = Some(idx);
-                        other_mipmaps.insert(idx, name.clone());
+            }
+        }
+
+        // 2. Populate rich multi-config values from `symbols.table_ir`.
+        if let Some(ir) = symbols.and_then(|s| s.table_ir.as_ref()) {
+            if let Some(ir_entries) = ir.entries.get(type_name) {
+                for (entry_name, cfg_values) in ir_entries {
+                    let idx = allocate_entry_slot(
+                        entry_name,
+                        &mut entry_map,
+                        &mut name_to_entry_idx,
+                        &mut max_entry_idx,
+                    );
+                    let (_, slot_cfgs) = entry_map.get_mut(&idx).unwrap();
+                    for (cfg, val) in cfg_values {
+                        slot_cfgs.insert(cfg.clone(), val.clone());
                     }
                 }
             }
+        }
 
-            let icon_entry_idx = if icon_name.is_some() {
-                let idx = symbols
-                    .and_then(|s| {
-                        s.id_map
-                            .get(&("mipmap".to_string(), "icon".to_string()))
-                            .map(|id| (*id & 0xffff) as usize)
-                    })
-                    .unwrap_or_else(|| {
-                        if other_mipmaps.contains_key(&0) {
-                            max_entry_idx.map_or(0, |m| m + 1)
-                        } else {
-                            0
-                        }
-                    });
-                max_entry_idx = Some(max_entry_idx.map_or(idx, |m| m.max(idx)));
-                Some(idx)
-            } else {
-                None
-            };
-
-            if let Some(max_idx) = max_entry_idx {
-                let entry_count = (max_idx + 1) as u32;
-                let mut specs = vec![0u32; entry_count as usize];
-                if let Some(icon_idx) = icon_entry_idx {
-                    specs[icon_idx] = 256;
+        // 3. Populate legacy `string_values` and `file_resources` (filling only missing configs).
+        if let Some(sym) = symbols {
+            if type_name == "string" {
+                for (name, val) in &sym.string_values {
+                    let idx = allocate_entry_slot(
+                        name,
+                        &mut entry_map,
+                        &mut name_to_entry_idx,
+                        &mut max_entry_idx,
+                    );
+                    let (_, slot_cfgs) = entry_map.get_mut(&idx).unwrap();
+                    slot_cfgs
+                        .entry(ResourceConfig::default())
+                        .or_insert_with(|| {
+                            ResourceValueIr::Scalar(CompiledAttrValue::String(val.clone()))
+                        });
                 }
-                type_chunks.push(AndroidChunk::TableTypeSpec(
-                    ResourceTypeSpecHeader {
-                        type_id_number: type_id,
-                        reserved_zero_byte: 0,
-                        reserved_zero_short: 0,
-                        total_entry_count: entry_count,
-                    },
-                    specs,
-                ));
+            }
 
-                if let Some(icon_idx) = icon_entry_idx {
-                    let icon_key = key_map.get("icon").copied().unwrap_or(0);
-                    for (string_id, &(density, _size)) in ICON_DENSITIES.iter().enumerate() {
-                        let mut index = vec![0xffff_ffff; entry_count as usize];
-                        let mut entries = vec![None; entry_count as usize];
-                        index[icon_idx] = 0;
-                        entries[icon_idx] = Some(ResourceTableEntry {
+            for ((res_type, qual, name), rel_path) in &sym.file_resources {
+                if res_type == type_name {
+                    let cfg = ResourceConfig::parse_qualifier(qual).unwrap_or_default();
+                    let idx = allocate_entry_slot(
+                        name,
+                        &mut entry_map,
+                        &mut name_to_entry_idx,
+                        &mut max_entry_idx,
+                    );
+                    let (_, slot_cfgs) = entry_map.get_mut(&idx).unwrap();
+                    slot_cfgs
+                        .entry(cfg)
+                        .or_insert_with(|| ResourceValueIr::FileRef {
+                            relative_path: rel_path.clone(),
+                            is_proto_xml: res_type != "raw" && rel_path.ends_with(".xml"),
+                        });
+                }
+            }
+        }
+
+        // 4. Synthesize built-in entries (`mipmap/icon`, `attr/window*`, active `style` theme).
+        let mut active_theme_entry_idx: Option<usize> = None;
+        if type_name == "mipmap" {
+            if let Some(icon) = icon_name {
+                let idx = allocate_entry_slot(
+                    "icon",
+                    &mut entry_map,
+                    &mut name_to_entry_idx,
+                    &mut max_entry_idx,
+                );
+                let (_, slot_cfgs) = entry_map.get_mut(&idx).unwrap();
+                for &(dpi, _size, qual) in &ICON_DENSITIES {
+                    slot_cfgs.insert(
+                        ResourceConfig::from_density(dpi),
+                        ResourceValueIr::FileRef {
+                            relative_path: format!("res/mipmap-{qual}/{icon}.png"),
+                            is_proto_xml: false,
+                        },
+                    );
+                }
+            }
+        } else if type_name == "attr" {
+            for (attr_id, attr_name) in [
+                (win_action_bar_id, "windowActionBar"),
+                (win_no_title_id, "windowNoTitle"),
+                (win_action_bar_overlay_id, "windowActionBarOverlay"),
+            ] {
+                if ((attr_id >> 16) & 0xff) as u8 == type_id {
+                    let entry_idx = (attr_id & 0xffff) as usize;
+                    max_entry_idx = Some(max_entry_idx.map_or(entry_idx, |m| m.max(entry_idx)));
+                    name_to_entry_idx
+                        .entry(attr_name.to_string())
+                        .or_insert(entry_idx);
+                    let (_, slot_cfgs) = entry_map
+                        .entry(entry_idx)
+                        .or_insert_with(|| (attr_name.to_string(), BTreeMap::new()));
+                    slot_cfgs
+                        .entry(ResourceConfig::default())
+                        .or_insert_with(|| ResourceValueIr::Attr(AttrDefIr::default()));
+                }
+            }
+        } else if type_name == "style" {
+            let idx = name_to_entry_idx
+                .get(active_theme)
+                .or_else(|| name_to_entry_idx.get(&theme_norm))
+                .copied()
+                .unwrap_or_else(|| {
+                    allocate_entry_slot(
+                        active_theme,
+                        &mut entry_map,
+                        &mut name_to_entry_idx,
+                        &mut max_entry_idx,
+                    )
+                });
+            active_theme_entry_idx = Some(idx);
+            let (_, slot_cfgs) = entry_map.get_mut(&idx).unwrap();
+            if slot_cfgs.is_empty() {
+                slot_cfgs.insert(
+                    ResourceConfig::default(),
+                    ResourceValueIr::Style {
+                        parent: None,
+                        items: BTreeMap::new(),
+                    },
+                );
+            }
+        }
+
+        // 5. Fill any `id_map`-only entries that have no values yet with typed placeholders.
+        for (entry_idx, (name, slot_cfgs)) in &mut entry_map {
+            if !slot_cfgs.is_empty() {
+                continue;
+            }
+            let placeholder = match type_name.as_str() {
+                "string" => ResourceValueIr::Scalar(CompiledAttrValue::String(name.clone())),
+                "style" => ResourceValueIr::Style {
+                    parent: None,
+                    items: BTreeMap::new(),
+                },
+                "attr" => ResourceValueIr::Attr(AttrDefIr::default()),
+                "layout" => ResourceValueIr::FileRef {
+                    relative_path: format!("res/layout/{name}.xml"),
+                    is_proto_xml: true,
+                },
+                "mipmap" => ResourceValueIr::FileRef {
+                    relative_path: format!("res/mipmap/{name}.png"),
+                    is_proto_xml: false,
+                },
+                "color" => ResourceValueIr::Scalar(CompiledAttrValue::ColorArgb8(0)),
+                "integer" => ResourceValueIr::Scalar(CompiledAttrValue::IntDec(0)),
+                "dimen" => ResourceValueIr::Scalar(CompiledAttrValue::Dimension(0)),
+                _ => {
+                    let _ = entry_idx;
+                    ResourceValueIr::Scalar(CompiledAttrValue::IntBoolean(false))
+                }
+            };
+            slot_cfgs.insert(ResourceConfig::default(), placeholder);
+        }
+
+        let Some(max_idx) = max_entry_idx else {
+            continue;
+        };
+        let entry_count = (max_idx + 1) as u32;
+
+        // 6. Emit `TableTypeSpec` with exact AOSP `ResourceConfig::diff` bitmasks.
+        let mut specs = vec![0u32; entry_count as usize];
+        let mut distinct_configs: BTreeSet<ResourceConfig> = BTreeSet::new();
+        for (&entry_idx, (_, cfg_map)) in &entry_map {
+            let cfgs: Vec<&ResourceConfig> = cfg_map.keys().collect();
+            specs[entry_idx] = compute_spec_mask(&cfgs);
+            for cfg in cfgs {
+                distinct_configs.insert(cfg.clone());
+            }
+        }
+
+        type_chunks.push(AndroidChunk::TableTypeSpec(
+            ResourceTypeSpecHeader {
+                type_id_number: type_id,
+                reserved_zero_byte: 0,
+                reserved_zero_short: 0,
+                total_entry_count: entry_count,
+            },
+            specs,
+        ));
+
+        // 7. Emit one dense `TableType` chunk per distinct `ResourceConfig` (64-byte config).
+        for cfg in distinct_configs {
+            let mut index = vec![0xffff_ffffu32; entry_count as usize];
+            let mut entries = vec![None; entry_count as usize];
+            let mut current_offset = 0u32;
+
+            for (&entry_idx, (name, cfg_map)) in &entry_map {
+                let Some(val_ir) = cfg_map.get(&cfg) else {
+                    continue;
+                };
+                let key_idx = if let Some(&idx) = key_map.get(name) {
+                    idx
+                } else if type_name == "style" && Some(entry_idx) == active_theme_entry_idx {
+                    theme_key
+                } else {
+                    let idx = key_strings.len() as u32;
+                    key_strings.push(name.clone());
+                    key_map.insert(name.clone(), idx);
+                    idx
+                };
+
+                let entry = match val_ir {
+                    ResourceValueIr::Scalar(cv) => {
+                        let tv = compiled_value_to_arsc(cv, &mut get_or_add_global_string);
+                        ResourceTableEntry {
                             entry_byte_size: 8,
                             entry_flags: 0,
-                            key_string_index: icon_key,
-                            table_value: ResourceTableValue::Simple(TypedResourceValue::new(
-                                ResourceValueType::String,
-                                string_id as u32,
-                            )),
-                        });
-
-                        let mut config = vec![0u8; 48];
-                        config[0] = 48;
-                        // ResTable_config::density lives at bytes 14..16 inside screenType
-                        // (size[0..4], imsi[4..8], locale[8..12], orientation[12], touchscreen[13], density[14..16]).
-                        config[14] = (density & 0xff) as u8;
-                        config[15] = (density >> 8) as u8;
-
-                        type_chunks.push(AndroidChunk::TableType(
-                            ResourceTypeHeader {
-                                type_id_number: type_id,
-                                configuration_flags: 0,
-                                reserved_word: 0,
-                                total_entry_count: entry_count,
-                                entries_byte_offset: 20
-                                    + config.len() as u32
-                                    + (index.len() * 4) as u32,
-                                config_payload: config,
-                            },
-                            index,
-                            entries,
-                        ));
+                            key_string_index: key_idx,
+                            table_value: ResourceTableValue::Simple(tv),
+                        }
                     }
-                }
-
-                if !other_mipmaps.is_empty() {
-                    let mut index = vec![0xffff_ffff; entry_count as usize];
-                    let mut entries = vec![None; entry_count as usize];
-                    let mut current_offset = 0u32;
-
-                    for (&entry_idx, name) in &other_mipmaps {
-                        let key_idx = key_map.get(name).copied().unwrap_or(0);
-                        let rel_path = symbols
-                            .and_then(|s| {
-                                s.file_resources.get(&("mipmap".to_string(), name.clone()))
-                            })
-                            .cloned()
-                            .unwrap_or_else(|| format!("res/mipmap/{name}.png"));
-                        let global_str_idx = get_or_add_global_string(&rel_path);
-                        let entry = ResourceTableEntry {
+                    ResourceValueIr::DeferredRef { raw, is_attr } => {
+                        let tv =
+                            if let Some(id) = resolve_reference_id(raw, &empty_catalog, symbols) {
+                                TypedResourceValue::new(
+                                    if *is_attr {
+                                        ResourceValueType::Attribute
+                                    } else {
+                                        ResourceValueType::Reference
+                                    },
+                                    id,
+                                )
+                            } else {
+                                let idx = get_or_add_global_string(raw);
+                                TypedResourceValue::new(ResourceValueType::String, idx)
+                            };
+                        ResourceTableEntry {
+                            entry_byte_size: 8,
+                            entry_flags: 0,
+                            key_string_index: key_idx,
+                            table_value: ResourceTableValue::Simple(tv),
+                        }
+                    }
+                    ResourceValueIr::FileRef { relative_path, .. } => {
+                        let global_str_idx = get_or_add_global_string(relative_path);
+                        ResourceTableEntry {
                             entry_byte_size: 8,
                             entry_flags: 0,
                             key_string_index: key_idx,
@@ -341,319 +644,184 @@ pub fn compile_resources(
                                 ResourceValueType::String,
                                 global_str_idx,
                             )),
-                        };
-                        let mut entry_bytes = Vec::new();
-                        entry.write(&mut entry_bytes)?;
-                        index[entry_idx] = current_offset;
-                        current_offset += entry_bytes.len() as u32;
-                        entries[entry_idx] = Some(entry);
+                        }
                     }
+                    ResourceValueIr::Style { parent, items } => {
+                        let use_default_theme_bag = type_name == "style"
+                            && Some(entry_idx) == active_theme_entry_idx
+                            && items.is_empty()
+                            && parent.is_none()
+                            && cfg.is_default();
 
-                    let mut config = vec![0u8; 48];
-                    config[0] = 48;
-                    type_chunks.push(AndroidChunk::TableType(
-                        ResourceTypeHeader {
-                            type_id_number: type_id,
-                            configuration_flags: 0,
-                            reserved_word: 0,
-                            total_entry_count: entry_count,
-                            entries_byte_offset: 20
-                                + config.len() as u32
-                                + (index.len() * 4) as u32,
-                            config_payload: config,
-                        },
-                        index,
-                        entries,
-                    ));
-                }
-            }
-        } else if type_name == "style" {
-            let mut style_entries: BTreeMap<usize, String> = BTreeMap::new();
-            let mut max_entry_idx: Option<usize> = None;
-
-            if let Some(sym) = symbols {
-                for ((res_type, name), &id) in &sym.id_map {
-                    if res_type == "style" {
-                        let entry_idx = (id & 0xffff) as usize;
-                        max_entry_idx = Some(max_entry_idx.map_or(entry_idx, |m| m.max(entry_idx)));
-                        style_entries.insert(entry_idx, name.clone());
+                        if use_default_theme_bag {
+                            ResourceTableEntry {
+                                entry_byte_size: 16,
+                                entry_flags: 0x0001,
+                                key_string_index: key_idx,
+                                table_value: ResourceTableValue::Complex(
+                                    0,
+                                    default_theme_bag.clone(),
+                                ),
+                            }
+                        } else {
+                            let parent_id =
+                                resolve_style_parent_id(name, parent.as_deref(), symbols);
+                            // BTreeMap deduplicates identical u32 attr IDs (last wins) and sorts ascending!
+                            let mut bag_map: BTreeMap<u32, TypedResourceValue> = BTreeMap::new();
+                            for (attr_key, raw_val) in items {
+                                let Some(attr_id) = resolve_style_attr_id(attr_key, symbols) else {
+                                    continue;
+                                };
+                                let local_attr =
+                                    attr_key.strip_prefix("android:").unwrap_or(attr_key);
+                                let compiled = compile_attr_value(
+                                    local_attr,
+                                    raw_val,
+                                    &empty_catalog,
+                                    symbols,
+                                    Strictness::Permissive,
+                                )
+                                .unwrap_or_else(|_| CompiledAttrValue::String(raw_val.clone()));
+                                let tv = compiled_value_to_arsc(
+                                    &compiled,
+                                    &mut get_or_add_global_string,
+                                );
+                                bag_map.insert(attr_id, tv);
+                            }
+                            let bag: Vec<ResourceTableMapEntry> = bag_map
+                                .into_iter()
+                                .map(|(map_key_id, entry_value)| ResourceTableMapEntry {
+                                    map_key_id,
+                                    entry_value,
+                                })
+                                .collect();
+                            ResourceTableEntry {
+                                entry_byte_size: 16,
+                                entry_flags: 0x0001,
+                                key_string_index: key_idx,
+                                table_value: ResourceTableValue::Complex(parent_id, bag),
+                            }
+                        }
                     }
-                }
-            }
-
-            let theme_entry_idx = symbols
-                .and_then(|s| {
-                    s.id_map
-                        .get(&("style".to_string(), theme_norm.clone()))
-                        .or_else(|| {
-                            s.id_map
-                                .get(&("style".to_string(), active_theme.to_string()))
-                        })
-                        .map(|id| (*id & 0xffff) as usize)
-                })
-                .unwrap_or_else(|| {
-                    if style_entries.contains_key(&0) {
-                        max_entry_idx.map_or(0, |m| m + 1)
-                    } else {
-                        0
+                    ResourceValueIr::Plurals { items } => {
+                        let bag: Vec<ResourceTableMapEntry> = items
+                            .iter()
+                            .map(|(&qty_id, text)| {
+                                let str_idx = get_or_add_global_string(text);
+                                ResourceTableMapEntry {
+                                    map_key_id: qty_id,
+                                    entry_value: TypedResourceValue::new(
+                                        ResourceValueType::String,
+                                        str_idx,
+                                    ),
+                                }
+                            })
+                            .collect();
+                        ResourceTableEntry {
+                            entry_byte_size: 16,
+                            entry_flags: 0x0001,
+                            key_string_index: key_idx,
+                            table_value: ResourceTableValue::Complex(0, bag),
+                        }
                     }
-                });
-            max_entry_idx = Some(max_entry_idx.map_or(theme_entry_idx, |m| m.max(theme_entry_idx)));
-            style_entries
-                .entry(theme_entry_idx)
-                .or_insert_with(|| theme_norm.clone());
-
-            let entry_count = (max_entry_idx.unwrap_or(0) + 1) as u32;
-            let specs = vec![0u32; entry_count as usize];
-            type_chunks.push(AndroidChunk::TableTypeSpec(
-                ResourceTypeSpecHeader {
-                    type_id_number: type_id,
-                    reserved_zero_byte: 0,
-                    reserved_zero_short: 0,
-                    total_entry_count: entry_count,
-                },
-                specs,
-            ));
-
-            let mut index = vec![0xffff_ffff; entry_count as usize];
-            let mut entries = vec![None; entry_count as usize];
-            let mut current_offset = 0u32;
-
-            for (&entry_idx, name) in &style_entries {
-                let key_idx = if entry_idx == theme_entry_idx {
-                    key_map.get(name).copied().unwrap_or(theme_key)
-                } else {
-                    key_map.get(name).copied().unwrap_or(0)
+                    ResourceValueIr::Array { items } => {
+                        let bag: Vec<ResourceTableMapEntry> = items
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, cv)| {
+                                let tv = if let CompiledAttrValue::String(raw) = cv {
+                                    if raw.starts_with('@') || raw.starts_with('?') {
+                                        if let Some(id) =
+                                            resolve_reference_id(raw, &empty_catalog, symbols)
+                                        {
+                                            TypedResourceValue::new(
+                                                if raw.starts_with('?') {
+                                                    ResourceValueType::Attribute
+                                                } else {
+                                                    ResourceValueType::Reference
+                                                },
+                                                id,
+                                            )
+                                        } else {
+                                            compiled_value_to_arsc(
+                                                cv,
+                                                &mut get_or_add_global_string,
+                                            )
+                                        }
+                                    } else {
+                                        compiled_value_to_arsc(cv, &mut get_or_add_global_string)
+                                    }
+                                } else {
+                                    compiled_value_to_arsc(cv, &mut get_or_add_global_string)
+                                };
+                                ResourceTableMapEntry {
+                                    map_key_id: res_make_array(idx),
+                                    entry_value: tv,
+                                }
+                            })
+                            .collect();
+                        ResourceTableEntry {
+                            entry_byte_size: 16,
+                            entry_flags: 0x0001,
+                            key_string_index: key_idx,
+                            table_value: ResourceTableValue::Complex(0, bag),
+                        }
+                    }
+                    ResourceValueIr::Attr(def) => {
+                        let mut bag_map: BTreeMap<u32, TypedResourceValue> = BTreeMap::new();
+                        if def.formats != 0 {
+                            bag_map.insert(
+                                ATTR_TYPE_MAP_KEY,
+                                TypedResourceValue::new(ResourceValueType::IntDec, def.formats),
+                            );
+                        }
+                        for (sym_name, &sym_val) in &def.symbols {
+                            if let Some(sym_id) =
+                                symbols.and_then(|s| s.get_resource_id("id", sym_name))
+                            {
+                                bag_map.insert(
+                                    sym_id,
+                                    TypedResourceValue::new(
+                                        ResourceValueType::IntDec,
+                                        sym_val as u32,
+                                    ),
+                                );
+                            }
+                        }
+                        let bag: Vec<ResourceTableMapEntry> = bag_map
+                            .into_iter()
+                            .map(|(map_key_id, entry_value)| ResourceTableMapEntry {
+                                map_key_id,
+                                entry_value,
+                            })
+                            .collect();
+                        ResourceTableEntry {
+                            entry_byte_size: 16,
+                            entry_flags: 0x0001,
+                            key_string_index: key_idx,
+                            table_value: ResourceTableValue::Complex(0, bag),
+                        }
+                    }
                 };
-                let bag = if entry_idx == theme_entry_idx {
-                    theme_bag.clone()
-                } else {
-                    Vec::new()
-                };
-                let entry = ResourceTableEntry {
-                    entry_byte_size: 16,
-                    entry_flags: 0x0001,
-                    key_string_index: key_idx,
-                    table_value: ResourceTableValue::Complex(0, bag),
-                };
-                let mut entry_bytes = Vec::new();
-                entry.write(&mut entry_bytes)?;
+
                 index[entry_idx] = current_offset;
-                current_offset += entry_bytes.len() as u32;
+                current_offset += entry.encoded_byte_len() as u32;
                 entries[entry_idx] = Some(entry);
             }
 
-            let mut config = vec![0u8; 48];
-            config[0] = 48;
-
+            let config_bytes = cfg.to_arsc_bytes().to_vec();
             type_chunks.push(AndroidChunk::TableType(
                 ResourceTypeHeader {
                     type_id_number: type_id,
                     configuration_flags: 0,
                     reserved_word: 0,
                     total_entry_count: entry_count,
-                    entries_byte_offset: 20 + config.len() as u32 + (index.len() * 4) as u32,
-                    config_payload: config,
+                    entries_byte_offset: 20 + config_bytes.len() as u32 + (index.len() * 4) as u32,
+                    config_payload: config_bytes,
                 },
                 index,
                 entries,
             ));
-        } else if type_name == "string" {
-            if let Some(sym) = symbols {
-                let mut string_entries: BTreeMap<usize, (String, String)> = BTreeMap::new();
-                let mut next_entry_idx: Option<usize> = None;
-
-                for ((res_type, name), &id) in &sym.id_map {
-                    if res_type == "string" {
-                        let entry_idx = (id & 0xffff) as usize;
-                        next_entry_idx =
-                            Some(next_entry_idx.map_or(entry_idx, |m| m.max(entry_idx)));
-                        let val = sym
-                            .string_values
-                            .get(name)
-                            .cloned()
-                            .unwrap_or_else(|| name.clone());
-                        string_entries.insert(entry_idx, (name.clone(), val));
-                    }
-                }
-
-                for (name, val) in &sym.string_values {
-                    let already_mapped = string_entries.values().any(|(n, _)| n == name);
-                    if !already_mapped {
-                        let idx = next_entry_idx.map_or(0, |m| m + 1);
-                        next_entry_idx = Some(idx);
-                        string_entries.insert(idx, (name.clone(), val.clone()));
-                    }
-                }
-
-                if let Some(max_idx) = next_entry_idx {
-                    let entry_count = (max_idx + 1) as u32;
-
-                    let specs = vec![0u32; entry_count as usize];
-                    type_chunks.push(AndroidChunk::TableTypeSpec(
-                        ResourceTypeSpecHeader {
-                            type_id_number: type_id,
-                            reserved_zero_byte: 0,
-                            reserved_zero_short: 0,
-                            total_entry_count: entry_count,
-                        },
-                        specs,
-                    ));
-
-                    let mut index = vec![0xffff_ffff; entry_count as usize];
-                    let mut entries = vec![None; entry_count as usize];
-                    let mut current_offset = 0u32;
-
-                    for (&entry_idx, (name, val)) in &string_entries {
-                        let key_idx = key_map.get(name).copied().unwrap_or(0);
-                        let global_str_idx = get_or_add_global_string(val);
-
-                        let entry = ResourceTableEntry {
-                            entry_byte_size: 8,
-                            entry_flags: 0,
-                            key_string_index: key_idx,
-                            table_value: ResourceTableValue::Simple(TypedResourceValue::new(
-                                ResourceValueType::String,
-                                global_str_idx,
-                            )),
-                        };
-
-                        let mut entry_bytes = Vec::new();
-                        entry.write(&mut entry_bytes)?;
-
-                        index[entry_idx] = current_offset;
-                        current_offset += entry_bytes.len() as u32;
-                        entries[entry_idx] = Some(entry);
-                    }
-
-                    let mut config = vec![0u8; 48];
-                    config[0] = 48;
-
-                    type_chunks.push(AndroidChunk::TableType(
-                        ResourceTypeHeader {
-                            type_id_number: type_id,
-                            configuration_flags: 0,
-                            reserved_word: 0,
-                            total_entry_count: entry_count,
-                            entries_byte_offset: 20
-                                + config.len() as u32
-                                + (index.len() * 4) as u32,
-                            config_payload: config,
-                        },
-                        index,
-                        entries,
-                    ));
-                }
-            }
-        } else if let Some(sym) = symbols {
-            // Reserve explicit indices from sym.id_map first so unmapped file resources
-            // never collide with or overwrite R.class constant IDs.
-            let mut combined_entries: BTreeMap<usize, (String, Option<String>)> = BTreeMap::new();
-            let mut next_entry_idx: Option<usize> = None;
-
-            for ((t, name), &id) in &sym.id_map {
-                if t == type_name {
-                    let entry_idx = (id & 0xffff) as usize;
-                    next_entry_idx = Some(next_entry_idx.map_or(entry_idx, |m| m.max(entry_idx)));
-                    let rel_path = sym.file_resources.get(&(t.clone(), name.clone())).cloned();
-                    combined_entries.insert(entry_idx, (name.clone(), rel_path));
-                }
-            }
-
-            for ((t, name), rel_path) in &sym.file_resources {
-                if t == type_name && !sym.id_map.contains_key(&(t.clone(), name.clone())) {
-                    let idx = next_entry_idx.map_or(0, |m| m + 1);
-                    next_entry_idx = Some(idx);
-                    combined_entries.insert(idx, (name.clone(), Some(rel_path.clone())));
-                }
-            }
-
-            if let Some(max_idx) = next_entry_idx {
-                let entry_count = (max_idx + 1) as u32;
-                type_chunks.push(AndroidChunk::TableTypeSpec(
-                    ResourceTypeSpecHeader {
-                        type_id_number: type_id,
-                        reserved_zero_byte: 0,
-                        reserved_zero_short: 0,
-                        total_entry_count: entry_count,
-                    },
-                    vec![0u32; entry_count as usize],
-                ));
-
-                let mut index = vec![0xffff_ffff; entry_count as usize];
-                let mut entries = vec![None; entry_count as usize];
-                let mut current_offset = 0u32;
-
-                for (&entry_idx, (name, file_path)) in &combined_entries {
-                    let key_idx = key_map.get(name).copied().unwrap_or(0);
-                    let entry = if let Some(rel_path) = file_path {
-                        let global_str_idx = get_or_add_global_string(rel_path);
-                        ResourceTableEntry {
-                            entry_byte_size: 8,
-                            entry_flags: 0,
-                            key_string_index: key_idx,
-                            table_value: ResourceTableValue::Simple(TypedResourceValue::new(
-                                ResourceValueType::String,
-                                global_str_idx,
-                            )),
-                        }
-                    } else if type_name == "attr" {
-                        ResourceTableEntry {
-                            entry_byte_size: 16,
-                            entry_flags: 0x0001,
-                            key_string_index: key_idx,
-                            table_value: ResourceTableValue::Complex(0, Vec::new()),
-                        }
-                    } else if type_name == "layout" {
-                        let fallback_path = format!("res/layout/{name}.xml");
-                        let global_str_idx = get_or_add_global_string(&fallback_path);
-                        ResourceTableEntry {
-                            entry_byte_size: 8,
-                            entry_flags: 0,
-                            key_string_index: key_idx,
-                            table_value: ResourceTableValue::Simple(TypedResourceValue::new(
-                                ResourceValueType::String,
-                                global_str_idx,
-                            )),
-                        }
-                    } else {
-                        let val_type = match type_name.as_str() {
-                            "color" => ResourceValueType::IntColorArgb8,
-                            "integer" => ResourceValueType::IntDec,
-                            "dimen" => ResourceValueType::Dimension,
-                            _ => ResourceValueType::IntBoolean,
-                        };
-                        ResourceTableEntry {
-                            entry_byte_size: 8,
-                            entry_flags: 0,
-                            key_string_index: key_idx,
-                            table_value: ResourceTableValue::Simple(TypedResourceValue::new(
-                                val_type, 0,
-                            )),
-                        }
-                    };
-                    let mut entry_bytes = Vec::new();
-                    entry.write(&mut entry_bytes)?;
-                    index[entry_idx] = current_offset;
-                    current_offset += entry_bytes.len() as u32;
-                    entries[entry_idx] = Some(entry);
-                }
-
-                let mut config = vec![0u8; 48];
-                config[0] = 48;
-                type_chunks.push(AndroidChunk::TableType(
-                    ResourceTypeHeader {
-                        type_id_number: type_id,
-                        configuration_flags: 0,
-                        reserved_word: 0,
-                        total_entry_count: entry_count,
-                        entries_byte_offset: 20 + config.len() as u32 + (index.len() * 4) as u32,
-                        config_payload: config,
-                    },
-                    index,
-                    entries,
-                ));
-            }
         }
     }
 
@@ -770,21 +938,28 @@ impl ResourceCatalogTable {
             0x7f
         };
 
+        let mut last_err = None;
         for chunk in &self.package_chunks {
             if let AndroidChunk::TablePackage(header, children) = chunk {
                 if header.package_id == pkg_id as u32
                     || (pkg_id == 1 && header.package_name == "android")
                 {
-                    return self.find_entry_in_package(children, pkg_id, r.ty, r.name);
+                    match self.find_entry_in_package(children, pkg_id, r.ty, r.name) {
+                        Ok(entry) => return Ok(entry),
+                        Err(e) => last_err = Some(e),
+                    }
                 }
             }
         }
 
+        if let Some(err) = last_err {
+            return Err(err);
+        }
         bail!("Resource '{}' not found in table", r.name)
     }
 
     /// Enumerates every `(name, resource_id)` entry of `ty_name` (e.g. `"attr"`, `"color"`,
-    /// `"id"`, `"style"`) in the loaded package matching `pkg_id` (1 for framework `android`).
+    /// `"id"`, `"style"`) in all loaded packages matching `pkg_id` (1 for framework `android`).
     ///
     /// Deduplicates entries that appear across multiple configuration `TableType` chunks and
     /// returns them sorted lexicographically by name.
@@ -793,6 +968,10 @@ impl ResourceCatalogTable {
         pkg_id: u8,
         ty_name: &str,
     ) -> Result<BTreeMap<String, u32>> {
+        let mut found_package = false;
+        let mut found_type = false;
+        let mut result = BTreeMap::new();
+
         for chunk in &self.package_chunks {
             if let AndroidChunk::TablePackage(header, children) = chunk {
                 if header.package_id != pkg_id as u32
@@ -800,6 +979,7 @@ impl ResourceCatalogTable {
                 {
                     continue;
                 }
+                found_package = true;
 
                 let types = if let Some(AndroidChunk::StringPool(strings, _)) = children.first() {
                     strings
@@ -813,13 +993,15 @@ impl ResourceCatalogTable {
                     bail!("missing key strings pool");
                 };
 
-                let ty_idx = types
+                let Some(ty_idx) = types
                     .iter()
                     .position(|t| t == ty_name)
                     .map(|i| (i + 1) as u8)
-                    .with_context(|| format!("type '{ty_name}' not found in package"))?;
+                else {
+                    continue;
+                };
+                found_type = true;
 
-                let mut result = BTreeMap::new();
                 for child in &children[2..] {
                     if let AndroidChunk::TableType(type_header, _offsets, entries) = child {
                         if type_header.type_id_number != ty_idx {
@@ -839,11 +1021,16 @@ impl ResourceCatalogTable {
                         }
                     }
                 }
-                return Ok(result);
             }
         }
 
-        bail!("package id 0x{pkg_id:02x} not found in resource table")
+        if !found_package {
+            bail!("package id 0x{pkg_id:02x} not found in resource table");
+        }
+        if !found_type {
+            bail!("type '{ty_name}' not found in package");
+        }
+        Ok(result)
     }
 
     fn find_entry_in_package<'a>(

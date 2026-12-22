@@ -1,7 +1,9 @@
 pub mod director;
+pub mod icns;
 pub mod pipeline;
 
 use anyhow::{Context, Result};
+use crorust_common::crypto::cms::TsaTransportCallback;
 use crorust_common::IdentityKeypair;
 use plist::Value;
 use std::path::{Path, PathBuf};
@@ -87,22 +89,44 @@ impl AppleBundleContainer {
         self.director.set_entitlements(entitlements);
     }
 
+    pub fn is_development(&self) -> bool {
+        self.director.is_development()
+    }
+
     pub fn finalize_bundle(&self, signer: Option<IdentityKeypair>) -> Result<()> {
         self.director.seal_and_sign(signer)
     }
 
+    pub fn finalize_bundle_with_tsa(
+        &self,
+        signer: Option<IdentityKeypair>,
+        tsa_client: Option<TsaTransportCallback<'_>>,
+    ) -> Result<()> {
+        self.director.seal_and_sign_with_tsa(signer, tsa_client)
+    }
+
     pub fn sign_dmg_archive(&self, path: &Path, signer: &IdentityKeypair) -> Result<()> {
+        self.sign_dmg_archive_with_tsa(path, signer, None)
+    }
+
+    pub fn sign_dmg_archive_with_tsa(
+        &self,
+        path: &Path,
+        signer: &IdentityKeypair,
+        tsa_client: Option<TsaTransportCallback<'_>>,
+    ) -> Result<()> {
         let bundle_id = self
             .director
             .property_list()
             .bundle_identifier
             .as_deref()
             .context("CFBundleIdentifier must be set before signing DMG")?;
-        crate::dmg::sign_disk_image_with_mode(
+        crate::dmg::sign_disk_image_with_tsa(
             path,
             signer,
             bundle_id,
             self.director.is_development(),
+            tsa_client,
         )
     }
 }

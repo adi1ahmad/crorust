@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use image::imageops::FilterType;
-use image::io::Reader as ImageReader;
-use image::{DynamicImage, ImageOutputFormat, RgbaImage};
+use image::ImageReader;
+use image::{DynamicImage, ImageFormat, RgbaImage};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::io::{Cursor, Seek, Write};
@@ -179,16 +179,12 @@ impl RasterResizer {
 
             if let Some(parent) = cached_target.parent() {
                 let _ = std::fs::create_dir_all(parent);
-                let tmp_file = parent.join(format!(
-                    ".resample-{}-{}",
-                    std::process::id(),
-                    cached_target
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("variant.png")
-                ));
-                if std::fs::write(&tmp_file, &encoded).is_ok() {
-                    let _ = std::fs::rename(&tmp_file, &cached_target);
+                let tmp_file = crate::fs::unique_temp_path(parent, ".resample");
+                let mut guard = crate::temp::TempPathGuard::new(tmp_file.clone());
+                if std::fs::write(&tmp_file, &encoded).is_ok()
+                    && crate::fs::atomic_replace_file(&tmp_file, &cached_target).is_ok()
+                {
+                    guard.disarm();
                 }
             }
 
@@ -207,7 +203,7 @@ impl RasterResizer {
         self.with_decoded_image(|source| {
             let resampled = source.resize(spec.scaled_size, spec.scaled_size, spec.filter);
             if spec.scaled_size == spec.target_width && spec.scaled_size == spec.target_height {
-                resampled.write_to(writer, ImageOutputFormat::Png)?;
+                resampled.write_to(writer, ImageFormat::Png)?;
             } else {
                 let offset_x = (spec.target_width.saturating_sub(spec.scaled_size)) / 2;
                 let offset_y = (spec.target_height.saturating_sub(spec.scaled_size)) / 2;
@@ -218,7 +214,7 @@ impl RasterResizer {
                     offset_x as i64,
                     offset_y as i64,
                 );
-                surface.write_to(writer, ImageOutputFormat::Png)?;
+                surface.write_to(writer, ImageFormat::Png)?;
             }
             Ok(())
         })
@@ -251,15 +247,13 @@ impl RasterResizer {
         self.render_to_buffer(opts)
     }
 
-    pub fn to_vec(&self, opts: TransformConstraint) -> Vec<u8> {
-        self.render_to_buffer(opts).expect("render failed")
-    }
-
     /// Renders multiple icon constraints in parallel across Rayon worker threads.
     pub fn render_batch_parallel(
         &self,
         constraints: &[TransformConstraint],
     ) -> Result<Vec<(TransformConstraint, Vec<u8>)>> {
+        // Warm decoded image once on the calling thread so Rayon workers never race on PNG decode.
+        self.with_decoded_image(|_| Ok(()))?;
         constraints
             .par_iter()
             .map(|&spec| {
@@ -378,5 +372,47 @@ impl TransformConstraint {
 
     pub fn scaled_size(&self) -> u32 {
         self.scaled_size
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_raster_resizer_concurrent_parallel_batches_no_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_png = dir.path().join("icon.png");
+        let cache_dir = dir.path().join("cache");
+        let img = RgbaImage::from_pixel(512, 512, image::Rgba([0x22, 0x66, 0xCC, 0xFF]));
+        img.save(&src_png).unwrap();
+
+        let resizer = std::sync::Arc::new(
+            RasterResizer::open(&src_png)
+                .unwrap()
+                .with_cache_dir(&cache_dir),
+        );
+        let specs = vec![
+            TransformConstraint::square(48),
+            TransformConstraint::square(72),
+            TransformConstraint::square(96),
+            TransformConstraint::square(144),
+        ];
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let r = std::sync::Arc::clone(&resizer);
+                let s = specs.clone();
+                std::thread::spawn(move || r.render_batch_parallel(&s).unwrap())
+            })
+            .collect();
+
+        for h in handles {
+            let results = h.join().unwrap();
+            assert_eq!(results.len(), 4);
+            for (_, bytes) in results {
+                assert!(bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]));
+            }
+        }
     }
 }

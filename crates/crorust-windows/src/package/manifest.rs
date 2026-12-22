@@ -46,12 +46,30 @@ pub struct WindowsPackageManifestDocument {
     pub ignorable_namespaces: String,
     #[serde(rename(serialize = "Identity"), default)]
     pub identity: PackageIdentityDescriptor,
-    #[serde(rename(serialize = "Properties"), default)]
+    #[serde(
+        rename(serialize = "Properties"),
+        default,
+        skip_serializing_if = "PackageDisplayProperties::is_empty"
+    )]
     pub properties: PackageDisplayProperties,
-    #[serde(rename(serialize = "Resources"), default)]
-    pub resources: ManifestResourceCollection,
-    #[serde(rename(serialize = "Dependencies"), default)]
+    #[serde(
+        rename(serialize = "Dependencies"),
+        default,
+        skip_serializing_if = "ManifestDependencyCollection::is_empty"
+    )]
     pub dependencies: ManifestDependencyCollection,
+    #[serde(
+        rename(serialize = "Resources"),
+        default,
+        skip_serializing_if = "ManifestResourceCollection::is_empty"
+    )]
+    pub resources: ManifestResourceCollection,
+    #[serde(
+        rename(serialize = "Applications"),
+        default,
+        skip_serializing_if = "ManifestApplicationCollection::is_empty"
+    )]
+    pub applications: ManifestApplicationCollection,
     #[serde(
         rename(serialize = "Capabilities"),
         default,
@@ -59,8 +77,6 @@ pub struct WindowsPackageManifestDocument {
         serialize_with = "serialize_manifest_capabilities"
     )]
     pub capabilities: Vec<ManifestCapability>,
-    #[serde(rename(serialize = "Applications"), default)]
-    pub applications: ManifestApplicationCollection,
 }
 
 impl Default for WindowsPackageManifestDocument {
@@ -72,10 +88,60 @@ impl Default for WindowsPackageManifestDocument {
             ignorable_namespaces: windows_appx_ignorable_namespaces(),
             identity: PackageIdentityDescriptor::default(),
             properties: PackageDisplayProperties::default(),
-            resources: ManifestResourceCollection::default(),
             dependencies: ManifestDependencyCollection::default(),
-            capabilities: Vec::new(),
+            resources: ManifestResourceCollection::default(),
             applications: ManifestApplicationCollection::default(),
+            capabilities: Vec::new(),
+        }
+    }
+}
+
+impl WindowsPackageManifestDocument {
+    /// Overlays `other` on top of `self` using exhaustive struct destructuring so any
+    /// newly added field triggers a compile-time error until its merge semantics are defined.
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            ns,
+            ns_uap,
+            ns_rescap,
+            ignorable_namespaces,
+            identity,
+            properties,
+            dependencies,
+            resources,
+            applications,
+            capabilities,
+        } = other;
+
+        if !ns.is_empty() && ns != windows_appx_default_namespace() {
+            self.ns = ns;
+        }
+        if !ns_uap.is_empty() && ns_uap != windows_appx_uap_namespace() {
+            self.ns_uap = ns_uap;
+        }
+        if !ns_rescap.is_empty() && ns_rescap != windows_appx_rescap_namespace() {
+            self.ns_rescap = ns_rescap;
+        }
+        if !ignorable_namespaces.is_empty()
+            && ignorable_namespaces != windows_appx_ignorable_namespaces()
+        {
+            self.ignorable_namespaces = ignorable_namespaces;
+        }
+
+        self.identity.merge(identity);
+        self.properties.merge(properties);
+
+        if !resources.is_empty() {
+            self.resources = resources;
+        }
+        if !dependencies.is_empty() {
+            self.dependencies = dependencies;
+        }
+        if !capabilities.is_empty() {
+            self.capabilities = capabilities;
+        }
+        if !applications.is_empty() {
+            self.applications = applications;
         }
     }
 }
@@ -102,20 +168,81 @@ pub struct PackageIdentityDescriptor {
     pub processor_architecture: Option<String>,
 }
 
+impl PackageIdentityDescriptor {
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            name,
+            version,
+            publisher,
+            processor_architecture,
+        } = other;
+
+        if name.is_some() {
+            self.name = name;
+        }
+        if version.is_some() {
+            self.version = version;
+        }
+        if publisher.is_some() {
+            self.publisher = publisher;
+        }
+        if processor_architecture.is_some() {
+            self.processor_architecture = processor_architecture;
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PackageDisplayProperties {
-    #[serde(rename(serialize = "DisplayName"))]
+    #[serde(
+        rename(serialize = "DisplayName"),
+        skip_serializing_if = "Option::is_none"
+    )]
     pub display_name: Option<String>,
-    #[serde(rename(serialize = "PublisherDisplayName"))]
+    #[serde(
+        rename(serialize = "PublisherDisplayName"),
+        skip_serializing_if = "Option::is_none"
+    )]
     pub publisher_display_name: Option<String>,
-    #[serde(rename(serialize = "Logo"))]
+    #[serde(rename(serialize = "Logo"), skip_serializing_if = "Option::is_none")]
     pub logo: Option<String>,
     #[serde(
         rename(serialize = "Description"),
         skip_serializing_if = "Option::is_none"
     )]
     pub description: Option<String>,
+}
+
+impl PackageDisplayProperties {
+    pub fn is_empty(&self) -> bool {
+        self.display_name.is_none()
+            && self.publisher_display_name.is_none()
+            && self.logo.is_none()
+            && self.description.is_none()
+    }
+
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            display_name,
+            publisher_display_name,
+            logo,
+            description,
+        } = other;
+
+        if display_name.is_some() {
+            self.display_name = display_name;
+        }
+        if publisher_display_name.is_some() {
+            self.publisher_display_name = publisher_display_name;
+        }
+        if logo.is_some() {
+            self.logo = logo;
+        }
+        if description.is_some() {
+            self.description = description;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -127,6 +254,12 @@ pub struct ManifestResourceCollection {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub resource: Vec<ManifestResourceLanguage>,
+}
+
+impl ManifestResourceCollection {
+    pub fn is_empty(&self) -> bool {
+        self.resource.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -145,6 +278,12 @@ pub struct ManifestDependencyCollection {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub target_device_family: Vec<TargetPlatformFamilyConstraint>,
+}
+
+impl ManifestDependencyCollection {
+    pub fn is_empty(&self) -> bool {
+        self.target_device_family.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -239,6 +378,12 @@ pub struct ManifestApplicationCollection {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub application: Vec<ManifestApplicationEntry>,
+}
+
+impl ManifestApplicationCollection {
+    pub fn is_empty(&self) -> bool {
+        self.application.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

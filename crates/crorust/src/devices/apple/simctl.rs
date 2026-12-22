@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-#[cfg(feature = "platform-apple")]
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
@@ -13,49 +12,44 @@ pub struct AppleSimulator {
 
 impl AppleSimulator {
     pub fn is_supported() -> bool {
-        cfg!(feature = "platform-apple") && which::which("xcrun").is_ok()
+        which::which("xcrun").is_ok()
     }
 
     pub fn parse_json(json_str: &str) -> Result<Vec<Self>> {
-        #[cfg(feature = "platform-apple")]
-        {
-            let parsed: Value = serde_json::from_str(json_str)
-                .context("Failed to parse JSON output from xcrun simctl")?;
+        let parsed: Value = serde_json::from_str(json_str)
+            .context("Failed to parse JSON output from xcrun simctl")?;
 
-            let mut simulators = Vec::new();
-            if let Some(devices_by_runtime) = parsed.get("devices").and_then(|d| d.as_object()) {
-                for (_runtime, device_list) in devices_by_runtime {
-                    if let Some(devices) = device_list.as_array() {
-                        for dev in devices {
-                            let udid = dev.get("udid").and_then(|u| u.as_str()).unwrap_or_default();
-                            let name = dev.get("name").and_then(|n| n.as_str()).unwrap_or_default();
-                            let state = dev
-                                .get("state")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or_default();
-                            let is_available = dev
-                                .get("isAvailable")
-                                .and_then(|a| a.as_bool())
-                                .unwrap_or(true);
+        let mut simulators = Vec::new();
+        if let Some(devices_by_runtime) = parsed.get("devices").and_then(|d| d.as_object()) {
+            for (runtime, device_list) in devices_by_runtime {
+                if !is_ios_simulator_runtime(runtime) {
+                    continue;
+                }
+                if let Some(devices) = device_list.as_array() {
+                    for dev in devices {
+                        let udid = dev.get("udid").and_then(|u| u.as_str()).unwrap_or_default();
+                        let name = dev.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+                        let state = dev
+                            .get("state")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or_default();
+                        let is_available = dev
+                            .get("isAvailable")
+                            .and_then(|a| a.as_bool())
+                            .unwrap_or(true);
 
-                            if is_available && !udid.is_empty() {
-                                simulators.push(Self {
-                                    udid: udid.to_string(),
-                                    name: name.to_string(),
-                                    state: state.to_string(),
-                                });
-                            }
+                        if is_available && !udid.is_empty() {
+                            simulators.push(Self {
+                                udid: udid.to_string(),
+                                name: name.to_string(),
+                                state: state.to_string(),
+                            });
                         }
                     }
                 }
             }
-            Ok(simulators)
         }
-        #[cfg(not(feature = "platform-apple"))]
-        {
-            let _ = json_str;
-            Ok(Vec::new())
-        }
+        Ok(simulators)
     }
 
     pub fn list() -> Result<Vec<Self>> {
@@ -112,6 +106,48 @@ impl AppleSimulator {
         cmd.args(launch_args);
         let status = cmd.status().context("Failed to launch app on simulator")?;
         anyhow::ensure!(status.success(), "Failed to launch bundle {}", bundle_id);
+        Ok(())
+    }
+}
+
+/// Returns true only for iOS simulator runtimes (excluding watchOS, tvOS, and xrOS/visionOS).
+pub(crate) fn is_ios_simulator_runtime(runtime: &str) -> bool {
+    runtime.contains(".SimRuntime.iOS-")
+        || runtime.starts_with("iOS ")
+        || runtime.starts_with("iOS-")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_simctl_parse_json_filters_to_ios_runtimes_only() -> Result<()> {
+        let json = r#"{
+            "devices": {
+                "com.apple.CoreSimulator.SimRuntime.iOS-17-5": [
+                    {"udid": "IOS-BOOTED-1", "name": "iPhone 16 Pro", "state": "Booted", "isAvailable": true},
+                    {"udid": "IOS-UNAVAIL-2", "name": "iPhone SE", "state": "Shutdown", "isAvailable": false}
+                ],
+                "com.apple.CoreSimulator.SimRuntime.watchOS-10-5": [
+                    {"udid": "WATCH-1", "name": "Apple Watch Series 9", "state": "Booted", "isAvailable": true}
+                ],
+                "com.apple.CoreSimulator.SimRuntime.tvOS-17-5": [
+                    {"udid": "TV-1", "name": "Apple TV 4K", "state": "Booted", "isAvailable": true}
+                ],
+                "com.apple.CoreSimulator.SimRuntime.xrOS-1-2": [
+                    {"udid": "VISION-1", "name": "Apple Vision Pro", "state": "Booted", "isAvailable": true}
+                ],
+                "com.apple.CoreSimulator.SimRuntime.visionOS-2-0": [
+                    {"udid": "VISION-2", "name": "Apple Vision Pro 2", "state": "Booted", "isAvailable": true}
+                ]
+            }
+        }"#;
+
+        let sims = AppleSimulator::parse_json(json)?;
+        assert_eq!(sims.len(), 1);
+        assert_eq!(sims[0].udid, "IOS-BOOTED-1");
+        assert_eq!(sims[0].name, "iPhone 16 Pro");
         Ok(())
     }
 }

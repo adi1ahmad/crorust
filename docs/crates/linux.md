@@ -21,15 +21,16 @@ flowchart TB
     end
 
     subgraph SquashFS["SquashFS v4 Compression"]
-        Backhand["appimage::pipeline<br/><i>Pure-Rust backhand (gzip / xz)</i>"]
+        Backhand["appimage::pipeline<br/><i>Gzip SquashFS (backhand / mksquashfs -comp gzip)</i>"]
         AppRun & Desktop & DirIcon --> Backhand
     end
 
-    subgraph Composite["Composite AppImage Assembly"]
+    subgraph Composite["Composite AppImage Assembly & OpenPGP v4 Signing"]
         Stub["Pure-Rust ELF Runtime Stub<br/><i>crorust-runtime-stub (x86_64 / aarch64)</i>"]
         Stub --> BinaryConcat["Byte Concatenation"]
         Backhand --> BinaryConcat
-        BinaryConcat --> Out["Production Type 2 .AppImage"]
+        BinaryConcat --> Sig["16 KiB ELF .sha256_sig / .sig_key<br/><i>RFC 4880 OpenPGP v4 Detached Signature</i>"]
+        Sig --> Out["Production Type 2 .AppImage"]
     end
 
     style Inputs fill:#1a2332,stroke:#388bfd,stroke-width:1.5px,color:#e6edf3
@@ -52,7 +53,7 @@ A Type 2 AppImage is an ELF executable that embeds its own compressed SquashFS f
 ├────────────────────────────────────────────────────────┤
 │ Byte <ELF end>+: SquashFS v4 Filesystem Image          │
 │ Superblock Magic: 'hsqs' (\x68\x73\x71\x73)            │
-│ Compression: gzip (fastest launch) or xz (smallest)   │
+│ Compression: gzip (fast ~40-70 ms cold-start extraction)│
 │ Inodes:                                                │
 │   ├── AppRun (0o755 executable permissions)            │
 │   ├── MyApp.desktop                                    │
@@ -78,11 +79,19 @@ Traditional packaging runs `mksquashfs`, which requires external C tools and fai
 `crorust-linux` uses the pure-Rust `backhand` library:
 - Writes SquashFS v4 filesystems directly to memory buffers or disk sinks.
 - Preserves Unix file permissions (`0o755` for executables, `0o644` for icons/desktops).
-- Supports both gzip and xz compression algorithms.
+- Uses Gzip compression across both `pure-rust` (`backhand` / `zlib-rs`) and `system` (`mksquashfs -comp gzip`) backends to match the FUSE-free `crorust-runtime-stub` for fast cold-start extraction and C-free static-PIE musl builds.
 
 ---
 
-## 4. Dynamic Glibc vs Portable Static Musl
+## 4. AppImage Type-2 OpenPGP v4 ELF Signing
+
+`crorust-linux` embeds spec-compliant RFC 4880 OpenPGP v4 detached signatures directly inside the 16 KiB `.sha256_sig` and `.sig_key` ELF sections of the runtime stub:
+- Computes the SHA-256 digest of the AppImage with `.sha256_sig`, `.sig_key`, and `.upd_info` zeroed, formats the 64-byte lowercase ASCII hex digest, and signs it into an OpenPGP v4 packet.
+- Verifiable by both `crorust-linux::verify_appimage_signature` and upstream `gpg` / `validate` / `AppImageUpdate`.
+
+---
+
+## 5. Dynamic Glibc vs Portable Static Musl
 
 In `manifest.toml`, developers can choose between two libc runtime variants:
 

@@ -8,16 +8,20 @@ use tar::{Builder, Header};
 fn main() -> Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CRORUST_REFRESH_TEMPLATE_ARCHIVE");
+    println!("cargo:rerun-if-env-changed=CRORUST_BOOTSTRAP");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
 
-    let template_source = manifest_dir.join("../../templates/crorust.ruxt");
+    let template_source = manifest_dir.join("../../templates/minimal");
     let bundled_archive = manifest_dir.join("assets/template.tar.zst");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let archive_path = out_dir.join("template.tar.zst");
 
-    if template_source.is_dir() {
+    if fs::symlink_metadata(&template_source)
+        .map(|m| m.is_dir())
+        .unwrap_or(false)
+    {
         println!("cargo:rerun-if-changed={}", template_source.display());
 
         let zstd_file = File::create(&archive_path)
@@ -64,7 +68,7 @@ fn main() -> Result<()> {
             "\n\n========================================================================\n\
              FATAL: Template archive source not found!\n\
              Neither the template directory ('{}') nor the bundled archive ('{}') exists.\n\
-             crorust requires either templates/crorust.ruxt or assets/template.tar.zst to build.\n\
+             crorust requires either templates/minimal or assets/template.tar.zst to build.\n\
              To force a stub archive for bootstrapping, set CRORUST_BOOTSTRAP=1.\n\
              ========================================================================\n",
             template_source.display(),
@@ -80,6 +84,8 @@ fn pack_directory_deterministic<W: std::io::Write>(
     current_dir: &Path,
     tar: &mut Builder<W>,
 ) -> Result<()> {
+    println!("cargo:rerun-if-changed={}", current_dir.display());
+
     let mut entries: Vec<_> = fs::read_dir(current_dir)?.filter_map(Result::ok).collect();
 
     entries.sort_by_key(|e| e.file_name());
@@ -88,8 +94,15 @@ fn pack_directory_deterministic<W: std::io::Write>(
         let path = entry.path();
         let file_name = entry.file_name();
         let file_name_str = file_name.to_string_lossy();
+        let ft = entry.file_type()?;
 
-        if path.is_dir() {
+        if ft.is_symlink() {
+            println!(
+                "cargo:warning=Skipping symlink in template directory: {}",
+                path.display()
+            );
+            continue;
+        } else if ft.is_dir() {
             if file_name_str == "target"
                 || file_name_str == ".cache"
                 || file_name_str == ".direnv"
@@ -99,7 +112,7 @@ fn pack_directory_deterministic<W: std::io::Write>(
                 continue;
             }
             pack_directory_deterministic(base_dir, &path, tar)?;
-        } else {
+        } else if ft.is_file() {
             if file_name_str == "flake.lock"
                 || file_name_str.ends_with(".part")
                 || file_name_str.ends_with(".log")
@@ -132,6 +145,16 @@ fn pack_directory_deterministic<W: std::io::Write>(
 }
 
 fn is_template_file_executable(path: &Path, metadata: &fs::Metadata) -> Result<bool> {
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        // Source files like `.rs` can start with `#![...]` inner attributes and are never executable.
+        if ext.eq_ignore_ascii_case("rs") {
+            return Ok(false);
+        }
+        if ext.eq_ignore_ascii_case("sh") || ext.eq_ignore_ascii_case("bash") {
+            return Ok(true);
+        }
+    }
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -141,17 +164,15 @@ fn is_template_file_executable(path: &Path, metadata: &fs::Metadata) -> Result<b
         }
     }
 
-    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-        if ext.eq_ignore_ascii_case("sh") || ext.eq_ignore_ascii_case("bash") {
-            return Ok(true);
-        }
-    }
-
-    if metadata.len() >= 2 {
+    if metadata.len() >= 3 {
         if let Ok(mut file) = File::open(path) {
             use std::io::Read;
-            let mut magic = [0u8; 2];
-            if file.read_exact(&mut magic).is_ok() && &magic == b"#!" {
+            let mut magic = [0u8; 3];
+            if file.read_exact(&mut magic).is_ok()
+                && magic[0] == b'#'
+                && magic[1] == b'!'
+                && matches!(magic[2], b'/' | b' ' | b'\t')
+            {
                 return Ok(true);
             }
         }

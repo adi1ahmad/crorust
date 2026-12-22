@@ -1,0 +1,1278 @@
+//! Pure-Rust Mach-O (thin 64-bit LE/BE & Universal/Fat 32/64) parser, `LC_CODE_SIGNATURE`
+//! surgeon with Page-0 circular-hash safety, and code-signature verifier.
+
+use crate::codesign::blobs::{
+    encode_blob_wrapper, encode_code_directory, encode_plist_der_entitlements_blob,
+    encode_superblob, encode_xml_entitlements_blob, entitlement_exec_seg_flags,
+    find_sha256_codedirectory, hash_code_pages_sha256, hash_code_pages_sha256_with_shift,
+    parse_code_directory, parse_superblob, CodeDirectoryParams, ParsedCodeDirectory,
+    SpecialSlotDigests, CSMAGIC_BLOBWRAPPER, CSSLOT_CODEDIRECTORY, CSSLOT_DER_ENTITLEMENTS,
+    CSSLOT_ENTITLEMENTS, CSSLOT_REQUIREMENTS, CSSLOT_SIGNATURESLOT, CS_ADHOC,
+    CS_EXECSEG_MAIN_BINARY, CS_LINKER_SIGNED, CS_RUNTIME, CS_SUPPORTS_EXECSEG, CS_SUPPORTS_RUNTIME,
+    MACHO_PAGE_SIZE, MACHO_PAGE_SIZE_SHIFT,
+};
+use crate::codesign::cms::sign_code_directory_cms;
+use crate::codesign::requirements::{build_designated_requirement, extract_team_id_from_signer};
+use anyhow::{bail, Context, Result};
+use crorust_common::crypto::cms::{verify_cms_signed_data, TsaTransportCallback};
+use crorust_common::IdentityKeypair;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+pub const MH_MAGIC_64: u32 = 0xfeed_facf;
+pub const MH_CIGAM_64: u32 = 0xcffa_edfe;
+pub const FAT_MAGIC: u32 = 0xcafe_babe;
+pub const FAT_MAGIC_64: u32 = 0xcafe_babf;
+
+pub const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+pub const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+pub const CPU_TYPE_ARM64_32: u32 = 0x0200_000c;
+
+pub const MH_EXECUTE: u32 = 2;
+
+const LC_SYMTAB: u32 = 0x02;
+const LC_DYSYMTAB: u32 = 0x0b;
+const LC_SEGMENT_64: u32 = 0x19;
+const LC_CODE_SIGNATURE: u32 = 0x1d;
+const LC_DYLD_INFO: u32 = 0x22;
+const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
+const LC_VERSION_MIN_MACOSX: u32 = 0x24;
+const LC_VERSION_MIN_IPHONEOS: u32 = 0x25;
+const LC_FUNCTION_STARTS: u32 = 0x26;
+const LC_DATA_IN_CODE: u32 = 0x29;
+const LC_VERSION_MIN_TVOS: u32 = 0x2f;
+const LC_VERSION_MIN_WATCHOS: u32 = 0x30;
+const LC_BUILD_VERSION: u32 = 0x32;
+const LC_DYLD_EXPORTS_TRIE: u32 = 0x8000_0033;
+const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
+
+/// Fallback SDK version (macOS 14.0 = 0x000e0000) when binary omits SDK version or sets 0.
+const DEFAULT_RUNTIME_SDK_VERSION: u32 = 0x000e_0000;
+/// Reserved CMS `CS_BlobWrapper` headroom for Page-0 circular-hash safety (16 KiB).
+const CMS_RESERVED_HEADROOM: usize = 16 * 1024;
+/// Maximum permitted Universal/Fat Mach-O slice alignment exponent (`2^16 = 64 KiB`, matching XNU/lipo).
+const MAX_FAT_ALIGN_SHIFT: u32 = 16;
+
+/// Options controlling how a Mach-O executable or dylib is signed.
+pub struct MachoSignOptions<'a> {
+    pub identifier: &'a str,
+    pub signer: Option<&'a IdentityKeypair>,
+    pub hardened_runtime: bool,
+    pub info_plist_bytes: Option<&'a [u8]>,
+    pub code_resources_bytes: Option<&'a [u8]>,
+    pub entitlements: Option<&'a plist::Value>,
+}
+
+/// Summary returned after signing a Mach-O binary (primary slice).
+#[derive(Clone, Debug)]
+pub struct SignedMachoInfo {
+    /// 20-byte truncated SHA-256 CDHash of the primary slice.
+    pub cdhash_20: [u8; 20],
+    /// Human-readable Designated Requirement string (suitable for `CodeResources`).
+    pub requirement: String,
+}
+
+/// Lightweight parsed view of a thin or Universal Mach-O binary.
+#[derive(Clone, Debug)]
+pub struct MachFile<'a> {
+    slices: Vec<MachSlice<'a>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MachSlice<'a> {
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    pub data: &'a [u8],
+}
+
+impl<'a> MachFile<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        anyhow::ensure!(bytes.len() >= 4, "Mach-O binary is shorter than 4 bytes");
+        let magic_be = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+        let magic_le = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+
+        if magic_be == FAT_MAGIC {
+            anyhow::ensure!(bytes.len() >= 8, "Truncated FAT Mach-O header");
+            let nfat = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            anyhow::ensure!(nfat > 0, "Universal Mach-O has zero slices");
+            let header_end = nfat
+                .checked_mul(20)
+                .and_then(|n| n.checked_add(8))
+                .context("FAT Mach-O arch table size overflow")?;
+            anyhow::ensure!(bytes.len() >= header_end, "Truncated FAT Mach-O arch table");
+            let mut slices = Vec::with_capacity(nfat);
+            for i in 0..nfat {
+                let off = 8 + i * 20;
+                let cputype = u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap());
+                let cpusubtype = u32::from_be_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+                let slice_off =
+                    u32::from_be_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
+                let slice_size =
+                    u32::from_be_bytes(bytes[off + 12..off + 16].try_into().unwrap()) as usize;
+                let align = u32::from_be_bytes(bytes[off + 16..off + 20].try_into().unwrap());
+                anyhow::ensure!(
+                    align <= MAX_FAT_ALIGN_SHIFT,
+                    "FAT Mach-O slice {i} alignment shift {align} exceeds maximum {MAX_FAT_ALIGN_SHIFT}"
+                );
+                anyhow::ensure!(
+                    slice_off
+                        .checked_add(slice_size)
+                        .is_some_and(|e| e <= bytes.len()),
+                    "FAT Mach-O slice {i} ({slice_off}..+{slice_size}) out of bounds"
+                );
+                slices.push(MachSlice {
+                    cputype,
+                    cpusubtype,
+                    data: &bytes[slice_off..slice_off + slice_size],
+                });
+            }
+            return Ok(Self { slices });
+        }
+
+        if magic_be == FAT_MAGIC_64 {
+            anyhow::ensure!(bytes.len() >= 8, "Truncated FAT64 Mach-O header");
+            let nfat = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            anyhow::ensure!(nfat > 0, "Universal Mach-O 64 has zero slices");
+            let header_end = nfat
+                .checked_mul(32)
+                .and_then(|n| n.checked_add(8))
+                .context("FAT64 Mach-O arch table size overflow")?;
+            anyhow::ensure!(
+                bytes.len() >= header_end,
+                "Truncated FAT64 Mach-O arch table"
+            );
+            let mut slices = Vec::with_capacity(nfat);
+            for i in 0..nfat {
+                let off = 8 + i * 32;
+                let cputype = u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap());
+                let cpusubtype = u32::from_be_bytes(bytes[off + 4..off + 8].try_into().unwrap());
+                let slice_off = usize::try_from(u64::from_be_bytes(
+                    bytes[off + 8..off + 16].try_into().unwrap(),
+                ))
+                .context("FAT64 Mach-O slice offset exceeds platform address space")?;
+                let slice_size = usize::try_from(u64::from_be_bytes(
+                    bytes[off + 16..off + 24].try_into().unwrap(),
+                ))
+                .context("FAT64 Mach-O slice size exceeds platform address space")?;
+                let align = u32::from_be_bytes(bytes[off + 24..off + 28].try_into().unwrap());
+                anyhow::ensure!(
+                    align <= MAX_FAT_ALIGN_SHIFT,
+                    "FAT64 Mach-O slice {i} alignment shift {align} exceeds maximum {MAX_FAT_ALIGN_SHIFT}"
+                );
+                anyhow::ensure!(
+                    slice_off
+                        .checked_add(slice_size)
+                        .is_some_and(|e| e <= bytes.len()),
+                    "FAT64 Mach-O slice {i} ({slice_off}..+{slice_size}) out of bounds"
+                );
+                slices.push(MachSlice {
+                    cputype,
+                    cpusubtype,
+                    data: &bytes[slice_off..slice_off + slice_size],
+                });
+            }
+            return Ok(Self { slices });
+        }
+
+        if magic_le == MH_MAGIC_64 || magic_be == MH_MAGIC_64 {
+            let is_le = magic_le == MH_MAGIC_64;
+            anyhow::ensure!(bytes.len() >= 32, "Truncated mach_header_64");
+            let cputype = read_u32(bytes, 4, is_le);
+            let cpusubtype = read_u32(bytes, 8, is_le);
+            return Ok(Self {
+                slices: vec![MachSlice {
+                    cputype,
+                    cpusubtype,
+                    data: bytes,
+                }],
+            });
+        }
+
+        bail!("Unrecognized Mach-O magic: 0x{magic_le:08x}")
+    }
+
+    pub fn slices(&self) -> &[MachSlice<'a>] {
+        &self.slices
+    }
+}
+
+impl<'a> MachSlice<'a> {
+    /// Extracts the raw `LC_CODE_SIGNATURE` payload from this thin 64-bit Mach-O slice, if present.
+    pub fn code_signature_bytes(&self) -> Result<Option<&'a [u8]>> {
+        let meta = parse_thin_macho64_metadata(self.data)?;
+        let Some(cs) = meta.code_sig else {
+            return Ok(None);
+        };
+        let end = cs
+            .dataoff
+            .checked_add(cs.datasize)
+            .context("LC_CODE_SIGNATURE range overflow")?;
+        anyhow::ensure!(
+            end <= self.data.len(),
+            "LC_CODE_SIGNATURE range ({}..{end}) exceeds slice length {}",
+            cs.dataoff,
+            self.data.len()
+        );
+        Ok(Some(&self.data[cs.dataoff..end]))
+    }
+
+    /// Parses the primary SHA-256 `CS_CodeDirectory` from this slice, if signed.
+    pub fn parsed_code_directory(&self) -> Result<Option<ParsedCodeDirectory>> {
+        let Some(sig_bytes) = self.code_signature_bytes()? else {
+            return Ok(None);
+        };
+        let entries = parse_superblob(sig_bytes)?;
+        let Some(cd_blob) = find_sha256_codedirectory(&entries) else {
+            return Ok(None);
+        };
+        Ok(Some(parse_code_directory(cd_blob)?))
+    }
+}
+
+/// Returns `true` if `bytes` begins with a thin 64-bit or Universal/Fat Mach-O magic.
+pub fn is_macho_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let magic_be = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+    let magic_le = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    matches!(magic_be, FAT_MAGIC | FAT_MAGIC_64 | MH_MAGIC_64) || magic_le == MH_MAGIC_64
+}
+
+/// Returns `true` if the file at `path` begins with a recognized Mach-O magic.
+pub fn is_macho_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    is_macho_bytes(&magic)
+}
+
+/// Signs a thin 64-bit or Universal/Fat Mach-O binary in memory, returning `(signed_bytes, info)`.
+pub fn sign_macho_bytes(
+    bytes: &[u8],
+    opts: &MachoSignOptions<'_>,
+    mut tsa_client: Option<TsaTransportCallback<'_>>,
+) -> Result<(Vec<u8>, SignedMachoInfo)> {
+    anyhow::ensure!(bytes.len() >= 4, "Mach-O binary is shorter than 4 bytes");
+    let magic_be = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+    let magic_le = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+
+    if magic_be == FAT_MAGIC || magic_be == FAT_MAGIC_64 {
+        let is_fat64 = magic_be == FAT_MAGIC_64;
+        return sign_fat_macho(bytes, is_fat64, opts, &mut tsa_client);
+    }
+
+    if magic_le == MH_MAGIC_64 || magic_be == MH_MAGIC_64 {
+        return sign_thin_macho64(bytes, opts, &mut tsa_client);
+    }
+
+    bail!("Unsupported Mach-O format magic: 0x{magic_le:08x}")
+}
+
+/// Signs a Mach-O file on disk in place using atomic file replacement, preserving Unix permissions.
+pub fn sign_macho_file(
+    path: &Path,
+    opts: &MachoSignOptions<'_>,
+    tsa_client: Option<TsaTransportCallback<'_>>,
+) -> Result<SignedMachoInfo> {
+    let raw = std::fs::read(path)
+        .with_context(|| format!("Failed reading Mach-O binary at {}", path.display()))?;
+    let perms = std::fs::metadata(path)?.permissions();
+
+    let (signed, info) = sign_macho_bytes(&raw, opts, tsa_client)
+        .with_context(|| format!("Failed signing Mach-O binary at {}", path.display()))?;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = crorust_common::unique_temp_path(parent, ".macho-sign.tmp");
+    let mut guard = crorust_common::TempPathGuard::new(tmp.clone());
+    std::fs::write(&tmp, &signed)?;
+    std::fs::set_permissions(&tmp, perms)?;
+    crorust_common::atomic_replace_file(&tmp, path)?;
+    guard.disarm();
+
+    Ok(info)
+}
+
+// ── Thin 64-bit Mach-O Surgery ────────────────────────────────────────────────
+
+struct LinkeditSegmentInfo {
+    cmd_offset: usize,
+    fileoff: u64,
+}
+
+struct CodeSigCmdInfo {
+    cmd_offset: usize,
+    dataoff: usize,
+    datasize: usize,
+}
+
+struct ThinMacho64Metadata {
+    is_le: bool,
+    cputype: u32,
+    filetype: u32,
+    ncmds: u32,
+    sizeofcmds: u32,
+    text_fileoff: u64,
+    text_filesize: u64,
+    sdk_version: u32,
+    min_section_fileoff: usize,
+    linkedit: Option<LinkeditSegmentInfo>,
+    code_sig: Option<CodeSigCmdInfo>,
+    max_other_linkedit_end: usize,
+}
+
+fn parse_thin_macho64_metadata(bytes: &[u8]) -> Result<ThinMacho64Metadata> {
+    anyhow::ensure!(bytes.len() >= 32, "Truncated mach_header_64");
+    let magic_le = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    let magic_be = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+    let is_le = if magic_le == MH_MAGIC_64 {
+        true
+    } else if magic_be == MH_MAGIC_64 {
+        false
+    } else {
+        bail!("Expected 64-bit Mach-O magic (0xfeedfacf), got 0x{magic_le:08x}");
+    };
+
+    let cputype = read_u32(bytes, 4, is_le);
+    let filetype = read_u32(bytes, 12, is_le);
+    let ncmds = read_u32(bytes, 16, is_le);
+    let sizeofcmds = read_u32(bytes, 20, is_le);
+    let cmds_end = 32usize
+        .checked_add(sizeofcmds as usize)
+        .context("Mach-O sizeofcmds overflow")?;
+    anyhow::ensure!(
+        cmds_end <= bytes.len(),
+        "Mach-O load commands end ({cmds_end}) exceeds file length ({})",
+        bytes.len()
+    );
+
+    let mut text_fileoff = 0u64;
+    let mut text_filesize = 0u64;
+    let mut sdk_version = 0u32;
+    let mut min_section_fileoff = bytes.len();
+    let mut linkedit = None;
+    let mut code_sig = None;
+    let mut max_other_linkedit_end = 0usize;
+
+    let mut offset = 32usize;
+    for _ in 0..ncmds {
+        anyhow::ensure!(offset + 8 <= cmds_end, "Truncated Mach-O load command");
+        let cmd = read_u32(bytes, offset, is_le);
+        let cmdsize = read_u32(bytes, offset + 4, is_le) as usize;
+        anyhow::ensure!(
+            cmdsize >= 8 && offset + cmdsize <= cmds_end,
+            "Invalid Mach-O load command size {cmdsize} at offset {offset}"
+        );
+
+        match cmd {
+            LC_SEGMENT_64 => {
+                anyhow::ensure!(cmdsize >= 72, "Truncated LC_SEGMENT_64");
+                let segname = &bytes[offset + 8..offset + 24];
+                let fileoff = read_u64(bytes, offset + 40, is_le);
+                let filesize = read_u64(bytes, offset + 48, is_le);
+                let nsects = read_u32(bytes, offset + 64, is_le) as usize;
+
+                if segname_eq(segname, b"__TEXT") {
+                    text_fileoff = fileoff;
+                    text_filesize = filesize;
+                } else {
+                    if segname_eq(segname, b"__LINKEDIT") {
+                        linkedit = Some(LinkeditSegmentInfo {
+                            cmd_offset: offset,
+                            fileoff,
+                        });
+                    }
+                    // Sectionless non-__TEXT segments (such as __LINKEDIT) also bound available headerpad.
+                    if fileoff > 0 && filesize > 0 {
+                        if let Ok(seg_off) = usize::try_from(fileoff) {
+                            min_section_fileoff = min_section_fileoff.min(seg_off);
+                        }
+                    }
+                }
+
+                // Scan ALL sections of ALL LC_SEGMENT_64 segments for minimum non-zero file offset.
+                let mut sect_off = offset + 72;
+                for _ in 0..nsects {
+                    if sect_off + 80 > offset + cmdsize {
+                        break;
+                    }
+                    let s_fileoff = read_u32(bytes, sect_off + 48, is_le) as usize;
+                    if s_fileoff > 0 && s_fileoff < min_section_fileoff {
+                        min_section_fileoff = s_fileoff;
+                    }
+                    sect_off += 80;
+                }
+            }
+            LC_CODE_SIGNATURE => {
+                anyhow::ensure!(cmdsize >= 16, "Truncated LC_CODE_SIGNATURE");
+                let dataoff = read_u32(bytes, offset + 8, is_le) as usize;
+                let datasize = read_u32(bytes, offset + 12, is_le) as usize;
+                let sig_end = dataoff
+                    .checked_add(datasize)
+                    .context("LC_CODE_SIGNATURE dataoff + datasize overflow")?;
+                anyhow::ensure!(
+                    dataoff <= bytes.len() && sig_end <= bytes.len(),
+                    "LC_CODE_SIGNATURE ({dataoff}..{sig_end}) exceeds Mach-O file length ({})",
+                    bytes.len()
+                );
+                code_sig = Some(CodeSigCmdInfo {
+                    cmd_offset: offset,
+                    dataoff,
+                    datasize,
+                });
+            }
+            LC_SYMTAB => {
+                if cmdsize >= 24 {
+                    let symoff = read_u32(bytes, offset + 8, is_le) as usize;
+                    let nsyms = read_u32(bytes, offset + 12, is_le) as usize;
+                    let stroff = read_u32(bytes, offset + 16, is_le) as usize;
+                    let strsize = read_u32(bytes, offset + 20, is_le) as usize;
+                    if symoff > 0 && nsyms > 0 {
+                        min_section_fileoff = min_section_fileoff.min(symoff);
+                        max_other_linkedit_end = max_other_linkedit_end
+                            .max(symoff.saturating_add(nsyms.saturating_mul(16)));
+                    }
+                    if stroff > 0 && strsize > 0 {
+                        min_section_fileoff = min_section_fileoff.min(stroff);
+                        max_other_linkedit_end =
+                            max_other_linkedit_end.max(stroff.saturating_add(strsize));
+                    }
+                }
+            }
+            LC_DYSYMTAB => {
+                if cmdsize >= 80 {
+                    let pairs = [
+                        (32, 36, 8usize), // toc
+                        (40, 44, 56),     // modtab64
+                        (48, 52, 4),      // extrefsym
+                        (56, 60, 4),      // indirectsym
+                        (64, 68, 8),      // extrel
+                        (72, 76, 8),      // locrel
+                    ];
+                    for (off_pos, cnt_pos, elem_size) in pairs {
+                        let o = read_u32(bytes, offset + off_pos, is_le) as usize;
+                        let c = read_u32(bytes, offset + cnt_pos, is_le) as usize;
+                        if o > 0 && c > 0 {
+                            min_section_fileoff = min_section_fileoff.min(o);
+                            max_other_linkedit_end = max_other_linkedit_end
+                                .max(o.saturating_add(c.saturating_mul(elem_size)));
+                        }
+                    }
+                }
+            }
+            LC_DYLD_INFO | LC_DYLD_INFO_ONLY => {
+                if cmdsize >= 48 {
+                    for pair_pos in [8usize, 16, 24, 32, 40] {
+                        let o = read_u32(bytes, offset + pair_pos, is_le) as usize;
+                        let s = read_u32(bytes, offset + pair_pos + 4, is_le) as usize;
+                        if o > 0 && s > 0 {
+                            min_section_fileoff = min_section_fileoff.min(o);
+                            max_other_linkedit_end =
+                                max_other_linkedit_end.max(o.saturating_add(s));
+                        }
+                    }
+                }
+            }
+            LC_FUNCTION_STARTS
+            | LC_DATA_IN_CODE
+            | LC_DYLD_EXPORTS_TRIE
+            | LC_DYLD_CHAINED_FIXUPS => {
+                if cmdsize >= 16 {
+                    let o = read_u32(bytes, offset + 8, is_le) as usize;
+                    let s = read_u32(bytes, offset + 12, is_le) as usize;
+                    if o > 0 && s > 0 {
+                        min_section_fileoff = min_section_fileoff.min(o);
+                        max_other_linkedit_end = max_other_linkedit_end.max(o.saturating_add(s));
+                    }
+                }
+            }
+            LC_BUILD_VERSION => {
+                if cmdsize >= 20 {
+                    let sdk = read_u32(bytes, offset + 16, is_le);
+                    if sdk != 0 {
+                        sdk_version = sdk;
+                    }
+                }
+            }
+            LC_VERSION_MIN_MACOSX
+            | LC_VERSION_MIN_IPHONEOS
+            | LC_VERSION_MIN_TVOS
+            | LC_VERSION_MIN_WATCHOS
+                if cmdsize >= 16 && sdk_version == 0 =>
+            {
+                let sdk = read_u32(bytes, offset + 12, is_le);
+                if sdk != 0 {
+                    sdk_version = sdk;
+                }
+            }
+            _ => {}
+        }
+
+        offset += cmdsize;
+    }
+
+    Ok(ThinMacho64Metadata {
+        is_le,
+        cputype,
+        filetype,
+        ncmds,
+        sizeofcmds,
+        text_fileoff,
+        text_filesize,
+        sdk_version,
+        min_section_fileoff,
+        linkedit,
+        code_sig,
+        max_other_linkedit_end,
+    })
+}
+
+fn sign_thin_macho64(
+    original: &[u8],
+    opts: &MachoSignOptions<'_>,
+    tsa_client: &mut Option<TsaTransportCallback<'_>>,
+) -> Result<(Vec<u8>, SignedMachoInfo)> {
+    let meta = parse_thin_macho64_metadata(original)?;
+    let linkedit = meta
+        .linkedit
+        .as_ref()
+        .context("Mach-O binary is missing a __LINKEDIT LC_SEGMENT_64")?;
+
+    let cmds_end = 32usize
+        .checked_add(meta.sizeofcmds as usize)
+        .context("Mach-O sizeofcmds overflow")?;
+
+    // 1. Determine pre-signature EOF, verifying no other __LINKEDIT data extends past an existing signature.
+    let pre_sig_eof = if let Some(cs) = &meta.code_sig {
+        anyhow::ensure!(
+            cs.dataoff >= cmds_end,
+            "Existing LC_CODE_SIGNATURE dataoff ({}) overlaps Mach-O header/load commands (end {})",
+            cs.dataoff,
+            cmds_end
+        );
+        anyhow::ensure!(
+            cs.cmd_offset
+                .checked_add(16)
+                .is_some_and(|end| end <= cmds_end && end <= original.len()),
+            "Existing LC_CODE_SIGNATURE command offset ({}) is out of bounds",
+            cs.cmd_offset
+        );
+        anyhow::ensure!(
+            meta.max_other_linkedit_end <= cs.dataoff,
+            "Existing LC_CODE_SIGNATURE at {} is not trailing in __LINKEDIT (other data ends at {})",
+            cs.dataoff,
+            meta.max_other_linkedit_end
+        );
+        cs.dataoff
+    } else {
+        // Ensure at least 16 bytes of headerpad exist after load commands before earliest section payload.
+        let new_cmds_end = cmds_end
+            .checked_add(16)
+            .context("Mach-O load command size overflow")?;
+        anyhow::ensure!(
+            new_cmds_end <= meta.min_section_fileoff,
+            "Insufficient Mach-O header padding to insert LC_CODE_SIGNATURE (need {new_cmds_end} bytes, earliest section starts at {}). Re-link with -Wl,-headerpad,0x1000.",
+            meta.min_section_fileoff
+        );
+        original.len()
+    };
+
+    anyhow::ensure!(
+        pre_sig_eof as u64 >= linkedit.fileoff,
+        "Mach-O pre-signature EOF ({pre_sig_eof}) precedes __LINKEDIT fileoff ({})",
+        linkedit.fileoff
+    );
+
+    // 2. Align code signature start (`dataoff`) to 16-byte boundary.
+    let dataoff = align_up(pre_sig_eof, 16);
+    let dataoff_u32 = u32::try_from(dataoff).map_err(|_| {
+        anyhow::anyhow!("Mach-O exceeds 4 GiB LC_CODE_SIGNATURE dataoff limit ({dataoff} bytes)")
+    })?;
+
+    // 3. Build static sub-blobs (Requirements, XML Entitlements, DER Entitlements).
+    let (req_blob, human_dr_opt) = build_designated_requirement(opts.identifier, opts.signer)?;
+    let (xml_ent_blob, der_ent_blob) = if let Some(ent) = opts.entitlements {
+        let mut xml = Vec::new();
+        ent.to_writer_xml(&mut xml)?;
+        let xml_blob = encode_xml_entitlements_blob(&xml)?;
+        let der_blob = encode_plist_der_entitlements_blob(ent)?;
+        (Some(xml_blob), Some(der_blob))
+    } else {
+        (None, None)
+    };
+
+    // 4. Compute CodeDirectory flags, version, team_id, execSegFlags, and special slot digests.
+    let is_adhoc = opts.signer.is_none();
+    let mut cd_flags = 0u32;
+    if is_adhoc {
+        cd_flags |= CS_ADHOC;
+    } else if opts.hardened_runtime {
+        cd_flags |= CS_RUNTIME;
+    }
+    // Never carry over CS_LINKER_SIGNED when signing.
+    cd_flags &= !CS_LINKER_SIGNED;
+
+    let cd_version = if (cd_flags & CS_RUNTIME) != 0 {
+        CS_SUPPORTS_RUNTIME
+    } else {
+        CS_SUPPORTS_EXECSEG
+    };
+    let runtime_version = if cd_version >= CS_SUPPORTS_RUNTIME {
+        if meta.sdk_version != 0 {
+            meta.sdk_version
+        } else {
+            DEFAULT_RUNTIME_SDK_VERSION
+        }
+    } else {
+        0
+    };
+
+    let team_id = opts.signer.and_then(extract_team_id_from_signer);
+    let mut exec_seg_flags = if meta.filetype == MH_EXECUTE {
+        CS_EXECSEG_MAIN_BINARY
+    } else {
+        0
+    };
+    if let Some(ent) = opts.entitlements {
+        exec_seg_flags |= entitlement_exec_seg_flags(ent);
+    }
+
+    let special_slots = SpecialSlotDigests {
+        info_plist: opts.info_plist_bytes.map(sha256_array),
+        requirements: Some(sha256_array(&req_blob)),
+        code_resources: opts.code_resources_bytes.map(sha256_array),
+        entitlements: xml_ent_blob.as_deref().map(sha256_array),
+        rep_specific: None,
+        der_entitlements: der_ent_blob.as_deref().map(sha256_array),
+    };
+
+    let n_code_slots = u32::try_from(dataoff.div_ceil(MACHO_PAGE_SIZE))
+        .map_err(|_| anyhow::anyhow!("Mach-O code slot count exceeds u32::MAX"))?;
+    let cd_params = CodeDirectoryParams {
+        version: cd_version,
+        flags: cd_flags,
+        identifier: opts.identifier,
+        team_id: team_id.as_deref(),
+        code_limit: dataoff as u64,
+        page_size_shift: MACHO_PAGE_SIZE_SHIFT,
+        exec_seg_base: meta.text_fileoff,
+        exec_seg_limit: meta.text_filesize,
+        exec_seg_flags,
+        runtime_version,
+        special_slots,
+    };
+
+    // 5. Page-0 Circular Hash Safety:
+    //    Compute deterministic `reserved_superblob_len` UPFRONT (with 16 KiB headroom for CMS),
+    //    patch `mach_header_64`, `LC_CODE_SIGNATURE`, and `__LINKEDIT` into `buf` FIRST, and
+    //    ONLY THEN hash pages 0..N so Page 0 hashes over the final patched header bytes!
+    let cd_exact_len = cd_params.serialized_size(n_code_slots);
+    let sub_blob_count = 3usize // CodeDirectory + Requirements + SignatureWrapper
+        + usize::from(xml_ent_blob.is_some())
+        + usize::from(der_ent_blob.is_some());
+    let superblob_header_len = 12 + sub_blob_count * 8;
+    let cms_headroom = if is_adhoc { 0 } else { CMS_RESERVED_HEADROOM };
+    let reserved_superblob_len = align_up(
+        superblob_header_len
+            + cd_exact_len
+            + req_blob.len()
+            + xml_ent_blob.as_ref().map_or(0, Vec::len)
+            + der_ent_blob.as_ref().map_or(0, Vec::len)
+            + 8 // CS_BlobWrapper header
+            + cms_headroom,
+        16,
+    );
+    let reserved_len_u32 = u32::try_from(reserved_superblob_len).map_err(|_| {
+        anyhow::anyhow!(
+            "Mach-O code signature superblob exceeds u32::MAX ({reserved_superblob_len} bytes)"
+        )
+    })?;
+
+    let mut buf = Vec::with_capacity(dataoff + reserved_superblob_len);
+    buf.extend_from_slice(&original[..pre_sig_eof]);
+    buf.resize(dataoff, 0u8);
+
+    // Patch mach_header_64 + LC_CODE_SIGNATURE
+    if let Some(cs) = &meta.code_sig {
+        write_u32(&mut buf, cs.cmd_offset + 8, dataoff_u32, meta.is_le)?;
+        write_u32(&mut buf, cs.cmd_offset + 12, reserved_len_u32, meta.is_le)?;
+    } else {
+        let insert_off = cmds_end;
+        let new_ncmds = meta
+            .ncmds
+            .checked_add(1)
+            .context("Mach-O load command count overflow")?;
+        let new_sizeofcmds = meta
+            .sizeofcmds
+            .checked_add(16)
+            .context("Mach-O sizeofcmds overflow")?;
+        write_u32(&mut buf, 16, new_ncmds, meta.is_le)?;
+        write_u32(&mut buf, 20, new_sizeofcmds, meta.is_le)?;
+        write_u32(&mut buf, insert_off, LC_CODE_SIGNATURE, meta.is_le)?;
+        write_u32(&mut buf, insert_off + 4, 16, meta.is_le)?;
+        write_u32(&mut buf, insert_off + 8, dataoff_u32, meta.is_le)?;
+        write_u32(&mut buf, insert_off + 12, reserved_len_u32, meta.is_le)?;
+    }
+
+    // Patch __LINKEDIT.filesize and page-aligned __LINKEDIT.vmsize
+    // (16 KiB on ARM64, 4 KiB on X86_64).
+    let page_size: u64 = if meta.cputype == CPU_TYPE_ARM64 || meta.cputype == CPU_TYPE_ARM64_32 {
+        16_384
+    } else {
+        4_096
+    };
+    let new_linkedit_filesize = (dataoff as u64 + reserved_superblob_len as u64) - linkedit.fileoff;
+    let new_linkedit_vmsize = align_up_u64(new_linkedit_filesize, page_size);
+    write_u64(
+        &mut buf,
+        linkedit.cmd_offset + 32,
+        new_linkedit_vmsize,
+        meta.is_le,
+    )?;
+    write_u64(
+        &mut buf,
+        linkedit.cmd_offset + 48,
+        new_linkedit_filesize,
+        meta.is_le,
+    )?;
+
+    // 6. Now hash pages 0..dataoff (including the final patched Page 0!) in parallel via Rayon.
+    let code_slots = hash_code_pages_sha256(&buf[..dataoff]);
+    let cd_blob = encode_code_directory(&cd_params, &code_slots)?;
+    debug_assert_eq!(cd_blob.len(), cd_exact_len);
+
+    // 7. Compute CDHash & build CMS signature wrapper (exact DER length, never interior-padded).
+    let cdhash_full = sha256_array(&cd_blob);
+    let mut cdhash_20 = [0u8; 20];
+    cdhash_20.copy_from_slice(&cdhash_full[..20]);
+
+    let sig_wrapper = if let Some(signer) = opts.signer {
+        let cms_der = match tsa_client.as_mut() {
+            Some(cb) => {
+                let mut forward = |req: &[u8]| cb(req);
+                sign_code_directory_cms(&cd_blob, signer, Some(&mut forward))?
+            }
+            None => sign_code_directory_cms(&cd_blob, signer, None)?,
+        };
+        anyhow::ensure!(
+            cms_der.len() <= CMS_RESERVED_HEADROOM,
+            "CMS SignedData ({} bytes) exceeded reserved 16 KiB Page-0 headroom",
+            cms_der.len()
+        );
+        encode_blob_wrapper(&cms_der)?
+    } else {
+        encode_blob_wrapper(&[])?
+    };
+
+    // 8. Assemble exact-length CS_SuperBlob and write trailing zero padding up to reserved_superblob_len.
+    let mut entries = vec![
+        (CSSLOT_CODEDIRECTORY, cd_blob),
+        (CSSLOT_REQUIREMENTS, req_blob),
+        (CSSLOT_SIGNATURESLOT, sig_wrapper),
+    ];
+    if let Some(ent) = xml_ent_blob {
+        entries.push((CSSLOT_ENTITLEMENTS, ent));
+    }
+    if let Some(der_ent) = der_ent_blob {
+        entries.push((CSSLOT_DER_ENTITLEMENTS, der_ent));
+    }
+    let superblob = encode_superblob(entries)?;
+    anyhow::ensure!(
+        superblob.len() <= reserved_superblob_len,
+        "Assembled CS_SuperBlob ({} bytes) exceeded reserved space ({reserved_superblob_len} bytes)",
+        superblob.len()
+    );
+
+    buf.extend_from_slice(&superblob);
+    buf.resize(dataoff + reserved_superblob_len, 0u8);
+
+    let requirement =
+        human_dr_opt.unwrap_or_else(|| format!("cdhash H\"{}\"", hex::encode(cdhash_20)));
+    Ok((
+        buf,
+        SignedMachoInfo {
+            cdhash_20,
+            requirement,
+        },
+    ))
+}
+
+// ── Universal / Fat Mach-O Reassembly ─────────────────────────────────────────
+
+fn sign_fat_macho(
+    original: &[u8],
+    is_fat64: bool,
+    opts: &MachoSignOptions<'_>,
+    tsa_client: &mut Option<TsaTransportCallback<'_>>,
+) -> Result<(Vec<u8>, SignedMachoInfo)> {
+    anyhow::ensure!(original.len() >= 8, "Truncated Universal Mach-O header");
+    let nfat = u32::from_be_bytes(original[4..8].try_into().unwrap()) as usize;
+    anyhow::ensure!(nfat > 0, "Universal Mach-O has zero architecture slices");
+
+    let arch_entry_size = if is_fat64 { 32usize } else { 20usize };
+    let header_end = nfat
+        .checked_mul(arch_entry_size)
+        .and_then(|n| n.checked_add(8))
+        .context("Universal Mach-O arch table size overflow")?;
+    anyhow::ensure!(
+        original.len() >= header_end,
+        "Truncated Universal Mach-O arch table"
+    );
+
+    struct FatArchSigned {
+        cputype: u32,
+        cpusubtype: u32,
+        align: u32,
+        signed_slice: Vec<u8>,
+    }
+
+    let mut signed_slices = Vec::with_capacity(nfat);
+    let mut primary_info: Option<SignedMachoInfo> = None;
+
+    for i in 0..nfat {
+        let off = 8 + i * arch_entry_size;
+        let cputype = u32::from_be_bytes(original[off..off + 4].try_into().unwrap());
+        let cpusubtype = u32::from_be_bytes(original[off + 4..off + 8].try_into().unwrap());
+        let (slice_off, slice_size, align) = if is_fat64 {
+            (
+                usize::try_from(u64::from_be_bytes(
+                    original[off + 8..off + 16].try_into().unwrap(),
+                ))
+                .context("FAT64 Mach-O slice offset exceeds platform address space")?,
+                usize::try_from(u64::from_be_bytes(
+                    original[off + 16..off + 24].try_into().unwrap(),
+                ))
+                .context("FAT64 Mach-O slice size exceeds platform address space")?,
+                u32::from_be_bytes(original[off + 24..off + 28].try_into().unwrap()),
+            )
+        } else {
+            (
+                u32::from_be_bytes(original[off + 8..off + 12].try_into().unwrap()) as usize,
+                u32::from_be_bytes(original[off + 12..off + 16].try_into().unwrap()) as usize,
+                u32::from_be_bytes(original[off + 16..off + 20].try_into().unwrap()),
+            )
+        };
+        anyhow::ensure!(
+            align <= MAX_FAT_ALIGN_SHIFT,
+            "Universal Mach-O slice {i} alignment shift {align} exceeds maximum {MAX_FAT_ALIGN_SHIFT}"
+        );
+        anyhow::ensure!(
+            slice_off
+                .checked_add(slice_size)
+                .is_some_and(|e| e <= original.len()),
+            "Universal Mach-O slice {i} out of bounds"
+        );
+
+        let (signed_slice, info) = sign_thin_macho64(
+            &original[slice_off..slice_off + slice_size],
+            opts,
+            tsa_client,
+        )?;
+        if primary_info.is_none() || cputype == CPU_TYPE_ARM64 {
+            primary_info = Some(info);
+        }
+
+        let min_align = if cputype == CPU_TYPE_ARM64 || cputype == CPU_TYPE_ARM64_32 {
+            14 // 16 KiB
+        } else {
+            12 // 4 KiB
+        };
+        signed_slices.push(FatArchSigned {
+            cputype,
+            cpusubtype,
+            align: align.max(min_align),
+            signed_slice,
+        });
+    }
+
+    // Reassemble Universal header + aligned slices
+    let mut out = vec![0u8; header_end];
+    let magic = if is_fat64 { FAT_MAGIC_64 } else { FAT_MAGIC };
+    out[0..4].copy_from_slice(&magic.to_be_bytes());
+    out[4..8].copy_from_slice(&(nfat as u32).to_be_bytes());
+
+    let mut cursor = header_end;
+    for (i, arch) in signed_slices.iter().enumerate() {
+        let align_bytes = 1usize
+            .checked_shl(arch.align)
+            .context("Universal Mach-O slice alignment shift overflow")?;
+        cursor = align_up(cursor, align_bytes);
+        out.resize(cursor, 0u8);
+        let slice_start = cursor;
+        out.extend_from_slice(&arch.signed_slice);
+        cursor += arch.signed_slice.len();
+
+        let off = 8 + i * arch_entry_size;
+        out[off..off + 4].copy_from_slice(&arch.cputype.to_be_bytes());
+        out[off + 4..off + 8].copy_from_slice(&arch.cpusubtype.to_be_bytes());
+        if is_fat64 {
+            out[off + 8..off + 16].copy_from_slice(&(slice_start as u64).to_be_bytes());
+            out[off + 16..off + 24]
+                .copy_from_slice(&(arch.signed_slice.len() as u64).to_be_bytes());
+            out[off + 24..off + 28].copy_from_slice(&arch.align.to_be_bytes());
+            out[off + 28..off + 32].copy_from_slice(&0u32.to_be_bytes());
+        } else {
+            let start_u32 =
+                u32::try_from(slice_start).context("FAT32 slice offset exceeds u32 (use FAT64)")?;
+            let size_u32 = u32::try_from(arch.signed_slice.len())
+                .context("FAT32 slice size exceeds u32 (use FAT64)")?;
+            out[off + 8..off + 12].copy_from_slice(&start_u32.to_be_bytes());
+            out[off + 12..off + 16].copy_from_slice(&size_u32.to_be_bytes());
+            out[off + 16..off + 20].copy_from_slice(&arch.align.to_be_bytes());
+        }
+    }
+
+    Ok((out, primary_info.context("Universal Mach-O had no slices")?))
+}
+
+// ── Offline Mach-O Signature Verifier ─────────────────────────────────────────
+
+/// Verifies every architecture slice of a signed Mach-O binary:
+/// 1. Validates `LC_CODE_SIGNATURE` and `CS_SuperBlob` framing.
+/// 2. Re-hashes every 4 KiB page (`0..codeLimit`, including Page 0!) and verifies 100% equality
+///    against `CS_CodeDirectory` code slots.
+/// 3. Verifies special slots `-2` (Requirements), `-5` (XML Entitlements), and `-7` (DER Entitlements)
+///    when present in the SuperBlob.
+/// 4. For non-ad-hoc signatures, cryptographically verifies the detached CMS `SignedData` over
+///    the `CS_CodeDirectory` blob.
+pub fn verify_macho_signature(bytes: &[u8]) -> Result<Vec<ParsedCodeDirectory>> {
+    let mach = MachFile::parse(bytes)?;
+    let mut results = Vec::with_capacity(mach.slices().len());
+
+    for slice in mach.slices() {
+        let sig_bytes = slice
+            .code_signature_bytes()?
+            .context("Mach-O slice is missing LC_CODE_SIGNATURE")?;
+        let entries = parse_superblob(sig_bytes)?;
+        let cd_blob = find_sha256_codedirectory(&entries)
+            .context("Mach-O CS_SuperBlob is missing SHA-256 CS_CodeDirectory")?;
+        let cd = parse_code_directory(cd_blob)?;
+
+        // Verify all code page hashes according to cd.page_size_shift (including Page 0!)
+        let code_limit = cd.code_limit as usize;
+        anyhow::ensure!(
+            code_limit <= slice.data.len(),
+            "CS_CodeDirectory codeLimit {code_limit} exceeds slice length {}",
+            slice.data.len()
+        );
+        let expected_slots =
+            hash_code_pages_sha256_with_shift(&slice.data[..code_limit], cd.page_size_shift)?;
+        anyhow::ensure!(
+            expected_slots.len() == cd.code_slot_hashes.len(),
+            "Code slot count mismatch: expected {}, got {}",
+            expected_slots.len(),
+            cd.code_slot_hashes.len()
+        );
+        for (page_idx, (actual, expected)) in cd
+            .code_slot_hashes
+            .iter()
+            .zip(expected_slots.iter())
+            .enumerate()
+        {
+            anyhow::ensure!(
+                actual.as_slice() == expected.as_slice(),
+                "Code page {page_idx} SHA-256 hash mismatch (Page-0 or binary tampering detected)"
+            );
+        }
+
+        // Verify embedded special-slot sub-blobs match their hashes
+        for (slot_id, neg_idx) in [
+            (CSSLOT_REQUIREMENTS, 2u32),
+            (CSSLOT_ENTITLEMENTS, 5u32),
+            (CSSLOT_DER_ENTITLEMENTS, 7u32),
+        ] {
+            if let Some((_, sub_blob)) = entries.iter().find(|(s, _)| *s == slot_id) {
+                let expected = sha256_array(sub_blob);
+                let actual = cd.special_slot(neg_idx).with_context(|| {
+                    format!("CS_CodeDirectory missing special slot -{neg_idx} for SuperBlob slot {slot_id}")
+                })?;
+                anyhow::ensure!(
+                    actual == expected.as_slice(),
+                    "Special slot -{neg_idx} SHA-256 mismatch"
+                );
+            }
+        }
+
+        // Verify CMS SignedData when not ad-hoc
+        if (cd.flags & CS_ADHOC) == 0 {
+            let (_, wrapper) = entries
+                .iter()
+                .find(|(s, _)| *s == CSSLOT_SIGNATURESLOT)
+                .context("Non-ad-hoc Mach-O missing CSSLOT_SIGNATURESLOT")?;
+            anyhow::ensure!(
+                wrapper.len() >= 8
+                    && u32::from_be_bytes(wrapper[0..4].try_into().unwrap()) == CSMAGIC_BLOBWRAPPER,
+                "Invalid CS_BlobWrapper magic"
+            );
+            let wrapper_len = u32::from_be_bytes(wrapper[4..8].try_into().unwrap()) as usize;
+            anyhow::ensure!(
+                wrapper_len == wrapper.len(),
+                "CS_BlobWrapper length mismatch"
+            );
+            verify_cms_signed_data(&wrapper[8..], Some(cd_blob))
+                .context("CMS SignedData cryptographic verification failed")?;
+        }
+
+        results.push(cd);
+    }
+
+    Ok(results)
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+fn segname_eq(raw: &[u8], expected: &[u8]) -> bool {
+    let trimmed = raw
+        .iter()
+        .position(|&b| b == 0)
+        .map_or(raw, |nul| &raw[..nul]);
+    trimmed == expected
+}
+
+fn sha256_array(data: &[u8]) -> [u8; 32] {
+    let d = Sha256::digest(data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&d);
+    out
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    (value + (align - 1)) & !(align - 1)
+}
+
+fn align_up_u64(value: u64, align: u64) -> u64 {
+    debug_assert!(align.is_power_of_two());
+    (value + (align - 1)) & !(align - 1)
+}
+
+fn read_u32(buf: &[u8], off: usize, is_le: bool) -> u32 {
+    let arr: [u8; 4] = buf[off..off + 4].try_into().unwrap();
+    if is_le {
+        u32::from_le_bytes(arr)
+    } else {
+        u32::from_be_bytes(arr)
+    }
+}
+
+fn read_u64(buf: &[u8], off: usize, is_le: bool) -> u64 {
+    let arr: [u8; 8] = buf[off..off + 8].try_into().unwrap();
+    if is_le {
+        u64::from_le_bytes(arr)
+    } else {
+        u64::from_be_bytes(arr)
+    }
+}
+
+fn write_u32(buf: &mut [u8], off: usize, val: u32, is_le: bool) -> Result<()> {
+    let bytes = if is_le {
+        val.to_le_bytes()
+    } else {
+        val.to_be_bytes()
+    };
+    let end = off
+        .checked_add(4)
+        .context("Mach-O u32 write offset overflow")?;
+    let len = buf.len();
+    let slot = buf.get_mut(off..end).with_context(|| {
+        format!("Mach-O u32 write at offset {off} is out of bounds (buffer length {len})")
+    })?;
+    slot.copy_from_slice(&bytes);
+    Ok(())
+}
+
+fn write_u64(buf: &mut [u8], off: usize, val: u64, is_le: bool) -> Result<()> {
+    let bytes = if is_le {
+        val.to_le_bytes()
+    } else {
+        val.to_be_bytes()
+    };
+    let end = off
+        .checked_add(8)
+        .context("Mach-O u64 write offset overflow")?;
+    let len = buf.len();
+    let slot = buf.get_mut(off..end).with_context(|| {
+        format!("Mach-O u64 write at offset {off} is out of bounds (buffer length {len})")
+    })?;
+    slot.copy_from_slice(&bytes);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codesign::blobs::{CS_SUPPORTS_SCATTER, CS_SUPPORTS_TEAMID};
+
+    #[test]
+    fn test_codedirectory_serialized_size_parity_empty_team_and_pre_teamid_version() -> Result<()> {
+        let dummy_slots = vec![[0xAAu8; 32]; 2];
+        for &(version, team_id) in &[
+            (CS_SUPPORTS_EXECSEG, Some("")),
+            (CS_SUPPORTS_TEAMID, Some("")),
+            (CS_SUPPORTS_SCATTER, Some("TEAM123456")),
+            (CS_SUPPORTS_EXECSEG, Some("TEAM123456")),
+            (CS_SUPPORTS_EXECSEG, None),
+        ] {
+            let params = CodeDirectoryParams {
+                version,
+                flags: CS_ADHOC,
+                identifier: "com.example.parity",
+                team_id,
+                code_limit: 8192,
+                page_size_shift: 12,
+                exec_seg_base: 0,
+                exec_seg_limit: 4096,
+                exec_seg_flags: 0,
+                runtime_version: 0,
+                special_slots: SpecialSlotDigests::default(),
+            };
+            let encoded = encode_code_directory(&params, &dummy_slots)?;
+            assert_eq!(
+                params.serialized_size(dummy_slots.len() as u32),
+                encoded.len(),
+                "serialized_size mismatch for version=0x{version:x}, team_id={team_id:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_fat_macho_rejects_excessive_align_and_nfat_overflow() {
+        // 1. Huge nfat that would overflow 8 + nfat * 20 on 32-bit or exceed buffer cleanly
+        let mut huge_nfat = Vec::new();
+        huge_nfat.extend_from_slice(&FAT_MAGIC.to_be_bytes());
+        huge_nfat.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(MachFile::parse(&huge_nfat).is_err());
+
+        // 2. align = 30 (1 GiB padding OOM DoS) must be rejected in both parse and sign
+        let mut bad_align = Vec::new();
+        bad_align.extend_from_slice(&FAT_MAGIC.to_be_bytes());
+        bad_align.extend_from_slice(&1u32.to_be_bytes()); // nfat = 1
+        bad_align.extend_from_slice(&CPU_TYPE_ARM64.to_be_bytes());
+        bad_align.extend_from_slice(&0u32.to_be_bytes()); // cpusubtype
+        bad_align.extend_from_slice(&28u32.to_be_bytes()); // offset
+        bad_align.extend_from_slice(&0u32.to_be_bytes()); // size
+        bad_align.extend_from_slice(&30u32.to_be_bytes()); // align = 30 > 16
+        let err = MachFile::parse(&bad_align).expect_err("align > 16 must be rejected");
+        assert!(err.to_string().contains("alignment shift"));
+    }
+
+    #[test]
+    fn test_headerpad_check_respects_sectionless_linkedit_and_symtab() -> Result<()> {
+        // Minimal 64-bit LE Mach-O with __TEXT (no sections) + __LINKEDIT starting right after
+        // load commands (zero headerpad), so inserting LC_CODE_SIGNATURE must be rejected.
+        let mut bin = vec![0u8; 256];
+        let ncmds = 3u32;
+        let sizeofcmds = 72u32 + 72 + 24; // __TEXT + __LINKEDIT + LC_SYMTAB = 168 bytes
+        let cmds_end = 32 + sizeofcmds as usize; // 200 bytes
+
+        write_u32(&mut bin, 0, MH_MAGIC_64, true)?;
+        write_u32(&mut bin, 4, CPU_TYPE_ARM64, true)?;
+        write_u32(&mut bin, 12, MH_EXECUTE, true)?;
+        write_u32(&mut bin, 16, ncmds, true)?;
+        write_u32(&mut bin, 20, sizeofcmds, true)?;
+
+        // LC_SEGMENT_64 __TEXT (nsects = 0, fileoff = 0, filesize = 200)
+        let mut off = 32usize;
+        write_u32(&mut bin, off, LC_SEGMENT_64, true)?;
+        write_u32(&mut bin, off + 4, 72, true)?;
+        bin[off + 8..off + 14].copy_from_slice(b"__TEXT");
+        write_u64(&mut bin, off + 40, 0, true)?;
+        write_u64(&mut bin, off + 48, cmds_end as u64, true)?;
+        off += 72;
+
+        // LC_SEGMENT_64 __LINKEDIT (nsects = 0, fileoff = 208, filesize = 48) -> only 8 bytes pad (< 16)
+        write_u32(&mut bin, off, LC_SEGMENT_64, true)?;
+        write_u32(&mut bin, off + 4, 72, true)?;
+        bin[off + 8..off + 18].copy_from_slice(b"__LINKEDIT");
+        write_u64(&mut bin, off + 40, 208, true)?;
+        write_u64(&mut bin, off + 48, 48, true)?;
+        off += 72;
+
+        // LC_SYMTAB (symoff = 208, nsyms = 1, stroff = 224, strsize = 16)
+        write_u32(&mut bin, off, LC_SYMTAB, true)?;
+        write_u32(&mut bin, off + 4, 24, true)?;
+        write_u32(&mut bin, off + 8, 208, true)?;
+        write_u32(&mut bin, off + 12, 1, true)?;
+        write_u32(&mut bin, off + 16, 224, true)?;
+        write_u32(&mut bin, off + 20, 16, true)?;
+
+        let opts = MachoSignOptions {
+            identifier: "com.example.nopad",
+            signer: None,
+            hardened_runtime: false,
+            info_plist_bytes: None,
+            code_resources_bytes: None,
+            entitlements: None,
+        };
+        let err = sign_macho_bytes(&bin, &opts, None)
+            .expect_err("insufficient headerpad before sectionless __LINKEDIT must error");
+        assert!(
+            err.to_string()
+                .contains("Insufficient Mach-O header padding"),
+            "Unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_existing_code_signature_overlapping_header_is_rejected() -> Result<()> {
+        // Minimal 64-bit LE Mach-O: mach_header_64 + __TEXT + __LINKEDIT(fileoff = 0)
+        // + LC_CODE_SIGNATURE whose dataoff (16) points inside the Mach-O header.
+        let mut bin = vec![0u8; 256];
+        let ncmds = 3u32;
+        let sizeofcmds = 72u32 + 72 + 16; // __TEXT + __LINKEDIT + LC_CODE_SIGNATURE
+
+        write_u32(&mut bin, 0, MH_MAGIC_64, true)?;
+        write_u32(&mut bin, 4, CPU_TYPE_ARM64, true)?;
+        write_u32(&mut bin, 12, MH_EXECUTE, true)?;
+        write_u32(&mut bin, 16, ncmds, true)?;
+        write_u32(&mut bin, 20, sizeofcmds, true)?;
+
+        let mut off = 32usize;
+        // LC_SEGMENT_64 __TEXT
+        write_u32(&mut bin, off, LC_SEGMENT_64, true)?;
+        write_u32(&mut bin, off + 4, 72, true)?;
+        bin[off + 8..off + 14].copy_from_slice(b"__TEXT");
+        write_u64(&mut bin, off + 40, 0, true)?;
+        let bin_len = bin.len() as u64;
+        write_u64(&mut bin, off + 48, bin_len, true)?;
+        off += 72;
+
+        // LC_SEGMENT_64 __LINKEDIT with fileoff = 0 (fake trailing segment)
+        write_u32(&mut bin, off, LC_SEGMENT_64, true)?;
+        write_u32(&mut bin, off + 4, 72, true)?;
+        bin[off + 8..off + 18].copy_from_slice(b"__LINKEDIT");
+        write_u64(&mut bin, off + 40, 0, true)?;
+        write_u64(&mut bin, off + 48, 0, true)?;
+        off += 72;
+
+        // LC_CODE_SIGNATURE with dataoff = 16 (inside the header) and datasize = 8.
+        write_u32(&mut bin, off, LC_CODE_SIGNATURE, true)?;
+        write_u32(&mut bin, off + 4, 16, true)?;
+        write_u32(&mut bin, off + 8, 16, true)?;
+        write_u32(&mut bin, off + 12, 8, true)?;
+
+        let opts = MachoSignOptions {
+            identifier: "com.example.overlap",
+            signer: None,
+            hardened_runtime: false,
+            info_plist_bytes: None,
+            code_resources_bytes: None,
+            entitlements: None,
+        };
+        let err = sign_macho_bytes(&bin, &opts, None)
+            .expect_err("LC_CODE_SIGNATURE overlapping the Mach-O header must be rejected");
+        assert!(
+            err.to_string()
+                .contains("overlaps Mach-O header/load commands"),
+            "unexpected error: {err}"
+        );
+        Ok(())
+    }
+}

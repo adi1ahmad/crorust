@@ -1,80 +1,124 @@
-use anyhow::{ensure, Context, Result};
-use crorust_common::identity_keypair::{verify_rsa_pkcs1_sha256, IdentityKeypair};
-use rasn::prelude::*;
-use rasn_cms::pkcs7_compat::{EncapsulatedContentInfo, SignedData};
-use rasn_cms::{
-    AlgorithmIdentifier, CertificateChoices, ContentInfo, IssuerAndSerialNumber, SignerIdentifier,
-    SignerInfo, CONTENT_SIGNED_DATA,
+//! Windows MSIX Authenticode signature construction and verification.
+//!
+//! Verification in `v0.0.3` establishes **structural integrity and embedded-signer
+//! self-consistency**: the CMS `SignedData` cryptographically verifies against the
+//! certificate carried inside `AppxSignature.p7x`, and the declared `AXPC`/`AXCD`/`AXCT`/
+//! `AXBM`/`AXCI` digests match the actual ZIP archive contents. It does **not** validate the
+//! signer's X.509 chain against a trust store or compare the publisher DN against an expected
+//! identity; that authenticity policy (`TrustPolicy`) is deferred to `v0.0.4`.
+
+use crate::package::block_map::MsixDigestAlgorithm;
+use anyhow::{bail, ensure, Context, Result};
+use crorust_common::crypto::cms::{
+    strip_der_tlv_header as cms_strip_der_tlv_header, verify_cms_signed_data, CmsContentMode,
+    CmsSignedDataBuilder, RsaCmsSigOidMode, TsaTransportCallback,
 };
-use rasn_pkix::Attribute;
-use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use crorust_common::crypto::identity_keypair::IdentityKeypair;
+use crorust_common::crypto::tsa::TimestampAttrOid;
+use rasn::prelude::*;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use zip::ZipArchive;
 
 pub const P7X_MAGIC_HEADER: u32 = 0x504b4358;
-pub const SPC_INDIRECT_DATA_OID: ConstOid = ConstOid(&[1, 3, 6, 1, 4, 1, 311, 2, 1, 4]);
-pub const SPC_SIPINFO_OID: ConstOid = ConstOid(&[1, 3, 6, 1, 4, 1, 311, 2, 1, 30]);
+pub const SPC_INDIRECT_DATA_OID_ARCS: &[u32] = &[1, 3, 6, 1, 4, 1, 311, 2, 1, 4];
+pub const SPC_INDIRECT_DATA_OID: &Oid = Oid::const_new(SPC_INDIRECT_DATA_OID_ARCS);
+pub const SPC_SIPINFO_OID: &Oid = Oid::const_new(&[1, 3, 6, 1, 4, 1, 311, 2, 1, 30]);
+pub const SPC_STATEMENT_TYPE_OID: &Oid = Oid::const_new(&[1, 3, 6, 1, 4, 1, 311, 2, 1, 11]);
+pub const SPC_INDIVIDUAL_SP_KEY_PURPOSE_OID: &Oid =
+    Oid::const_new(&[1, 3, 6, 1, 4, 1, 311, 2, 1, 21]);
+const SHA256_OID: &Oid =
+    Oid::JOINT_ISO_ITU_T_COUNTRY_US_ORGANIZATION_GOV_CSOR_NIST_ALGORITHMS_HASH_SHA256;
+const SHA384_OID: &Oid =
+    Oid::JOINT_ISO_ITU_T_COUNTRY_US_ORGANIZATION_GOV_CSOR_NIST_ALGORITHMS_HASH_SHA384;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AuthenticodeDigests {
-    pub axci: Option<[u8; 32]>,
-
-    pub axbm: [u8; 32],
-
-    pub axct: [u8; 32],
-
-    pub axcd: [u8; 32],
-
-    pub axpc: [u8; 32],
+    pub algorithm: MsixDigestAlgorithm,
+    pub axci: Option<Vec<u8>>,
+    pub axbm: Vec<u8>,
+    pub axct: Vec<u8>,
+    pub axcd: Vec<u8>,
+    pub axpc: Vec<u8>,
 }
 
 impl AuthenticodeDigests {
     pub fn read_from_spc(r: &mut impl Read) -> Result<Self> {
+        Self::read_from_spc_with_algorithm(r, MsixDigestAlgorithm::Sha256)
+    }
+
+    pub fn read_from_spc_with_algorithm(
+        r: &mut impl Read,
+        algorithm: MsixDigestAlgorithm,
+    ) -> Result<Self> {
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
         ensure!(&magic == b"APPX", "Invalid SpcIndirectData payload magic");
 
-        let mut axpc: Option<[u8; 32]> = None;
-        let mut axcd: Option<[u8; 32]> = None;
-        let mut axct: Option<[u8; 32]> = None;
-        let mut axbm: Option<[u8; 32]> = None;
-        let mut axci: Option<[u8; 32]> = None;
+        let dlen = algorithm.digest_len();
+        let mut axpc: Option<Vec<u8>> = None;
+        let mut axcd: Option<Vec<u8>> = None;
+        let mut axct: Option<Vec<u8>> = None;
+        let mut axbm: Option<Vec<u8>> = None;
+        let mut axci: Option<Vec<u8>> = None;
 
         let mut tag = [0u8; 4];
         for _ in 0..5 {
-            if r.read_exact(&mut tag).is_err() {
+            let mut filled = 0;
+            while filled < 4 {
+                let n = r.read(&mut tag[filled..])?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
                 break;
             }
-            let mut buf = [0u8; 32];
+            ensure!(
+                filled == 4,
+                "Truncated APPX digest tag in SpcIndirectData ({filled} bytes)"
+            );
+            let mut buf = vec![0u8; dlen];
             match &tag {
                 b"AXPC" => {
+                    ensure!(axpc.is_none(), "Duplicate AXPC digest in SpcIndirectData");
                     r.read_exact(&mut buf)?;
                     axpc = Some(buf);
                 }
                 b"AXCD" => {
+                    ensure!(axcd.is_none(), "Duplicate AXCD digest in SpcIndirectData");
                     r.read_exact(&mut buf)?;
                     axcd = Some(buf);
                 }
                 b"AXCT" => {
+                    ensure!(axct.is_none(), "Duplicate AXCT digest in SpcIndirectData");
                     r.read_exact(&mut buf)?;
                     axct = Some(buf);
                 }
                 b"AXBM" => {
+                    ensure!(axbm.is_none(), "Duplicate AXBM digest in SpcIndirectData");
                     r.read_exact(&mut buf)?;
                     axbm = Some(buf);
                 }
                 b"AXCI" => {
+                    ensure!(axci.is_none(), "Duplicate AXCI digest in SpcIndirectData");
                     r.read_exact(&mut buf)?;
                     axci = Some(buf);
                 }
-                _ => anyhow::bail!("Unknown APPX digest tag in SpcIndirectData: {:?}", tag),
+                _ => bail!("Unknown APPX digest tag in SpcIndirectData: {:?}", tag),
             }
         }
 
+        let mut trailing = [0u8; 1];
+        ensure!(
+            r.read(&mut trailing)? == 0,
+            "Unexpected trailing bytes in SpcIndirectData payload"
+        );
+
         Ok(Self {
+            algorithm,
             axci,
             axbm: axbm.context("Missing mandatory AXBM digest in SpcIndirectData")?,
             axct: axct.context("Missing mandatory AXCT digest in SpcIndirectData")?,
@@ -83,9 +127,22 @@ impl AuthenticodeDigests {
         })
     }
 
-    pub fn encode_spc_payload(&self) -> Vec<u8> {
-        let cap = if self.axci.is_some() { 184 } else { 148 };
-        let mut out = Vec::with_capacity(cap);
+    pub fn encode_spc_payload(&self) -> Result<Vec<u8>> {
+        let expected_len = self.algorithm.digest_len();
+        ensure!(
+            self.axpc.len() == expected_len
+                && self.axcd.len() == expected_len
+                && self.axct.len() == expected_len
+                && self.axbm.len() == expected_len
+                && self
+                    .axci
+                    .as_ref()
+                    .is_none_or(|d| d.len() == expected_len),
+            "AuthenticodeDigests length mismatch for {:?} (expected {expected_len} bytes per digest)",
+            self.algorithm
+        );
+        let count = if self.axci.is_some() { 5 } else { 4 };
+        let mut out = Vec::with_capacity(4 + count * (4 + expected_len));
         out.extend_from_slice(b"APPX");
         out.extend_from_slice(b"AXPC");
         out.extend_from_slice(&self.axpc);
@@ -100,7 +157,7 @@ impl AuthenticodeDigests {
             out.extend_from_slice(b"AXCI");
             out.extend_from_slice(axci);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -154,16 +211,27 @@ struct MsixIndirectDataEnvelopeContent {
 }
 
 impl MsixIndirectDataEnvelopeContent {
-    fn new(raw_bytes: Vec<u8>) -> Self {
+    fn new(algorithm: MsixDigestAlgorithm, raw_bytes: Vec<u8>) -> Self {
+        let hash_oid = match algorithm {
+            MsixDigestAlgorithm::Sha256 => SHA256_OID.into(),
+            MsixDigestAlgorithm::Sha384 => SHA384_OID.into(),
+        };
         Self {
-            oid: vec![
-                Open::ObjectIdentifier(
-                    Oid::JOINT_ISO_ITU_T_COUNTRY_US_ORGANIZATION_GOV_CSOR_NIST_ALGORITHMS_HASH_SHA256
-                        .into(),
-                ),
-                Open::Null,
-            ],
+            oid: vec![Open::ObjectIdentifier(hash_oid), Open::Null],
             payload: OctetString::from(raw_bytes),
+        }
+    }
+
+    fn detect_algorithm(&self) -> Result<MsixDigestAlgorithm> {
+        let Some(Open::ObjectIdentifier(oid)) = self.oid.first() else {
+            bail!("SpcIndirectDataContent DigestInfo missing hash algorithm OID");
+        };
+        if oid == SHA256_OID {
+            Ok(MsixDigestAlgorithm::Sha256)
+        } else if oid == SHA384_OID {
+            Ok(MsixDigestAlgorithm::Sha384)
+        } else {
+            bail!("Unsupported SpcIndirectDataContent hash algorithm OID: {oid:?}");
         }
     }
 }
@@ -183,303 +251,380 @@ pub fn strip_der_tlv_header(der: &[u8]) -> Result<&[u8]> {
         der.first().copied().unwrap_or(0)
     );
     ensure!(der.len() >= 2, "DER TLV payload is too short");
-    let len_byte = der[1];
-    let (header_len, value_len) = if (len_byte & 0x80) == 0 {
-        (2usize, len_byte as usize)
-    } else {
-        let num_len_bytes = (len_byte & 0x7f) as usize;
+    let body = cms_strip_der_tlv_header(der)?;
+    if (der[1] & 0x80) != 0 {
         ensure!(
-            num_len_bytes > 0 && num_len_bytes <= 4 && der.len() >= 2 + num_len_bytes,
-            "Invalid DER indefinite or oversized length"
-        );
-        ensure!(
-            der[2] != 0x00,
+            der.len() >= 3 && der[2] != 0x00,
             "Non-minimal DER length encoding (leading zero byte)"
         );
-        let mut len = 0usize;
-        for &b in &der[2..2 + num_len_bytes] {
-            len = (len << 8) | (b as usize);
-        }
         ensure!(
-            len >= 128,
-            "Non-minimal DER length encoding (length {len} fits in short form)"
+            body.len() >= 128,
+            "Non-minimal DER length encoding (length {} fits in short form)",
+            body.len()
         );
-        (2 + num_len_bytes, len)
-    };
-    ensure!(
-        der.len() == header_len + value_len,
-        "DER TLV length mismatch: header={header_len} value={value_len} total={}",
-        der.len()
-    );
-    Ok(&der[header_len..])
+    }
+    Ok(body)
 }
 
 pub fn compute_authenticode_envelope(
     signer: &IdentityKeypair,
     digests: &AuthenticodeDigests,
 ) -> Result<Vec<u8>> {
+    compute_authenticode_envelope_with_tsa(signer, digests, None)
+}
+
+pub fn compute_authenticode_envelope_with_tsa(
+    signer: &IdentityKeypair,
+    digests: &AuthenticodeDigests,
+    tsa_client: Option<TsaTransportCallback<'_>>,
+) -> Result<Vec<u8>> {
+    let cms_alg = digests.algorithm.cms_signing_algorithm(signer)?;
+    let spc_payload = digests.encode_spc_payload()?;
     let indirect_data = MsixIndirectDataEnvelope {
         sip_info: Default::default(),
-        content: MsixIndirectDataEnvelopeContent::new(digests.encode_spc_payload()),
+        content: MsixIndirectDataEnvelopeContent::new(digests.algorithm, spc_payload),
     };
     let payload_der = rasn::der::encode(&indirect_data)
         .map_err(|e| anyhow::anyhow!("Failed encoding SpcIndirectDataContent: {e}"))?;
+    let digest_body = strip_der_tlv_header(&payload_der)?;
 
-    let encapsulated_info = EncapsulatedContentInfo {
-        content_type: SPC_INDIRECT_DATA_OID.into(),
-        content: Any::new(payload_der),
+    let stmt_type_attr_der = encode_spc_statement_type_attr()?;
+
+    let builder = CmsSignedDataBuilder {
+        signer,
+        algorithm: cms_alg,
+        content_type_oid: SPC_INDIRECT_DATA_OID_ARCS,
+        content_mode: CmsContentMode::AttachedPkcs7RawAny {
+            full_tlv: &payload_der,
+            digest_body,
+        },
+        rsa_oid_mode: RsaCmsSigOidMode::RsaEncryption,
+        extra_signed_attrs: Vec::new(),
+        timestamp_attr_oid: tsa_client
+            .as_ref()
+            .map(|_| TimestampAttrOid::MicrosoftRfc3161CounterSign),
     };
 
-    let pkcs7_signed_data = build_pkcs7_signed_data(signer, encapsulated_info)?;
-    let envelope_info = ContentInfo {
-        content_type: CONTENT_SIGNED_DATA.into(),
-        content: Any::new(
-            rasn::der::encode(&pkcs7_signed_data)
-                .map_err(|e| anyhow::anyhow!("Failed encoding PKCS#7 signed data: {e}"))?,
-        ),
-    };
+    let cms_der = builder.build_der_with_extras(tsa_client, &[stmt_type_attr_der], &[])?;
 
-    let mut output_p7x = Vec::new();
+    let mut output_p7x = Vec::with_capacity(4 + cms_der.len());
     output_p7x.extend_from_slice(&P7X_MAGIC_HEADER.to_be_bytes());
-    output_p7x.extend(
-        rasn::der::encode(&envelope_info)
-            .map_err(|e| anyhow::anyhow!("Failed encoding PKCS#7 content info: {e}"))?,
-    );
-
+    output_p7x.extend_from_slice(&cms_der);
     Ok(output_p7x)
 }
 
-fn build_pkcs7_signed_data(
-    signing_key: &IdentityKeypair,
-    encapsulated_info: EncapsulatedContentInfo,
-) -> Result<SignedData> {
-    let payload_slice = strip_der_tlv_header(encapsulated_info.content.as_bytes())?;
-    let content_digest = Sha256::digest(payload_slice);
-    let signing_cert = signing_key.x509_certificate();
-
-    let sha256_alg = AlgorithmIdentifier {
-        algorithm:
-            Oid::JOINT_ISO_ITU_T_COUNTRY_US_ORGANIZATION_GOV_CSOR_NIST_ALGORITHMS_HASH_SHA256.into(),
-        parameters: Some(Any::new(vec![5, 0])),
+fn split_next_der_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
+    ensure!(input.len() >= 2, "Truncated DER TLV");
+    let len_byte = input[1];
+    let (hdr_len, val_len) = if (len_byte & 0x80) == 0 {
+        (2usize, len_byte as usize)
+    } else {
+        let n = (len_byte & 0x7f) as usize;
+        ensure!(
+            n > 0 && n <= 4 && input.len() >= 2 + n,
+            "Invalid DER length"
+        );
+        let mut l = 0usize;
+        for &b in &input[2..2 + n] {
+            l = (l << 8) | (b as usize);
+        }
+        (2 + n, l)
     };
-
-    let spc_oid = ObjectIdentifier::from(SPC_INDIRECT_DATA_OID);
-    let mut type_val_set = BTreeSet::default();
-    type_val_set.insert(Any::new(rasn::der::encode(&spc_oid).map_err(|e| {
-        anyhow::anyhow!("Failed DER-encoding SpcIndirectData OID: {e}")
-    })?));
-
-    let digest_octets = OctetString::from(content_digest.to_vec());
-    let mut digest_val_set = BTreeSet::default();
-    digest_val_set
-        .insert(Any::new(rasn::der::encode(&digest_octets).map_err(
-            |e| anyhow::anyhow!("Failed DER-encoding MessageDigest: {e}"),
-        )?));
-
-    #[allow(clippy::mutable_key_type)]
-    let signed_attrs = {
-        let mut set = SetOf::default();
-        set.insert(Attribute {
-            r#type: Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_CONTENT_TYPE.into(),
-            values: type_val_set,
-        });
-        set.insert(Attribute {
-            r#type: Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_MESSAGE_DIGEST.into(),
-            values: digest_val_set,
-        });
-        set
-    };
-
-    let der_attrs = rasn::der::encode(&signed_attrs)
-        .map_err(|e| anyhow::anyhow!("Failed DER-encoding signed_attrs: {e}"))?;
-    let rsa_sig = signing_key
-        .sign_payload_digest(&der_attrs)
-        .context("Failed signing PKCS#7 signed_attrs for MSIX")?;
-
-    let signer_record = SignerInfo {
-        version: 1.into(),
-        sid: SignerIdentifier::IssuerAndSerialNumber(IssuerAndSerialNumber {
-            issuer: signing_cert.tbs_certificate.issuer.clone(),
-            serial_number: signing_cert.tbs_certificate.serial_number.clone(),
-        }),
-        digest_algorithm: sha256_alg.clone(),
-        signed_attrs: Some(signed_attrs),
-        signature_algorithm: AlgorithmIdentifier {
-            algorithm: Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS1_RSA.into(),
-            parameters: Some(Any::new(vec![5, 0])),
-        },
-        signature: OctetString::from(rsa_sig.to_vec()),
-        unsigned_attrs: None,
-    };
-
-    #[allow(clippy::mutable_key_type)]
-    let digest_algorithms = {
-        let mut set = SetOf::default();
-        set.insert(sha256_alg);
-        set
-    };
-    #[allow(clippy::mutable_key_type)]
-    let certificates = {
-        let mut set = SetOf::default();
-        set.insert(CertificateChoices::Certificate(Box::new(
-            signing_cert.clone(),
-        )));
-        set
-    };
-    #[allow(clippy::mutable_key_type)]
-    let signer_infos = {
-        let mut set = SetOf::default();
-        set.insert(signer_record);
-        set
-    };
-
-    Ok(SignedData {
-        version: 1.into(),
-        digest_algorithms,
-        encap_content_info: encapsulated_info,
-        certificates: Some(certificates),
-        crls: None,
-        signer_infos,
-    })
+    let total = hdr_len
+        .checked_add(val_len)
+        .context("DER TLV length overflow")?;
+    ensure!(total <= input.len(), "DER TLV extends past input");
+    Ok((&input[..total], &input[total..]))
 }
 
+/// Extracts the raw DER-encoded `SpcIndirectDataContent` TLV from a CMS `ContentInfo(SignedData)`
+/// structure without requiring `rasn-cms`.
+fn extract_spc_indirect_data_der(cms_der: &[u8]) -> Result<&[u8]> {
+    let ci_body = cms_strip_der_tlv_header(cms_der)?;
+    let (_ci_oid, ci_rest) = split_next_der_tlv(ci_body)?;
+    let (explicit_0, _) = split_next_der_tlv(ci_rest)?;
+    ensure!(
+        explicit_0.first() == Some(&0xA0),
+        "AppxSignature.p7x ContentInfo missing [0] EXPLICIT SignedData"
+    );
+    let sd_tlv = cms_strip_der_tlv_header(explicit_0)?;
+    let sd_body = cms_strip_der_tlv_header(sd_tlv)?;
+    let (_version, rest) = split_next_der_tlv(sd_body)?;
+    let (_digest_algs, rest) = split_next_der_tlv(rest)?;
+    let (encap_ci_tlv, _) = split_next_der_tlv(rest)?;
+
+    let encap_body = cms_strip_der_tlv_header(encap_ci_tlv)?;
+    let (encap_oid_tlv, encap_rest) = split_next_der_tlv(encap_body)?;
+    let decoded_oid: ObjectIdentifier = rasn::der::decode(encap_oid_tlv)
+        .map_err(|e| anyhow::anyhow!("Failed decoding EncapsulatedContentInfo OID: {e}"))?;
+    ensure!(
+        decoded_oid == SPC_INDIRECT_DATA_OID,
+        "Unexpected EncapsulatedContentInfo OID in AppxSignature.p7x: {decoded_oid:?}"
+    );
+    let (econtent_0, _) = split_next_der_tlv(encap_rest)?;
+    ensure!(
+        econtent_0.first() == Some(&0xA0),
+        "AppxSignature.p7x encapContentInfo content must be [0] EXPLICIT"
+    );
+    cms_strip_der_tlv_header(econtent_0)
+}
+
+/// Parses an `AppxSignature.p7x` blob and verifies the embedded CMS `SignedData` signature over
+/// its `SpcIndirectDataContent`, returning the declared MSIX digests.
+///
+/// This checks **structural integrity and embedded-signer self-consistency** (the signature is
+/// verified using the certificate embedded in the CMS envelope). It does not validate that the
+/// certificate chains to a trusted root, that it was issued to the expected publisher DN, or
+/// that a timestamp chains to a trusted TSA; those authenticity checks land in `v0.0.4`.
 pub fn parse_authenticode_signature(signature_data: &[u8]) -> Result<AuthenticodeDigests> {
     ensure!(
         signature_data.len() > 4 && signature_data[..4] == P7X_MAGIC_HEADER.to_be_bytes(),
         "Invalid AppxSignature.p7x magic header"
     );
 
-    let info: ContentInfo = rasn::der::decode(&signature_data[4..])
-        .map_err(|e| anyhow::anyhow!("Failed decoding ContentInfo: {e}"))?;
-    ensure!(
-        CONTENT_SIGNED_DATA == info.content_type,
-        "Unexpected ContentInfo OID in AppxSignature.p7x"
-    );
-    let data: SignedData = rasn::der::decode(info.content.as_bytes())
-        .map_err(|e| anyhow::anyhow!("Failed decoding SignedData: {e}"))?;
-    ensure!(
-        SPC_INDIRECT_DATA_OID == data.encap_content_info.content_type,
-        "Unexpected EncapsulatedContentInfo OID in AppxSignature.p7x"
-    );
+    let cms_der = &signature_data[4..];
+    verify_cms_signed_data(cms_der, None)
+        .context("AppxSignature.p7x CMS signature verification failed")?;
 
-    let signer_info = data
-        .signer_infos
-        .iter()
-        .next()
-        .context("AppxSignature.p7x contains no SignerInfo")?;
+    let encap_bytes = extract_spc_indirect_data_der(cms_der)?;
+    let payload: MsixIndirectDataEnvelope = rasn::der::decode(encap_bytes)
+        .map_err(|e| anyhow::anyhow!("Failed decoding SpcIndirectDataContent: {e}"))?;
 
-    let rsa_oid = ObjectIdentifier::from(Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS1_RSA);
-    let sha256_rsa_oid = ObjectIdentifier::new_unchecked(vec![1, 2, 840, 113549, 1, 1, 11].into());
-    ensure!(
-        signer_info.signature_algorithm.algorithm == rsa_oid
-            || signer_info.signature_algorithm.algorithm == sha256_rsa_oid,
-        "Invalid SignerInfo signatureAlgorithm OID in AppxSignature.p7x: {:?}",
-        signer_info.signature_algorithm.algorithm
-    );
-
-    let indirect_body = strip_der_tlv_header(data.encap_content_info.content.as_bytes())?;
-    let indirect_digest = Sha256::digest(indirect_body);
-
-    let certs = data
-        .certificates
-        .as_ref()
-        .context("AppxSignature.p7x contains no embedded certificates")?;
-    let cert = match &signer_info.sid {
-        SignerIdentifier::IssuerAndSerialNumber(ias) => certs
-            .iter()
-            .find_map(|choice| match choice {
-                CertificateChoices::Certificate(c)
-                    if c.tbs_certificate.issuer == ias.issuer
-                        && c.tbs_certificate.serial_number == ias.serial_number =>
-                {
-                    Some(c)
-                }
-                _ => None,
-            })
-            .context(
-                "Signer certificate matching IssuerAndSerialNumber not found in AppxSignature.p7x",
-            )?,
-        _ => match certs
-            .iter()
-            .next()
-            .context("AppxSignature.p7x certificate set is empty")?
-        {
-            CertificateChoices::Certificate(c) => c,
-            _ => anyhow::bail!("Unsupported certificate choice in AppxSignature.p7x"),
-        },
-    };
-
-    let pubkey_pkcs1 = cert
-        .tbs_certificate
-        .subject_public_key_info
-        .subject_public_key
-        .as_raw_slice();
-
-    let message_to_verify: Vec<u8> = if let Some(ref attrs) = signer_info.signed_attrs {
-        let content_type_oid =
-            ObjectIdentifier::from(Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_CONTENT_TYPE);
-        let msg_digest_oid =
-            ObjectIdentifier::from(Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS9_MESSAGE_DIGEST);
-        let spc_oid = ObjectIdentifier::from(SPC_INDIRECT_DATA_OID);
-        let mut found_content_type = false;
-        let mut found_digest_match = false;
-        for attr in attrs.iter() {
-            if attr.r#type == content_type_oid {
-                if let Some(any_val) = attr.values.iter().next() {
-                    let oid: ObjectIdentifier = rasn::der::decode(any_val.as_bytes())
-                        .map_err(|e| anyhow::anyhow!("Invalid ContentType attribute DER: {e}"))?;
-                    ensure!(
-                        oid == spc_oid,
-                        "AppxSignature.p7x PKCS#9 ContentType does not match SPC_INDIRECT_DATA_OID"
-                    );
-                    found_content_type = true;
-                }
-            } else if attr.r#type == msg_digest_oid {
-                if let Some(any_val) = attr.values.iter().next() {
-                    let octet: OctetString = rasn::der::decode(any_val.as_bytes())
-                        .map_err(|e| anyhow::anyhow!("Invalid MessageDigest attribute DER: {e}"))?;
-                    ensure!(
-                        octet.as_ref() == indirect_digest.as_slice(),
-                        "AppxSignature.p7x PKCS#9 MessageDigest does not match SpcIndirectDataContent digest"
-                    );
-                    found_digest_match = true;
-                }
-            }
-        }
-        ensure!(
-            found_content_type,
-            "AppxSignature.p7x signed_attrs missing PKCS#9 ContentType attribute"
-        );
-        ensure!(
-            found_digest_match,
-            "AppxSignature.p7x signed_attrs missing PKCS#9 MessageDigest attribute"
-        );
-        rasn::der::encode(attrs)
-            .map_err(|e| anyhow::anyhow!("Failed encoding signed_attrs: {e}"))?
-    } else {
-        indirect_body.to_vec()
-    };
-
-    verify_rsa_pkcs1_sha256(
-        pubkey_pkcs1,
-        &message_to_verify,
-        signer_info.signature.as_ref(),
-    )
-    .context("AppxSignature.p7x RSA signature verification failed")?;
-
-    let payload: MsixIndirectDataEnvelope =
-        rasn::der::decode(data.encap_content_info.content.as_bytes())
-            .map_err(|e| anyhow::anyhow!("Failed decoding SpcIndirectDataContent: {e}"))?;
-
+    let algorithm = payload.content.detect_algorithm()?;
     let mut spc_slice = payload.content.payload.as_ref();
-    AuthenticodeDigests::read_from_spc(&mut spc_slice)
+    AuthenticodeDigests::read_from_spc_with_algorithm(&mut spc_slice, algorithm)
 }
 
+const MAX_P7X_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_XML_PART_BYTES: u64 = 64 * 1024 * 1024;
+
+fn hash_reader_with_algorithm(
+    reader: &mut impl Read,
+    algorithm: MsixDigestAlgorithm,
+) -> Result<Vec<u8>> {
+    use sha2::{Digest, Sha256, Sha384};
+    match algorithm {
+        MsixDigestAlgorithm::Sha256 => {
+            let mut hasher = Sha256::new();
+            std::io::copy(reader, &mut hasher)?;
+            Ok(hasher.finalize().to_vec())
+        }
+        MsixDigestAlgorithm::Sha384 => {
+            let mut hasher = Sha384::new();
+            std::io::copy(reader, &mut hasher)?;
+            Ok(hasher.finalize().to_vec())
+        }
+    }
+}
+
+/// Cross-checks parsed `AuthenticodeDigests` (`AXPC`, `AXCD`, `AXCT`, `AXBM`, and optional
+/// `AXCI`) against the actual ZIP archive contents at `path`.
+///
+/// Together with [`parse_authenticode_signature`], this proves structural integrity and
+/// embedded-signer self-consistency: the archive bytes match the digests bound by the envelope's
+/// own signer certificate. It intentionally does not establish publisher authenticity (X.509
+/// trust-store validation and expected-publisher-DN matching are deferred to `v0.0.4`).
+pub fn verify_authenticode_digests_against_archive(
+    path: &Path,
+    digests: &AuthenticodeDigests,
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+
+    let alg = digests.algorithm;
+
+    // 1. Verify AXBM (AppxBlockMap.xml), AXCT ([Content_Types].xml), and optional AXCI.
+    {
+        let f = File::open(path)?;
+        let mut zip = ZipArchive::new(f)?;
+
+        let mut bm_entry = zip
+            .by_name("AppxBlockMap.xml")
+            .context("MSIX archive missing AppxBlockMap.xml")?;
+        let mut bm_limited = (&mut bm_entry).take(MAX_XML_PART_BYTES + 1);
+        let mut bm_bytes = Vec::new();
+        bm_limited.read_to_end(&mut bm_bytes)?;
+        ensure!(
+            bm_bytes.len() as u64 <= MAX_XML_PART_BYTES,
+            "AppxBlockMap.xml exceeds maximum allowed size"
+        );
+        let actual_axbm = alg.hash_bytes(&bm_bytes);
+        ensure!(
+            actual_axbm == digests.axbm,
+            "MSIX AXBM digest mismatch: AppxBlockMap.xml does not match AppxSignature.p7x"
+        );
+        drop(bm_entry);
+
+        let mut ct_entry = zip
+            .by_name("[Content_Types].xml")
+            .context("MSIX archive missing [Content_Types].xml")?;
+        let mut ct_limited = (&mut ct_entry).take(MAX_XML_PART_BYTES + 1);
+        let mut ct_bytes = Vec::new();
+        ct_limited.read_to_end(&mut ct_bytes)?;
+        ensure!(
+            ct_bytes.len() as u64 <= MAX_XML_PART_BYTES,
+            "[Content_Types].xml exceeds maximum allowed size"
+        );
+        let actual_axct = alg.hash_bytes(&ct_bytes);
+        ensure!(
+            actual_axct == digests.axct,
+            "MSIX AXCT digest mismatch: [Content_Types].xml does not match AppxSignature.p7x"
+        );
+        drop(ct_entry);
+
+        if let Some(expected_axci) = &digests.axci {
+            let mut ci_entry = zip.by_name("AppxMetadata/CodeIntegrity.cat").context(
+                "MSIX signature declares AXCI but AppxMetadata/CodeIntegrity.cat is missing",
+            )?;
+            let actual_axci = hash_reader_with_algorithm(&mut ci_entry, alg)?;
+            ensure!(
+                &actual_axci == expected_axci,
+                "MSIX AXCI digest mismatch: AppxMetadata/CodeIntegrity.cat does not match AppxSignature.p7x"
+            );
+        }
+    }
+
+    // 2. Verify AXPC (all Local File Headers + Payloads before AppxSignature.p7x) and
+    //    AXCD (pre-signature Central Directory + pre-signature 22-byte EOCD).
+    let mut f = File::open(path)?;
+    let loc = crorust_common::CentralDirectoryLocator::new(&mut f)
+        .context("Failed locating ZIP Central Directory in MSIX archive")?;
+    ensure!(
+        loc.cd_start <= loc.cde_start,
+        "Malformed ZIP Central Directory offsets in MSIX archive"
+    );
+
+    let cd_len = usize::try_from(loc.cde_start - loc.cd_start)
+        .context("MSIX Central Directory size overflow")?;
+    f.seek(SeekFrom::Start(loc.cd_start))?;
+    let mut cd_bytes = vec![0u8; cd_len];
+    f.read_exact(&mut cd_bytes)?;
+
+    let mut eocd = [0u8; 22];
+    f.seek(SeekFrom::Start(loc.cde_start))?;
+    f.read_exact(&mut eocd)?;
+    let total_entries = u16::from_le_bytes(eocd[10..12].try_into()?);
+    ensure!(
+        total_entries >= 1,
+        "MSIX archive Central Directory has zero entries"
+    );
+
+    // Walk CDH entries to locate the final record (which must be AppxSignature.p7x).
+    let mut pos = 0usize;
+    let mut last_rec_start = 0usize;
+    let mut last_name = String::new();
+    let mut last_lfh_offset = 0u32;
+    let mut seen_entries = 0u16;
+    while pos < cd_bytes.len() {
+        ensure!(
+            pos + 46 <= cd_bytes.len() && &cd_bytes[pos..pos + 4] == b"PK\x01\x02",
+            "Malformed Central Directory Header in MSIX archive"
+        );
+        let name_len = u16::from_le_bytes(cd_bytes[pos + 28..pos + 30].try_into()?) as usize;
+        let extra_len = u16::from_le_bytes(cd_bytes[pos + 30..pos + 32].try_into()?) as usize;
+        let comment_len = u16::from_le_bytes(cd_bytes[pos + 32..pos + 34].try_into()?) as usize;
+        let lfh_offset = u32::from_le_bytes(cd_bytes[pos + 42..pos + 46].try_into()?);
+        let rec_end = pos
+            .checked_add(46)
+            .and_then(|v| v.checked_add(name_len))
+            .and_then(|v| v.checked_add(extra_len))
+            .and_then(|v| v.checked_add(comment_len))
+            .context("Central Directory Header length overflow")?;
+        ensure!(
+            rec_end <= cd_bytes.len(),
+            "Central Directory Header extends past Central Directory end"
+        );
+        last_rec_start = pos;
+        last_name = String::from_utf8_lossy(&cd_bytes[pos + 46..pos + 46 + name_len]).into_owned();
+        last_lfh_offset = lfh_offset;
+        seen_entries = seen_entries
+            .checked_add(1)
+            .context("Central Directory entry count overflow")?;
+        pos = rec_end;
+    }
+
+    ensure!(
+        seen_entries == total_entries,
+        "MSIX Central Directory entry count mismatch ({seen_entries} != {total_entries})"
+    );
+    ensure!(
+        last_name == "AppxSignature.p7x",
+        "AppxSignature.p7x must be the final ZIP entry in MSIX archive, found `{last_name}`"
+    );
+
+    let pre_sig_cd = &cd_bytes[..last_rec_start];
+    let pre_sig_entries = total_entries - 1;
+    let pre_sig_cd_size = u32::try_from(pre_sig_cd.len())
+        .context("MSIX pre-signature Central Directory size exceeds ZIP32")?;
+    let mut pre_sig_eocd = [0u8; 22];
+    pre_sig_eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+    pre_sig_eocd[8..10].copy_from_slice(&pre_sig_entries.to_le_bytes());
+    pre_sig_eocd[10..12].copy_from_slice(&pre_sig_entries.to_le_bytes());
+    pre_sig_eocd[12..16].copy_from_slice(&pre_sig_cd_size.to_le_bytes());
+    pre_sig_eocd[16..20].copy_from_slice(&last_lfh_offset.to_le_bytes());
+
+    let mut axcd_input = Vec::with_capacity(pre_sig_cd.len() + pre_sig_eocd.len());
+    axcd_input.extend_from_slice(pre_sig_cd);
+    axcd_input.extend_from_slice(&pre_sig_eocd);
+    let actual_axcd = alg.hash_bytes(&axcd_input);
+    ensure!(
+        actual_axcd == digests.axcd,
+        "MSIX AXCD digest mismatch: ZIP Central Directory does not match AppxSignature.p7x"
+    );
+
+    f.seek(SeekFrom::Start(0))?;
+    let mut axpc_reader = (&mut f).take(u64::from(last_lfh_offset));
+    let actual_axpc = hash_reader_with_algorithm(&mut axpc_reader, alg)?;
+    ensure!(
+        actual_axpc == digests.axpc,
+        "MSIX AXPC digest mismatch: ZIP payload records do not match AppxSignature.p7x"
+    );
+
+    Ok(())
+}
+
+/// Reads `AppxSignature.p7x` from an MSIX archive, verifies its embedded CMS signature, and
+/// cross-checks the declared digests against the package contents.
+///
+/// This validates **structural integrity and embedded-signer self-consistency** only; it does
+/// not prove the embedded certificate is trusted or belongs to the expected publisher (X.509
+/// trust-store / publisher DN authenticity verification is planned for `v0.0.4`).
 pub fn read_p7x_from_archive(path: &Path) -> Result<AuthenticodeDigests> {
     let f = File::open(path)?;
     let mut zip = ZipArchive::new(f)?;
     let mut r = zip.by_name("AppxSignature.p7x")?;
     let mut bytes = Vec::new();
-    r.read_to_end(&mut bytes)?;
-    parse_authenticode_signature(&bytes)
+    (&mut r).take(MAX_P7X_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_P7X_BYTES,
+        "AppxSignature.p7x exceeds maximum allowed size ({MAX_P7X_BYTES} bytes)"
+    );
+    drop(r);
+    drop(zip);
+
+    let digests = parse_authenticode_signature(&bytes)?;
+    verify_authenticode_digests_against_archive(path, &digests)?;
+    Ok(digests)
+}
+
+/// Encodes the standard Authenticode `SPC_STATEMENT_TYPE_OBJID` signed attribute:
+/// `SEQUENCE { OID(1.3.6.1.4.1.311.2.1.11), SET { SEQUENCE { OID(1.3.6.1.4.1.311.2.1.21) } } }`.
+fn encode_spc_statement_type_attr() -> Result<Vec<u8>> {
+    let attr_oid = rasn::der::encode(&ObjectIdentifier::from(SPC_STATEMENT_TYPE_OID))
+        .map_err(|e| anyhow::anyhow!("Failed encoding SPC_STATEMENT_TYPE_OID: {e}"))?;
+    let purpose_seq = rasn::der::encode(&vec![ObjectIdentifier::from(
+        SPC_INDIVIDUAL_SP_KEY_PURPOSE_OID,
+    )])
+    .map_err(|e| anyhow::anyhow!("Failed encoding SpcStatementType sequence: {e}"))?;
+    let mut set_tlv = Vec::with_capacity(2 + purpose_seq.len());
+    set_tlv.push(0x31);
+    set_tlv.push(u8::try_from(purpose_seq.len()).context("SpcStatementType SET too large")?);
+    set_tlv.extend_from_slice(&purpose_seq);
+
+    let body_len = attr_oid.len() + set_tlv.len();
+    let mut attr_tlv = Vec::with_capacity(2 + body_len);
+    attr_tlv.push(0x30);
+    attr_tlv.push(u8::try_from(body_len).context("SpcStatementType Attribute too large")?);
+    attr_tlv.extend_from_slice(&attr_oid);
+    attr_tlv.extend_from_slice(&set_tlv);
+    Ok(attr_tlv)
 }

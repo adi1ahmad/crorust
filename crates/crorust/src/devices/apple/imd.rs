@@ -1,8 +1,21 @@
 use crate::devices::{DeviceBackend, TargetDevice};
 use crate::{SessionExecutionContext, TargetArch, TargetPlatform};
 use anyhow::{bail, Context, Result};
+use std::io::Cursor;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+
+/// RAII guard for a running `idevicedebugserverproxy` child process.
+/// Ensures the proxy is terminated and reaped when the LLDB session ends or errors out.
+pub struct DebugServerProxyGuard(Child);
+
+impl Drop for DebugServerProxyGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct AppleMobileDeviceBridge {
@@ -257,7 +270,7 @@ impl AppleMobileDeviceBridge {
             bail!("ideviceinstaller list command failed");
         }
 
-        let plist_val: plist::Value = plist::from_reader_xml(&*output.stdout)
+        let plist_val: plist::Value = plist::from_reader(Cursor::new(&output.stdout))
             .context("Failed to parse device installed apps plist")?;
 
         if let Some(apps) = plist_val.as_array() {
@@ -275,17 +288,19 @@ impl AppleMobileDeviceBridge {
         bail!("Installed application bundle '{bundle_id}' not found on device {udid}")
     }
 
-    pub fn start_debug_server_proxy(&self, udid: &str, port: u16) -> Result<()> {
+    pub fn start_debug_server_proxy(&self, udid: &str, port: u16) -> Result<DebugServerProxyGuard> {
         let tool = self
             .debug_server_proxy_tool
             .as_ref()
             .context("idevicedebugserverproxy executable not found on host PATH")?;
-        let mut cmd = Command::new(tool);
-        cmd.args(["--udid", udid, "--lldb", &port.to_string()]);
-        std::thread::spawn(move || {
-            let _ = cmd.status();
-        });
-        Ok(())
+        let child = Command::new(tool)
+            .args(["--udid", udid, "--lldb", &port.to_string()])
+            .stdin(Stdio::null())
+            .spawn()
+            .with_context(|| {
+                format!("Failed to spawn idevicedebugserverproxy on port {port} for device {udid}")
+            })?;
+        Ok(DebugServerProxyGuard(child))
     }
 
     pub fn lldb(&self, env: &SessionExecutionContext, udid: &str, path: &Path) -> Result<()> {
@@ -293,46 +308,28 @@ impl AppleMobileDeviceBridge {
         self.mount_disk_image(env, udid)?;
         self.install_app_bundle(udid, path)?;
 
-        let debug_port: u16 = 1234;
+        let debug_port = resolve_debug_proxy_port()?;
         let device_app_path = self.query_installed_bundle_path(udid, &bundle_id)?;
         let work_dir = path
             .parent()
             .context("App bundle has no valid parent directory")?;
 
         let sdk_path = env.resolve_ios_sdk();
-        let sdk_str = sdk_path
-            .to_str()
-            .context("iOS SDK path contains invalid UTF-8")?;
-
         let disk_app = path.join(env.app_name());
-        let disk_app_str = disk_app
-            .to_str()
-            .context("Local app path contains invalid UTF-8")?;
-        let dev_app_str = device_app_path
-            .to_str()
-            .context("Device app path contains invalid UTF-8")?;
-
         let py_script_path = work_dir.join("crorust_lldb.py");
-        let py_str = py_script_path
-            .to_str()
-            .context("LLDB python script path contains invalid UTF-8")?;
 
-        let lldb_commands = format!(
-            "settings set target.process.stop-on-exec false\n\
-             platform select remote-ios --sysroot {}\n\
-             target create \"{}\"\n\
-             command script import \"{}\"\n\
-             script session = crorust_lldb.AppleDebugSession(lldb.debugger, \"connect://127.0.0.1:{}\", \"{}\")\n\
-             script session.connect_and_run()\n\
-             script session.monitor_loop()\n\
-             quit\n",
-            sdk_str, disk_app_str, py_str, debug_port, dev_app_str
-        );
+        let lldb_commands = format_lldb_script(
+            &sdk_path,
+            &disk_app,
+            &py_script_path,
+            debug_port,
+            &device_app_path,
+        )?;
 
         std::fs::write(work_dir.join("crorust_lldb.cmd"), lldb_commands)?;
         std::fs::write(&py_script_path, include_str!("../../../scripts/lldb.py"))?;
 
-        self.start_debug_server_proxy(udid, debug_port)?;
+        let _proxy_guard = self.start_debug_server_proxy(udid, debug_port)?;
 
         let status = Command::new("lldb")
             .current_dir(work_dir)
@@ -345,6 +342,84 @@ impl AppleMobileDeviceBridge {
         }
         Ok(())
     }
+}
+
+/// Resolves the local TCP port for `idevicedebugserverproxy`: honors `CRORUST_IOS_DEBUG_PORT`
+/// when set, otherwise asks the OS for an ephemeral free port on `127.0.0.1`.
+pub(crate) fn resolve_debug_proxy_port() -> Result<u16> {
+    if let Ok(raw) = std::env::var("CRORUST_IOS_DEBUG_PORT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let port = trimmed.parse::<u16>().with_context(|| {
+                format!("Invalid CRORUST_IOS_DEBUG_PORT value `{trimmed}` (expected 1..=65535)")
+            })?;
+            anyhow::ensure!(port > 0, "CRORUST_IOS_DEBUG_PORT must be non-zero");
+            return Ok(port);
+        }
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .context("Failed to allocate ephemeral TCP port for idevicedebugserverproxy")?;
+    Ok(listener.local_addr()?.port())
+}
+
+fn escape_lldb_double_quoted(raw: &str) -> Result<String> {
+    anyhow::ensure!(
+        !raw.contains('\0') && !raw.contains('\n') && !raw.contains('\r'),
+        "Path contains control characters unsafe for LLDB command script: {raw:?}"
+    );
+    Ok(raw.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn escape_python_string_literal(raw: &str) -> Result<String> {
+    anyhow::ensure!(
+        !raw.contains('\0'),
+        "Path contains NUL byte unsafe for Python script: {raw:?}"
+    );
+    Ok(raw
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r"))
+}
+
+pub(crate) fn format_lldb_script(
+    sdk_path: &Path,
+    disk_app: &Path,
+    py_script_path: &Path,
+    debug_port: u16,
+    device_app_path: &Path,
+) -> Result<String> {
+    let sdk_str = escape_lldb_double_quoted(
+        sdk_path
+            .to_str()
+            .context("iOS SDK path contains invalid UTF-8")?,
+    )?;
+    let disk_app_str = escape_lldb_double_quoted(
+        disk_app
+            .to_str()
+            .context("Local app path contains invalid UTF-8")?,
+    )?;
+    let py_str = escape_lldb_double_quoted(
+        py_script_path
+            .to_str()
+            .context("LLDB python script path contains invalid UTF-8")?,
+    )?;
+    let dev_app_str = escape_python_string_literal(
+        device_app_path
+            .to_str()
+            .context("Device app path contains invalid UTF-8")?,
+    )?;
+
+    Ok(format!(
+        "settings set target.process.stop-on-exec false\n\
+         platform select remote-ios --sysroot \"{sdk_str}\"\n\
+         target create \"{disk_app_str}\"\n\
+         command script import \"{py_str}\"\n\
+         script session = crorust_lldb.AppleDebugSession(lldb.debugger, \"connect://127.0.0.1:{debug_port}\", \"{dev_app_str}\")\n\
+         script session.connect_and_run()\n\
+         script session.monitor_loop()\n\
+         quit\n"
+    ))
 }
 
 #[cfg(test)]
@@ -366,6 +441,60 @@ mod tests {
             (18, 1)
         );
         assert!(AppleMobileDeviceBridge::parse_product_version_str("invalid").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_format_lldb_script_escapes_spaces_quotes_and_backslashes() -> Result<()> {
+        let script = format_lldb_script(
+            Path::new(r#"/Users/Jane Doe/SDKs/iPhoneOS "17".sdk"#),
+            Path::new(r#"/tmp/my "app"\bin/demo"#),
+            Path::new(r#"/tmp/work dir/crorust_lldb.py"#),
+            43210,
+            Path::new(r#"/private/var/Containers/Bundle/App "1"\demo.app"#),
+        )?;
+        assert!(script.contains(
+            r#"platform select remote-ios --sysroot "/Users/Jane Doe/SDKs/iPhoneOS \"17\".sdk""#
+        ));
+        assert!(script.contains(r#"target create "/tmp/my \"app\"\\bin/demo""#));
+        assert!(script.contains(r#"command script import "/tmp/work dir/crorust_lldb.py""#));
+        assert!(script.contains(
+            r#"AppleDebugSession(lldb.debugger, "connect://127.0.0.1:43210", "/private/var/Containers/Bundle/App \"1\"\\demo.app")"#
+        ));
+
+        // Newlines in LLDB command paths must be rejected to prevent command injection.
+        assert!(format_lldb_script(
+            Path::new("/tmp/bad\nquit"),
+            Path::new("/tmp/app"),
+            Path::new("/tmp/py"),
+            43210,
+            Path::new("/var/app"),
+        )
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_debug_proxy_port_ephemeral_and_env_override() -> Result<()> {
+        let _guard = crate::core::env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("CRORUST_IOS_DEBUG_PORT");
+        std::env::remove_var("CRORUST_IOS_DEBUG_PORT");
+
+        let ephemeral = resolve_debug_proxy_port()?;
+        assert!(ephemeral > 0, "ephemeral port must be non-zero");
+
+        std::env::set_var("CRORUST_IOS_DEBUG_PORT", "23456");
+        assert_eq!(resolve_debug_proxy_port()?, 23456);
+
+        std::env::set_var("CRORUST_IOS_DEBUG_PORT", "0");
+        assert!(resolve_debug_proxy_port().is_err());
+
+        match prev {
+            Some(v) => std::env::set_var("CRORUST_IOS_DEBUG_PORT", v),
+            None => std::env::remove_var("CRORUST_IOS_DEBUG_PORT"),
+        }
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 # Crate: `crorust` (CLI & Workflow Orchestrator)
 
-> **Ecosystem Links:** [Official Website (crorust.com)](https://crorust.com) | [Crates.io: crorust](https://crates.io/crates/crorust) | [Docs.rs: crorust API v0.0.2](https://docs.rs/crorust/0.0.2/crorust/) | [GitHub Repository](https://github.com/adi1ahmad/crorust)
+> **Ecosystem Links:** [Official Website (crorust.com)](https://crorust.com) | [Crates.io: crorust](https://crates.io/crates/crorust) | [Docs.rs: crorust API v0.0.3](https://docs.rs/crorust/latest/crorust/) | [GitHub Repository](https://github.com/adi1ahmad/crorust)
 
 ## 1. Overview & Architectural Role
 
@@ -33,7 +33,7 @@ flowchart TB
     end
 
     subgraph Drivers["Engine Drivers"]
-        C_Bld & C_Run & C_Dep --> ToolMgr["download::ToolManager"]
+        C_Bld & C_Run & C_Dep --> ToolMgr["toolchain::ToolManager"]
         C_Bld & C_Run & C_Dep --> Synth["cargo::CargoCompilationEnvironment"]
         C_Bld & C_Run & C_Dep --> Exec["cargo::CargoWorkspaceSession"]
         C_Run & C_Dbg --> DevBridge["devices::TargetDevice"]
@@ -59,21 +59,21 @@ flowchart TB
 - `commands::build`: Coordinates compilation and packaging without running the artifact.
 - `commands::run`: Builds, installs to target device, launches the process, and streams stdout/logcat logs.
 - `commands::deploy`: Release-mode equivalent of `run`.
-- `commands::debug`: Deploys a debug build and opens an interactive LLDB debugging session via port forwarding.
+- `commands::debug`: Builds a debug artifact and opens an interactive LLDB debugging session via port forwarding for Android devices, physical iOS devices, and host targets (iOS Simulator LLDB is not yet supported).
 - `commands::devices`: Discovers and displays connected physical and virtual devices.
 - `commands::i`: Audits compilers, linkers, and SDKs. With `--fix`, provisions all missing components automatically.
 - `commands::cache`: Manages disk usage, cleaning targets, and pruning orphaned locks.
-- `commands::template`: Scaffolds new projects from `templates/crorust.ruxt`.
+- `commands::template`: Scaffolds new projects from the embedded `minimal` stable-Rust starter (`templates/minimal/`) or the full egui/wgpu showcase (`--template showcase`, `templates/crorust.ruxt/`).
 
 ### 2. `core/`
 Encapsulates domain models:
 - `target.rs`: Defines `SessionBuildTarget`, `TargetPlatform`, `TargetArch`, and `LinuxLibcVariant`.
 - `env/`: `SessionExecutionContext` containing immutable session settings and SDK resolvers.
 
-### 3. `download/`
-Handles hermetic toolchain acquisition:
+### 3. `toolchain/`
+Unified facade for hermetic toolchain acquisition and wiring:
 - `catalog.rs`: Declarative index of verified tool release archives (Adoptium JDK, Android NDK, Kotlin, Windows SDK).
-- `manager.rs`: `ToolManager` implementing cross-process locking (`fd-lock`), streaming SHA-256 checks, and atomic extractions.
+- `manager.rs`: `ToolManager` / `ToolchainManager` implementing cross-process locking (`fd-lock`), streaming SHA-256 checks, and atomic extractions.
 
 ### 4. `task.rs`
 Provides terminal user feedback:

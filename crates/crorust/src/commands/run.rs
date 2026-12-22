@@ -9,15 +9,10 @@ pub fn resolve_web_dist_dir(
     project_root: &Path,
     default_platform_dist: &Path,
 ) -> std::path::PathBuf {
-    match &config.dist {
-        Some(custom_dist) => {
-            if custom_dist.is_relative() {
-                project_root.join(custom_dist)
-            } else {
-                custom_dist.clone()
-            }
-        }
-        None => default_platform_dist.to_path_buf(),
+    if config.dist.is_some() {
+        crate::packaging::web::resolve_web_dist_dir(config, project_root)
+    } else {
+        default_platform_dist.to_path_buf()
     }
 }
 
@@ -147,22 +142,8 @@ pub fn merge_trunk_args(serve_args: &mut Vec<String>, launch_args: &[String]) {
 
 pub fn run(env: &SessionExecutionContext, launch_args: &[String]) -> Result<()> {
     if env.build_target().target_platform() == TargetPlatform::Web {
-        let has_trunk = env.project_root_dir().join("Trunk.toml").exists()
-            || env.project_root_dir().join("index.html").exists();
-
-        if has_trunk {
-            let trunk_bin = which::which("trunk").map_err(|_| {
-                anyhow::anyhow!(
-                    "Running web applications requires `trunk` to be installed on PATH.\n\
-                     Install via:\n\
-                       cargo install trunk\n\
-                     Or via your host package manager:\n\
-                       Linux:   cargo install trunk\n\
-                       macOS:   brew install trunk\n\
-                       Windows: winget install trunk.trunk\n\
-                     Or ensure Trunk.toml / index.html exists in the project root."
-                )
-            })?;
+        if crate::packaging::web::has_trunk_project(env.project_root_dir()) {
+            let trunk_bin = crate::packaging::web::find_trunk_binary("Running")?;
 
             // Pre-create .cache directory before starting Trunk so Trunk's internal canonicalize
             // never errors on a missing ignore directory across Linux, macOS, and Windows.
@@ -174,13 +155,8 @@ pub fn run(env: &SessionExecutionContext, launch_args: &[String]) -> Result<()> 
             let port = web_cfg.port.unwrap_or(8080);
             let is_release = env.build_target().optimization_profile() == TargetOpt::Release;
 
-            let default_platform_dist = env
-                .project_root_dir()
-                .join(".cache")
-                .join("web-static")
-                .join("dist");
             let dist_dir =
-                resolve_web_dist_dir(web_cfg, env.project_root_dir(), &default_platform_dist);
+                crate::packaging::web::resolve_web_dist_dir(web_cfg, env.project_root_dir());
             let _ = std::fs::create_dir_all(&dist_dir);
 
             println!("Serving web application on http://{}:{}...", address, port);

@@ -31,8 +31,8 @@ test -f "$OUT_ARCHIVE" || { echo "ERROR: generated archive not found at '$OUT_AR
 test -f "$COMMITTED_ARCHIVE" || { echo "ERROR: committed archive missing at '$COMMITTED_ARCHIVE'" >&2; exit 1; }
 
 if ! cmp -s "$OUT_ARCHIVE" "$COMMITTED_ARCHIVE"; then
-    echo "ERROR: $COMMITTED_ARCHIVE is out of sync with templates/crorust.ruxt!" >&2
+    echo "ERROR: $COMMITTED_ARCHIVE is out of sync with templates/minimal!" >&2
     echo "Run: CRORUST_REFRESH_TEMPLATE_ARCHIVE=1 cargo build -p crorust --lib" >&2
     exit 1
 fi
-echo "OK: $COMMITTED_ARCHIVE matches templates/crorust.ruxt byte-for-byte."
+echo "OK: $COMMITTED_ARCHIVE matches templates/minimal byte-for-byte."

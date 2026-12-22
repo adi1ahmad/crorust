@@ -8,6 +8,45 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// Typed download errors so callers (e.g. pinned Android platform fallback) can distinguish
+/// an upstream HTTP 404 from a SHA-256/SHA-1 checksum mismatch without substring matching.
+#[derive(Debug)]
+pub(crate) enum DownloadError {
+    HttpStatus {
+        url: String,
+        status: reqwest::StatusCode,
+    },
+    ChecksumMismatch {
+        algorithm: &'static str,
+        url: String,
+        expected: String,
+        actual: String,
+    },
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpStatus { url, status } => {
+                write!(f, "HTTP request to {url} failed with status code {status}")
+            }
+            Self::ChecksumMismatch {
+                algorithm,
+                url,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "{algorithm} checksum mismatch for {url}\nExpected: {expected}\nActual:   {actual}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for DownloadError {}
+
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -24,16 +63,35 @@ pub fn generate_unique_part_path(dest_file: &Path) -> PathBuf {
     dest_file.with_extension(format!("{ext}.part-{pid}-{counter}"))
 }
 
+/// Installs the `ring` crypto provider for `rustls` once per process.
+/// Idempotent: returns `Err` harmlessly if a caller already installed another provider.
+fn ensure_rustls_crypto_provider() {
+    #[allow(deprecated)] // rustls 0.23.48 deprecated ring provider; revisit for rustls 0.24
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// Builds an HTTP client safe for multi-hundred-megabyte SDK/NDK artifact downloads.
-/// In `reqwest 0.11`, `.timeout()` caps total end-to-end duration (not idle read time),
-/// so we intentionally omit `.timeout()` here and rely on connect timeout + TCP keepalive.
+/// `reqwest::blocking::ClientBuilder` in 0.13 does not expose `read_timeout` (only the
+/// async `ClientBuilder` does), and `.timeout()` caps total end-to-end duration, so we
+/// omit `.timeout()` here and rely on connect timeout + TCP keepalive.
 pub fn create_hardened_http_client() -> Result<Client> {
+    ensure_rustls_crypto_provider();
     Client::builder()
         .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
         .tcp_keepalive(Some(Duration::from_secs(30)))
         .pool_idle_timeout(Some(Duration::from_secs(90)))
         .build()
         .context("Failed building hardened HTTP client")
+}
+
+/// Builds an HTTP client with an explicit connect and total request timeout.
+pub fn create_http_client_with_timeout(timeout: Duration) -> Result<Client> {
+    ensure_rustls_crypto_provider();
+    Client::builder()
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .timeout(timeout)
+        .build()
+        .context("Failed building HTTP client with custom timeout")
 }
 
 /// Verifies `path` against a 40-char SHA-1 or 64-char SHA-256 hex digest using streaming I/O.
@@ -142,21 +200,21 @@ impl<'a> VerifiableDownload<'a> {
         if let Some(auth) = auth {
             match auth {
                 crorust_mvn::RepositoryHttpCredentials::Basic { username, password } => {
-                    req = req.basic_auth(username, Some(password));
+                    req = req.basic_auth(username, Some(password.as_str()));
                 }
                 crorust_mvn::RepositoryHttpCredentials::Bearer { token } => {
-                    req = req.bearer_auth(token);
+                    req = req.bearer_auth(token.as_str());
                 }
             }
         }
 
         let mut resp = req.send()?;
-        anyhow::ensure!(
-            resp.status().is_success(),
-            "HTTP request to {} failed with status code {}",
-            self.url,
-            resp.status()
-        );
+        if !resp.status().is_success() {
+            return Err(anyhow::Error::new(DownloadError::HttpStatus {
+                url: self.url.to_string(),
+                status: resp.status(),
+            }));
+        }
 
         if let Some(len) = resp.content_length() {
             pb.set_length(len);
@@ -208,13 +266,12 @@ impl<'a> VerifiableDownload<'a> {
 
             if !is_match {
                 let _ = std::fs::remove_file(&part_file);
-                anyhow::bail!(
-                    "{} checksum mismatch for {}\nExpected: {}\nActual:   {}",
-                    algo_name,
-                    self.url,
-                    expected,
-                    actual_hash
-                );
+                return Err(anyhow::Error::new(DownloadError::ChecksumMismatch {
+                    algorithm: algo_name,
+                    url: self.url.to_string(),
+                    expected: expected.to_string(),
+                    actual: actual_hash,
+                }));
             }
         }
 

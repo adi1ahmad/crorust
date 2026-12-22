@@ -9,7 +9,7 @@ fn test_atomic_extraction_fails_and_cleans_staging_on_corrupted_archive() {
     let dummy_archive = temp_dir.path().join("corrupted.zip");
     std::fs::write(&dummy_archive, b"corrupted payload").unwrap();
 
-    let result = crorust::download::extract_atomic(
+    let result = crorust::toolchain::extract_atomic(
         &dummy_archive,
         &dest_dir,
         &lock_dir,
@@ -32,7 +32,7 @@ fn test_atomic_extraction_creates_complete_marker() {
     let dummy_archive = temp_dir.path().join("sample.zip");
     std::fs::write(&dummy_archive, b"dummy content").unwrap();
 
-    let result = crorust::download::extract_atomic(
+    let result = crorust::toolchain::extract_atomic(
         &dummy_archive,
         &dest_dir,
         &lock_dir,
@@ -64,7 +64,7 @@ fn test_atomic_extraction_recovers_from_partial_staging() {
     std::fs::create_dir_all(&staging_dir).unwrap();
     std::fs::write(staging_dir.join("half-written.tmp"), b"junk").unwrap();
 
-    let result = crorust::download::extract_atomic(
+    let result = crorust::toolchain::extract_atomic(
         &dummy_archive,
         &dest_dir,
         &lock_dir,
@@ -98,7 +98,7 @@ fn test_concurrent_locks_serialize_cleanly() {
         let dummy_archive = dummy_archive.clone();
 
         handles.push(std::thread::spawn(move || {
-            crorust::download::extract_atomic(
+            crorust::toolchain::extract_atomic(
                 &dummy_archive,
                 &dest_dir,
                 &lock_dir,
@@ -126,8 +126,8 @@ fn test_concurrent_locks_serialize_cleanly() {
 
 #[test]
 fn test_tool_manager_canonical_sysroot_discovery() {
-    use crorust::download::catalog::{ToolCatalog, ToolCategory};
-    use crorust::download::manager::ToolManager;
+    use crorust::toolchain::catalog::{ToolCatalog, ToolCategory};
+    use crorust::toolchain::manager::ToolManager;
 
     let temp_dir = TempDir::new().unwrap();
     let mgr = ToolManager::with_cache_dir(
@@ -152,13 +152,13 @@ fn test_tool_manager_canonical_sysroot_discovery() {
     assert_eq!(ndk_artifact.category, ToolCategory::Ndk);
     assert_eq!(
         ToolCatalog::expected_sha256_for_filename(linux_artifact.archive_filename()),
-        Some(linux_artifact.sha256)
+        Some(linux_artifact.sha256.as_ref())
     );
 }
 
 #[test]
 fn test_generate_unique_part_path_collision_free_across_threads() {
-    use crorust::download::generate_unique_part_path;
+    use crorust::toolchain::generate_unique_part_path;
     use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -198,7 +198,7 @@ fn test_generate_unique_part_path_collision_free_across_threads() {
 fn test_verifiable_download_sha256_mismatch_cleans_temporary_part_file() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let dest_file = tmp.path().join("test_asset.bin");
-    let client = crorust::download::create_hardened_http_client()?;
+    let client = crorust::toolchain::create_hardened_http_client()?;
 
     // Create a local test fixture file to serve as a mock download source
     let fixture_src = tmp.path().join("fixture_src.bin");
@@ -207,7 +207,7 @@ fn test_verifiable_download_sha256_mismatch_cleans_temporary_part_file() -> anyh
 
     // Expecting an incorrect SHA-256 hash must trigger error and clean up .part file
     let wrong_sha = "0000000000000000000000000000000000000000000000000000000000000000";
-    let verifier = crorust::download::VerifiableDownload::new_quiet(&local_url, Some(wrong_sha));
+    let verifier = crorust::toolchain::VerifiableDownload::new_quiet(&local_url, Some(wrong_sha));
 
     let result = verifier.download_with_auth(&client, &dest_file, None);
     assert!(result.is_err(), "Download must fail on SHA-256 mismatch");
@@ -248,7 +248,7 @@ fn test_parallel_tool_extraction_and_marker_generation() -> anyhow::Result<()> {
 
         let file = std::fs::File::create(&archive_path)?;
         let mut zip = zip::ZipWriter::new(file);
-        let options = zip::write::FileOptions::default();
+        let options = zip::write::SimpleFileOptions::default();
         zip.start_file(format!("{tool_name}.bin"), options)?;
         use std::io::Write;
         zip.write_all(format!("Binary payload {i}").as_bytes())?;
@@ -261,7 +261,7 @@ fn test_parallel_tool_extraction_and_marker_generation() -> anyhow::Result<()> {
     use rayon::prelude::*;
     archives.par_iter().try_for_each(
         |(tool_name, archive_path, target_dir, _i)| -> anyhow::Result<()> {
-            crorust::download::extract_atomic(
+            crorust::toolchain::extract_atomic(
                 archive_path,
                 target_dir,
                 &lock_dir,
@@ -295,7 +295,7 @@ fn test_atomic_rename_with_backoff_success() {
     std::fs::create_dir_all(staging_dir.join("sub")).unwrap();
     std::fs::write(staging_dir.join("sub").join("file.txt"), b"atomic data").unwrap();
 
-    let res = crorust::download::atomic_rename_with_backoff(&staging_dir, &dest_dir);
+    let res = crorust::toolchain::atomic_rename_with_backoff(&staging_dir, &dest_dir);
     assert!(res.is_ok());
     assert!(!staging_dir.exists());
     assert!(dest_dir.join("sub").join("file.txt").exists());
@@ -307,8 +307,8 @@ fn test_atomic_rename_with_backoff_success() {
 
 #[test]
 fn test_tar_archive_with_hardlinks_extracts_cleanly() -> anyhow::Result<()> {
-    use crorust::download::catalog::ExtractionPolicy;
-    use crorust::download::manager::unpack_tar_archive_with_strip;
+    use crorust::toolchain::catalog::ExtractionPolicy;
+    use crorust::toolchain::manager::unpack_tar_archive_with_strip;
     use std::io::Cursor;
     use tar::{Builder, Header};
 
@@ -358,8 +358,8 @@ fn test_tar_archive_with_hardlinks_extracts_cleanly() -> anyhow::Result<()> {
 
 #[test]
 fn test_tar_archive_with_symlinks_extracts_cleanly() -> anyhow::Result<()> {
-    use crorust::download::catalog::ExtractionPolicy;
-    use crorust::download::manager::unpack_tar_archive_with_strip;
+    use crorust::toolchain::catalog::ExtractionPolicy;
+    use crorust::toolchain::manager::unpack_tar_archive_with_strip;
     use std::io::Cursor;
     use tar::{Builder, Header};
 

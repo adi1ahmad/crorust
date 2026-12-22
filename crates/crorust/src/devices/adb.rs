@@ -36,9 +36,9 @@ impl AndroidDebugBridgeController {
 
             let host_platform = crate::TargetPlatform::detect_host()?;
             if let Some(artifact) =
-                crate::download::catalog::ToolCatalog::get_platform_tools(host_platform)
+                crate::toolchain::catalog::ToolCatalog::get_platform_tools(host_platform)
             {
-                let tool_mgr = crate::download::manager::ToolManager::new(env)?;
+                let tool_mgr = crate::toolchain::manager::ToolManager::new(env)?;
                 let tool_dir = tool_mgr.ensure_tool(&artifact)?;
                 let managed_adb = tool_dir.join(crorust_common::host_executable_name("adb"));
                 if managed_adb.exists() {
@@ -76,13 +76,14 @@ impl AndroidDebugBridgeController {
         Ok(())
     }
 
-    fn shell_cmd(&self, serial: &str, run_as_package: Option<&str>) -> Command {
+    fn shell_cmd(&self, serial: &str, run_as_package: Option<&str>) -> Result<Command> {
         let mut cmd = self.adb_cmd(serial);
         cmd.args(["shell"]);
         if let Some(pkg) = run_as_package {
-            cmd.args(["run-as", pkg]);
+            validate_android_package_name(pkg)?;
+            cmd.args(["run-as", &quote_adb_shell_arg(pkg)?]);
         }
-        cmd
+        Ok(cmd)
     }
 
     pub fn query_connected_devices(&self, devices: &mut Vec<TargetDevice>) -> Result<()> {
@@ -116,9 +117,10 @@ impl AndroidDebugBridgeController {
     }
 
     fn query_prop(&self, serial: &str, property_name: &str) -> Result<String> {
+        let quoted_prop = quote_adb_shell_arg(property_name)?;
         let output = self
-            .shell_cmd(serial, None)
-            .args(["getprop", property_name])
+            .shell_cmd(serial, None)?
+            .args(["getprop", &quoted_prop])
             .output()
             .with_context(|| {
                 format!("Failed to read property '{property_name}' on device {serial}")
@@ -140,10 +142,10 @@ impl AndroidDebugBridgeController {
             .context("Invalid package file name")?;
 
         self.push_file(serial, apk_path)?;
-        let remote_dest = format!("/data/local/tmp/{file_name}");
+        let remote_dest = quote_adb_shell_arg(&format!("/data/local/tmp/{file_name}"))?;
 
         let output = self
-            .shell_cmd(serial, None)
+            .shell_cmd(serial, None)?
             .args(["pm", "install", "-r", "-d", &remote_dest])
             .output()
             .context("Failed executing pm install on device")?;
@@ -168,14 +170,18 @@ impl AndroidDebugBridgeController {
         target_activity: &str,
         cli_args: &[String],
     ) -> Result<()> {
-        let mut cmd = self.shell_cmd(serial, None);
+        validate_android_package_name(target_package)?;
+        validate_android_activity_name(target_activity)?;
+        let component = quote_adb_shell_arg(&format!("{target_package}/{target_activity}"))?;
+
+        let mut cmd = self.shell_cmd(serial, None)?;
         cmd.args([
             "am",
             "start",
             "-a",
             "android.intent.action.MAIN",
             "-n",
-            &format!("{target_package}/{target_activity}"),
+            &component,
         ]);
 
         let escaped_args = shlex::try_join(cli_args.iter().map(String::as_str))
@@ -192,9 +198,11 @@ impl AndroidDebugBridgeController {
     }
 
     fn force_stop(&self, serial: &str, target_package: &str) -> Result<()> {
+        validate_android_package_name(target_package)?;
+        let quoted_pkg = quote_adb_shell_arg(target_package)?;
         let status = self
-            .shell_cmd(serial, None)
-            .args(["am", "force-stop", target_package])
+            .shell_cmd(serial, None)?
+            .args(["am", "force-stop", &quoted_pkg])
             .status()
             .context("Failed running am force-stop")?;
 
@@ -231,9 +239,11 @@ impl AndroidDebugBridgeController {
     }
 
     fn set_debug_app(&self, serial: &str, package: &str) -> Result<()> {
+        validate_android_package_name(package)?;
+        let quoted_pkg = quote_adb_shell_arg(package)?;
         let status = self
-            .shell_cmd(serial, None)
-            .args(["am", "set-debug-app", "-w", package])
+            .shell_cmd(serial, None)?
+            .args(["am", "set-debug-app", "-w", &quoted_pkg])
             .status()?;
         if !status.success() {
             bail!("am set-debug-app failed");
@@ -243,7 +253,7 @@ impl AndroidDebugBridgeController {
 
     fn clear_debug_app(&self, serial: &str) -> Result<()> {
         let status = self
-            .shell_cmd(serial, None)
+            .shell_cmd(serial, None)?
             .args(["am", "clear-debug-app"])
             .status()?;
         if !status.success() {
@@ -254,7 +264,7 @@ impl AndroidDebugBridgeController {
 
     fn query_device_timestamp(&self, serial: &str) -> Result<String> {
         let output = self
-            .shell_cmd(serial, None)
+            .shell_cmd(serial, None)?
             .args(["date", "'+%m-%d %T.000'"])
             .output()?;
 
@@ -265,9 +275,11 @@ impl AndroidDebugBridgeController {
     }
 
     fn resolve_package_uid(&self, serial: &str, package_id: &str) -> Result<u32> {
+        validate_android_package_name(package_id)?;
+        let quoted_pkg = quote_adb_shell_arg(package_id)?;
         let output = self
-            .shell_cmd(serial, None)
-            .args(["pm", "list", "package", "-U", package_id])
+            .shell_cmd(serial, None)?
+            .args(["pm", "list", "package", "-U", &quoted_pkg])
             .output()?;
 
         if !output.status.success() {
@@ -296,7 +308,7 @@ impl AndroidDebugBridgeController {
             .spawn()
             .context("Failed to spawn logcat listener")?;
 
-        Ok(AndroidLogcatStream::new(child))
+        AndroidLogcatStream::new(child)
     }
 
     pub fn forward_tcp_port(&self, serial: &str, remote_port: u16) -> Result<u16> {
@@ -315,20 +327,20 @@ impl AndroidDebugBridgeController {
     }
 
     pub fn lldb(&self, serial: &str, executable: &Path, lldb_server: &Path) -> Result<()> {
+        const REMOTE_LLDB_SERVER: &str = "./lldb-server";
         self.push_file(serial, lldb_server)?;
-        let remote_server_bin = Path::new("./lldb-server");
 
         let server_process = self
-            .shell_cmd(serial, None)
+            .shell_cmd(serial, None)?
             .args([
                 "cd",
                 "/data/local/tmp",
                 "&&",
                 "chmod",
                 "755",
-                remote_server_bin.to_str().unwrap(),
+                REMOTE_LLDB_SERVER,
                 "&&",
-                remote_server_bin.to_str().unwrap(),
+                REMOTE_LLDB_SERVER,
                 "platform",
                 "--listen",
                 "*:10086",
@@ -355,11 +367,9 @@ impl AndroidDebugBridgeController {
                         .args(["forward", "--remove", &format!("tcp:{port}")])
                         .output();
                 }
-                let _ = self
-                    .adb
-                    .shell_cmd(self.serial, None)
-                    .args(["pkill", "-f", "lldb-server"])
-                    .output();
+                if let Ok(mut cmd) = self.adb.shell_cmd(self.serial, None) {
+                    let _ = cmd.args(["pkill", "-f", "lldb-server"]).output();
+                }
             }
         }
         let mut cleanup = AdbDebugCleanup {
@@ -459,16 +469,16 @@ pub struct AndroidLogcatStream {
 }
 
 impl AndroidLogcatStream {
-    fn new(mut process: Child) -> Self {
+    fn new(mut process: Child) -> Result<Self> {
         let stdout = process
             .stdout
             .take()
-            .expect("Child process missing stdout pipe");
-        Self {
+            .context("Logcat child process missing stdout pipe")?;
+        Ok(Self {
             logcat_subprocess: process,
             stdout_stream_reader: BufReader::new(stdout),
             line_accumulator: String::with_capacity(1024),
-        }
+        })
     }
 }
 
@@ -499,5 +509,117 @@ impl Iterator for AndroidLogcatStream {
 impl Drop for AndroidLogcatStream {
     fn drop(&mut self) {
         let _ = self.logcat_subprocess.kill();
+        let _ = self.logcat_subprocess.wait();
+    }
+}
+
+/// Quotes a single argument for `adb shell` (which concatenates arguments and evaluates them
+/// through `/system/bin/sh -c` on the device).
+pub(crate) fn quote_adb_shell_arg(arg: &str) -> Result<String> {
+    shlex::try_quote(arg)
+        .map(|quoted| quoted.into_owned())
+        .with_context(|| format!("ADB shell argument contains invalid NUL byte: {arg:?}"))
+}
+
+/// Validates an Android application package identifier (e.g. `com.example.my_app`).
+/// Rejects empty strings, leading/trailing dots, empty segments, and shell metacharacters.
+pub(crate) fn validate_android_package_name(pkg: &str) -> Result<()> {
+    anyhow::ensure!(!pkg.is_empty(), "Android package name must not be empty");
+    let mut segment_count = 0usize;
+    for segment in pkg.split('.') {
+        anyhow::ensure!(
+            !segment.is_empty(),
+            "Invalid Android package name `{pkg}`: empty dot-separated segment"
+        );
+        let mut chars = segment.chars();
+        let first = chars.next().unwrap();
+        anyhow::ensure!(
+            first.is_ascii_alphabetic() || first == '_',
+            "Invalid Android package name `{pkg}`: segment `{segment}` must start with a letter or `_`"
+        );
+        anyhow::ensure!(
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "Invalid Android package name `{pkg}`: segment `{segment}` contains disallowed characters"
+        );
+        segment_count += 1;
+    }
+    anyhow::ensure!(segment_count >= 1, "Invalid Android package name `{pkg}`");
+    Ok(())
+}
+
+/// Validates an Android activity class name (e.g. `.MainActivity`, `android.app.NativeActivity`,
+/// or `com.example.Outer$Inner`).
+pub(crate) fn validate_android_activity_name(activity: &str) -> Result<()> {
+    anyhow::ensure!(
+        !activity.is_empty(),
+        "Android activity name must not be empty"
+    );
+    let trimmed = activity.strip_prefix('.').unwrap_or(activity);
+    anyhow::ensure!(
+        !trimmed.is_empty(),
+        "Invalid Android activity name `{activity}`"
+    );
+    for segment in trimmed.split('.') {
+        anyhow::ensure!(
+            !segment.is_empty(),
+            "Invalid Android activity name `{activity}`: empty dot-separated segment"
+        );
+        let mut chars = segment.chars();
+        let first = chars.next().unwrap();
+        anyhow::ensure!(
+            first.is_ascii_alphabetic() || first == '_' || first == '$',
+            "Invalid Android activity name `{activity}`: segment `{segment}` starts with invalid character"
+        );
+        anyhow::ensure!(
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$'),
+            "Invalid Android activity name `{activity}`: segment `{segment}` contains disallowed characters"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_adb_shell_quoting_neutralizes_metacharacters() -> Result<()> {
+        assert_eq!(
+            quote_adb_shell_arg("/data/local/tmp/my app.apk")?,
+            "'/data/local/tmp/my app.apk'"
+        );
+        assert_eq!(quote_adb_shell_arg("foo; rm -rf /")?, "'foo; rm -rf /'");
+        assert_eq!(quote_adb_shell_arg("$(id)")?, "'$(id)'");
+        assert!(quote_adb_shell_arg("bad\0arg").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_android_package_and_activity_validation() {
+        assert!(validate_android_package_name("com.example.my_app").is_ok());
+        assert!(validate_android_package_name("org.rust_lang.demo2").is_ok());
+        for bad_pkg in [
+            "",
+            "com..example",
+            ".com.example",
+            "com.example;id",
+            "com.foo/bar",
+            "com.foo $(id)",
+        ] {
+            assert!(
+                validate_android_package_name(bad_pkg).is_err(),
+                "expected invalid package name `{bad_pkg}` to be rejected"
+            );
+        }
+
+        assert!(validate_android_activity_name(".MainActivity").is_ok());
+        assert!(validate_android_activity_name("android.app.NativeActivity").is_ok());
+        assert!(validate_android_activity_name("com.example.Outer$Inner").is_ok());
+        for bad_act in ["", ".", "com..Act", "com.Act;id", "com.Act $(whoami)"] {
+            assert!(
+                validate_android_activity_name(bad_act).is_err(),
+                "expected invalid activity name `{bad_act}` to be rejected"
+            );
+        }
     }
 }

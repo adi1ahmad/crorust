@@ -14,6 +14,15 @@ pub fn assemble_portable(
     })?;
 
     for (src, name) in binaries {
+        anyhow::ensure!(
+            !name.is_empty()
+                && *name != "."
+                && *name != ".."
+                && !name.contains('/')
+                && !name.contains('\\')
+                && !name.contains('\0'),
+            "Rejected unsafe portable binary name: '{name}'"
+        );
         let dest = dest_dir.join(name);
         std::fs::copy(src, &dest).with_context(|| {
             format!(

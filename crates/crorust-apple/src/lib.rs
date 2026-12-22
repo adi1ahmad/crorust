@@ -13,21 +13,21 @@
 //!     end
 //!
 //!     subgraph Signing["Cryptographic Signing"]
-//!         Dir --> CS[apple-codesign]
+//!         Dir --> CS[Clean-Room Codesign]
 //!         Key[Private Key & Cert] --> CS
 //!     end
 //!
 //!     subgraph Distribution["Distribution Artifacts"]
-//!         CS --> DMG[apple-dmg: .dmg]
+//!         CS --> DMG[HFSX UDZO .dmg]
 //!         CS --> IPA[create_ipa: .ipa]
-//!         DMG --> Notary[Notarization REST API]
+//!         DMG --> Staple[Offline CloudKit Stapler]
 //!     end
 //! ```
 //!
 //! ## Core Modules
 //! - [`bundle`]: Application directory tree construction and icon generation.
-//! - [`codesign`]: Pure-Rust Mach-O codesigning and Notarization REST client.
-//! - [`dmg`]: Apple disk image creation via `apple-dmg`.
+//! - [`codesign`]: 100% network-free pure-Rust Mach-O / bundle codesigner and offline ticket stapler.
+//! - [`dmg`]: Streaming read-only HFSX + GPT + UDIF (`UDZO`) disk image builder and `koly` signer.
 //! - [`ipa`]: iOS application package ZIP container generator.
 //! - [`plist`]: XML property list (`Info.plist`) serializer.
 //! - [`manual`]: In-depth architectural guide for pure-Rust macOS & iOS packaging.
@@ -41,6 +41,9 @@ pub mod ipa;
 pub mod manual {
     #![doc = include_str!("../docs/apple.md")]
 }
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
 pub mod plist;
 
 pub use bundle::{
@@ -48,10 +51,10 @@ pub use bundle::{
     DarwinPlatform, PackageOutputDescriptor, IOS_ICON_SIZES, MACOS_ICON_SIZES,
 };
 pub use codesign::{
-    extract_bundle_identifier_from_package, prepare_signing_key_and_cert,
-    submit_artifact_for_apple_notarization, NOTARIZE_TIMEOUT,
+    extract_bundle_identifier_from_package, extract_cdhash_20_hex, staple_ticket_to_app,
+    staple_ticket_to_dmg, validate_cloudkit_cms_ticket,
 };
-pub use dmg::{create_disk_image, sign_disk_image};
+pub use dmg::{create_disk_image, sign_disk_image, sign_disk_image_with_tsa};
 pub use ipa::create_ipa;
 pub use plist::DarwinPropertyList;
 

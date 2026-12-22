@@ -70,6 +70,12 @@ pub struct AndroidXmlManifestDescriptor {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub uses_permission: Vec<AndroidPermissionDescriptor>,
+    #[serde(
+        rename(serialize = "queries"),
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub queries: Vec<AndroidQueriesDescriptor>,
     #[serde(rename(serialize = "application"), default)]
     pub application: AndroidApplicationDescriptor,
 }
@@ -89,6 +95,7 @@ impl Default for AndroidXmlManifestDescriptor {
             permission: Vec::new(),
             uses_feature: Vec::new(),
             uses_permission: Vec::new(),
+            queries: Vec::new(),
             application: AndroidApplicationDescriptor::default(),
         }
     }
@@ -98,6 +105,79 @@ impl std::fmt::Display for AndroidXmlManifestDescriptor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let xml = quick_xml::se::to_string(self).map_err(|_| std::fmt::Error)?;
         write!(f, "{}", xml)
+    }
+}
+
+impl AndroidXmlManifestDescriptor {
+    /// Overlays `other` on top of `self` using exhaustive struct destructuring so any
+    /// newly added field triggers a compile-time error until its merge semantics are defined.
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            ns_android,
+            package,
+            version_code,
+            version_name,
+            compile_sdk_version,
+            compile_sdk_version_codename,
+            platform_build_version_code,
+            platform_build_version_name,
+            sdk,
+            permission,
+            uses_feature,
+            uses_permission,
+            queries,
+            application,
+        } = other;
+
+        if !ns_android.is_empty() && ns_android != android_manifest_default_namespace() {
+            self.ns_android = ns_android;
+        }
+        if package.is_some() {
+            self.package = package;
+        }
+        if version_code.is_some() {
+            self.version_code = version_code;
+        }
+        if version_name.is_some() {
+            self.version_name = version_name;
+        }
+        if compile_sdk_version.is_some() {
+            self.compile_sdk_version = compile_sdk_version;
+        }
+        if compile_sdk_version_codename.is_some() {
+            self.compile_sdk_version_codename = compile_sdk_version_codename;
+        }
+        if platform_build_version_code.is_some() {
+            self.platform_build_version_code = platform_build_version_code;
+        }
+        if platform_build_version_name.is_some() {
+            self.platform_build_version_name = platform_build_version_name;
+        }
+
+        self.sdk.merge(sdk);
+
+        for perm in permission {
+            if perm.name.is_none() || !self.permission.iter().any(|p| p.name == perm.name) {
+                self.permission.push(perm);
+            }
+        }
+        for feat in uses_feature {
+            if feat.name.is_none() || !self.uses_feature.iter().any(|f| f.name == feat.name) {
+                self.uses_feature.push(feat);
+            }
+        }
+        for perm in uses_permission {
+            if !self.uses_permission.iter().any(|p| p.name == perm.name) {
+                self.uses_permission.push(perm);
+            }
+        }
+        for q in queries {
+            if !self.queries.contains(&q) {
+                self.queries.push(q);
+            }
+        }
+
+        self.application.merge(application);
     }
 }
 
@@ -119,6 +199,26 @@ pub struct AndroidSdkDescriptor {
         skip_serializing_if = "Option::is_none"
     )]
     pub max_sdk_version: Option<u32>,
+}
+
+impl AndroidSdkDescriptor {
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            min_sdk_version,
+            target_sdk_version,
+            max_sdk_version,
+        } = other;
+
+        if min_sdk_version.is_some() {
+            self.min_sdk_version = min_sdk_version;
+        }
+        if target_sdk_version.is_some() {
+            self.target_sdk_version = target_sdk_version;
+        }
+        if max_sdk_version.is_some() {
+            self.max_sdk_version = max_sdk_version;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -195,6 +295,21 @@ pub struct AndroidPermissionDescriptor {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct AndroidUsesLibraryDescriptor {
+    #[serde(
+        rename(serialize = "@android:name"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name: Option<String>,
+    #[serde(
+        rename(serialize = "@android:required"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub required: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct AndroidApplicationDescriptor {
     #[serde(
         rename(serialize = "@android:debuggable"),
@@ -232,6 +347,12 @@ pub struct AndroidApplicationDescriptor {
     )]
     pub extract_native_libs: Option<bool>,
     #[serde(
+        rename(serialize = "uses-library"),
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub uses_library: Vec<AndroidUsesLibraryDescriptor>,
+    #[serde(
         rename(serialize = "meta-data"),
         default,
         skip_serializing_if = "Vec::is_empty"
@@ -249,6 +370,119 @@ pub struct AndroidApplicationDescriptor {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub activities: Vec<ActivityComponentDescriptor>,
+    #[serde(
+        rename(serialize = "service"),
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub services: Vec<AndroidServiceDescriptor>,
+    #[serde(
+        rename(serialize = "receiver"),
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub receivers: Vec<AndroidReceiverDescriptor>,
+}
+
+impl AndroidApplicationDescriptor {
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            debuggable,
+            theme,
+            has_code,
+            icon,
+            label,
+            app_component_factory,
+            extract_native_libs,
+            uses_library,
+            meta_data,
+            providers,
+            activities,
+            services,
+            receivers,
+        } = other;
+
+        if debuggable.is_some() {
+            self.debuggable = debuggable;
+        }
+        if theme.is_some() {
+            self.theme = theme;
+        }
+        if has_code.is_some() {
+            self.has_code = has_code;
+        }
+        if icon.is_some() {
+            self.icon = icon;
+        }
+        if label.is_some() {
+            self.label = label;
+        }
+        if app_component_factory.is_some() {
+            self.app_component_factory = app_component_factory;
+        }
+        if extract_native_libs.is_some() {
+            self.extract_native_libs = extract_native_libs;
+        }
+
+        for lib in uses_library {
+            if let Some(existing) = lib.name.as_ref().and_then(|name| {
+                self.uses_library
+                    .iter_mut()
+                    .find(|l| l.name.as_deref() == Some(name.as_str()))
+            }) {
+                *existing = lib;
+            } else {
+                self.uses_library.push(lib);
+            }
+        }
+        for act in activities {
+            if let Some(existing) = act.name.as_ref().and_then(|name| {
+                self.activities
+                    .iter_mut()
+                    .find(|a| a.name.as_deref() == Some(name.as_str()))
+            }) {
+                *existing = act;
+            } else {
+                self.activities.push(act);
+            }
+        }
+        for prov in providers {
+            if let Some(existing) = prov.name.as_ref().and_then(|name| {
+                self.providers
+                    .iter_mut()
+                    .find(|p| p.name.as_deref() == Some(name.as_str()))
+            }) {
+                *existing = prov;
+            } else {
+                self.providers.push(prov);
+            }
+        }
+        for meta in meta_data {
+            if let Some(existing) = meta.name.as_ref().and_then(|name| {
+                self.meta_data
+                    .iter_mut()
+                    .find(|m| m.name.as_deref() == Some(name.as_str()))
+            }) {
+                *existing = meta;
+            } else {
+                self.meta_data.push(meta);
+            }
+        }
+        for svc in services {
+            if let Some(existing) = self.services.iter_mut().find(|s| s.name == svc.name) {
+                *existing = svc;
+            } else {
+                self.services.push(svc);
+            }
+        }
+        for rcv in receivers {
+            if let Some(existing) = self.receivers.iter_mut().find(|r| r.name == rcv.name) {
+                *existing = rcv;
+            } else {
+                self.receivers.push(rcv);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -476,4 +710,153 @@ pub struct AndroidProviderDescriptor {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub meta_data: Vec<AndroidMetaDataDescriptor>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AndroidServiceDescriptor {
+    #[serde(rename(serialize = "@android:name"))]
+    pub name: String,
+    #[serde(
+        rename(serialize = "@android:exported"),
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exported: Option<bool>,
+    #[serde(
+        rename(serialize = "@android:permission"),
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub permission: Option<String>,
+    #[serde(
+        rename(serialize = "@android:foregroundServiceType"),
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub foreground_service_type: Option<String>,
+    #[serde(
+        rename(serialize = "@android:enabled"),
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        rename(serialize = "@android:directBootAware"),
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub direct_boot_aware: Option<bool>,
+    #[serde(
+        rename(serialize = "intent-filter"),
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub intent_filters: Vec<AndroidIntentFilterDescriptor>,
+    #[serde(
+        rename(serialize = "meta-data"),
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub meta_data: Vec<AndroidMetaDataDescriptor>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AndroidReceiverDescriptor {
+    #[serde(rename(serialize = "@android:name"))]
+    pub name: String,
+    #[serde(
+        rename(serialize = "@android:exported"),
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exported: Option<bool>,
+    #[serde(
+        rename(serialize = "@android:permission"),
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub permission: Option<String>,
+    #[serde(
+        rename(serialize = "@android:enabled"),
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        rename(serialize = "@android:directBootAware"),
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub direct_boot_aware: Option<bool>,
+    #[serde(
+        rename(serialize = "intent-filter"),
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub intent_filters: Vec<AndroidIntentFilterDescriptor>,
+    #[serde(
+        rename(serialize = "meta-data"),
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub meta_data: Vec<AndroidMetaDataDescriptor>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AndroidQueriesDescriptor {
+    #[serde(
+        rename(serialize = "package"),
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_query_package_list"
+    )]
+    pub packages: Vec<String>,
+    #[serde(
+        rename(serialize = "intent"),
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub intents: Vec<AndroidIntentFilterDescriptor>,
+    #[serde(
+        rename(serialize = "provider"),
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_query_provider_list"
+    )]
+    pub providers: Vec<String>,
+}
+
+fn serialize_query_package_list<S>(packages: &[String], ser: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    #[derive(Serialize)]
+    struct QueryPackageItem<'a> {
+        #[serde(rename = "@android:name")]
+        name: &'a str,
+    }
+    let mut seq_ser = ser.serialize_seq(Some(packages.len()))?;
+    for item in packages {
+        seq_ser.serialize_element(&QueryPackageItem { name: item })?;
+    }
+    seq_ser.end()
+}
+
+fn serialize_query_provider_list<S>(providers: &[String], ser: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    #[derive(Serialize)]
+    struct QueryProviderItem<'a> {
+        #[serde(rename = "@android:authorities")]
+        authorities: &'a str,
+    }
+    let mut seq_ser = ser.serialize_seq(Some(providers.len()))?;
+    for item in providers {
+        seq_ser.serialize_element(&QueryProviderItem { authorities: item })?;
+    }
+    seq_ser.end()
 }

@@ -1,15 +1,21 @@
 pub mod axml_encoder;
 pub mod manifest_dom;
 pub mod merger;
+pub mod typed_values;
 
-pub use axml_encoder::{compile_manifest, compile_xml, compile_xml_with_symbols};
+pub use axml_encoder::{
+    compile_manifest, compile_xml, compile_xml_with_options, compile_xml_with_symbols, XmlChild,
+};
 pub use manifest_dom::{
     ActivityComponentDescriptor, AndroidApplicationDescriptor, AndroidCustomPermissionDescriptor,
     AndroidFeatureDescriptor, AndroidIntentFilterDataDescriptor, AndroidIntentFilterDescriptor,
     AndroidMetaDataDescriptor, AndroidPermissionDescriptor, AndroidProviderDescriptor,
-    AndroidSdkDescriptor, AndroidVersionCode, AndroidXmlManifestDescriptor,
+    AndroidQueriesDescriptor, AndroidReceiverDescriptor, AndroidSdkDescriptor,
+    AndroidServiceDescriptor, AndroidUsesLibraryDescriptor, AndroidVersionCode,
+    AndroidXmlManifestDescriptor,
 };
 pub use merger::{collect_aar_file_resources, collect_aar_strings, merge_manifests};
+pub use typed_values::{CompiledAttrValue, Strictness};
 
 pub fn encode_xml_document_to_axml(
     xml: &str,

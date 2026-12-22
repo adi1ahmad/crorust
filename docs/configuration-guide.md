@@ -28,8 +28,9 @@ version = "1.0.0"
 # Monotonically increasing integer version code for app stores (Google Play, iOS App Store)
 version_code = 1
 
-# High-resolution application icon (PNG or SVG, recommended >= 512x512)
-# Automatically converted to Android mipmaps, Apple ICNS, Windows ICO/PRI, and Linux .DirIcon
+# Master application icon: PNG or WebP, square, at least 512x512 pixels
+# Automatically converted to Android mipmaps, Apple ICNS/asset catalog images,
+# Windows MSIX visual assets, and the Linux AppDir .DirIcon
 icon = "assets/icon.png"
 ```
 
@@ -43,7 +44,7 @@ Controls how external compilers, sysroots, and SDKs are provisioned and stored:
 [toolchain]
 # Cache storage scoping:
 # - "project" (default): Stages assets in <project_root>/.cache/crorust/ for strict isolation.
-# - "global": Shares assets in ~/.cache/crorust/ (or %LOCALAPPDATA%\crorust\cache\ on Windows).
+# - "global": Shares assets in ~/.cache/crorust/ (or %LOCALAPPDATA%\crorust on Windows).
 cache_scope = "project"
 
 # Explicit cache directory override (optional)
@@ -77,9 +78,15 @@ target_sdk = 34
 compile_sdk = 35
 
 # Build pipeline:
-# - false (default): Pure-Rust standalone pipeline (AXML, ARSC, Sig v2). 10x faster, zero JVM needed.
+# - false (default): Pure-Rust standalone pipeline (AXML/ProtoXML, ARSC, .9.png, Sig v2/v3/v3.1).
 # - true: Legacy Gradle wrapper fallback (uses hermetic Gradle 8.7 + Adoptium JDK 17).
 use_gradle = false
+
+# APK Signature Scheme v3/v3.1 key rotation (optional):
+# [android.signing]
+# lineage_path = "signing/lineage.bin"
+# legacy_v2_key_path = "signing/old-v2-key.pem"
+# rotation_min_sdk = 33               # Android 13+ v3.1 targeting
 
 # Enable Google GameActivity JNI bindings for low-latency graphics applications
 game_activity = false
@@ -121,8 +128,10 @@ bundle_identifier = "com.example.myapp"
 # Target device type: false for physical iPhone/iPad hardware; true for Apple Silicon / Intel Simulators
 simulator = false
 
-# Path to Apple mobile provisioning profile (.mobileprovision)
-# provisioning_profile = "certificates/AppStore.mobileprovision"
+# Apple provisioning profiles are not configured in manifest.toml.
+# Pass a path with `crorust build --provisioning-profile <PATH>`, or set
+# `CRORUST_PROVISIONING_PROFILE` to the Base64-encoded contents of the
+# `.mobileprovision` file (whitespace is ignored before decoding).
 
 # Path to precompiled Apple Asset Catalog (Assets.car)
 # assets_car = "assets/Assets.car"
@@ -138,11 +147,9 @@ minimum_system_version = "11.0"
 # Unique reverse-DNS bundle identifier
 bundle_identifier = "com.example.myapp"
 
-# macOS Application Category (e.g. "public.app-category.developer-tools")
-# category = "public.app-category.utilities"
-
-# Path to XML entitlements file for sandbox capabilities
-# entitlements = "entitlements.plist"
+# Optional Info.plist overrides (see the full reference in templates/minimal/manifest.toml)
+[macos.info]
+LSApplicationCategoryType = "public.app-category.utilities"
 ```
 
 ### Linux Desktop Configuration (`[linux]`)
@@ -154,10 +161,13 @@ bundle_identifier = "com.example.myapp"
 # - "musl": Compiles against static Musl libc (produces ultra-portable, self-contained binary).
 libc = "gnu"
 
-# SquashFS compression algorithm: "gzip" (fastest decompression) or "xz" (smallest file size)
+# SquashFS compression algorithm: "gzip" across both pure-rust (backhand) and system
+# (mksquashfs -comp gzip) backends, matching the FUSE-free crorust-runtime-stub for fast
+# ~40–70 ms cold-start extraction without libfuse.so.2.
 compression = "gzip"
 
-# SquashFS generator backend: "pure-rust" (backhand crate, default) or "system" (mksquashfs)
+# SquashFS generator backend: "auto" (prefers system mksquashfs -comp gzip for multi-core speed,
+# falls back to pure-rust backhand), "system", or "pure-rust"
 squashfs_backend = "auto"
 ```
 
@@ -171,14 +181,18 @@ sdk_version = "10.0.22621.0"
 # Publisher Distinguished Name (must match the subject DN of your signing certificate)
 publisher = "CN=My Organization, O=My Organization, C=US"
 
-# Package Identity Name used in AppxManifest.xml
-identity_name = "MyOrganization.MyApplication"
+# Optional RFC 3161 Authenticode timestamp server (szOID_RFC3161_counterSign 1.3.6.1.4.1.311.3.3.1)
+# timestamp_url = "http://timestamp.digicert.com"
 
-# Appx capabilities required by the application
-capabilities = [
-    "internetClient",
-    "runFullTrust"
-]
+# Optional AppxManifest.xml overrides
+[windows.manifest.identity]
+name = "MyOrganization.MyApplication"
+
+[[windows.manifest.capabilities]]
+capability = { name = "internetClient" }
+
+[[windows.manifest.capabilities]]
+restricted = { name = "runFullTrust" }
 ```
 
 ### WebAssembly Configuration (`[web]`)

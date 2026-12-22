@@ -1,4 +1,4 @@
-use crate::download::catalog::ToolCatalog;
+use crate::toolchain::catalog::ToolCatalog;
 use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::io::Read;

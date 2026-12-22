@@ -51,10 +51,10 @@ flowchart TD
 
 ## Core Features
 
-- **Pure-Rust PubGrub Algorithm**: Resolves transitive dependency trees, version constraints, and ranges with clear conflict diagnostics.
+- **Pure-Rust PubGrub Algorithm**: Resolves transitive dependency trees, version constraints, ranges, solve-time exclusions, and artifact classifiers with clear conflict diagnostics and structured `tracing` telemetry.
 - **Gradle-Free Android Packaging**: Extracts `.aar` packages to isolate bytecode, JNI native libraries, and resource manifests for direct consumption by the CroRust compiler pipeline.
 - **Multi-Repository Federation**: Concurrently queries Google Maven (`maven.google.com`), Maven Central (`repo1.maven.org`), and authenticated enterprise mirrors.
-- **Hermetic Caching**: Validates artifacts using cryptographic checksums (SHA-1 and SHA-256) and stores them in isolated scoped cache tiers.
+- **Hermetic Caching**: Validates artifacts using cryptographic checksums (SHA-1 and SHA-256), enforces metadata cache TTLs, and stores them in isolated scoped cache tiers.
 
 ---
 
@@ -64,23 +64,46 @@ Add `crorust-mvn` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crorust-mvn = "0.0.2"
+crorust-mvn = "0.0.3"
 ```
 
 ### Dependency Resolution Example
 
-```rust
-use crorust_mvn::resolver::{MavenDependencyResolver, DependencyCoordinate};
-use std::path::PathBuf;
+```rust,no_run
+use crorust_mvn::{Download, MavenCoordinates, RepositoryClient};
+use std::path::{Path, PathBuf};
+
+struct HttpDownload;
+
+impl Download for HttpDownload {
+    fn download(&self, url: &str, dest: &Path) -> anyhow::Result<()> {
+        let status = std::process::Command::new("curl")
+            .args(["-fsSL", "--output"])
+            .arg(dest)
+            .arg(url)
+            .status()?;
+        anyhow::ensure!(status.success(), "download failed for {url}");
+        Ok(())
+    }
+}
 
 fn resolve_androidx() -> anyhow::Result<()> {
-    let resolver = MavenDependencyResolver::new(PathBuf::from(".cache/crorust/mvn"));
-    
-    let coordinate = DependencyCoordinate::parse("androidx.appcompat:appcompat:1.6.1")?;
-    let resolved_artifacts = resolver.resolve_transitive(&[coordinate])?;
+    let mut resolver =
+        RepositoryClient::new(PathBuf::from(".cache/crorust/mvn"), HttpDownload)?;
+    resolver.add_default_repositories();
+
+    let resolved_artifacts = resolver.resolve_detailed(
+        MavenCoordinates::new("androidx.appcompat", "appcompat"),
+        "1.6.1".parse()?,
+    )?;
 
     for artifact in resolved_artifacts {
-        println!("Resolved: {} at {:?}", artifact.coordinate, artifact.local_path);
+        println!(
+            "Resolved {}:{} at {}",
+            artifact.coordinate,
+            artifact.version,
+            artifact.path.display()
+        );
     }
     Ok(())
 }

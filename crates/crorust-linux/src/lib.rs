@@ -34,11 +34,15 @@ pub mod appimage;
 pub mod manual {
     #![doc = include_str!("../docs/linux.md")]
 }
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
 pub mod portable;
 
 pub use appimage::{
-    assemble_linux_package, AppImageContainerBuilder, AppImageOptions, LinuxPackageSpec,
-    PackageOutputDescriptor, SquashfsBackend, SquashfsCompression, RUNTIME_AARCH64, RUNTIME_X86_64,
+    assemble_linux_package, verify_appimage_signature, AppImageContainerBuilder, AppImageOptions,
+    LinuxPackageSpec, PackageOutputDescriptor, SquashfsBackend, SquashfsCompression,
+    RUNTIME_AARCH64, RUNTIME_X86_64,
 };
 
 #[cfg(test)]
@@ -264,6 +268,7 @@ mod tests {
                 backend: SquashfsBackend::PureRust,
                 compression: SquashfsCompression::Gzip,
             }),
+            signing_identity: None,
         };
         assemble_linux_package(&spec)?;
 
@@ -298,6 +303,31 @@ mod tests {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn run_appimage_with_etxtbsy_retry(
+        bin: &Path,
+        args: &[&str],
+    ) -> std::io::Result<std::process::Output> {
+        // In multi-threaded Linux tests, a sibling thread spawning a subprocess (e.g. mksquashfs)
+        // can fork while this test's AppImage staging fd is still open for writing, briefly holding
+        // a writable fd in the child until execve() closes O_CLOEXEC descriptors. Retry transient
+        // ETXTBSY (os error 26) for a short window.
+        for attempt in 0..30 {
+            match std::process::Command::new(bin).args(args).output() {
+                Ok(output) => return Ok(output),
+                Err(err)
+                    if (err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                        || err.raw_os_error() == Some(26))
+                        && attempt < 29 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("loop returns on final attempt")
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn test_appimage_executes_and_reports_offset_on_linux_host() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
@@ -322,9 +352,7 @@ mod tests {
             },
         )?;
 
-        let offset_out = std::process::Command::new(&out)
-            .arg("--appimage-offset")
-            .output()?;
+        let offset_out = run_appimage_with_etxtbsy_retry(&out, &["--appimage-offset"])?;
         assert!(
             offset_out.status.success(),
             "--appimage-offset failed: {}",
@@ -336,9 +364,7 @@ mod tests {
         );
 
         // Verify normal execution and that argv[2] == "--appimage-version" is NOT intercepted
-        let run_out = std::process::Command::new(&out)
-            .args(["world", "--appimage-version"])
-            .output()?;
+        let run_out = run_appimage_with_etxtbsy_retry(&out, &["world", "--appimage-version"])?;
         assert!(
             run_out.status.success(),
             "AppImage execution failed: {}",

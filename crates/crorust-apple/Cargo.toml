@@ -3,6 +3,7 @@ name = "crorust-apple"
 description = "Library for assembling and codesigning macOS, iOS, visionOS, and tvOS app bundles for CroRust."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -18,25 +19,21 @@ rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 
 [dependencies]
 anyhow.workspace = true
-apple-codesign.workspace = true
-apple-dmg.workspace = true
-crorust-common.workspace = true
+crorust-common = { workspace = true, default-features = true }
+flate2.workspace = true
 hex.workspace = true
-icns.workspace = true
-pkcs8.workspace = true
 plist.workspace = true
-rasn.workspace = true
-rasn-cms.workspace = true
+rayon.workspace = true
 serde.workspace = true
+sha1.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
+unicode-normalization.workspace = true
 walkdir.workspace = true
-x509-certificate.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
-flate2.workspace = true
 image = { workspace = true, features = ["png"] }
-tempfile.workspace = true
 tracing-subscriber.workspace = true
 zip.workspace = true

@@ -1,13 +1,16 @@
 use crate::config::{AndroidPlatformConfig, RepositoryEntry};
 use crate::core::env::SessionExecutionContext;
-use crate::download::SdkToolchainFetcher;
+use crate::toolchain::SdkToolchainFetcher;
 use anyhow::{Context, Result};
 use crorust_android::AndroidAbi;
 use crorust_mvn::{
     DependencyRequirement, MavenCoordinates, ParallelAarUnpacker, RepositoryClient,
     RepositoryHttpCredentials, SemverVersion, GOOGLE_MAVEN, MAVEN_CENTRAL,
 };
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -120,7 +123,17 @@ impl<'a> AndroidMvnResolver<'a> {
     }
 
     pub fn resolve_and_unpack(&self, config: &AndroidPlatformConfig) -> Result<ResolvedArtifacts> {
-        if config.dependencies.is_empty() {
+        self.resolve_and_unpack_with_kotlin(config, false)
+    }
+
+    /// Resolves and unpacks Maven dependencies, injecting the pinned `kotlin-stdlib` root
+    /// dependency whenever Kotlin sources are present even if `config.dependencies` is empty.
+    pub fn resolve_and_unpack_with_kotlin(
+        &self,
+        config: &AndroidPlatformConfig,
+        has_kotlin_sources: bool,
+    ) -> Result<ResolvedArtifacts> {
+        if config.dependencies.is_empty() && !has_kotlin_sources {
             return Ok(ResolvedArtifacts::default());
         }
 
@@ -159,7 +172,7 @@ impl<'a> AndroidMvnResolver<'a> {
                                 url.clone(),
                                 RepositoryHttpCredentials::Basic {
                                     username: user,
-                                    password: pass,
+                                    password: zeroize::Zeroizing::new(pass),
                                 },
                             );
                             continue;
@@ -174,10 +187,16 @@ impl<'a> AndroidMvnResolver<'a> {
             .cargo_session()
             .package_root_path()
             .join(crorust_mvn::MAVEN_LOCKFILE_NAME);
-        let fingerprint = crorust_mvn::MavenLockfile::compute_root_fingerprint(
+        let root_exclusion_keys: Vec<String> = maven
+            .root_exclusions()
+            .iter()
+            .map(|ex| format!("{}:{}", ex.group, ex.name))
+            .collect();
+        let fingerprint = crorust_mvn::MavenLockfile::compute_root_fingerprint_with_exclusions(
             &config.dependencies,
             maven.repositories(),
             config.kotlin_version(),
+            &root_exclusion_keys,
         );
 
         let resolved = if let Some(locked) = crorust_mvn::MavenLockfile::load(&lockfile_path)?
@@ -246,8 +265,10 @@ impl<'a> AndroidMvnResolver<'a> {
         let mut artifacts = ResolvedArtifacts::default();
         let mut raw_jars = Vec::new();
         let mut aars_to_unpack = Vec::new();
-        let mut aar_dest_folders = Vec::new();
-        let mut active_stems = std::collections::HashSet::new();
+        let mut aar_dest_folders: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut active_stems = HashSet::new();
+        // Preserve deterministic collision-filtered JARs across incremental builds.
+        active_stems.insert("_filtered_jars".to_string());
 
         for file in files {
             let file_name = file
@@ -259,8 +280,10 @@ impl<'a> AndroidMvnResolver<'a> {
                 raw_jars.push(file.clone());
             } else if file_name.ends_with(".aar") {
                 let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("aar");
-                active_stems.insert(stem.to_string());
-                let dest_folder = dest_root.join(stem);
+                let path_hash = hex::encode(Sha256::digest(file.to_string_lossy().as_bytes()));
+                let unique_dir_name = format!("{stem}-{}", &path_hash[..8]);
+                active_stems.insert(unique_dir_name.clone());
+                let dest_folder = dest_root.join(&unique_dir_name);
                 let complete_marker = dest_folder.join(".complete");
 
                 if !complete_marker.exists() {
@@ -269,7 +292,7 @@ impl<'a> AndroidMvnResolver<'a> {
                     }
                     aars_to_unpack.push((file.clone(), dest_folder.clone()));
                 }
-                aar_dest_folders.push(dest_folder);
+                aar_dest_folders.push((dest_folder, file.clone()));
             }
         }
 
@@ -294,21 +317,23 @@ impl<'a> AndroidMvnResolver<'a> {
             }
         }
 
-        for dest_folder in aar_dest_folders {
+        let mut candidate_jars = Vec::new();
+        for (dest_folder, aar_source) in aar_dest_folders {
             let classes_jar = dest_folder.join("classes.jar");
             if classes_jar.exists() {
-                artifacts.classpath_jars.push(classes_jar);
+                candidate_jars.push(classes_jar);
             }
 
             let libs_dir = dest_folder.join("libs");
             if libs_dir.exists() && libs_dir.is_dir() {
                 if let Ok(entries) = std::fs::read_dir(&libs_dir) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if p.is_file() && p.extension().is_some_and(|ext| ext == "jar") {
-                            artifacts.classpath_jars.push(p);
-                        }
-                    }
+                    let mut lib_jars: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "jar"))
+                        .collect();
+                    lib_jars.sort();
+                    candidate_jars.extend(lib_jars);
                 }
             }
 
@@ -334,81 +359,264 @@ impl<'a> AndroidMvnResolver<'a> {
 
             let r_txt = dest_folder.join("R.txt");
             if r_txt.exists() && manifest.exists() {
-                if let Ok(pkg) = Self::extract_package_from_manifest(&manifest) {
-                    artifacts.r_txt_files.push((pkg, r_txt));
-                }
+                let pkg = Self::extract_package_from_manifest(&manifest).with_context(|| {
+                    format!(
+                        "Failed to read Java package from AAR `{}` (manifest `{}`)",
+                        aar_source.display(),
+                        manifest.display()
+                    )
+                })?;
+                artifacts.r_txt_files.push((pkg, r_txt));
             }
         }
 
-        let mut seen_classes = std::collections::HashSet::new();
-        for jar in &artifacts.classpath_jars {
-            if let Ok(file) = File::open(jar) {
-                if let Ok(mut archive) = zip::ZipArchive::new(file) {
-                    for i in 0..archive.len() {
-                        if let Ok(entry) = archive.by_index(i) {
-                            let name = entry.name();
-                            if name.ends_with(".class") && !name.ends_with("module-info.class") {
-                                seen_classes.insert(name.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        candidate_jars.extend(raw_jars);
 
-        for jar in raw_jars {
-            if let Ok(file) = File::open(&jar) {
-                if let Ok(mut archive) = zip::ZipArchive::new(file) {
-                    let mut has_classes = false;
-                    let mut has_collision = false;
-                    let mut current_classes = Vec::new();
-
-                    for i in 0..archive.len() {
-                        if let Ok(entry) = archive.by_index(i) {
-                            let name = entry.name();
-                            if name.ends_with(".class") && !name.ends_with("module-info.class") {
-                                has_classes = true;
-                                if seen_classes.contains(name) {
-                                    has_collision = true;
-                                    break;
-                                }
-                                current_classes.push(name.to_string());
-                            }
-                        }
-                    }
-
-                    if has_classes && !has_collision {
-                        seen_classes.extend(current_classes);
-                        artifacts.classpath_jars.push(jar);
-                    }
-                }
+        let filtered_dir = dest_root.join("_filtered_jars");
+        let mut seen_classes: HashMap<String, ([u8; 32], String)> = HashMap::new();
+        for jar in candidate_jars {
+            if let Some(effective_jar) =
+                Self::filter_and_register_jar(&jar, &filtered_dir, &mut seen_classes)?
+            {
+                artifacts.classpath_jars.push(effective_jar);
             }
         }
 
         Ok(artifacts)
     }
 
-    fn collect_jni_libs(&self, jni_dir: &Path, out: &mut Vec<(AndroidAbi, PathBuf)>) -> Result<()> {
-        for entry in std::fs::read_dir(jni_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                let abi_name = entry.file_name().to_string_lossy().to_string();
-                let target = match abi_name.as_str() {
-                    "arm64-v8a" => AndroidAbi::Arm64V8a,
-                    "armeabi-v7a" => AndroidAbi::ArmV7a,
-                    "x86_64" => AndroidAbi::X86_64,
-                    "x86" => AndroidAbi::X86,
-                    _ => continue,
-                };
+    fn is_tracked_class(name: &str) -> bool {
+        name.ends_with(".class")
+            && !name.ends_with("module-info.class")
+            && !name.starts_with("META-INF/versions/")
+    }
 
-                for lib_entry in std::fs::read_dir(&path)? {
-                    let lib_entry = lib_entry?;
-                    let lib_path = lib_entry.path();
-                    if lib_path.extension().is_some_and(|ext| ext == "so") {
-                        out.push((target, lib_path));
-                    }
+    fn is_jar_signature_entry(name: &str) -> bool {
+        if name.len() <= 9 || !name[..9].eq_ignore_ascii_case("META-INF/") {
+            return false;
+        }
+        let rest = &name[9..];
+        if rest.contains('/') {
+            return false;
+        }
+        let upper = rest.to_ascii_uppercase();
+        upper.ends_with(".SF")
+            || upper.ends_with(".RSA")
+            || upper.ends_with(".EC")
+            || upper.ends_with(".DSA")
+    }
+
+    fn filter_and_register_jar(
+        jar_path: &Path,
+        filtered_dir: &Path,
+        seen_classes: &mut HashMap<String, ([u8; 32], String)>,
+    ) -> Result<Option<PathBuf>> {
+        let file = File::open(jar_path).with_context(|| {
+            format!(
+                "Failed opening Maven JAR `{}` for classpath filtering",
+                jar_path.display()
+            )
+        })?;
+        let mut archive = zip::ZipArchive::new(file).with_context(|| {
+            format!(
+                "Failed parsing Maven JAR `{}` as ZIP archive",
+                jar_path.display()
+            )
+        })?;
+
+        let limits = crorust_common::ArchiveExtractionLimits::AAR_DEPENDENCY;
+        anyhow::ensure!(
+            archive.len() <= limits.max_entries,
+            "Maven JAR `{}` exceeds entry limit ({} > {})",
+            jar_path.display(),
+            archive.len(),
+            limits.max_entries
+        );
+
+        let jar_label = jar_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown.jar")
+            .to_string();
+
+        let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut total_bytes: u64 = 0;
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i).with_context(|| {
+                format!(
+                    "Failed reading entry #{i} from Maven JAR `{}`",
+                    jar_path.display()
+                )
+            })?;
+            if entry.is_dir() {
+                continue;
+            }
+            let raw_name = entry
+                .name()
+                .with_context(|| {
+                    format!(
+                        "Failed reading entry name #{i} from Maven JAR `{}`",
+                        jar_path.display()
+                    )
+                })?
+                .into_owned();
+            let normalized_name =
+                crorust_common::boundary_archive::normalize_zip_entry_path(Path::new(&raw_name))
+                    .with_context(|| {
+                        format!(
+                            "Maven JAR `{}` contains unsafe entry path `{raw_name}`",
+                            jar_path.display()
+                        )
+                    })?;
+
+            let remaining = limits.max_total_bytes.saturating_sub(total_bytes);
+            let cap = limits.max_entry_bytes.min(remaining);
+            let mut buf = Vec::new();
+            entry
+                .take(cap.saturating_add(1))
+                .read_to_end(&mut buf)
+                .with_context(|| {
+                    format!(
+                        "Failed reading `{normalized_name}` from Maven JAR `{}`",
+                        jar_path.display()
+                    )
+                })?;
+            anyhow::ensure!(
+                (buf.len() as u64) <= cap,
+                "Maven JAR `{}` entry `{normalized_name}` exceeds safety byte limit ({cap} bytes)",
+                jar_path.display()
+            );
+            total_bytes = total_bytes.saturating_add(buf.len() as u64);
+            entries.insert(normalized_name, buf);
+        }
+
+        let mut dropped_classes: HashSet<String> = HashSet::new();
+        let mut new_classes: Vec<(String, [u8; 32])> = Vec::new();
+        let mut colliding_count = 0usize;
+        let mut diff_bytecode_count = 0usize;
+        let mut first_prior_jar: Option<String> = None;
+        let mut has_services = false;
+
+        for (name, bytes) in &entries {
+            if name.starts_with("META-INF/services/") && name.len() > "META-INF/services/".len() {
+                has_services = true;
+            }
+            if !Self::is_tracked_class(name) {
+                continue;
+            }
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(&Sha256::digest(bytes));
+            if let Some((prev_hash, prev_jar)) = seen_classes.get(name) {
+                colliding_count += 1;
+                if prev_hash != &hash {
+                    diff_bytecode_count += 1;
                 }
+                if first_prior_jar.is_none() {
+                    first_prior_jar = Some(prev_jar.clone());
+                }
+                dropped_classes.insert(name.clone());
+            } else {
+                new_classes.push((name.clone(), hash));
+            }
+        }
+
+        let has_kept_classes = !new_classes.is_empty();
+        if colliding_count == 0 {
+            if !has_kept_classes && !has_services {
+                return Ok(None);
+            }
+            for (name, hash) in new_classes {
+                seen_classes.insert(name, (hash, jar_label.clone()));
+            }
+            return Ok(Some(jar_path.to_path_buf()));
+        }
+
+        let prior_label = first_prior_jar.as_deref().unwrap_or("earlier JAR");
+        if diff_bytecode_count > 0 {
+            tracing::warn!(
+                "JAR `{}` has {} colliding .class entries ({} with differing bytecode SHA-256) already provided by `{}` — filtering duplicates",
+                jar_path.display(),
+                colliding_count,
+                diff_bytecode_count,
+                prior_label
+            );
+        } else {
+            tracing::warn!(
+                "JAR `{}` has {} colliding .class entries (identical bytecode) already provided by `{}` — filtering duplicates",
+                jar_path.display(),
+                colliding_count,
+                prior_label
+            );
+        }
+
+        if !has_kept_classes && !has_services {
+            return Ok(None);
+        }
+
+        std::fs::create_dir_all(filtered_dir)?;
+        let stem = jar_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("filtered");
+        let path_hash = hex::encode(Sha256::digest(jar_path.to_string_lossy().as_bytes()));
+        let filtered_path = filtered_dir.join(format!("{stem}-{}.jar", &path_hash[..8]));
+
+        let out_file = File::create(&filtered_path)?;
+        let mut writer = zip::ZipWriter::new(out_file);
+        let deterministic_mtime = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0)
+            .expect("1980-01-01 00:00:00 is a valid DOS timestamp");
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(deterministic_mtime);
+
+        for (name, bytes) in &entries {
+            if dropped_classes.contains(name) || Self::is_jar_signature_entry(name) {
+                continue;
+            }
+            writer.start_file(name, opts)?;
+            writer.write_all(bytes)?;
+        }
+        writer.finish()?;
+
+        for (name, hash) in new_classes {
+            seen_classes.insert(name, (hash, jar_label.clone()));
+        }
+
+        Ok(Some(filtered_path))
+    }
+
+    fn collect_jni_libs(&self, jni_dir: &Path, out: &mut Vec<(AndroidAbi, PathBuf)>) -> Result<()> {
+        let mut abi_dirs: Vec<PathBuf> = std::fs::read_dir(jni_dir)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        abi_dirs.sort();
+
+        for path in abi_dirs {
+            let abi_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let target = match abi_name.as_str() {
+                "arm64-v8a" => AndroidAbi::Arm64V8a,
+                "armeabi-v7a" => AndroidAbi::ArmV7a,
+                "x86_64" => AndroidAbi::X86_64,
+                "x86" => AndroidAbi::X86,
+                _ => continue,
+            };
+
+            let mut lib_paths: Vec<PathBuf> = std::fs::read_dir(&path)?
+                .collect::<std::io::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "so"))
+                .collect();
+            lib_paths.sort();
+
+            for lib_path in lib_paths {
+                out.push((target, lib_path));
             }
         }
         Ok(())
@@ -424,15 +632,23 @@ impl<'a> AndroidMvnResolver<'a> {
             match reader.read_event_into(&mut buf) {
                 Ok(quick_xml::events::Event::Start(ref e))
                 | Ok(quick_xml::events::Event::Empty(ref e)) => {
-                    if e.name().as_ref() == b"manifest" {
+                    if e.name().as_ref() == "manifest" {
                         for attr in e.attributes() {
                             let attr =
                                 attr.map_err(|e| anyhow::anyhow!("XML attribute error: {}", e))?;
-                            if attr.key.as_ref() == b"package" {
+                            if attr.key.as_ref() == "package" {
                                 let val = attr
-                                    .unescape_value()
+                                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                     .map_err(|e| anyhow::anyhow!("XML decode error: {}", e))?;
-                                return Ok(val.into_owned());
+                                let val = val.into_owned();
+                                crate::android::compiler::validate_java_package_name(&val)
+                                    .with_context(|| {
+                                        format!(
+                                            "Invalid AAR Java package `{val}` in manifest `{}`",
+                                            manifest_path.display()
+                                        )
+                                    })?;
+                                return Ok(val);
                             }
                         }
                     }
@@ -452,7 +668,14 @@ impl<'a> AndroidMvnResolver<'a> {
         if let Some(start) = content.find("package=\"") {
             let rest = &content[start + 9..];
             if let Some(end) = rest.find('"') {
-                return Ok(rest[..end].to_string());
+                let val = rest[..end].to_string();
+                crate::android::compiler::validate_java_package_name(&val).with_context(|| {
+                    format!(
+                        "Invalid AAR Java package `{val}` in manifest `{}`",
+                        manifest_path.display()
+                    )
+                })?;
+                return Ok(val);
             }
         }
 
@@ -467,7 +690,7 @@ impl<'a> AndroidMvnResolver<'a> {
 mod tests {
     use super::*;
     use std::io::Write;
-    use zip::write::FileOptions;
+    use zip::write::SimpleFileOptions;
 
     #[test]
     fn test_unpack_aar_and_deduplicate_jars() -> Result<()> {
@@ -480,26 +703,26 @@ mod tests {
             let file = File::create(&aar_path)?;
             let mut zip = zip::ZipWriter::new(file);
 
-            zip.start_file("AndroidManifest.xml", FileOptions::default())?;
+            zip.start_file("AndroidManifest.xml", SimpleFileOptions::default())?;
             zip.write_all(b"<manifest package=\"com.example.lib\"></manifest>")?;
 
-            zip.start_file("R.txt", FileOptions::default())?;
+            zip.start_file("R.txt", SimpleFileOptions::default())?;
             zip.write_all(b"int string app_name 0x7f010001\n")?;
 
             let mut classes_jar_buf = Vec::new();
             {
                 let mut inner_zip = zip::ZipWriter::new(std::io::Cursor::new(&mut classes_jar_buf));
-                inner_zip.start_file("com/example/lib/Foo.class", FileOptions::default())?;
+                inner_zip.start_file("com/example/lib/Foo.class", SimpleFileOptions::default())?;
                 inner_zip.write_all(b"\xca\xfe\xba\xbe")?;
                 inner_zip.finish()?;
             }
-            zip.start_file("classes.jar", FileOptions::default())?;
+            zip.start_file("classes.jar", SimpleFileOptions::default())?;
             zip.write_all(&classes_jar_buf)?;
 
-            zip.start_file("jni/arm64-v8a/libnative.so", FileOptions::default())?;
+            zip.start_file("jni/arm64-v8a/libnative.so", SimpleFileOptions::default())?;
             zip.write_all(b"\x7fELF")?;
 
-            zip.start_file("res/values/strings.xml", FileOptions::default())?;
+            zip.start_file("res/values/strings.xml", SimpleFileOptions::default())?;
             zip.write_all(b"<resources></resources>")?;
 
             zip.finish()?;
@@ -509,7 +732,7 @@ mod tests {
         {
             let file = File::create(&colliding_jar_path)?;
             let mut zip = zip::ZipWriter::new(file);
-            zip.start_file("com/example/lib/Foo.class", FileOptions::default())?;
+            zip.start_file("com/example/lib/Foo.class", SimpleFileOptions::default())?;
             zip.write_all(b"\xca\xfe\xba\xbe")?;
             zip.finish()?;
         }
@@ -518,7 +741,7 @@ mod tests {
         {
             let file = File::create(&unique_jar_path)?;
             let mut zip = zip::ZipWriter::new(file);
-            zip.start_file("com/example/lib/Bar.class", FileOptions::default())?;
+            zip.start_file("com/example/lib/Bar.class", SimpleFileOptions::default())?;
             zip.write_all(b"\xca\xfe\xba\xbe")?;
             zip.finish()?;
         }
@@ -586,6 +809,280 @@ mod tests {
             .expect("kotlin-stdlib must be injected");
 
         assert_eq!(kotlin_dep.version.as_deref(), Some("[2.1.0]"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_android_mvn_resolves_kotlin_stdlib_with_empty_dependencies() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let resolver = AndroidMvnResolver::new_for_test(tmp.path().join("unpacked"));
+        let config = AndroidPlatformConfig::default();
+        assert!(config.dependencies.is_empty());
+
+        let root_deps = AndroidMvnResolver::build_root_dependencies(&config)?;
+        assert!(
+            root_deps.iter().any(|d| {
+                d.group.as_ref() == "org.jetbrains.kotlin" && d.name.as_ref() == "kotlin-stdlib"
+            }),
+            "kotlin-stdlib must always be injected as a root dependency"
+        );
+
+        let skipped = resolver.resolve_and_unpack_with_kotlin(&config, false)?;
+        assert!(
+            skipped.classpath_jars.is_empty(),
+            "empty dependencies without Kotlin sources must short-circuit"
+        );
+
+        // With Kotlin sources the resolver must proceed past the early return. The test
+        // resolver has no session context, so it fails with the explicit context diagnostic
+        // rather than reaching the network.
+        let err = resolver
+            .resolve_and_unpack_with_kotlin(&config, true)
+            .expect_err("empty dependencies with Kotlin sources must not short-circuit");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("SessionExecutionContext required for network resolution"),
+            "unexpected error: {message}"
+        );
+        Ok(())
+    }
+
+    fn write_zip_entries(path: &Path, entries: &[(&str, &[u8])]) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let f = File::create(path)?;
+        let mut w = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, data) in entries {
+            w.start_file(*name, opts)?;
+            w.write_all(data)?;
+        }
+        w.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_aar_unpack_disambiguates_same_stem_across_groups() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let unpack_dir = tmp.path().join("unpacked");
+        std::fs::create_dir_all(&unpack_dir)?;
+
+        // Two distinct groups sharing the exact same artifact filename `runtime-1.0.0.aar`
+        let aar_a = tmp.path().join("repo/androidx/lifecycle/runtime-1.0.0.aar");
+        let aar_b = tmp.path().join("repo/androidx/compose/runtime-1.0.0.aar");
+
+        let mut jar_a_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut jar_a_buf);
+            w.start_file(
+                "androidx/lifecycle/A.class",
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            w.write_all(b"classA")?;
+            w.finish()?;
+        }
+        let mut jar_b_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut jar_b_buf);
+            w.start_file(
+                "androidx/compose/B.class",
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            w.write_all(b"classB")?;
+            w.finish()?;
+        }
+
+        write_zip_entries(
+            &aar_a,
+            &[
+                ("classes.jar", jar_a_buf.get_ref()),
+                (
+                    "AndroidManifest.xml",
+                    br#"<manifest package="androidx.lifecycle.runtime"/>"#,
+                ),
+            ],
+        )?;
+        write_zip_entries(
+            &aar_b,
+            &[
+                ("classes.jar", jar_b_buf.get_ref()),
+                (
+                    "AndroidManifest.xml",
+                    br#"<manifest package="androidx.compose.runtime"/>"#,
+                ),
+            ],
+        )?;
+
+        let resolver = AndroidMvnResolver::new_for_test(unpack_dir.clone());
+        let artifacts = resolver.unpack_artifacts(&[aar_a, aar_b], &unpack_dir, true)?;
+
+        assert_eq!(
+            artifacts.manifest_files.len(),
+            2,
+            "Both same-stem AARs must unpack into distinct directories"
+        );
+        assert_ne!(
+            artifacts.manifest_files[0].parent(),
+            artifacts.manifest_files[1].parent(),
+            "Unpack directories must be disambiguated by path hash"
+        );
+        assert_eq!(artifacts.classpath_jars.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_jar_class_collision_filters_duplicates_and_preserves_unique_classes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let unpack_dir = tmp.path().join("unpacked");
+        std::fs::create_dir_all(&unpack_dir)?;
+
+        let jar_a = tmp.path().join("repo/lib-a-1.0.jar");
+        let jar_b = tmp.path().join("repo/lib-b-1.0.jar");
+
+        write_zip_entries(
+            &jar_a,
+            &[
+                ("com/example/Shared.class", b"bytecode-v1"),
+                ("com/example/OnlyA.class", b"only-a"),
+            ],
+        )?;
+        write_zip_entries(
+            &jar_b,
+            &[
+                ("com/example/Shared.class", b"bytecode-v2-different"),
+                ("com/example/OnlyB.class", b"only-b"),
+                ("META-INF/CERT.SF", b"stale-sig-file"),
+                ("META-INF/CERT.RSA", b"stale-sig-block"),
+            ],
+        )?;
+
+        let resolver = AndroidMvnResolver::new_for_test(unpack_dir.clone());
+        let artifacts =
+            resolver.unpack_artifacts(&[jar_a.clone(), jar_b.clone()], &unpack_dir, true)?;
+
+        assert_eq!(
+            artifacts.classpath_jars.len(),
+            2,
+            "Colliding JAR with unique classes must be filtered rather than dropped"
+        );
+        assert_eq!(artifacts.classpath_jars[0], jar_a);
+        let filtered_jar = &artifacts.classpath_jars[1];
+        assert_ne!(filtered_jar, &jar_b);
+        assert!(
+            filtered_jar.starts_with(unpack_dir.join("_filtered_jars")),
+            "Filtered JAR must live under _filtered_jars"
+        );
+
+        let f = File::open(filtered_jar)?;
+        let mut archive = zip::ZipArchive::new(f)?;
+        let mut names = Vec::new();
+        for i in 0..archive.len() {
+            let entry = archive.by_index(i)?;
+            names.push(entry.name()?.into_owned());
+        }
+        assert!(names.contains(&"com/example/OnlyB.class".to_string()));
+        assert!(
+            !names.contains(&"com/example/Shared.class".to_string()),
+            "Colliding .class must be stripped from filtered JAR"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.ends_with(".SF") || n.ends_with(".RSA")),
+            "JAR signature files must be stripped when filtering classes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_filter_and_register_jar_rejects_traversal_entry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let jar = tmp.path().join("traversal.jar");
+        write_zip_entries(&jar, &[("../escape.class", b"evil-bytes")])?;
+
+        let filtered_dir = tmp.path().join("filtered");
+        let mut seen_classes = HashMap::new();
+        let err =
+            AndroidMvnResolver::filter_and_register_jar(&jar, &filtered_dir, &mut seen_classes)
+                .expect_err("JAR entry traversing out of the archive root must be rejected");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("unsafe entry path"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            !filtered_dir.exists(),
+            "no filtered JAR may be synthesized for a rejected JAR"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_filter_and_register_jar_rejects_corrupt_jar() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let jar = tmp.path().join("corrupt.jar");
+        std::fs::write(&jar, b"this is not a ZIP archive")?;
+
+        let filtered_dir = tmp.path().join("filtered");
+        let mut seen_classes = HashMap::new();
+        let err =
+            AndroidMvnResolver::filter_and_register_jar(&jar, &filtered_dir, &mut seen_classes)
+                .expect_err("corrupt JAR must return a contextual error instead of Ok(None)");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("Failed parsing Maven JAR"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("corrupt.jar"),
+            "error must name the offending JAR, got: {message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_unpack_aar_rejects_invalid_manifest_package() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let unpack_dir = tmp.path().join("unpacked");
+        std::fs::create_dir_all(&unpack_dir)?;
+
+        let aar = tmp.path().join("evil-package.aar");
+        let mut classes_jar = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut classes_jar);
+            zip.start_file(
+                "com/example/lib/Foo.class",
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            zip.write_all(b"\xca\xfe\xba\xbe")?;
+            zip.finish()?;
+        }
+        write_zip_entries(
+            &aar,
+            &[
+                (
+                    "AndroidManifest.xml",
+                    br#"<manifest package="../../escape"/>"#,
+                ),
+                ("R.txt", b"int string app_name 0x7f010001\n"),
+                ("classes.jar", classes_jar.get_ref()),
+            ],
+        )?;
+
+        let resolver = AndroidMvnResolver::new_for_test(unpack_dir.clone());
+        let err = resolver
+            .unpack_artifacts(&[aar], &unpack_dir, false)
+            .expect_err("invalid AAR manifest package must be rejected at extraction");
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("Invalid AAR Java package"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("evil-package.aar"),
+            "error must name the offending AAR, got: {message}"
+        );
         Ok(())
     }
 }

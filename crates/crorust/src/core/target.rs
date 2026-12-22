@@ -214,7 +214,9 @@ impl fmt::Display for AppleTargetEnv {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum LinuxLibcVariant {
     #[default]
@@ -402,7 +404,14 @@ pub struct SessionBuildTarget {
     pub(crate) signer: Option<IdentityKeypair>,
     pub(crate) provisioning_profile: Option<Vec<u8>>,
     pub(crate) api_key: Option<PathBuf>,
+    pub(crate) timestamp_url: Option<String>,
     pub(crate) android_gradle: bool,
+    pub(crate) android_lineage_path: Option<PathBuf>,
+    pub(crate) android_legacy_v2_signer_path: Option<PathBuf>,
+    pub(crate) android_signing_scheme: Option<crate::config::AndroidSigningSchemeConfig>,
+    pub(crate) android_rsa_pss: bool,
+    pub(crate) android_rotation_min_sdk: Option<u32>,
+    pub(crate) allow_debug_signing: bool,
 }
 
 impl SessionBuildTarget {
@@ -487,7 +496,42 @@ impl SessionBuildTarget {
     }
 
     #[inline]
+    pub fn windows_timestamp_url(&self) -> Option<&str> {
+        self.timestamp_url.as_deref()
+    }
+
+    #[inline]
     pub fn is_android_gradle_enabled(&self) -> bool {
         self.android_gradle
+    }
+
+    #[inline]
+    pub fn android_lineage_path(&self) -> Option<&Path> {
+        self.android_lineage_path.as_deref()
+    }
+
+    #[inline]
+    pub fn android_legacy_v2_signer_path(&self) -> Option<&Path> {
+        self.android_legacy_v2_signer_path.as_deref()
+    }
+
+    #[inline]
+    pub fn android_signing_scheme(&self) -> Option<crate::config::AndroidSigningSchemeConfig> {
+        self.android_signing_scheme
+    }
+
+    #[inline]
+    pub fn android_rsa_pss(&self) -> bool {
+        self.android_rsa_pss
+    }
+
+    #[inline]
+    pub fn android_rotation_min_sdk(&self) -> Option<u32> {
+        self.android_rotation_min_sdk
+    }
+
+    #[inline]
+    pub fn allow_debug_signing(&self) -> bool {
+        self.allow_debug_signing
     }
 }

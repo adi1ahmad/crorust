@@ -4,7 +4,8 @@ pub mod metadata;
 
 pub use cache::{CachedMetadataEntry, PersistentMavenCache};
 pub use client::{
-    Download, DownloadBatchItem, RemoteArtifactRepository, RepositoryClient,
-    RepositoryHttpCredentials, ResolvedArtifact, GOOGLE_MAVEN, GRADLE_PLUGIN_PORTAL, MAVEN_CENTRAL,
+    Download, DownloadBatchItem, DownloadError, ExpectedChecksum, RemoteArtifactRepository,
+    RepositoryClient, RepositoryHttpCredentials, ResolvedArtifact, GOOGLE_MAVEN,
+    GRADLE_PLUGIN_PORTAL, MAVEN_CENTRAL,
 };
 pub use metadata::{MavenMetadataDocument, ReleaseTimeline, VersionEnumeration};

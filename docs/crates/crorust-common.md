@@ -20,8 +20,9 @@ flowchart TB
         Overlay["fs::generate_clang_vfs_overlay<br/><i>YAML virtual mount mapping</i>"]
     end
 
-    subgraph Security["Development Cryptography"]
-        Key["identity_keypair::IdentityKeypair<br/><i>RSA-2048 & self-signed X.509</i>"]
+    subgraph Security["Cryptography & Signing Primitives"]
+        Key["crypto::IdentityKeypair<br/><i>RSA / ECDSA (P-256/P-384, SEC1) & X.509</i>"]
+        CMS["crypto::cms / tsa / csr<br/><i>Canonical DER CMS, RFC 3161 TSA, PKCS#10 CSR</i>"]
     end
 
     Archives & ELF & VFS & Security --> CrorustEngine["crorust & Platform Bundlers"]
@@ -40,7 +41,7 @@ Operating systems that memory-map native libraries directly out of archives (suc
 
 Standard ZIP libraries compute alignment on compressed data sizes, but cannot account for the variable-length ZIP Local File Header preceding each file.
 
-[`boundary_archive::AlignedArchiveSink`](../../crates/crorust-common/src/boundary_archive.rs) solves this dynamically:
+[`boundary_archive::AlignedArchiveSink`](https://github.com/adi1ahmad/crorust/blob/main/crates/crorust-common/src/boundary_archive.rs) solves this dynamically:
 1. Tracks the current absolute byte position in the output file: $\text{pos}$.
 2. Determines the base length of the standard ZIP Local File Header:
    $$\text{base\_header} = 30 + \text{filename.len}()$$
@@ -56,7 +57,7 @@ Standard ZIP libraries compute alignment on compressed data sizes, but cannot ac
 
 When packaging native libraries into application bundles (such as an Android APK or Linux AppDir), the bundler must identify which shared libraries the main binary depends on.
 
-[`elf_resolver::read_elf_dt_needed_direct`](../../crates/crorust-common/src/elf_resolver.rs):
+[`elf_resolver::read_elf_dt_needed_direct`](https://github.com/adi1ahmad/crorust/blob/main/crates/crorust-common/src/elf_resolver.rs):
 1. Reads the ELF 64-bit/32-bit header to find program headers (`e_phoff`).
 2. Iterates through program headers to locate the `PT_DYNAMIC` segment.
 3. Traverses dynamic entries looking for `DT_NEEDED` tags containing string table offsets.
@@ -70,7 +71,7 @@ On macOS and Windows, filesystems are case-insensitive by default. SDK headers f
 
 When compiling on Linux (case-sensitive ext4), Clang fails if the file on disk is named `foundation.h` or `Windows.h`.
 
-[`fs::generate_clang_vfs_overlay`](../../crates/crorust-common/src/fs.rs):
+[`fs::generate_clang_vfs_overlay`](https://github.com/adi1ahmad/crorust/blob/main/crates/crorust-common/src/fs.rs):
 1. Scans the sysroot directory tree.
 2. Emits a Clang YAML VFS overlay:
    ```yaml

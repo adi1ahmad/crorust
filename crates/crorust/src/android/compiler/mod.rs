@@ -2,6 +2,7 @@ mod r_bytecode;
 mod r_generator;
 
 pub use r_bytecode::RClassBytecodeWriter;
+pub(crate) use r_generator::validate_java_package_name;
 pub use r_generator::RClassGenerator;
 
 /// Quotes and escapes an argument token for JVM `@argfile` response files (`kotlinc` / `javac`).
@@ -51,7 +52,14 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         config: &AndroidPlatformConfig,
         artifacts: &ResolvedArtifacts,
     ) -> Result<(Vec<PathBuf>, Option<crorust_android::ResourceSymbols>)> {
-        let kotlin_src_dir = self.env.cargo_session().package_root_path().join("kotlin");
+        let pkg_root = self.env.cargo_session().package_root_path();
+        let kotlin_src_dir = pkg_root.join("kotlin");
+        let app_res_dir = pkg_root.join("res");
+        let root_package = config.manifest.package.as_deref().unwrap_or("app");
+        let has_resources = !artifacts.r_txt_files.is_empty()
+            || !artifacts.res_dirs.is_empty()
+            || app_res_dir.is_dir();
+
         let mut sorted_r_txt: Vec<_> = artifacts.r_txt_files.iter().collect();
         sorted_r_txt.sort_by(|(pkg_a, path_a), (pkg_b, path_b)| {
             pkg_a.cmp(pkg_b).then_with(|| path_a.cmp(path_b))
@@ -62,35 +70,8 @@ impl<'a> AndroidBytecodeCompiler<'a> {
                 r_concat.push_str(&content);
             }
         }
-        let min_sdk = config
-            .min_sdk
-            .or(config.manifest.sdk.min_sdk_version)
-            .unwrap_or(23);
-        let desugar_enabled = min_sdk < 26;
-        let desugar_rules_hash = if desugar_enabled {
-            crate::download::catalog::ToolCatalog::get_desugar_jdk_libs_config("2.1.4")
-                .map(|a| a.sha256.to_string())
-        } else {
-            None
-        };
-        let deps_for_stamp = deps_with_lockfile(
-            &config.dependencies,
-            self.env.cargo_session().package_root_path(),
-        );
-        let root_package = config.manifest.package.as_deref().unwrap_or("app");
-        let stamp = crate::packaging_cache::AndroidBytecodeStamp::compute(
-            std::slice::from_ref(&kotlin_src_dir),
-            &deps_for_stamp,
-            &r_concat,
-            min_sdk,
-            config.manifest.sdk.target_sdk_version.unwrap_or(34),
-            desugar_enabled,
-            desugar_rules_hash,
-            root_package,
-            config.jvm_target(),
-            config.kotlin_version(),
-        )?;
-        let current_fp = stamp.fingerprint();
+        let stamp = crate::packaging::android::compute_android_bytecode_stamp(self.env, &r_concat)?;
+        let current_fp = stamp.fingerprint()?;
         let stamp_file = self.dex_out_dir.join(".dex_stamp");
 
         if stamp_file.is_file() && self.dex_out_dir.join("classes.dex").is_file() {
@@ -105,9 +86,12 @@ impl<'a> AndroidBytecodeCompiler<'a> {
                     }
                     cached_dex.sort();
                     if !cached_dex.is_empty() {
-                        let symbols = if !artifacts.r_txt_files.is_empty() {
-                            let generator = RClassGenerator::parse(&artifacts.r_txt_files)?;
-                            Some(generator.export_resource_symbols())
+                        let symbols = if has_resources {
+                            Some(build_resource_symbols(
+                                artifacts,
+                                &app_res_dir,
+                                root_package,
+                            )?)
                         } else {
                             None
                         };
@@ -132,10 +116,12 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         }
         std::fs::create_dir_all(&self.dex_out_dir)?;
 
-        let root_package = config.manifest.package.as_deref().unwrap_or("app");
-
-        let symbols = if !artifacts.r_txt_files.is_empty() {
-            Some(self.generate_and_compile_r_classes(artifacts, root_package)?)
+        let symbols = if has_resources {
+            Some(self.generate_and_compile_r_classes_with_res(
+                artifacts,
+                &app_res_dir,
+                root_package,
+            )?)
         } else {
             None
         };
@@ -165,8 +151,22 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         artifacts: &ResolvedArtifacts,
         root_package: &str,
     ) -> Result<crorust_android::ResourceSymbols> {
+        let app_res_dir = self.env.cargo_session().package_root_path().join("res");
+        self.generate_and_compile_r_classes_with_res(artifacts, &app_res_dir, root_package)
+    }
+
+    pub fn generate_and_compile_r_classes_with_res(
+        &self,
+        artifacts: &ResolvedArtifacts,
+        app_res_dir: &Path,
+        root_package: &str,
+    ) -> Result<crorust_android::ResourceSymbols> {
+        let table_ir = build_merged_resource_table(artifacts, app_res_dir, root_package)?;
         let mut generator = RClassGenerator::parse(&artifacts.r_txt_files)?;
-        let symbols = generator.export_resource_symbols();
+        if let Some(ref ir) = table_ir {
+            generator.merge_resource_table_ir(ir, root_package);
+        }
+        let symbols = generator.export_resource_symbols_with_ir(table_ir)?;
 
         generator.emit_bytecode(&self.classes_out_dir, root_package)?;
         tracing::info!("Synthesized R.class bytecode in pure Rust (bypassing javac)");
@@ -181,9 +181,9 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         if let Some(local_jdk) = self.env.locate_java_jdk() {
             Ok(local_jdk)
         } else if let Some(jdk_artifact) =
-            crate::download::catalog::ToolCatalog::get_jdk(host_platform, host_arch)
+            crate::toolchain::catalog::ToolCatalog::get_jdk(host_platform, host_arch)
         {
-            let tool_mgr = crate::download::manager::ToolManager::new(self.env)?;
+            let tool_mgr = crate::toolchain::manager::ToolManager::new(self.env)?;
             tool_mgr.ensure_tool(&jdk_artifact)
         } else {
             anyhow::bail!("No compatible Java JDK 17 found on host or available in ToolCatalog");
@@ -207,7 +207,7 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         let jdk_dir = self.locate_jdk()?;
         let sdk_dir = self.env.locate_android_sdk();
 
-        let mut synth = crate::download::env::EnvSynthesizer::new();
+        let mut synth = crate::toolchain::env::EnvSynthesizer::new();
         synth
             .prepend_path(jdk_dir.join("bin"))
             .set_var("JAVA_HOME", &jdk_dir)
@@ -363,10 +363,10 @@ impl<'a> AndroidBytecodeCompiler<'a> {
     }
 
     fn ensure_desugar_tools(&self) -> Result<DesugarTools> {
-        let tool_mgr = crate::download::manager::ToolManager::new(self.env)?;
+        let tool_mgr = crate::toolchain::manager::ToolManager::new(self.env)?;
 
         let config_artifact =
-            crate::download::catalog::ToolCatalog::get_desugar_jdk_libs_config("2.1.4")
+            crate::toolchain::catalog::ToolCatalog::get_desugar_jdk_libs_config("2.1.4")
                 .context("desugar_jdk_libs_configuration 2.1.4 not found in catalog")?;
         let config_dir = tool_mgr.ensure_tool(&config_artifact)?;
         let desugar_json = config_dir
@@ -394,7 +394,7 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         }
         config_classes.sort();
 
-        let libs_artifact = crate::download::catalog::ToolCatalog::get_desugar_jdk_libs("2.1.4")
+        let libs_artifact = crate::toolchain::catalog::ToolCatalog::get_desugar_jdk_libs("2.1.4")
             .context("desugar_jdk_libs 2.1.4 not found in catalog")?;
         let libs_dir = tool_mgr.ensure_tool(&libs_artifact)?;
         let desugar_jdk_libs_jar = libs_dir.join("desugar_jdk_libs.jar");
@@ -418,10 +418,7 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         artifacts: &ResolvedArtifacts,
     ) -> Result<Vec<PathBuf>> {
         let android_jar = self.env.resolve_android_jar();
-        let min_sdk_val = config
-            .min_sdk
-            .or(config.manifest.sdk.min_sdk_version)
-            .unwrap_or(23);
+        let min_sdk_val = config.resolved_sdk_levels().min_sdk;
         let min_sdk = min_sdk_val.to_string();
 
         let desugar_tools = if min_sdk_val < 26 {
@@ -431,13 +428,13 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         };
 
         let (r8_jar, use_r8_jar) = if desugar_tools.is_some() {
-            let artifact = crate::download::catalog::ToolCatalog::get_r8("9.5.26")
+            let artifact = crate::toolchain::catalog::ToolCatalog::get_r8("9.5.26")
                 .context("r8 9.5.26 not found in catalog for standalone desugaring")?;
-            let tool_mgr = crate::download::manager::ToolManager::new(self.env)?;
+            let tool_mgr = crate::toolchain::manager::ToolManager::new(self.env)?;
             let r8_dir = tool_mgr.ensure_tool(&artifact)?;
             (r8_dir.join("r8.jar"), true)
-        } else if let Some(artifact) = crate::download::catalog::ToolCatalog::get_r8("9.5.26") {
-            let tool_mgr = crate::download::manager::ToolManager::new(self.env)?;
+        } else if let Some(artifact) = crate::toolchain::catalog::ToolCatalog::get_r8("9.5.26") {
+            let tool_mgr = crate::toolchain::manager::ToolManager::new(self.env)?;
             if let Ok(r8_dir) = tool_mgr.ensure_tool(&artifact) {
                 (r8_dir.join("r8.jar"), true)
             } else {
@@ -606,8 +603,8 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         }
 
         let kotlin_ver = config.kotlin_version.as_deref().unwrap_or("2.1.0");
-        if let Some(artifact) = crate::download::catalog::ToolCatalog::get_kotlinc(kotlin_ver) {
-            let tool_mgr = crate::download::manager::ToolManager::new(self.env)?;
+        if let Some(artifact) = crate::toolchain::catalog::ToolCatalog::get_kotlinc(kotlin_ver) {
+            let tool_mgr = crate::toolchain::manager::ToolManager::new(self.env)?;
             let root = tool_mgr.ensure_tool(&artifact)?;
             let bin = if cfg!(target_os = "windows") {
                 root.join("bin").join("kotlinc.bat")
@@ -624,6 +621,95 @@ impl<'a> AndroidBytecodeCompiler<'a> {
             kotlin_ver
         );
     }
+}
+
+/// Builds the merged `ResourceTableIr` across topological AAR `res/` directories and the
+/// project's own `res/` directory (app `res/` last so it overrides library defaults), also
+/// registering any synthetic `<aapt:attr>` sibling XML resources so they receive real IDs.
+pub(crate) fn build_merged_resource_table(
+    artifacts: &ResolvedArtifacts,
+    app_res_dir: &Path,
+    root_package: &str,
+) -> Result<Option<crorust_android::ResourceTableIr>> {
+    let mut pkg_res_dirs: Vec<(String, PathBuf)> = Vec::new();
+    for res_dir in &artifacts.res_dirs {
+        let parent = res_dir.parent();
+        let pkg = parent
+            .and_then(|p| {
+                artifacts
+                    .r_txt_files
+                    .iter()
+                    .find(|(_, r_path)| r_path.parent() == Some(p))
+                    .map(|(pkg, _)| pkg.clone())
+            })
+            .unwrap_or_else(|| root_package.to_string());
+        pkg_res_dirs.push((pkg, res_dir.clone()));
+    }
+    if app_res_dir.is_dir() {
+        pkg_res_dirs.push((root_package.to_string(), app_res_dir.to_path_buf()));
+    }
+    if pkg_res_dirs.is_empty() {
+        return Ok(None);
+    }
+
+    let mut ir = crorust_android::ResourceTableIr::parse_res_dirs(&pkg_res_dirs)?;
+
+    // Register any `<aapt:attr>` inline sibling resources into `ir` so they get real 0x7f IDs.
+    let all_dirs: Vec<PathBuf> = pkg_res_dirs.iter().map(|(_, p)| p.clone()).collect();
+    let file_map = crorust_android::manifest::collect_aar_file_resources(&all_dirs)?;
+    for ((res_type, qualifier, base_name), (src_path, apk_rel_path)) in &file_map {
+        if res_type == "raw" || !src_path.extension().is_some_and(|e| e == "xml") {
+            continue;
+        }
+        let Ok(raw_bytes) = std::fs::read(src_path) else {
+            continue;
+        };
+        if crorust_android::is_binary_axml(&raw_bytes) {
+            continue;
+        }
+        let Ok(xml_str) = std::str::from_utf8(&raw_bytes) else {
+            continue;
+        };
+        if let Ok(split) = crorust_android::split_aapt_inline_attrs(xml_str, res_type, base_name) {
+            if !split.synthetic_siblings.is_empty() {
+                let cfg =
+                    crorust_android::ResourceConfig::parse_qualifier(qualifier).unwrap_or_default();
+                let folder = apk_rel_path
+                    .strip_prefix("res/")
+                    .and_then(|r| r.split_once('/'))
+                    .map(|(f, _)| f)
+                    .unwrap_or(res_type.as_str());
+                for (sib_name, _) in split.synthetic_siblings {
+                    ir.insert_entry(
+                        res_type.clone(),
+                        sib_name.clone(),
+                        cfg.clone(),
+                        crorust_android::ResourceValueIr::FileRef {
+                            relative_path: format!("res/{folder}/{sib_name}.xml"),
+                            is_proto_xml: true,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(Some(ir))
+}
+
+/// Reconstructs `ResourceSymbols` (including full merged `ResourceTableIr`) from `R.txt` files
+/// and `res/` directories — used on `.dex_stamp` cache hits so cached builds never lose `values.xml`.
+pub(crate) fn build_resource_symbols(
+    artifacts: &ResolvedArtifacts,
+    app_res_dir: &Path,
+    root_package: &str,
+) -> Result<crorust_android::ResourceSymbols> {
+    let table_ir = build_merged_resource_table(artifacts, app_res_dir, root_package)?;
+    let mut generator = RClassGenerator::parse(&artifacts.r_txt_files)?;
+    if let Some(ref ir) = table_ir {
+        generator.merge_resource_table_ir(ir, root_package);
+    }
+    generator.export_resource_symbols_with_ir(table_ir)
 }
 
 /// Combines manifest dependencies with the contents of `crorust-mvn.lock` (when present)

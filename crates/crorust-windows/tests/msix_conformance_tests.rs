@@ -1,5 +1,6 @@
 use anyhow::Result;
 use crorust_common::identity_keypair::IdentityKeypair;
+#[cfg(feature = "experimental-mrm")]
 use crorust_windows::mrm::{MrmPriPackage, MrmPriPackageBuilder};
 use crorust_windows::package::block_map::{
     deflate_blocks_sync_flush, MsixBlockMapDescriptor, APPX_BLOCKMAP_XMLNS,
@@ -99,7 +100,8 @@ fn test_msix_xml_root_tags_namespaces_and_blockmap_rules() -> Result<()> {
     assert_eq!(total_block_sum, deflated.len() as u64);
 
     // 5. Verify Authenticode P7X signature parses, passes MessageDigest check, and
-    //    that AXCD hashes strictly the pre-signature Central Directory bytes (excluding EOCD).
+    //    that AXCD hashes the pre-signature Central Directory bytes + pre-signature EOCD
+    //    (matching Windows AppxSip.dll).
     let mut p7x = Vec::new();
     zip.by_name("AppxSignature.p7x")?.read_to_end(&mut p7x)?;
     let digests = parse_authenticode_signature(&p7x)?;
@@ -116,10 +118,26 @@ fn test_msix_xml_root_tags_namespaces_and_blockmap_rules() -> Result<()> {
         // and ends at loc.cde_start (46 bytes fixed header + "AppxSignature.p7x".len()).
         let sig_cd_len = 46 + "AppxSignature.p7x".len();
         let pre_sig_cd = &cd_slice[..cd_slice.len() - sig_cd_len];
-        let expected_axcd: [u8; 32] = Sha256::digest(pre_sig_cd).into();
+        let sig_cd_header = &cd_slice[cd_slice.len() - sig_cd_len..];
+        let pre_sig_cd_start = u32::from_le_bytes(sig_cd_header[42..46].try_into()?);
+        let eocd = &raw_msix[loc.cde_start as usize..];
+        let total_entries = u16::from_le_bytes(eocd[10..12].try_into()?);
+        let pre_sig_entries = total_entries - 1;
+
+        let mut pre_sig_eocd = [0u8; 22];
+        pre_sig_eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+        pre_sig_eocd[8..10].copy_from_slice(&pre_sig_entries.to_le_bytes());
+        pre_sig_eocd[10..12].copy_from_slice(&pre_sig_entries.to_le_bytes());
+        pre_sig_eocd[12..16].copy_from_slice(&(pre_sig_cd.len() as u32).to_le_bytes());
+        pre_sig_eocd[16..20].copy_from_slice(&pre_sig_cd_start.to_le_bytes());
+
+        let mut hasher = Sha256::new();
+        hasher.update(pre_sig_cd);
+        hasher.update(pre_sig_eocd);
+        let expected_axcd: [u8; 32] = hasher.finalize().into();
         assert_eq!(
             digests.axcd, expected_axcd,
-            "AXCD must hash strictly pre-signature Central Directory bytes (excluding EOCD)"
+            "AXCD must hash pre-signature Central Directory bytes + pre-signature EOCD"
         );
     }
 
@@ -130,14 +148,15 @@ fn test_msix_xml_root_tags_namespaces_and_blockmap_rules() -> Result<()> {
 fn test_authenticode_detects_tampered_spc_indirect_data() -> Result<()> {
     let signer = IdentityKeypair::debug_identity();
     let digests = AuthenticodeDigests {
-        axpc: [0x11; 32],
-        axcd: [0x22; 32],
-        axct: [0x33; 32],
-        axbm: [0x44; 32],
+        algorithm: crorust_windows::MsixDigestAlgorithm::Sha256,
+        axpc: [0x11; 32].to_vec(),
+        axcd: [0x22; 32].to_vec(),
+        axct: [0x33; 32].to_vec(),
+        axbm: [0x44; 32].to_vec(),
         axci: None,
     };
     assert_eq!(
-        digests.encode_spc_payload().len(),
+        digests.encode_spc_payload()?.len(),
         148,
         "APPX SPC payload must be 148 bytes (omitting AXCI) when CodeIntegrity.cat is absent"
     );
@@ -157,12 +176,15 @@ fn test_authenticode_detects_tampered_spc_indirect_data() -> Result<()> {
 
     let err = parse_authenticode_signature(&tampered).unwrap_err();
     assert!(
-        err.to_string().contains("MessageDigest"),
+        format!("{err:#}")
+            .to_ascii_lowercase()
+            .contains("messagedigest"),
         "Expected MessageDigest mismatch error, got: {err}"
     );
     Ok(())
 }
 
+#[cfg(feature = "experimental-mrm")]
 #[test]
 fn test_mrm_pri_v2_binary_header_sections_and_trailer() -> Result<()> {
     let mut builder = MrmPriPackageBuilder::new("MyApp");
@@ -231,6 +253,7 @@ fn test_default_msix_omits_experimental_resources_pri() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "experimental-mrm")]
 #[test]
 fn test_mrm_pri_read_rejects_malformed_and_truncated_inputs() -> Result<()> {
     // 1. Truncated buffer
@@ -450,7 +473,7 @@ fn test_msix_add_data_and_repackage_normalize_relative_and_backslash_paths() -> 
 
     let mut zip2 = ZipArchive::new(std::fs::File::open(&msix_path)?)?;
     let dll_count = (0..zip2.len())
-        .filter(|&i| zip2.by_index_raw(i).unwrap().name() == "Assets/app.dll")
+        .filter(|&i| zip2.by_index_raw(i).unwrap().name().unwrap() == "Assets/app.dll")
         .count();
     assert_eq!(
         dll_count, 1,
@@ -466,13 +489,14 @@ fn test_msix_add_data_and_repackage_normalize_relative_and_backslash_paths() -> 
 #[test]
 fn test_authenticode_uses_rsa_encryption_oid_and_rejects_parent_pkcs1_arc() -> Result<()> {
     let digests = AuthenticodeDigests {
-        axpc: [0x11; 32],
-        axcd: [0x22; 32],
-        axct: [0x33; 32],
-        axbm: [0x44; 32],
-        axci: Some([0x55; 32]),
+        algorithm: crorust_windows::MsixDigestAlgorithm::Sha256,
+        axpc: [0x11; 32].to_vec(),
+        axcd: [0x22; 32].to_vec(),
+        axct: [0x33; 32].to_vec(),
+        axbm: [0x44; 32].to_vec(),
+        axci: Some([0x55; 32].to_vec()),
     };
-    assert_eq!(digests.encode_spc_payload().len(), 184);
+    assert_eq!(digests.encode_spc_payload()?.len(), 184);
     let p7x = crorust_windows::security::authenticode::compute_authenticode_envelope(
         crorust_common::identity_keypair::IdentityKeypair::debug_identity(),
         &digests,
@@ -484,7 +508,13 @@ fn test_authenticode_uses_rsa_encryption_oid_and_rejects_parent_pkcs1_arc() -> R
     let info: rasn_cms::ContentInfo = rasn::der::decode(&p7x[4..]).unwrap();
     let mut signed_data: rasn_cms::pkcs7_compat::SignedData =
         rasn::der::decode(info.content.as_bytes()).unwrap();
-    let mut signer = signed_data.signer_infos.iter().next().unwrap().clone();
+    let mut signer = signed_data
+        .signer_infos
+        .to_vec()
+        .into_iter()
+        .next()
+        .unwrap()
+        .clone();
     assert_eq!(
         signer.signature_algorithm.algorithm,
         rasn::types::ObjectIdentifier::from(rasn::types::Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS1_RSA),
@@ -494,9 +524,7 @@ fn test_authenticode_uses_rsa_encryption_oid_and_rejects_parent_pkcs1_arc() -> R
     // Mutating to parent PKCS#1 arc (1.2.840.113549.1.1) must be rejected
     signer.signature_algorithm.algorithm =
         rasn::types::ObjectIdentifier::from(rasn::types::Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS1);
-    let mut bad_signers = rasn::types::SetOf::default();
-    bad_signers.insert(signer);
-    signed_data.signer_infos = bad_signers;
+    signed_data.signer_infos = rasn::types::SetOf::from_vec(vec![signer]);
     let bad_sd_der = rasn::der::encode(&signed_data).unwrap();
     let bad_ci = rasn_cms::ContentInfo {
         content_type: info.content_type,
@@ -629,5 +657,621 @@ fn test_finalize_package_sets_publisher_dn_matching_signer_and_embeds_fallback_l
     let mut p7x = Vec::new();
     zip.by_name("AppxSignature.p7x")?.read_to_end(&mut p7x)?;
     assert_eq!(&p7x[..4], b"PKCX");
+    Ok(())
+}
+
+#[test]
+fn test_format_windows_x500_rdn_value_quotes_commas_and_spaces() {
+    use crorust_windows::format_windows_x500_rdn_value;
+    assert_eq!(format_windows_x500_rdn_value("Acme Corp"), "Acme Corp");
+    assert_eq!(
+        format_windows_x500_rdn_value("Acme, Inc."),
+        "\"Acme, Inc.\""
+    );
+    assert_eq!(format_windows_x500_rdn_value(" Leading"), "\" Leading\"");
+    assert_eq!(
+        format_windows_x500_rdn_value("Say \"Hi\""),
+        "\"Say \"\"Hi\"\"\""
+    );
+}
+
+#[test]
+fn test_publisher_mismatch_rejected_before_signing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let msix_path = dir.path().join("bad_pub.msix");
+    let mut manifest = WindowsPackageManifestDocument::default();
+    manifest.identity.name = Some("BadPub.App".into());
+    manifest.identity.publisher = Some("CN=Wrong Publisher, O=Evil Corp, C=US".into());
+    manifest.identity.version = Some("1.0.0.0".into());
+
+    let mut pkg = WindowsPackageContainer::new(msix_path, manifest, true)?;
+    pkg.add_data(
+        std::path::Path::new("app.exe"),
+        b"MZ-test",
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    let err = pkg
+        .finalize_package(None)
+        .expect_err("Mismatched Identity/@Publisher must fail before signing");
+    assert!(
+        err.to_string().contains("0x80073CF0"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_ecdsa_p384_msix_end_to_end_sha384_and_mismatch_fail_fast() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let p384_signer = IdentityKeypair::test_ecdsa_p384_identity();
+
+    // 1. Passing P-384 signer to a SHA-256 container must fail fast
+    let bad_path = dir.path().join("mismatch.msix");
+    let mut manifest = WindowsPackageManifestDocument::default();
+    manifest.identity.name = Some("P384.App".into());
+    manifest.identity.version = Some("1.0.0.0".into());
+    let mut bad_pkg = WindowsPackageContainer::new(bad_path, manifest.clone(), true)?;
+    bad_pkg.add_data(
+        std::path::Path::new("app.exe"),
+        b"MZ-p384",
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    let err = bad_pkg
+        .finalize_package(Some(p384_signer.clone()))
+        .expect_err("P-384 signer on SHA-256 container must fail fast");
+    assert!(
+        err.to_string().contains("HashMethod mismatch"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Building with MsixDigestAlgorithm::Sha384 succeeds end-to-end with xmldsig-more#sha384 & 48B digests
+    let good_path = dir.path().join("p384_ok.msix");
+    let mut pkg = WindowsPackageContainer::new_with_algorithm(
+        good_path.clone(),
+        manifest,
+        true,
+        crorust_windows::MsixDigestAlgorithm::Sha384,
+    )?;
+    pkg.add_data(
+        std::path::Path::new("app.exe"),
+        b"MZ-p384-valid",
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    pkg.finalize_package(Some(p384_signer))?;
+
+    let mut zip = ZipArchive::new(std::fs::File::open(&good_path)?)?;
+    let mut bm_xml = String::new();
+    zip.by_name("AppxBlockMap.xml")?
+        .read_to_string(&mut bm_xml)?;
+    assert!(
+        bm_xml.contains(crorust_windows::SHA384_HASH_METHOD),
+        "AppxBlockMap.xml must declare xmldsig-more#sha384: {bm_xml}"
+    );
+
+    let digests = crorust_windows::read_p7x_from_archive(&good_path)?;
+    assert_eq!(
+        digests.algorithm,
+        crorust_windows::MsixDigestAlgorithm::Sha384
+    );
+    assert_eq!(digests.axpc.len(), 48);
+    assert_eq!(digests.axcd.len(), 48);
+    assert_eq!(digests.axct.len(), 48);
+    assert_eq!(digests.axbm.len(), 48);
+    Ok(())
+}
+
+#[test]
+fn test_authenticode_mock_rfc3161_timestamp_attaches_ms_countersign_oid() -> Result<()> {
+    let signer = IdentityKeypair::debug_identity();
+    let digests = AuthenticodeDigests {
+        algorithm: crorust_windows::MsixDigestAlgorithm::Sha256,
+        axpc: [0x11; 32].to_vec(),
+        axcd: [0x22; 32].to_vec(),
+        axct: [0x33; 32].to_vec(),
+        axbm: [0x44; 32].to_vec(),
+        axci: None,
+    };
+
+    // Offline mock TSA: parses incoming TimeStampReq (version, messageImprint, nonce, certReq)
+    // and returns a real DER TimeStampResp containing a signed TSTInfo with matching imprint & nonce.
+    let tsa_signer = IdentityKeypair::debug_identity();
+    let mut mock_tsa = |req_der: &[u8]| -> Result<Vec<u8>> {
+        fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            if body.len() < 128 {
+                out.push(body.len() as u8);
+            } else if body.len() < 256 {
+                out.push(0x81);
+                out.push(body.len() as u8);
+            } else {
+                out.push(0x82);
+                out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            }
+            out.extend_from_slice(body);
+            out
+        }
+        fn split_tlv(input: &[u8]) -> (&[u8], &[u8]) {
+            let lb = input[1];
+            let (h, v) = if lb & 0x80 == 0 {
+                (2, lb as usize)
+            } else {
+                let n = (lb & 0x7f) as usize;
+                let mut l = 0usize;
+                for &b in &input[2..2 + n] {
+                    l = (l << 8) | (b as usize);
+                }
+                (2 + n, l)
+            };
+            (&input[..h + v], &input[h + v..])
+        }
+
+        let req_body = crorust_common::crypto::cms::strip_der_tlv_header(req_der)?;
+        let (_ver, rest) = split_tlv(req_body);
+        let (msg_imprint_tlv, rest) = split_tlv(rest);
+        let (nonce_tlv, _rest) = split_tlv(rest);
+
+        // TSTInfo ::= SEQUENCE { version(1), policy OID(1.2.3.4), messageImprint, serialNumber(1), genTime, nonce }
+        let mut tst_info_body = Vec::new();
+        tst_info_body.extend_from_slice(&[0x02, 0x01, 0x01]); // version = 1
+        tst_info_body.extend_from_slice(&[0x06, 0x03, 0x2a, 0x03, 0x04]); // policy OID 1.2.3.4
+        tst_info_body.extend_from_slice(msg_imprint_tlv);
+        tst_info_body.extend_from_slice(&[0x02, 0x01, 0x01]); // serialNumber = 1
+        tst_info_body.extend_from_slice(&der_tlv(0x18, b"20260101000000Z")); // GeneralizedTime
+        tst_info_body.extend_from_slice(nonce_tlv);
+        let tst_info_der = der_tlv(0x30, &tst_info_body);
+
+        // Wrap TSTInfo in CMS SignedData (id-ct-TSTInfo = 1.2.840.113549.1.9.16.1.4)
+        let tst_cms = crorust_common::crypto::cms::CmsSignedDataBuilder {
+            signer: tsa_signer,
+            algorithm:
+                crorust_common::crypto::identity_keypair::SigningKeyAlgorithm::RsaPkcs1v15Sha256,
+            content_type_oid: &[1, 2, 840, 113549, 1, 9, 16, 1, 4],
+            content_mode: crorust_common::crypto::cms::CmsContentMode::AttachedRfc5652OctetString {
+                data: &tst_info_der,
+            },
+            rsa_oid_mode: crorust_common::crypto::cms::RsaCmsSigOidMode::Sha256WithRsa,
+            extra_signed_attrs: Vec::new(),
+            timestamp_attr_oid: None,
+        }
+        .build_der(None)?;
+
+        // TimeStampResp ::= SEQUENCE { status PKIStatusInfo(0), timeStampToken ContentInfo }
+        let mut resp_body = vec![0x30, 0x03, 0x02, 0x01, 0x00];
+        resp_body.extend_from_slice(&tst_cms);
+        Ok(der_tlv(0x30, &resp_body))
+    };
+
+    let p7x = crorust_windows::compute_authenticode_envelope_with_tsa(
+        signer,
+        &digests,
+        Some(&mut mock_tsa),
+    )?;
+    let parsed = parse_authenticode_signature(&p7x)?;
+    assert_eq!(parsed, digests);
+
+    // Verify Microsoft szOID_RFC3161_counterSign (1.3.6.1.4.1.311.3.3.1) DER bytes are present
+    let ms_rfc3161_oid_der = [
+        0x06u8, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x03, 0x03, 0x01,
+    ];
+    assert!(
+        p7x.windows(ms_rfc3161_oid_der.len())
+            .any(|w| w == ms_rfc3161_oid_der),
+        "AppxSignature.p7x must embed Microsoft szOID_RFC3161_counterSign (1.3.6.1.4.1.311.3.3.1)"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_msix_empty_file_is_stored_and_signature_entry_is_stored() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let out_msix = dir.path().join("empty_and_sig.msix");
+    let manifest = WindowsPackageManifestDocument::default();
+    let spec = WindowsPackageSpec {
+        manifest: &manifest,
+        payload_files: &[
+            WindowsPayloadEntry {
+                relative_path: "hello.txt".to_string(),
+                data: b"hello msix world".to_vec(),
+            },
+            WindowsPayloadEntry {
+                relative_path: "assets/.gitkeep".to_string(),
+                data: Vec::new(),
+            },
+        ],
+        resource_index: None,
+        signing_identity: IdentityKeypair::debug_identity(),
+        output_path: &out_msix,
+    };
+    assemble_windows_package(&spec)?;
+
+    let mut zip = ZipArchive::new(std::fs::File::open(&out_msix)?)?;
+
+    // 1. 0-byte file must be STORED with compressed_size == 0 (matching 0-block AppxBlockMap.xml)
+    {
+        let empty_entry = zip.by_name("assets/.gitkeep")?;
+        assert_eq!(
+            empty_entry.compression(),
+            zip::CompressionMethod::Stored,
+            "0-byte MSIX entry must use ZIP_METHOD_STORED"
+        );
+        assert_eq!(empty_entry.size(), 0);
+        assert_eq!(empty_entry.compressed_size(), 0);
+    }
+
+    // 2. AppxBlockMap.xml must list assets\.gitkeep with Size=0 and 0 <Block> elements
+    {
+        let mut bm_xml = String::new();
+        zip.by_name("AppxBlockMap.xml")?
+            .read_to_string(&mut bm_xml)?;
+        let parsed_bm: MsixBlockMapDescriptor = quick_xml::de::from_str(&bm_xml)?;
+        let empty_bm = parsed_bm
+            .files
+            .iter()
+            .find(|f| f.name == "assets\\.gitkeep")
+            .expect("assets\\.gitkeep must be in AppxBlockMap.xml");
+        assert_eq!(empty_bm.size, 0);
+        assert!(empty_bm.blocks.is_empty());
+    }
+
+    // 3. AppxSignature.p7x must be STORED and embed SPC_STATEMENT_TYPE_OID (1.3.6.1.4.1.311.2.1.11)
+    let mut p7x = Vec::new();
+    {
+        let mut sig_entry = zip.by_name("AppxSignature.p7x")?;
+        assert_eq!(
+            sig_entry.compression(),
+            zip::CompressionMethod::Stored,
+            "AppxSignature.p7x must be written with ZIP_METHOD_STORED"
+        );
+        sig_entry.read_to_end(&mut p7x)?;
+    }
+    let _digests = parse_authenticode_signature(&p7x)?;
+
+    let spc_stmt_type_oid_der = [
+        0x06u8, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x0b,
+    ];
+    assert!(
+        p7x.windows(spc_stmt_type_oid_der.len())
+            .any(|w| w == spc_stmt_type_oid_der),
+        "AppxSignature.p7x must embed SPC_STATEMENT_TYPE_OID (1.3.6.1.4.1.311.2.1.11)"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_embed_file_streams_multiblock_and_zero_byte_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let big_path = dir.path().join("streamed.bin");
+    let empty_path = dir.path().join("empty.dat");
+
+    // 150 KiB -> 3 blocks (64K, 64K, 22K)
+    let payload: Vec<u8> = b"STREAMED_MSIX_BLOCK_DATA_9876543210"
+        .iter()
+        .copied()
+        .cycle()
+        .take(150 * 1024)
+        .collect();
+    std::fs::write(&big_path, &payload)?;
+    std::fs::write(&empty_path, b"")?;
+
+    let msix_path = dir.path().join("streamed.msix");
+    let mut pkg = WindowsPackageContainer::new(
+        msix_path.clone(),
+        WindowsPackageManifestDocument::default(),
+        true,
+    )?;
+    pkg.embed_file(
+        &big_path,
+        std::path::Path::new("Assets/streamed.bin"),
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    pkg.embed_file(
+        &empty_path,
+        std::path::Path::new("Assets/empty.dat"),
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    pkg.finalize_package(None)?;
+
+    // Full Authenticode cross-check against ZIP (AXPC, AXCD, AXCT, AXBM) must pass.
+    let digests = crorust_windows::read_p7x_from_archive(&msix_path)?;
+    assert_eq!(digests.axpc.len(), 32);
+
+    let mut zip = ZipArchive::new(std::fs::File::open(&msix_path)?)?;
+    let mut extracted = Vec::new();
+    zip.by_name("Assets/streamed.bin")?
+        .read_to_end(&mut extracted)?;
+    assert_eq!(extracted, payload);
+    assert_eq!(
+        zip.by_name("Assets/empty.dat")?.compression(),
+        zip::CompressionMethod::Stored,
+        "0-byte streamed file must be stored uncompressed"
+    );
+
+    let mut bm_xml = String::new();
+    zip.by_name("AppxBlockMap.xml")?
+        .read_to_string(&mut bm_xml)?;
+    let parsed_bm: MsixBlockMapDescriptor = quick_xml::de::from_str(&bm_xml)?;
+    let big_bm = parsed_bm
+        .files
+        .iter()
+        .find(|f| f.name == r"Assets\streamed.bin")
+        .expect("streamed.bin in block map");
+    assert_eq!(big_bm.size, payload.len() as u64);
+    assert_eq!(big_bm.blocks.len(), 3);
+    assert!(big_bm
+        .blocks
+        .iter()
+        .all(|b| b.size.is_some_and(|s| s > 0 && s < 65536)));
+    Ok(())
+}
+
+#[test]
+fn test_manifest_skips_empty_xml_sections() -> Result<()> {
+    let manifest = WindowsPackageManifestDocument::default();
+    let xml = quick_xml::se::to_string(&manifest)?;
+    assert!(
+        !xml.contains("<Properties"),
+        "empty Properties must be omitted: {xml}"
+    );
+    assert!(
+        !xml.contains("<Dependencies"),
+        "empty Dependencies must be omitted: {xml}"
+    );
+    assert!(
+        !xml.contains("<Resources"),
+        "empty Resources must be omitted: {xml}"
+    );
+    assert!(
+        !xml.contains("<Applications"),
+        "empty Applications must be omitted: {xml}"
+    );
+    assert!(
+        !xml.contains("<Capabilities"),
+        "empty Capabilities must be omitted: {xml}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_opc_trailing_dot_backslash_and_percent_encoding() {
+    let mut builder = crorust_windows::package::opc::OpcContentTypesBuilder::new();
+    builder.register_extension("", "application/octet-stream");
+    builder.register_extension(".", "application/octet-stream");
+    builder.register_path(std::path::Path::new("Assets/foo."));
+    builder.register_path(std::path::Path::new(r"dir.v1\README"));
+    builder.register_path(std::path::Path::new("Assets/my file#1 100% café"));
+    let manifest = builder.finish();
+    let xml = quick_xml::se::to_string(&manifest).expect("serialize OPC content types");
+
+    assert!(
+        !xml.contains(r#"Extension="""#),
+        "Empty Extension must never be emitted: {xml}"
+    );
+    assert!(
+        xml.contains(r#"PartName="/Assets/foo.""#),
+        "Trailing-dot filename must emit <Override>: {xml}"
+    );
+    assert!(
+        xml.contains(r#"PartName="/dir.v1/README""#),
+        "Backslash path with dot in dir name must normalize before extension check: {xml}"
+    );
+    assert!(
+        xml.contains(r#"PartName="/Assets/my%20file%231%20100%25%20caf%C3%A9""#),
+        "OPC PartName must percent-encode spaces, #, %, and UTF-8 bytes: {xml}"
+    );
+}
+
+#[test]
+fn test_format_windows_x500_rdn_value_quotes_leading_hash() {
+    use crorust_windows::format_windows_x500_rdn_value;
+    assert_eq!(format_windows_x500_rdn_value("#1234"), "\"#1234\"");
+    assert_eq!(format_windows_x500_rdn_value("Dev#1"), "Dev#1");
+}
+
+#[test]
+fn test_msix_container_atomic_staging_preserves_existing_file_on_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let msix_path = dir.path().join("existing.msix");
+    std::fs::write(&msix_path, b"PREVIOUS_VALID_MSIX_BYTES")?;
+
+    let mut manifest = WindowsPackageManifestDocument::default();
+    manifest.identity.name = Some("Atomic.App".into());
+    manifest.identity.publisher = Some("CN=Mismatched Publisher".into());
+    manifest.identity.version = Some("1.0.0.0".into());
+
+    let mut pkg = WindowsPackageContainer::new(msix_path.clone(), manifest, true)?;
+    pkg.add_data(
+        std::path::Path::new("app.exe"),
+        b"MZ-new",
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    let err = pkg
+        .finalize_package(None)
+        .expect_err("publisher mismatch must fail");
+    assert!(err.to_string().contains("0x80073CF0"));
+
+    // Pre-existing file must be completely intact and no staging leftovers remain.
+    assert_eq!(std::fs::read(&msix_path)?, b"PREVIOUS_VALID_MSIX_BYTES");
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".msix-stage"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "staging temp file must be cleaned up on failure: {leftovers:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_msix_directory_embedding_is_sorted_and_deterministic() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("sub"))?;
+    for name in ["zeta.txt", "alpha.txt", "middle.txt"] {
+        std::fs::write(tree.join(name), name.as_bytes())?;
+    }
+    std::fs::write(tree.join("sub").join("b.txt"), b"b")?;
+    std::fs::write(tree.join("sub").join("a.txt"), b"a")?;
+
+    let msix_path = dir.path().join("det.msix");
+    let mut pkg = WindowsPackageContainer::new(
+        msix_path.clone(),
+        WindowsPackageManifestDocument::default(),
+        true,
+    )?;
+    pkg.embed_directory(
+        &tree,
+        std::path::Path::new("Data"),
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    pkg.finalize_package(None)?;
+
+    let mut zip = ZipArchive::new(std::fs::File::open(&msix_path)?)?;
+    let data_entries: Vec<String> = (0..zip.len())
+        .filter_map(|i| {
+            let name = zip.by_index_raw(i).ok()?.name().ok()?.into_owned();
+            name.starts_with("Data/").then_some(name)
+        })
+        .collect();
+    assert_eq!(
+        data_entries,
+        vec![
+            "Data/alpha.txt",
+            "Data/middle.txt",
+            "Data/sub/a.txt",
+            "Data/sub/b.txt",
+            "Data/zeta.txt",
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn test_repackage_rejects_duplicate_and_special_targets_and_case_folds_sources() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let msix_path = dir.path().join("case_fold.msix");
+
+    let mut pkg = WindowsPackageContainer::new(
+        msix_path.clone(),
+        WindowsPackageManifestDocument::default(),
+        true,
+    )?;
+    pkg.add_data(
+        std::path::Path::new("Assets/App.dll"),
+        b"OLD_DLL",
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    pkg.finalize_package(None)?;
+
+    let repl = dir.path().join("repl.dll");
+    std::fs::write(&repl, b"NEW_DLL")?;
+
+    // 1. Duplicate target paths differing only by slash/case must be rejected.
+    let dup_err = WindowsPackageContainer::repackage_binaries(
+        &msix_path,
+        &[
+            (&repl, "Assets/App.dll".to_string()),
+            (&repl, r"assets\app.dll".to_string()),
+        ],
+        None,
+        true,
+    )
+    .expect_err("duplicate case-folded replacement target must fail");
+    assert!(dup_err.to_string().contains("Duplicate replacement target"));
+
+    // 2. Replacing synthesized metadata part must be rejected.
+    let meta_err = WindowsPackageContainer::repackage_binaries(
+        &msix_path,
+        &[(&repl, "appxblockmap.xml".to_string())],
+        None,
+        true,
+    )
+    .expect_err("replacing AppxBlockMap.xml must fail");
+    assert!(meta_err.to_string().contains("synthesized MSIX metadata"));
+
+    // 3. Replacing `Assets/App.dll` with `assets/app.dll` must replace in place (1 entry total).
+    WindowsPackageContainer::repackage_binaries(
+        &msix_path,
+        &[(&repl, "assets/app.dll".to_string())],
+        None,
+        true,
+    )?;
+
+    let mut zip = ZipArchive::new(std::fs::File::open(&msix_path)?)?;
+    let dll_entries: Vec<String> = (0..zip.len())
+        .filter_map(|i| {
+            let name = zip.by_index_raw(i).ok()?.name().ok()?.into_owned();
+            name.eq_ignore_ascii_case("assets/app.dll").then_some(name)
+        })
+        .collect();
+    assert_eq!(dll_entries, vec!["assets/app.dll"]);
+    // Also verify Authenticode ZIP cross-check succeeds after repackage.
+    crorust_windows::read_p7x_from_archive(&msix_path)?;
+    Ok(())
+}
+
+#[test]
+fn test_authenticode_spc_parsing_and_archive_cross_check_reject_tampering() -> Result<()> {
+    // 1. Reject duplicate tags and trailing bytes in SpcIndirectData payload.
+    let valid = AuthenticodeDigests {
+        algorithm: crorust_windows::MsixDigestAlgorithm::Sha256,
+        axpc: [0x11; 32].to_vec(),
+        axcd: [0x22; 32].to_vec(),
+        axct: [0x33; 32].to_vec(),
+        axbm: [0x44; 32].to_vec(),
+        axci: None,
+    };
+    let mut with_trailing = valid.encode_spc_payload()?;
+    with_trailing.push(0x99);
+    assert!(
+        AuthenticodeDigests::read_from_spc(&mut with_trailing.as_slice()).is_err(),
+        "trailing garbage byte in SPC payload must be rejected"
+    );
+
+    let mut dup_tag = b"APPX".to_vec();
+    dup_tag.extend_from_slice(b"AXPC");
+    dup_tag.extend_from_slice(&[0x11; 32]);
+    dup_tag.extend_from_slice(b"AXPC");
+    dup_tag.extend_from_slice(&[0x11; 32]);
+    assert!(
+        AuthenticodeDigests::read_from_spc(&mut dup_tag.as_slice()).is_err(),
+        "duplicate AXPC tag must be rejected"
+    );
+
+    // 2. Archive cross-check catches tampered payload bytes even when AppxSignature.p7x is untouched.
+    let dir = tempfile::tempdir()?;
+    let msix_path = dir.path().join("tamper_check.msix");
+    let mut pkg = WindowsPackageContainer::new(
+        msix_path.clone(),
+        WindowsPackageManifestDocument::default(),
+        false, // uncompressed so we can flip a byte in app.exe cleanly
+    )?;
+    pkg.add_data(
+        std::path::Path::new("app.exe"),
+        b"UNMODIFIED_PAYLOAD_BYTES_1234",
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    pkg.finalize_package(None)?;
+
+    // Untampered archive passes full cross-check.
+    crorust_windows::read_p7x_from_archive(&msix_path)?;
+
+    // Flip a byte inside `app.exe` payload without touching AppxSignature.p7x.
+    let mut raw = std::fs::read(&msix_path)?;
+    let needle = b"UNMODIFIED_PAYLOAD_BYTES_1234";
+    let pos = raw
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("payload bytes in uncompressed msix");
+    raw[pos] ^= 0xff;
+    std::fs::write(&msix_path, &raw)?;
+
+    let err = crorust_windows::read_p7x_from_archive(&msix_path)
+        .expect_err("tampered payload must fail AXPC digest cross-check");
+    assert!(
+        err.to_string().contains("AXPC digest mismatch"),
+        "expected AXPC digest mismatch, got: {err}"
+    );
     Ok(())
 }

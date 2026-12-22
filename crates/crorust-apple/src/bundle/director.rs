@@ -1,14 +1,14 @@
-use crate::codesign::prepare_signing_key_and_cert;
+use crate::bundle::icns::IcnsWriter;
+use crate::codesign::bundle::{sign_bundle, BundleSignOptions};
+use crate::codesign::macho::is_macho_file;
 use crate::plist::DarwinPropertyList;
 use anyhow::{Context, Result};
-use apple_codesign::{BundleSigner, CodeSignatureFlags, SettingsScope, SigningSettings};
+use crorust_common::crypto::cms::{extract_cms_ber_encapsulated_content, TsaTransportCallback};
 use crorust_common::{IdentityKeypair, RasterResizer, TransformConstraint};
-use icns::{IconFamily, Image};
 use plist::Value;
-use rasn_cms::{ContentInfo, SignedData};
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub const MACOS_ICON_SIZES: [u32; 7] = [16, 32, 64, 128, 256, 512, 1024];
 pub const IOS_ICON_SIZES: [u32; 7] = [58, 76, 80, 120, 152, 167, 1024];
@@ -38,12 +38,8 @@ impl AppBundleDirector {
             .bundle_name
             .as_deref()
             .context("PropertyList missing CFBundleName")?;
-
-        let bundle_folder = if name.ends_with(".app") {
-            name.to_string()
-        } else {
-            format!("{name}.app")
-        };
+        let stem = validate_bundle_stem(name, "CFBundleName")?;
+        let bundle_folder = format!("{stem}.app");
 
         let appdir = output_dir.join(bundle_folder);
         if clean_existing {
@@ -138,9 +134,10 @@ impl AppBundleDirector {
         match self.platform {
             DarwinPlatform::Ios => {
                 for size in IOS_ICON_SIZES {
-                    self.plist
-                        .icon_files
-                        .push(format!("icon_{size}x{size}.png"));
+                    let name = format!("icon_{size}x{size}.png");
+                    if !self.plist.icon_files.contains(&name) {
+                        self.plist.icon_files.push(name);
+                    }
                 }
             }
             DarwinPlatform::MacOs => {
@@ -169,7 +166,9 @@ impl AppBundleDirector {
                     let file_name = format!("icon_{size}x{size}.png");
                     let out_path = self.appdir.join(&file_name);
                     std::fs::write(&out_path, png_bytes)?;
-                    self.plist.icon_files.push(file_name);
+                    if !self.plist.icon_files.contains(&file_name) {
+                        self.plist.icon_files.push(file_name);
+                    }
                 }
             }
             DarwinPlatform::MacOs => {
@@ -179,18 +178,18 @@ impl AppBundleDirector {
                     .collect();
                 let rendered = scaler.render_batch_parallel(&constraints)?;
 
-                let mut family = IconFamily::new();
+                let mut icns_writer = IcnsWriter::new();
                 for (&size, (_, png_bytes)) in MACOS_ICON_SIZES.iter().zip(rendered) {
-                    let image = Image::read_png(&*png_bytes)
-                        .with_context(|| format!("Failed to parse icon at size {size}"))?;
-                    family.add_icon(&image)?;
+                    icns_writer
+                        .add_png(size, png_bytes)
+                        .with_context(|| format!("Failed to add ICNS icon at size {size}"))?;
                 }
 
                 let icns_path = self.resources_dir().join("AppIcon.icns");
                 if let Some(parent) = icns_path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                family.write(BufWriter::new(File::create(&icns_path)?))?;
+                icns_writer.write_to(BufWriter::new(File::create(&icns_path)?))?;
                 self.plist.icon_file = Some("AppIcon".to_string());
             }
         }
@@ -223,7 +222,7 @@ impl AppBundleDirector {
     }
 
     pub fn add_resource_file(&self, source: &Path, relative_dest: &Path) -> Result<()> {
-        let dest = self.resources_dir().join(relative_dest);
+        let dest = self.resolve_resource_dest(relative_dest, false)?;
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -232,10 +231,15 @@ impl AppBundleDirector {
     }
 
     pub fn add_resource_dir(&self, source: &Path, relative_dest: &Path) -> Result<()> {
-        let target = self.resources_dir().join(relative_dest);
+        let target = self.resolve_resource_dest(relative_dest, true)?;
         std::fs::create_dir_all(&target)?;
         crorust_common::copy_dir_all(source, &target)?;
         Ok(())
+    }
+
+    fn resolve_resource_dest(&self, relative_dest: &Path, allow_root: bool) -> Result<PathBuf> {
+        let sanitized = validate_relative_resource_path(relative_dest, allow_root)?;
+        Ok(self.resources_dir().join(sanitized))
     }
 
     pub fn add_framework_or_dylib(&self, path: &Path) -> Result<()> {
@@ -258,33 +262,53 @@ impl AppBundleDirector {
     pub fn write_embedded_provisioning_profile(&mut self, profile_cms_bytes: &[u8]) -> Result<()> {
         // Apple Developer Portal `.mobileprovision` CMS envelopes use BER (often with
         // indefinite-length encodings), which strict DER decoding rejects.
-        let cms_info = rasn::ber::decode::<ContentInfo>(profile_cms_bytes)
-            .map_err(|err| anyhow::anyhow!("ASN.1 BER decode error: {err}"))?;
-        let signed_data = rasn::ber::decode::<SignedData>(cms_info.content.as_bytes())
-            .map_err(|err| anyhow::anyhow!("CMS SignedData BER decode error: {err}"))?;
+        let raw_xml = extract_cms_ber_encapsulated_content(profile_cms_bytes)
+            .context("Failed extracting XML plist from provisioning profile CMS envelope")?;
 
-        let raw_xml = signed_data
-            .encap_content_info
-            .content
-            .as_ref()
-            .context("Provisioning profile is missing encapsulated XML content")?;
-
-        let parsed_profile: plist::Value = plist::from_reader_xml(raw_xml.as_ref())
-            .context("Failed to parse embedded mobileprovision XML plist")?;
+        let parsed_profile: plist::Value = plist::from_bytes(&raw_xml)
+            .context("Failed to parse embedded mobileprovision plist")?;
 
         let dict = parsed_profile
             .as_dictionary()
             .context("Provisioning profile root is not a dictionary")?;
 
-        let entitlements = dict
+        let bundle_id = self
+            .plist
+            .bundle_identifier
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .context(
+                "PropertyList missing CFBundleIdentifier before embedding provisioning profile",
+            )?;
+
+        let mut entitlements = dict
             .get("Entitlements")
             .context("Missing Entitlements key in provisioning profile")?
             .clone();
+        resolve_profile_entitlements(&mut entitlements, bundle_id)?;
 
-        self.is_development = dict.get("ProvisionedDevices").is_some();
+        // Ad-Hoc distribution profiles also list `ProvisionedDevices`; development
+        // profiles are distinguished by `get-task-allow` (iOS) or
+        // `com.apple.security.get-task-allow` (macOS) set to `true` in Entitlements.
+        self.is_development = entitlements.as_dictionary().is_some_and(|ent_dict| {
+            ent_dict
+                .get("get-task-allow")
+                .and_then(|v| v.as_boolean())
+                .unwrap_or(false)
+                || ent_dict
+                    .get("com.apple.security.get-task-allow")
+                    .and_then(|v| v.as_boolean())
+                    .unwrap_or(false)
+        });
         self.entitlements = Some(entitlements);
 
-        let out_path = self.appdir.join("embedded.mobileprovision");
+        let out_path = match self.platform {
+            DarwinPlatform::MacOs => self.contents_dir().join("embedded.provisionprofile"),
+            DarwinPlatform::Ios => self.appdir.join("embedded.mobileprovision"),
+        };
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         std::fs::write(out_path, profile_cms_bytes)?;
         Ok(())
     }
@@ -293,12 +317,15 @@ impl AppBundleDirector {
         self.entitlements = Some(entitlements);
     }
 
+    pub fn entitlements(&self) -> Option<&Value> {
+        self.entitlements.as_ref()
+    }
+
     pub fn is_development(&self) -> bool {
         self.is_development
     }
 
     fn main_executable_is_macho(&self) -> bool {
-        use std::io::Read;
         let Some(exe_name) = self.plist.executable_name.as_deref() else {
             return false;
         };
@@ -306,25 +333,18 @@ impl AppBundleDirector {
             DarwinPlatform::MacOs => self.contents_dir().join("MacOS").join(exe_name),
             DarwinPlatform::Ios => self.appdir.join(exe_name),
         };
-        let Ok(mut f) = File::open(exe_path) else {
-            return false;
-        };
-        let mut magic = [0u8; 4];
-        if f.read_exact(&mut magic).is_err() {
-            return false;
-        }
-        matches!(
-            magic,
-            [0xcf, 0xfa, 0xed, 0xfe]
-                | [0xfe, 0xed, 0xfa, 0xcf]
-                | [0xce, 0xfa, 0xed, 0xfe]
-                | [0xfe, 0xed, 0xfa, 0xce]
-                | [0xca, 0xfe, 0xba, 0xbe]
-                | [0xbe, 0xba, 0xfe, 0xca]
-        )
+        is_macho_file(&exe_path)
     }
 
     pub fn seal_and_sign(&self, signer: Option<IdentityKeypair>) -> Result<()> {
+        self.seal_and_sign_with_tsa(signer, None)
+    }
+
+    pub fn seal_and_sign_with_tsa(
+        &self,
+        signer: Option<IdentityKeypair>,
+        tsa_client: Option<TsaTransportCallback<'_>>,
+    ) -> Result<()> {
         let contents = self.contents_dir();
         std::fs::create_dir_all(&contents)?;
 
@@ -348,10 +368,7 @@ impl AppBundleDirector {
             return Ok(());
         }
 
-        let key_holder;
-        let mut settings = SigningSettings::default();
-
-        if let Some(signer) = signer {
+        if let Some(ref _identity) = signer {
             let bundle_id = self
                 .plist
                 .bundle_identifier
@@ -364,17 +381,6 @@ impl AppBundleDirector {
                 development = self.is_development,
                 "Signing Darwin AppBundle"
             );
-
-            let (key, cert) = prepare_signing_key_and_cert(&signer)?;
-            key_holder = key;
-            settings.set_signing_key(&key_holder, cert);
-            settings.chain_apple_certificates();
-            let _ = settings.set_team_id_from_signing_certificate();
-
-            // Apple Notarization & App Store distribution require an RFC 3161 secure timestamp.
-            if !self.is_development {
-                settings.set_time_stamp_url("http://timestamp.apple.com/ts01")?;
-            }
         } else {
             tracing::info!(
                 bundle = %self.appdir.display(),
@@ -382,19 +388,162 @@ impl AppBundleDirector {
             );
         }
 
-        if let Some(entitlements) = &self.entitlements {
-            let mut buf = Vec::new();
-            entitlements.to_writer_xml(&mut buf)?;
-            let ent_str = std::str::from_utf8(&buf)?;
-            settings.set_entitlements_xml(SettingsScope::Main, ent_str)?;
+        let hardened_runtime = matches!(self.platform, DarwinPlatform::MacOs) && has_identity;
+        let opts = BundleSignOptions {
+            signer: signer.as_ref(),
+            entitlements: self.entitlements.as_ref(),
+            hardened_runtime,
+        };
+        sign_bundle(&self.appdir, &opts, tsa_client)?;
+
+        Ok(())
+    }
+}
+
+fn validate_bundle_stem<'a>(name: &'a str, label: &str) -> Result<&'a str> {
+    let stem = name.strip_suffix(".app").unwrap_or(name);
+    anyhow::ensure!(
+        !stem.is_empty() && !stem.contains('/') && !stem.contains('\\') && !stem.contains('\0'),
+        "Invalid {label} `{name}`: must be a single non-empty path component"
+    );
+    let mut components = Path::new(stem).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(stem),
+        _ => anyhow::bail!(
+            "Invalid {label} `{name}`: must be a single normal path component without `.` or `..`"
+        ),
+    }
+}
+
+fn resolve_profile_entitlements(entitlements: &mut plist::Value, bundle_id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !bundle_id.is_empty() && !bundle_id.contains('*'),
+        "Invalid CFBundleIdentifier `{bundle_id}`"
+    );
+    let Some(dict) = entitlements.as_dictionary_mut() else {
+        return Ok(());
+    };
+    for key in ["application-identifier", "com.apple.application-identifier"] {
+        let Some(raw_val) = dict.get(key).and_then(|v| v.as_string()).map(str::to_owned) else {
+            continue;
+        };
+        let Some((team_id, id_pattern)) = raw_val.split_once('.') else {
+            anyhow::bail!("Malformed `{key}` entitlement `{raw_val}` (missing TEAMID prefix)");
+        };
+        anyhow::ensure!(
+            !team_id.is_empty(),
+            "Malformed `{key}` entitlement `{raw_val}` (empty TEAMID)"
+        );
+        let resolved = if id_pattern == "*" {
+            format!("{team_id}.{bundle_id}")
+        } else if let Some(prefix) = id_pattern.strip_suffix(".*") {
+            // Apple AMFI treats the dot before `*` as a literal required dot:
+            // `TEAMID.com.example.*` matches `com.example.foo`, NOT `com.example`.
+            anyhow::ensure!(
+                !prefix.is_empty()
+                    && bundle_id.starts_with(&format!("{prefix}."))
+                    && bundle_id.len() > prefix.len() + 1,
+                "Provisioning profile `{key}` pattern `{raw_val}` does not match CFBundleIdentifier `{bundle_id}`"
+            );
+            format!("{team_id}.{bundle_id}")
+        } else {
+            anyhow::ensure!(
+                id_pattern == bundle_id,
+                "Provisioning profile `{key}` (`{raw_val}`) does not match CFBundleIdentifier `{bundle_id}`"
+            );
+            raw_val
+        };
+        anyhow::ensure!(
+            !resolved.contains('*'),
+            "Resolved `{key}` entitlement `{resolved}` still contains wildcard `*`"
+        );
+        dict.insert(key.to_string(), plist::Value::String(resolved));
+    }
+    Ok(())
+}
+
+fn validate_relative_resource_path(relative_dest: &Path, allow_root: bool) -> Result<PathBuf> {
+    anyhow::ensure!(
+        !relative_dest.is_absolute(),
+        "Bundle resource destination must be relative, got `{}`",
+        relative_dest.display()
+    );
+
+    let mut clean = PathBuf::new();
+    for component in relative_dest.components() {
+        match component {
+            Component::Normal(part) => {
+                if let Some(s) = part.to_str() {
+                    anyhow::ensure!(
+                        !s.contains('\0') && !s.contains('\\'),
+                        "Invalid bundle resource path component `{s}` in `{}`",
+                        relative_dest.display()
+                    );
+                }
+                clean.push(part);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                anyhow::bail!(
+                    "Bundle resource destination `{}` escapes bundle Resources directory",
+                    relative_dest.display()
+                );
+            }
+        }
+    }
+
+    if !allow_root && clean.as_os_str().is_empty() {
+        anyhow::bail!("Bundle resource file destination cannot be empty or `.`");
+    }
+
+    Ok(clean)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resource_dest_rejects_path_traversal() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let src_file = tmp.path().join("asset.txt");
+        std::fs::write(&src_file, b"hello")?;
+        let src_dir = tmp.path().join("dir_src");
+        std::fs::create_dir_all(&src_dir)?;
+        std::fs::write(src_dir.join("nested.txt"), b"nested")?;
+
+        let plist = DarwinPropertyList {
+            bundle_name: Some("GuardApp".to_string()),
+            bundle_identifier: Some("com.example.guard".to_string()),
+            ..Default::default()
+        };
+        let director = AppBundleDirector::new(tmp.path(), plist)?;
+
+        for bad in ["../escape.txt", "sub/../../escape.txt", "/abs/path.txt", ""] {
+            assert!(
+                director
+                    .add_resource_file(&src_file, Path::new(bad))
+                    .is_err(),
+                "add_resource_file must reject `{bad}`"
+            );
+        }
+        assert!(director
+            .add_resource_file(&src_file, Path::new("."))
+            .is_err());
+
+        for bad in ["../escape_dir", "a/../../escape_dir", "/abs/dir"] {
+            assert!(
+                director.add_resource_dir(&src_dir, Path::new(bad)).is_err(),
+                "add_resource_dir must reject `{bad}`"
+            );
         }
 
-        if matches!(self.platform, DarwinPlatform::MacOs) && has_identity {
-            settings.set_code_signature_flags(SettingsScope::Main, CodeSignatureFlags::RUNTIME);
-        }
+        // Valid relative destinations succeed and stay inside Contents/Resources.
+        director.add_resource_file(&src_file, Path::new("sub/asset.txt"))?;
+        assert!(director.resources_dir().join("sub/asset.txt").is_file());
 
-        let bundle_signer = BundleSigner::new_from_path(&self.appdir)?;
-        bundle_signer.write_signed_bundle(&self.appdir, &settings)?;
+        director.add_resource_dir(&src_dir, Path::new("."))?;
+        assert!(director.resources_dir().join("nested.txt").is_file());
 
         Ok(())
     }

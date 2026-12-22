@@ -5,21 +5,24 @@ on:
     branches:
       - master
       - main
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
   pull_request:
     branches:
       - master
       - main
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS runner override ('auto' uses vars.MACOS_RUNNER or defaults to macos-15)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - macos-15
+          - macos-26
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
 
 permissions:
   contents: read
@@ -31,33 +34,236 @@ env:
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
   CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
-  # Pinned nightly used by the template (must match templates/crorust.ruxt/rust-toolchain.toml).
+  # Pinned nightly used by the showcase template (must match templates/crorust.ruxt/rust-toolchain.toml).
   RUST_NIGHTLY: nightly-2026-10-15
 
 jobs:
   # ============================================================================
-  # TIER 1: Code Quality & Multi-Host Workspace Tests
+  # PATH FILTER: Hardened native git diff (docs-only PRs still run Tier 1 docs/doc-build)
+  # ============================================================================
+  changes:
+    name: "Detect Changed Paths"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      macos_runner: ${{ steps.macos_runner.outputs.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'push' && 2 || 1 }}
+
+      - name: Classify changed paths (fail-open)
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            git fetch --no-tags --depth=1 origin "$BASE" || { echo "code=true" >> "$GITHUB_OUTPUT"; exit 0; }
+            CHANGED="$(git diff --name-only "$BASE" HEAD || true)"
+          else
+            BEFORE="${{ github.event.before }}"
+            if [[ -z "$BEFORE" || "$BEFORE" == "0000000000000000000000000000000000000000" ]]; then
+              echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            CHANGED="$(git diff --name-only "$BEFORE" HEAD || true)"
+          fi
+          if [[ -z "$CHANGED" ]]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if echo "$CHANGED" | grep -qvE '^(docs/.*|crates/[^/]+/docs/.*|.*\.md)$'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve macOS runner
+        id: macos_runner
+        shell: bash
+        env:
+          INPUT_RUNNER: ${{ inputs.macos_runner }}
+          VAR_RUNNER: ${{ vars.MACOS_RUNNER }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_RUNNER}" && "${INPUT_RUNNER}" != "auto" ]]; then
+            RUNNER="${INPUT_RUNNER}"
+            SOURCE="workflow_dispatch input"
+          elif [[ -n "${VAR_RUNNER}" ]]; then
+            RUNNER="${VAR_RUNNER}"
+            SOURCE="repository variable vars.MACOS_RUNNER"
+          else
+            RUNNER="macos-15"
+            SOURCE="default"
+          fi
+          case "${RUNNER}" in
+            macos-15|macos-26) ;;
+            *)
+              echo "FAIL: Unsupported macOS runner '${RUNNER}' (from ${SOURCE}). Allowed: macos-15, macos-26." >&2
+              exit 1
+              ;;
+          esac
+          echo "Resolved macOS runner: ${RUNNER} (source: ${SOURCE})"
+          echo "runner=${RUNNER}" >> "$GITHUB_OUTPUT"
+
+  # ============================================================================
+  # TIER 1: Code Quality, Docs Sync, MSRV & Multi-Host Workspace Tests
   # ============================================================================
   tier1-lint-and-unit-tests-linux:
     name: "Tier 1: Tests & Quality (ubuntu-24.04)"
+    needs: [changes]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
+      - name: Verify documentation mirrors and mermaid headers are in sync
+        shell: bash
+        run: bash scripts/verify-docs-sync.sh
+
       - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Configure Cargo Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> .cache/target"
           shared-key: "crorust-workspace-dev-v2-ubuntu-24.04"
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
+
+      - name: Install Linux linker & GPG verification tools (clang + lld + gnupg)
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang lld gnupg binutils
+
+      - name: Verify Rustdoc build (zero warnings + Mermaid header)
+        shell: bash
+        env:
+          RUSTDOCFLAGS: "--html-in-header docs/mermaid-header.html -D warnings"
+        run: cargo doc --workspace --no-deps --locked
+
+      - name: Verify Code Formatting
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: cargo fmt --all -- --check
+
+      - name: Workspace Clippy Lints
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+      - name: Workspace Unit & Integration Tests
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: cargo test --workspace --all-features --locked --no-fail-fast
+
+      - name: Verify CI helper script unit tests
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: python3 -m unittest scripts/tests/test_analyze_ci_log.py
+
+      - name: Verify RUST_NIGHTLY parity with templates/crorust.ruxt/rust-toolchain.toml
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PINNED="$(grep -E '^channel\s*=' templates/crorust.ruxt/rust-toolchain.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [[ "$PINNED" != "${RUST_NIGHTLY}" ]]; then
+            echo "FAIL: ci.yml RUST_NIGHTLY (${RUST_NIGHTLY}) != templates/crorust.ruxt/rust-toolchain.toml (${PINNED})" >&2
+            exit 1
+          fi
+          echo "OK: RUST_NIGHTLY parity verified (${PINNED})"
+
+      - name: Verify committed AppImage runtime stubs
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: bash scripts/verify-appimage-runtimes.sh
+
+      - name: Verify committed template.tar.zst matches templates/minimal
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: bash scripts/verify-template-archive.sh
+
+      - name: Verify crates.io package includes assets/template.tar.zst
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: cargo package --list --allow-dirty -p crorust | grep -qx 'assets/template.tar.zst'
+
+      - name: Verify Cargo.lock hygiene (zero EOL / forbidden crates)
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import sys, tomllib
+          with open("Cargo.lock", "rb") as f:
+              lock = tomllib.load(f)
+          pkgs = [(p["name"], p["version"]) for p in lock.get("package", [])]
+          forbidden_names = {
+              "apple-codesign", "apple-dmg", "x509-certificate", "app-store-connect",
+              "fatfs", "gpt", "md5", "rsa",
+          }
+          forbidden_prefixes = ("aws-sdk-",)
+          forbidden_major_minor = {
+              "reqwest": ("0.11.",),
+              "hyper": ("0.14.",),
+              "ring": ("0.16.",),
+              "rustls": ("0.20.", "0.21."),
+          }
+          violations = []
+          for name, ver in pkgs:
+              if name in forbidden_names or name.startswith(forbidden_prefixes):
+                  violations.append(f"{name} {ver}")
+              for prefix in forbidden_major_minor.get(name, ()):
+                  if ver.startswith(prefix):
+                      violations.append(f"{name} {ver}")
+          if violations:
+              print("FAIL: Forbidden/EOL crates found in Cargo.lock:", file=sys.stderr)
+              for v in sorted(set(violations)):
+                  print(f"  - {v}", file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: Cargo.lock hygiene verified ({len(pkgs)} packages, 0 violations)")
+          PY
+
+      - name: Verify workspace publish metadata (cargo publish --workspace --dry-run)
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: cargo publish --workspace --dry-run --locked
+
+  msrv-check:
+    name: "Tier 1: MSRV Check (Rust 1.90)"
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install MSRV Rust 1.90 toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.90"
+
+      - name: Configure Cargo Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ". -> .cache/target"
+          shared-key: "crorust-workspace-msrv-1.90-ubuntu-24.04"
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
 
@@ -67,42 +273,59 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang lld
 
-      - name: Verify Code Formatting
+      - name: Check workspace compilation under MSRV 1.90
         shell: bash
-        run: cargo fmt --all -- --check
+        run: cargo check --workspace --all-features --locked
 
-      - name: Workspace Clippy Lints
-        shell: bash
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+  tier1-nix-flake-check:
+    name: "Tier 1: Nix Flake & Shell Check (ubuntu-24.04)"
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
-      - name: Workspace Unit & Integration Tests
-        shell: bash
-        run: cargo test --workspace --all-features --locked --no-fail-fast
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
 
-      - name: Verify committed template.tar.zst matches templates/crorust.ruxt
+      - name: Evaluate flake outputs across all supported systems
         shell: bash
-        run: bash scripts/verify-template-archive.sh
+        run: nix flake check --no-build --all-systems
+
+      - name: Validate legacy Nix expressions syntax
+        shell: bash
+        run: nix-instantiate --parse shell.nix default.nix nix/package.nix nix/wrapper.nix >/dev/null
 
   tier1-tests-macos:
-    name: "Tier 1: Tests (macos-15)"
-    runs-on: macos-15
+    name: "Tier 1: Tests (${{ needs.changes.outputs.macos_runner }})"
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ needs.changes.outputs.macos_runner }}
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
       - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
 
       - name: Configure Cargo Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> .cache/target"
-          shared-key: "crorust-workspace-dev-v2-macos-15"
+          shared-key: "crorust-workspace-dev-v2-${{ needs.changes.outputs.macos_runner }}"
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
 
@@ -114,55 +337,35 @@ jobs:
         shell: bash
         run: cargo test --workspace --all-features --locked --no-fail-fast
 
-      - name: Verify committed template.tar.zst matches templates/crorust.ruxt
+      - name: Verify committed template.tar.zst matches templates/minimal
         shell: bash
         run: bash scripts/verify-template-archive.sh
 
   tier1-tests-windows:
     name: "Tier 1: Tests (windows-2025)"
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-2025
     timeout-minutes: 30
     env:
       RUSTFLAGS: "-C linker=rust-lld.exe"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
       - name: Optimize Windows File I/O (Disable Defender Scanning)
-        shell: pwsh
-        run: |
-          $exclusions = @(
-            "$env:GITHUB_WORKSPACE",
-            "$env:RUNNER_TEMP",
-            "$env:TEMP",
-            "$env:USERPROFILE\.cargo",
-            "$env:USERPROFILE\.rustup"
-          )
-          Get-PSDrive -PSProvider FileSystem | ForEach-Object { $exclusions += $_.Root }
-          $exclusions = $exclusions | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
-
-          $regPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Paths"
-          if (-not (Test-Path $regPath)) {
-            New-Item -Path $regPath -Force | Out-Null
-          }
-          foreach ($path in $exclusions) {
-            Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue
-            New-ItemProperty -Path $regPath -Name $path -Value 0 -PropertyType DWORD -Force -ErrorAction SilentlyContinue | Out-Null
-          }
-          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
-
-          Write-Host "Active Windows Defender exclusions:"
-          (Get-MpPreference).ExclusionPath
+        uses: ./.github/actions/setup-windows-defender
 
       - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           components: clippy
 
       - name: Configure Cargo Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> .cache/target"
           shared-key: "crorust-workspace-dev-v2-windows-2025"
@@ -177,236 +380,137 @@ jobs:
         shell: bash
         run: cargo test --workspace --all-features --locked --no-fail-fast
 
-      - name: Verify committed template.tar.zst matches templates/crorust.ruxt
+      - name: Verify committed template.tar.zst matches templates/minimal
         shell: bash
         run: bash scripts/verify-template-archive.sh
 
   # ============================================================================
-  # TIER 2: Fast CLI Binary Staging
+  # TIER 2: Fast CLI Binary Staging (Independent per host OS)
   # ============================================================================
   tier2-build-cli-linux:
     name: "Tier 2: Build CLI (ubuntu-24.04)"
-    needs: [tier1-lint-and-unit-tests-linux]
+    needs: [changes, tier1-lint-and-unit-tests-linux]
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Configure Cargo Cache
-        uses: Swatinem/rust-cache@v2
+      - name: Build & stage Linux CLI
+        uses: ./.github/actions/build-cli-release
         with:
-          workspaces: ". -> .cache/target"
-          shared-key: "crorust-workspace-release-v2-ubuntu-24.04"
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
-
-      - name: Install Linux linker (clang + lld)
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang lld
-
-      - name: Compile crorust CLI in release mode
-        shell: bash
-        run: cargo build --release --locked -p crorust
-
-      - name: Stage compiled binary
-        shell: bash
-        run: |
-          mkdir -p bin
-          cp .cache/target/release/crorust bin/crorust
-          strip bin/crorust
-          echo "Stripped CLI binary size: $(stat -c%s bin/crorust 2>/dev/null || stat -f%z bin/crorust) bytes"
-
-      - name: Verify binary execution & system diagnostics
-        shell: bash
-        run: |
-          ./bin/crorust --version
-          ./bin/crorust i
-
-      - name: Upload CLI artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: crorust-linux-x64
-          path: bin/crorust
-          retention-days: 5
-          if-no-files-found: error
+          os: ubuntu-24.04
+          artifact: crorust-linux-x64
+          bin: crorust
 
   tier2-build-cli-macos:
-    name: "Tier 2: Build CLI (macos-15)"
-    needs: [tier1-tests-macos]
-    runs-on: macos-15
-    timeout-minutes: 20
+    name: "Tier 2: Build CLI (${{ needs.changes.outputs.macos_runner }})"
+    needs: [changes, tier1-tests-macos]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ needs.changes.outputs.macos_runner }}
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Configure Cargo Cache
-        uses: Swatinem/rust-cache@v2
+      - name: Build & stage macOS CLI
+        uses: ./.github/actions/build-cli-release
         with:
-          workspaces: ". -> .cache/target"
-          shared-key: "crorust-workspace-release-v2-macos-15"
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
-
-      - name: Compile crorust CLI in release mode
-        shell: bash
-        run: cargo build --release --locked -p crorust
-
-      - name: Stage compiled binary
-        shell: bash
-        run: |
-          mkdir -p bin
-          cp .cache/target/release/crorust bin/crorust
-          strip bin/crorust
-          echo "Stripped CLI binary size: $(stat -c%s bin/crorust 2>/dev/null || stat -f%z bin/crorust) bytes"
-
-      - name: Verify binary execution & system diagnostics
-        shell: bash
-        run: |
-          ./bin/crorust --version
-          ./bin/crorust i
-
-      - name: Upload CLI artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: crorust-macos-arm64
-          path: bin/crorust
-          retention-days: 5
-          if-no-files-found: error
+          os: ${{ needs.changes.outputs.macos_runner }}
+          artifact: crorust-macos-arm64
+          bin: crorust
 
   tier2-build-cli-windows:
     name: "Tier 2: Build CLI (windows-2025)"
-    needs: [tier1-tests-windows]
+    needs: [changes, tier1-tests-windows]
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-2025
     timeout-minutes: 35
-    env:
-      RUSTFLAGS: "-C linker=rust-lld.exe"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Build & stage Windows CLI
+        uses: ./.github/actions/build-cli-release
+        with:
+          os: windows-2025
+          artifact: crorust-windows-x64
+          bin: crorust.exe
+
+  # ============================================================================
+  # TIER 3: Stable-Rust Scaffolding E2E Smoke Tests (Linux, macOS, Windows matrix)
+  # ============================================================================
+  tier3-scaffolding-smoke-test:
+    name: "Tier 3: Scaffolding E2E Smoke Test (${{ matrix.os }})"
+    needs: [changes, tier2-build-cli-linux, tier2-build-cli-macos, tier2-build-cli-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            artifact: crorust-linux-x64
+            bin: crorust
+          - os: ${{ needs.changes.outputs.macos_runner }}
+            artifact: crorust-macos-arm64
+            bin: crorust
+          - os: windows-2025
+            artifact: crorust-windows-x64
+            bin: crorust.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
       - name: Optimize Windows File I/O (Disable Defender Scanning)
-        shell: pwsh
-        run: |
-          $exclusions = @(
-            "$env:GITHUB_WORKSPACE",
-            "$env:RUNNER_TEMP",
-            "$env:TEMP",
-            "$env:USERPROFILE\.cargo",
-            "$env:USERPROFILE\.rustup"
-          )
-          Get-PSDrive -PSProvider FileSystem | ForEach-Object { $exclusions += $_.Root }
-          $exclusions = $exclusions | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
-
-          $regPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Paths"
-          if (-not (Test-Path $regPath)) {
-            New-Item -Path $regPath -Force | Out-Null
-          }
-          foreach ($path in $exclusions) {
-            Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue
-            New-ItemProperty -Path $regPath -Name $path -Value 0 -PropertyType DWORD -Force -ErrorAction SilentlyContinue | Out-Null
-          }
-          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
-
-          Write-Host "Active Windows Defender exclusions:"
-          (Get-MpPreference).ExclusionPath
-
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Configure Cargo Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> .cache/target"
-          shared-key: "crorust-workspace-release-v2-windows-2025"
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
-
-      - name: Compile crorust CLI in release mode
-        shell: bash
-        run: cargo build --release --locked -p crorust
-
-      - name: Stage compiled binary
-        shell: bash
-        run: |
-          mkdir -p bin
-          cp .cache/target/release/crorust.exe bin/crorust.exe
-          if command -v llvm-strip >/dev/null 2>&1; then
-            llvm-strip bin/crorust.exe || true
-          fi
-
-      - name: Verify binary execution & system diagnostics
-        shell: bash
-        run: |
-          ./bin/crorust.exe --version
-          ./bin/crorust.exe i
-
-      - name: Upload CLI artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: crorust-windows-x64
-          path: bin/crorust.exe
-          retention-days: 5
-          if-no-files-found: error
-
-  # ============================================================================
-  # TIER 3: Scaffolding E2E Smoke Test (crorust template init -> cargo check)
-  # ============================================================================
-  tier3-scaffolding-smoke-test:
-    name: "Tier 3: Scaffolding E2E Smoke Test"
-    needs: [tier2-build-cli-linux]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-        with:
-          persist-credentials: false
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/setup-windows-defender
 
       - name: Download crorust CLI artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: crorust-linux-x64
+          name: ${{ matrix.artifact }}
           path: bin
 
       - name: Ensure crorust binary is executable
+        if: runner.os != 'Windows'
+        shell: bash
         run: chmod +x bin/crorust
 
-      - name: Install pinned Rust nightly (template toolchain)
-        uses: dtolnay/rust-toolchain@master
+      - name: Install stable Rust toolchain (zero nightly required for minimal template)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: ${{ env.RUST_NIGHTLY }}
-          targets: wasm32-unknown-unknown,aarch64-linux-android,x86_64-linux-android,armv7-linux-androideabi,aarch64-apple-ios,x86_64-apple-darwin,aarch64-apple-darwin,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-pc-windows-gnu,x86_64-pc-windows-msvc
-          components: rust-src,rust-analyzer,clippy,rustfmt
+          toolchain: stable
+          targets: wasm32-unknown-unknown
 
-      - name: Configure Cargo Cache for Template & Scaffolding
-        uses: Swatinem/rust-cache@v2
+      - name: Configure Cargo Cache for Minimal Template
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: "templates/crorust.ruxt -> .cache/target"
-          shared-key: "template-v2-ubuntu-24.04"
+          workspaces: |
+            . -> .cache/target
+            templates/minimal -> .cache/target
+          shared-key: "template-minimal-v2-${{ matrix.os }}"
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
 
       - name: Install Linux Desktop Dependencies (Wayland, X11, XKB)
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             clang \
             lld \
+            squashfs-tools \
             libasound2-dev \
             libudev-dev \
             libwayland-dev \
@@ -416,17 +520,19 @@ jobs:
 
       - name: Inspect embedded template metadata (crorust template info)
         shell: bash
-        run: ./bin/crorust template info
+        run: |
+          "./bin/${{ matrix.bin }}" template info
+          "./bin/${{ matrix.bin }}" template info --template showcase
 
-      - name: Scaffold new application with crorust template init
+      - name: Scaffold new application with crorust template init (default minimal)
         shell: bash
         run: |
           SANDBOX="$RUNNER_TEMP/e2e_sandbox"
           mkdir -p "$SANDBOX"
           echo "APP=$SANDBOX/smoke_test_app" >> "$GITHUB_ENV"
-          ./bin/crorust template init "$SANDBOX/smoke_test_app"
+          "./bin/${{ matrix.bin }}" template init "$SANDBOX/smoke_test_app"
 
-      - name: Verify Substituted Identifiers in Scaffolded Project
+      - name: Verify Substituted Identifiers & Preserved Comments in Scaffolded Minimal Project
         shell: bash
         run: |
           echo "Verifying substituted identifiers in $APP..."
@@ -436,111 +542,42 @@ jobs:
           grep -q 'label = "Smoke Test App"' "$APP/manifest.toml"
           grep -q 'package com.example.smoke_test_app' "$APP/kotlin/MainActivity.kt"
           grep -q 'System.loadLibrary("smoke_test_app")' "$APP/kotlin/MainActivity.kt"
-          echo "All template identifiers substituted successfully."
+          grep -q '^# name = "com.example.minimal.MainActivity"' "$APP/manifest.toml"
+          echo "All minimal template identifiers substituted and comments preserved."
 
-      - name: Verify Scaffolded App Compilation (cargo check)
+      - name: Verify Scaffolded Minimal App Compilation (cargo check --locked)
         shell: bash
         run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            export RUSTFLAGS="-C linker=rust-lld.exe"
+          fi
           cd "$APP"
           cargo check --locked
 
-      - name: Verify Reference Template Self-Check (crorust template check)
-        shell: bash
-        run: ./bin/crorust template check
-
-  tier3-scaffolding-smoke-test-windows:
-    name: "Tier 3: Scaffolding E2E Smoke Test (windows-2025)"
-    needs: [tier2-build-cli-windows]
-    runs-on: windows-2025
-    timeout-minutes: 20
-    env:
-      RUSTFLAGS: "-C linker=rust-lld.exe"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-
-      - name: Optimize Windows File I/O (Disable Defender Scanning)
-        shell: pwsh
-        run: |
-          $exclusions = @(
-            "$env:GITHUB_WORKSPACE",
-            "$env:RUNNER_TEMP",
-            "$env:TEMP",
-            "$env:USERPROFILE\.cargo",
-            "$env:USERPROFILE\.rustup"
-          )
-          Get-PSDrive -PSProvider FileSystem | ForEach-Object { $exclusions += $_.Root }
-          $exclusions = $exclusions | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
-
-          $regPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Paths"
-          if (-not (Test-Path $regPath)) {
-            New-Item -Path $regPath -Force | Out-Null
-          }
-          foreach ($path in $exclusions) {
-            Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue
-            New-ItemProperty -Path $regPath -Name $path -Value 0 -PropertyType DWORD -Force -ErrorAction SilentlyContinue | Out-Null
-          }
-          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
-
-          Write-Host "Active Windows Defender exclusions:"
-          (Get-MpPreference).ExclusionPath
-
-      - name: Download crorust CLI artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: crorust-windows-x64
-          path: bin
-
-      - name: Install pinned Rust nightly (template toolchain)
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_NIGHTLY }}
-          targets: wasm32-unknown-unknown,aarch64-linux-android,x86_64-linux-android,armv7-linux-androideabi,aarch64-apple-ios,x86_64-apple-darwin,aarch64-apple-darwin,x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu,x86_64-pc-windows-gnu,x86_64-pc-windows-msvc
-          components: rust-src,rust-analyzer,clippy,rustfmt
-
-      - name: Configure Cargo Cache for Template & Scaffolding
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "templates/crorust.ruxt -> .cache/target"
-          shared-key: "template-v2-windows-2025"
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
-
-      - name: Inspect embedded template metadata (crorust template info)
-        shell: bash
-        run: ./bin/crorust.exe template info
-
-      - name: Scaffold new application with crorust template init
+      - name: Verify Reference Minimal Template Self-Check (crorust template check)
         shell: bash
         run: |
-          SANDBOX="$RUNNER_TEMP/e2e_sandbox"
-          mkdir -p "$SANDBOX"
-          echo "APP=$SANDBOX/smoke_test_app" >> "$GITHUB_ENV"
-          ./bin/crorust.exe template init "$SANDBOX/smoke_test_app"
+          set -euo pipefail
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            export RUSTFLAGS="-C linker=rust-lld.exe"
+          fi
+          "./bin/${{ matrix.bin }}" template check
 
-      - name: Verify Substituted Identifiers in Scaffolded Project
+      - name: Smoke-package scaffolded minimal app as Linux AppImage
+        if: runner.os == 'Linux'
         shell: bash
         run: |
-          echo "Verifying substituted identifiers in $APP..."
-          grep -q 'name = "smoke-test-app"' "$APP/Cargo.toml"
-          grep -q 'package = "smoke-test-app"' "$APP/manifest.toml"
-          grep -q 'name = "smoke_test_app"' "$APP/manifest.toml"
-          grep -q 'label = "Smoke Test App"' "$APP/manifest.toml"
-          grep -q 'package com.example.smoke_test_app' "$APP/kotlin/MainActivity.kt"
-          grep -q 'System.loadLibrary("smoke_test_app")' "$APP/kotlin/MainActivity.kt"
-          echo "All template identifiers substituted successfully."
+          ./bin/crorust build --project "$APP" --platform linux --arch x64
 
-      - name: Verify Scaffolded App Compilation (cargo check)
+      - name: Verify --template showcase scaffolding & identifier substitution
         shell: bash
         run: |
-          cd "$APP"
-          cargo check --locked
-
-      - name: Verify Reference Template Self-Check (crorust template check)
-        shell: bash
-        run: ./bin/crorust.exe template check
+          SHOWCASE_APP="$RUNNER_TEMP/e2e_sandbox/showcase_smoke_app"
+          "./bin/${{ matrix.bin }}" template init "$SHOWCASE_APP" --template showcase
+          grep -q 'name = "showcase-smoke-app"' "$SHOWCASE_APP/Cargo.toml"
+          grep -q 'package = "showcase-smoke-app"' "$SHOWCASE_APP/manifest.toml"
+          grep -q 'package com.example.showcase_smoke_app' "$SHOWCASE_APP/kotlin/MainActivity.kt"
 
   # ============================================================================
   # TIER 4: Multi-Host Cross-Platform Matrix Dogfooding
@@ -592,7 +629,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
@@ -601,60 +638,56 @@ jobs:
         with:
           platform: ${{ matrix.target-platform }}
           arch: ${{ matrix.target-arch }}
+          rust_target: ${{ matrix.rust-target }}
           cli_artifact: ${{ matrix.cli-artifact }}
           host_slug: ${{ matrix.host-slug }}
           nightly: ${{ env.RUST_NIGHTLY }}
           cache_dir: ${{ github.workspace }}/.cache/crorust-tools
-          tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/download/catalog.rs', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
+          tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/toolchain/**', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
 
   tier4-dogfood-macos:
-    name: "Tier 4: Build (${{ matrix.host-os }} -> ${{ matrix.target-platform }}-${{ matrix.target-arch }})"
-    needs: [tier2-build-cli-macos]
+    name: "Tier 4: Build (${{ needs.changes.outputs.macos_runner }} -> ${{ matrix.target-platform }}-${{ matrix.target-arch }})"
+    needs: [changes, tier2-build-cli-macos]
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         include:
-          - host-os: macos-15
-            host-slug: macos-arm64
+          - host-slug: macos-arm64
             cli-artifact: crorust-macos-arm64
             target-platform: macos
             target-arch: arm64
             rust-target: aarch64-apple-darwin
-          - host-os: macos-15
-            host-slug: macos-arm64
+          - host-slug: macos-arm64
             cli-artifact: crorust-macos-arm64
             target-platform: ios
             target-arch: arm64
             rust-target: aarch64-apple-ios
-          - host-os: macos-15
-            host-slug: macos-arm64
+          - host-slug: macos-arm64
             cli-artifact: crorust-macos-arm64
             target-platform: android
             target-arch: arm64
             rust-target: aarch64-linux-android
-          - host-os: macos-15
-            host-slug: macos-arm64
+          - host-slug: macos-arm64
             cli-artifact: crorust-macos-arm64
             target-platform: web
             target-arch: x64
             rust-target: wasm32-unknown-unknown
-          - host-os: macos-15
-            host-slug: macos-arm64
+          - host-slug: macos-arm64
             cli-artifact: crorust-macos-arm64
             target-platform: linux
             target-arch: x64
             rust-target: x86_64-unknown-linux-gnu
-          - host-os: macos-15
-            host-slug: macos-arm64
+          - host-slug: macos-arm64
             cli-artifact: crorust-macos-arm64
             target-platform: windows
             target-arch: x64
             rust-target: x86_64-pc-windows-msvc
-    runs-on: ${{ matrix.host-os }}
+    runs-on: ${{ needs.changes.outputs.macos_runner }}
     timeout-minutes: 40
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
@@ -663,11 +696,12 @@ jobs:
         with:
           platform: ${{ matrix.target-platform }}
           arch: ${{ matrix.target-arch }}
+          rust_target: ${{ matrix.rust-target }}
           cli_artifact: ${{ matrix.cli-artifact }}
           host_slug: ${{ matrix.host-slug }}
           nightly: ${{ env.RUST_NIGHTLY }}
           cache_dir: ${{ github.workspace }}/.cache/crorust-tools
-          tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/download/catalog.rs', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
+          tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/toolchain/**', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
 
   tier4-dogfood-windows:
     name: "Tier 4: Build (${{ matrix.host-os }} -> ${{ matrix.target-platform }}-${{ matrix.target-arch }})"
@@ -716,7 +750,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
@@ -725,20 +759,24 @@ jobs:
         with:
           platform: ${{ matrix.target-platform }}
           arch: ${{ matrix.target-arch }}
+          rust_target: ${{ matrix.rust-target }}
           cli_artifact: ${{ matrix.cli-artifact }}
           host_slug: ${{ matrix.host-slug }}
           nightly: ${{ env.RUST_NIGHTLY }}
           cache_dir: ${{ github.workspace }}/.cache/crorust-tools
-          tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/download/catalog.rs', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
+          tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/toolchain/**', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
 
+  # ============================================================================
+  # TIER 4.5: Native Container Verification (Linux, Android, Windows, Apple, Web)
+  # ============================================================================
   tier4_5-verify-linux-and-android:
     name: "Tier 4.5: Native Verification (Linux AppImage + Android APK/AAB)"
-    needs: [tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
+    needs: [tier2-build-cli-linux, tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
@@ -746,8 +784,31 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            squashfs-tools xvfb unzip \
+            binutils squashfs-tools xvfb unzip gnupg openssl clang lld \
             libgl1-mesa-dri mesa-vulkan-drivers libgl1 libegl1 libxkbcommon-x11-0
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Configure Cargo Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ". -> .cache/target"
+          shared-key: "crorust-workspace-dev-v2-ubuntu-24.04"
+          cache-on-failure: false
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
+
+      - name: Download Tier 2 Linux CLI (signed artifact generation)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: crorust-linux-x64
+          path: bin
+
+      - name: Ensure Linux CLI executable permission
+        shell: bash
+        run: chmod +x bin/crorust
 
       - name: Download bundletool
         run: |
@@ -759,13 +820,13 @@ jobs:
           echo "${BUNDLETOOL_SHA256}  bundletool.jar" | sha256sum -c -
 
       - name: Download staged Linux artifacts from all hosts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: ruxt-linux-*
           path: downloaded_artifacts
 
       - name: Download staged Android artifacts from all hosts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: ruxt-android-*
           path: downloaded_artifacts
@@ -773,7 +834,13 @@ jobs:
       - name: Verify all cross-built Linux AppImages
         run: |
           set -euo pipefail
-          for dir in downloaded_artifacts/ruxt-linux-*; do
+          shopt -s nullglob
+          dirs=(downloaded_artifacts/ruxt-linux-*)
+          if [[ "${#dirs[@]}" -ne 3 ]]; then
+            echo "FAIL: Expected 3 cross-built Linux artifact directories, found ${#dirs[@]}" >&2
+            exit 1
+          fi
+          for dir in "${dirs[@]}"; do
             APPIMAGE=$(find "$dir" -maxdepth 2 -type f -name "*.AppImage" -print | awk 'NR==1{print}')
             test -n "$APPIMAGE"
             bash scripts/verify-containers/verify_appimage.sh "$APPIMAGE"
@@ -782,7 +849,13 @@ jobs:
       - name: Verify all cross-built Android APKs and AABs
         run: |
           set -euo pipefail
-          for dir in downloaded_artifacts/ruxt-android-*; do
+          shopt -s nullglob
+          dirs=(downloaded_artifacts/ruxt-android-*)
+          if [[ "${#dirs[@]}" -ne 3 ]]; then
+            echo "FAIL: Expected 3 cross-built Android artifact directories, found ${#dirs[@]}" >&2
+            exit 1
+          fi
+          for dir in "${dirs[@]}"; do
             APK=$(find "$dir" -maxdepth 2 -type f -name "*.apk" -print | awk 'NR==1{print}')
             AAB=$(find "$dir" -maxdepth 2 -type f -name "*.aab" -print | awk 'NR==1{print}')
             test -n "$APK"
@@ -790,19 +863,174 @@ jobs:
             bash scripts/verify-containers/verify_android.sh "$APK" "$AAB" "$PWD/bundletool.jar"
           done
 
+      - name: Verify signed OpenPGP v4 AppImage with real gpg
+        shell: bash
+        run: |
+          set -euo pipefail
+          SIG_APP_DIR="$RUNNER_TEMP/crorust-signed-appimage"
+          rm -rf "$SIG_APP_DIR"
+          mkdir -p "$SIG_APP_DIR/src"
+
+          # Ephemeral RSA-2048 identity: crorust's --pem expects a combined key + certificate PEM.
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -subj "/CN=CroRust CI Linux Signer/O=CroRust CI" \
+            -keyout "$SIG_APP_DIR/linux.key" -out "$SIG_APP_DIR/linux.crt"
+          cat "$SIG_APP_DIR/linux.key" "$SIG_APP_DIR/linux.crt" > "$SIG_APP_DIR/linux.pem"
+
+          cat > "$SIG_APP_DIR/Cargo.toml" <<'EOF'
+          [package]
+          name = "crorust-ci-signed-app"
+          version = "0.1.0"
+          edition = "2021"
+          publish = false
+
+          [[bin]]
+          name = "crorust-ci-signed-app"
+          path = "src/main.rs"
+
+          [workspace]
+          EOF
+          cat > "$SIG_APP_DIR/src/main.rs" <<'EOF'
+          fn main() {
+              println!("crorust CI signed AppImage");
+          }
+          EOF
+          cat > "$SIG_APP_DIR/manifest.toml" <<'EOF'
+          package = "crorust-ci-signed-app"
+          name = "crorust_ci_signed_app"
+          bin = "crorust-ci-signed-app"
+          version = "0.1.0"
+          version_code = 1
+          EOF
+
+          ./bin/crorust build \
+            --project "$SIG_APP_DIR" \
+            --platform linux \
+            --arch x64 \
+            --release \
+            --pem "$SIG_APP_DIR/linux.pem" \
+            --cache-dir "$SIG_APP_DIR/toolchain-cache" \
+            --verbose
+
+          SIGNED_APPIMAGE=$(find "$SIG_APP_DIR" -type f -name "*.AppImage" -print | awk 'NR==1{print}')
+          test -n "$SIGNED_APPIMAGE"
+          bash scripts/verify-containers/verify_appimage.sh --expect-signed "$SIGNED_APPIMAGE"
+
+      - name: Verify APK v3.1 key rotation with real apksigner
+        shell: bash
+        run: |
+          set -euo pipefail
+          V31_WORK="$RUNNER_TEMP/crorust-v31-rotation"
+          rm -rf "$V31_WORK"
+          mkdir -p "$V31_WORK"
+
+          # Ephemeral legacy (old) and rotated (new) RSA-2048 signing identities.
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -subj "/CN=CroRust CI Old Signer/O=CroRust CI" \
+            -keyout "$V31_WORK/old.key" -out "$V31_WORK/old.crt"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -subj "/CN=CroRust CI New Signer/O=CroRust CI" \
+            -keyout "$V31_WORK/new.key" -out "$V31_WORK/new.crt"
+          cat "$V31_WORK/old.key" "$V31_WORK/old.crt" > "$V31_WORK/old.pem"
+          cat "$V31_WORK/new.key" "$V31_WORK/new.crt" > "$V31_WORK/new.pem"
+
+          # apksigner consumes Java KeyStores; PKCS#12 works without the JDK keytool.
+          openssl pkcs12 -export -inkey "$V31_WORK/old.key" -in "$V31_WORK/old.crt" \
+            -name old -out "$V31_WORK/old.p12" -passout pass:crorust
+          openssl pkcs12 -export -inkey "$V31_WORK/new.key" -in "$V31_WORK/new.crt" \
+            -name new -out "$V31_WORK/new.p12" -passout pass:crorust
+
+          ANDROID_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR=$(find "$ANDROID_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          test -n "$BUILD_TOOLS_DIR"
+          "$BUILD_TOOLS_DIR/apksigner" rotate --out "$V31_WORK/lineage.bin" \
+            --old-signer --ks "$V31_WORK/old.p12" --ks-key-alias old \
+            --ks-pass pass:crorust --key-pass pass:crorust \
+            --new-signer --ks "$V31_WORK/new.p12" --ks-key-alias new \
+            --ks-pass pass:crorust --key-pass pass:crorust
+
+          # Re-sign a real cross-built APK with the official apksigner-generated lineage.
+          SRC_APK=$(find downloaded_artifacts/ruxt-android-* -maxdepth 2 -type f -name "*.apk" -print | sort | awk 'NR==1{print}')
+          test -n "$SRC_APK"
+          # cargo test runs the harness with cwd set to the crate root, so pass absolute paths.
+          SRC_APK="$(cd "$(dirname "$SRC_APK")" && pwd)/$(basename "$SRC_APK")"
+          CRORUST_V31_INPUT_APK="$SRC_APK" \
+          CRORUST_V31_OUTPUT_APK="$V31_WORK/ruxt-v31-rotated.apk" \
+          CRORUST_V31_NEW_PEM="$V31_WORK/new.pem" \
+          CRORUST_V31_OLD_PEM="$V31_WORK/old.pem" \
+          CRORUST_V31_LINEAGE="$V31_WORK/lineage.bin" \
+            cargo test -p crorust-android --test v31_rotation_apksigner --locked -- --ignored --nocapture
+
+          bash scripts/verify-containers/verify_android.sh --expect-v31-rotation "$V31_WORK/ruxt-v31-rotated.apk"
+
+  tier4_5-verify-web:
+    name: "Tier 4.5: Native Verification (Web WASM + Headless Chromium)"
+    needs: [tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install WebAssembly validator (wabt)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wabt
+
+      - name: Download staged Web artifacts from all hosts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: ruxt-web-*
+          path: downloaded_artifacts
+
+      - name: Verify all cross-built Web bundles (wasm-validate + headless Chromium)
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          dirs=(downloaded_artifacts/ruxt-web-*)
+          if [[ "${#dirs[@]}" -ne 3 ]]; then
+            echo "FAIL: Expected 3 cross-built Web artifact directories, found ${#dirs[@]}" >&2
+            exit 1
+          fi
+          for dir in "${dirs[@]}"; do
+            DIST_DIR=$(find "$dir" -maxdepth 2 -type f -name "index.html" -exec dirname {} \; | awk 'NR==1{print}')
+            test -n "$DIST_DIR"
+            bash scripts/verify-containers/verify_web.sh "$DIST_DIR"
+          done
+
   tier4_5-verify-windows:
     name: "Tier 4.5: Native Verification (Windows MSIX)"
-    needs: [tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
+    needs: [tier2-build-cli-windows, tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Add LLVM to PATH (Windows host toolchain)
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            Add-Content $env:GITHUB_PATH "C:\Program Files\LLVM\bin"
+          }
+
+      - name: Download Tier 2 Windows CLI (signed artifact generation)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: crorust-windows-x64
+          path: bin
+
       - name: Download staged Windows artifacts from all hosts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: ruxt-windows-*
           path: downloaded_artifacts
@@ -810,31 +1038,126 @@ jobs:
       - name: Verify all cross-built Windows MSIX packages
         shell: pwsh
         run: |
-          $msixFiles = Get-ChildItem -Path downloaded_artifacts -Recurse -Filter "*.msix"
-          if (-not $msixFiles) { throw "No .msix artifacts found to verify!" }
+          $msixFiles = @(Get-ChildItem -Path downloaded_artifacts -Recurse -Filter "*.msix")
+          if ($msixFiles.Count -ne 3) {
+            throw "Expected 3 cross-built Windows .msix artifacts, found $($msixFiles.Count)!"
+          }
           foreach ($msix in $msixFiles) {
             & .\scripts\verify-containers\verify_msix.ps1 -MsixPath $msix.FullName
           }
 
+      - name: Build RFC 3161 timestamped MSIX via crorust signing path
+        shell: bash
+        run: |
+          set -euo pipefail
+          TS_DIR="$RUNNER_TEMP/crorust-timestamped-msix"
+          rm -rf "$TS_DIR"
+          mkdir -p "$TS_DIR/src"
+
+          # Ephemeral self-signed code-signing identity. The Subject DN must match
+          # AppxManifest Identity/@Publisher (Windows rejects mismatches with 0x80073CF0).
+          MSYS_NO_PATHCONV=1 openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -subj "/CN=CroRust CI Signer" \
+            -addext "basicConstraints=critical,CA:FALSE" \
+            -addext "keyUsage=critical,digitalSignature" \
+            -addext "extendedKeyUsage=codeSigning" \
+            -keyout "$TS_DIR/codesign.key" -out "$TS_DIR/codesign.crt"
+          cat "$TS_DIR/codesign.key" "$TS_DIR/codesign.crt" > "$TS_DIR/codesign.pem"
+
+          cat > "$TS_DIR/Cargo.toml" <<'EOF'
+          [package]
+          name = "crorust-ci-msix"
+          version = "0.1.0"
+          edition = "2021"
+          publish = false
+
+          [[bin]]
+          name = "crorust-ci-msix"
+          path = "src/main.rs"
+
+          [workspace]
+          EOF
+          cat > "$TS_DIR/src/main.rs" <<'EOF'
+          fn main() {
+              println!("crorust CI timestamped MSIX");
+          }
+          EOF
+          cat > "$TS_DIR/manifest.toml" <<'EOF'
+          package = "crorust-ci-msix"
+          name = "crorust_ci_msix"
+          bin = "crorust-ci-msix"
+          version = "0.1.0"
+          version_code = 1
+
+          [windows.manifest.identity]
+          publisher = "CN=CroRust CI Signer"
+          EOF
+
+          if command -v cygpath >/dev/null 2>&1; then
+            TS_DIR_ARG="$(cygpath -m "$TS_DIR")"
+            PEM_ARG="$(cygpath -m "$TS_DIR/codesign.pem")"
+          else
+            TS_DIR_ARG="$TS_DIR"
+            PEM_ARG="$TS_DIR/codesign.pem"
+          fi
+
+          MSIX_OK=0
+          for TSA in "http://timestamp.digicert.com" "http://timestamp.sectigo.com"; do
+            # Retry from a clean packaging output if the first TSA is transiently unreachable.
+            rm -rf "$TS_DIR/.cache/target/crorust/release/windows"
+            echo "==> Attempting RFC 3161 timestamp signing via $TSA"
+            if ./bin/crorust.exe build \
+                 --project "$TS_DIR_ARG" \
+                 --platform windows \
+                 --arch x64 \
+                 --format msix \
+                 --release \
+                 --pem "$PEM_ARG" \
+                 --timestamp-url "$TSA" \
+                 --cache-dir "$TS_DIR_ARG/toolchain-cache" \
+                 --verbose; then
+              MSIX_OK=1
+              break
+            fi
+            echo "::warning::RFC 3161 timestamp signing via $TSA failed; trying fallback TSA"
+          done
+          if [ "$MSIX_OK" -ne 1 ]; then
+            echo "FAIL: crorust MSIX RFC 3161 timestamp signing failed against all TSAs" >&2
+            exit 1
+          fi
+
+          TS_MSIX=$(find "$TS_DIR" -type f -name "*.msix" -print | awk 'NR==1{print}')
+          test -n "$TS_MSIX"
+          if command -v cygpath >/dev/null 2>&1; then
+            echo "CRORUST_TS_MSIX=$(cygpath -w "$TS_MSIX")" >> "$GITHUB_ENV"
+          else
+            echo "CRORUST_TS_MSIX=$TS_MSIX" >> "$GITHUB_ENV"
+          fi
+
+      - name: Verify RFC 3161 timestamped MSIX
+        shell: pwsh
+        run: |
+          & .\scripts\verify-containers\verify_msix.ps1 -MsixPath $env:CRORUST_TS_MSIX -RequireTimestamp
+
   tier4_5-verify-apple:
     name: "Tier 4.5: Native Verification (macOS APP/DMG + iOS APP/IPA)"
-    needs: [tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
-    runs-on: macos-15
+    needs: [changes, tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
+    runs-on: ${{ needs.changes.outputs.macos_runner }}
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
       - name: Download staged macOS artifacts from all hosts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: ruxt-macos-*
           path: downloaded_artifacts
 
       - name: Download staged iOS artifacts from all hosts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: ruxt-ios-*
           path: downloaded_artifacts
@@ -842,7 +1165,13 @@ jobs:
       - name: Verify all cross-built macOS bundles & DMGs
         run: |
           set -euo pipefail
-          for dir in downloaded_artifacts/ruxt-macos-*; do
+          shopt -s nullglob
+          dirs=(downloaded_artifacts/ruxt-macos-*)
+          if [[ "${#dirs[@]}" -ne 3 ]]; then
+            echo "FAIL: Expected 3 cross-built macOS artifact directories, found ${#dirs[@]}" >&2
+            exit 1
+          fi
+          for dir in "${dirs[@]}"; do
             for tar_file in "$dir"/*.app.tar; do
               test -f "$tar_file"
               tar -xf "$tar_file" -C "$dir"
@@ -853,7 +1182,13 @@ jobs:
       - name: Verify all cross-built iOS bundles & IPAs
         run: |
           set -euo pipefail
-          for dir in downloaded_artifacts/ruxt-ios-*; do
+          shopt -s nullglob
+          dirs=(downloaded_artifacts/ruxt-ios-*)
+          if [[ "${#dirs[@]}" -ne 3 ]]; then
+            echo "FAIL: Expected 3 cross-built iOS artifact directories, found ${#dirs[@]}" >&2
+            exit 1
+          fi
+          for dir in "${dirs[@]}"; do
             for tar_file in "$dir"/*.app.tar; do
               test -f "$tar_file"
               tar -xf "$tar_file" -C "$dir"
@@ -861,21 +1196,28 @@ jobs:
             bash scripts/verify-containers/verify_apple.sh ios "$dir"
           done
 
+  # ============================================================================
+  # TIER 5: Unified CI Gate & Diagnostics Summary
+  # Configure GitHub Branch Protection to require ONLY `Tier 5: CI Run Summary`.
+  # ============================================================================
   tier5-diagnostics-summary:
     name: "Tier 5: CI Run Summary"
     needs:
+      - changes
       - tier1-lint-and-unit-tests-linux
+      - msrv-check
+      - tier1-nix-flake-check
       - tier1-tests-macos
       - tier1-tests-windows
       - tier2-build-cli-linux
       - tier2-build-cli-macos
       - tier2-build-cli-windows
       - tier3-scaffolding-smoke-test
-      - tier3-scaffolding-smoke-test-windows
       - tier4-dogfood-linux
       - tier4-dogfood-macos
       - tier4-dogfood-windows
       - tier4_5-verify-linux-and-android
+      - tier4_5-verify-web
       - tier4_5-verify-windows
       - tier4_5-verify-apple
     runs-on: ubuntu-24.04
@@ -885,18 +1227,22 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          MACOS_RUNNER: ${{ needs.changes.outputs.macos_runner }}
           T1_L: ${{ needs.tier1-lint-and-unit-tests-linux.result }}
+          T1_MSRV: ${{ needs.msrv-check.result }}
+          T1_NIX: ${{ needs.tier1-nix-flake-check.result }}
           T1_M: ${{ needs.tier1-tests-macos.result }}
           T1_W: ${{ needs.tier1-tests-windows.result }}
           T2_L: ${{ needs.tier2-build-cli-linux.result }}
           T2_M: ${{ needs.tier2-build-cli-macos.result }}
           T2_W: ${{ needs.tier2-build-cli-windows.result }}
-          T3_L: ${{ needs.tier3-scaffolding-smoke-test.result }}
-          T3_W: ${{ needs.tier3-scaffolding-smoke-test-windows.result }}
+          T3: ${{ needs.tier3-scaffolding-smoke-test.result }}
           T4_L: ${{ needs.tier4-dogfood-linux.result }}
           T4_M: ${{ needs.tier4-dogfood-macos.result }}
           T4_W: ${{ needs.tier4-dogfood-windows.result }}
           T45_LA: ${{ needs.tier4_5-verify-linux-and-android.result }}
+          T45_WEB: ${{ needs.tier4_5-verify-web.result }}
           T45_W: ${{ needs.tier4_5-verify-windows.result }}
           T45_A: ${{ needs.tier4_5-verify-apple.result }}
         run: |
@@ -909,26 +1255,29 @@ jobs:
           {
             echo "# CI Multi-Host & Multi-Platform Matrix Summary"
             echo
+            echo "**Code changed:** \`${CODE_CHANGED}\` | **macOS runner:** \`${MACOS_RUNNER}\`"
+            echo
             echo "| Stage | Result |"
             echo "| :--- | :--- |"
-            echo "| Tier 1: Lint & Workspace Tests (Ubuntu) | $(icon "$T1_L") \`$T1_L\` |"
+            echo "| Tier 1: Lint, Docs Sync & Workspace Tests (Ubuntu) | $(icon "$T1_L") \`$T1_L\` |"
+            echo "| Tier 1: MSRV Check (Rust 1.90) | $(icon "$T1_MSRV") \`$T1_MSRV\` |"
+            echo "| Tier 1: Nix Flake & Shell Check (Ubuntu) | $(icon "$T1_NIX") \`$T1_NIX\` |"
             echo "| Tier 1: Workspace Tests (macOS) | $(icon "$T1_M") \`$T1_M\` |"
             echo "| Tier 1: Workspace Tests (Windows) | $(icon "$T1_W") \`$T1_W\` |"
-            echo "| Tier 2: CLI Binary Compilation (Ubuntu) | $(icon "$T2_L") \`$T2_L\` |"
+            echo "| Tier 2: CLI Binary Compilation (Linux) | $(icon "$T2_L") \`$T2_L\` |"
             echo "| Tier 2: CLI Binary Compilation (macOS) | $(icon "$T2_M") \`$T2_M\` |"
             echo "| Tier 2: CLI Binary Compilation (Windows) | $(icon "$T2_W") \`$T2_W\` |"
-            echo "| Tier 3: Scaffolding E2E Smoke Test (Ubuntu) | $(icon "$T3_L") \`$T3_L\` |"
-            echo "| Tier 3: Scaffolding E2E Smoke Test (Windows) | $(icon "$T3_W") \`$T3_W\` |"
+            echo "| Tier 3: Scaffolding E2E Smoke Test (Linux/macOS/Windows) | $(icon "$T3") \`$T3\` |"
             echo "| Tier 4: Cross-Platform Matrix Dogfooding (Linux Host) | $(icon "$T4_L") \`$T4_L\` |"
             echo "| Tier 4: Cross-Platform Matrix Dogfooding (macOS Host) | $(icon "$T4_M") \`$T4_M\` |"
             echo "| Tier 4: Cross-Platform Matrix Dogfooding (Windows Host) | $(icon "$T4_W") \`$T4_W\` |"
             echo "| Tier 4.5: Native Verification (AppImage + APK/AAB) | $(icon "$T45_LA") \`$T45_LA\` |"
+            echo "| Tier 4.5: Native Verification (Web WASM + Chromium) | $(icon "$T45_WEB") \`$T45_WEB\` |"
             echo "| Tier 4.5: Native Verification (Windows MSIX) | $(icon "$T45_W") \`$T45_W\` |"
             echo "| Tier 4.5: Native Verification (macOS/iOS Bundles) | $(icon "$T45_A") \`$T45_A\` |"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # Per-job detail: which job and which step broke, with duration.
           JOBS_JSON="$(gh api --paginate \
             "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" \
             --jq '.jobs[]' 2>/dev/null | jq -s '.' 2>/dev/null || echo '[]')"
@@ -951,7 +1300,6 @@ jobs:
 
           FAILED="$(echo "$JOBS_JSON" | jq -r '[.[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .name] | length' 2>/dev/null || echo 0)"
 
-          # Render Staged Deliverables & Artifacts Table
           ARTIFACTS_JSON="$(gh api --paginate \
             "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" \
             --jq '.artifacts[]' 2>/dev/null | jq -s '.' 2>/dev/null || echo '[]')"
@@ -978,19 +1326,26 @@ jobs:
         shell: bash
         env:
           NEEDS_JSON: ${{ toJson(needs) }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
         run: |
           python3 - <<'PY'
           import json, os, sys
           needs = json.loads(os.environ["NEEDS_JSON"])
-          failed = [
-              f"{name} ({info.get('result')})"
-              for name, info in needs.items()
-              if info.get("result") != "success"
-          ]
+          docs_only = os.environ.get("CODE_CHANGED") == "false"
+          always_required = {"changes", "tier1-lint-and-unit-tests-linux"}
+          failed = []
+          for name, info in needs.items():
+              res = info.get("result")
+              if res == "success":
+                  continue
+              if res == "skipped" and docs_only and name not in always_required:
+                  continue
+              failed.append(f"{name} ({res})")
           if failed:
               print("CI Gate FAILED — upstream jobs did not succeed:", file=sys.stderr)
               for item in failed:
                   print(f"  - {item}", file=sys.stderr)
               sys.exit(1)
-          print("CI Gate PASSED — all upstream tiers succeeded.")
+          mode = "docs-only" if docs_only else "full"
+          print(f"CI Gate PASSED ({mode} mode) — all required upstream tiers succeeded.")
           PY

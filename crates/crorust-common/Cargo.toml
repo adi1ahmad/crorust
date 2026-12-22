@@ -3,6 +3,7 @@ name = "crorust-common"
 description = "Core shared primitives for CroRust: page-aligned ZIP streaming, fast streaming SHA-256 digests, and parallel raster resizers."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -16,21 +17,64 @@ categories = ["development-tools::build-utils"]
 all-features = true
 rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 
+[features]
+default = ["archive", "crypto", "imaging", "elf", "lock"]
+archive = ["dep:zip", "dep:walkdir", "lock"]
+tar = ["archive", "dep:tar"]
+lock = ["dep:fd-lock"]
+crypto = ["dep:ring", "dep:p384", "dep:pem", "dep:rasn", "dep:rasn-pkix", "dep:rasn-cms", "dep:zeroize"]
+imaging = ["dep:image", "dep:rayon"]
+elf = []
+
 [dependencies]
 anyhow.workspace = true
-byteorder.workspace = true
 dunce.workspace = true
 hex.workspace = true
-image.workspace = true
-pem.workspace = true
-rasn.workspace = true
-rasn-pkix.workspace = true
-rayon.workspace = true
-ring.workspace = true
 sha2.workspace = true
 tracing.workspace = true
-walkdir.workspace = true
-zip = { workspace = true, features = ["deflate"] }
+
+# Feature-gated optional dependencies
+fd-lock = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+p384 = { workspace = true, optional = true }
+pem = { workspace = true, optional = true }
+rasn = { workspace = true, optional = true }
+rasn-cms = { workspace = true, optional = true }
+rasn-pkix = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+walkdir = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[test]]
+name = "boundary_alignment_tests"
+required-features = ["archive"]
+
+[[test]]
+name = "find_cde_tests"
+required-features = ["archive"]
+
+[[test]]
+name = "security_traversal_tests"
+required-features = ["archive"]
+
+[[test]]
+name = "symlink_resolution_tests"
+required-features = ["archive"]
+
+[[test]]
+name = "zip_path_tests"
+required-features = ["archive"]
+
+[[test]]
+name = "scaler_tests"
+required-features = ["imaging"]
+
+[[test]]
+name = "lock_and_tar_tests"
+required-features = ["tar"]

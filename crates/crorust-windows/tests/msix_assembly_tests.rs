@@ -1,6 +1,4 @@
 use crorust_common::identity_keypair::IdentityKeypair;
-#[allow(deprecated)]
-use crorust_windows::package::hash_payload_blocks_parallel;
 use crorust_windows::package::{
     assemble_windows_package, PackageIdentityDescriptor, WindowsPackageManifestDocument,
     WindowsPackageSpec, WindowsPayloadEntry,
@@ -19,7 +17,7 @@ fn test_assemble_windows_package_end_to_end() {
     let manifest = WindowsPackageManifestDocument {
         identity: PackageIdentityDescriptor {
             name: Some("TestCompany.TestApp".into()),
-            publisher: Some("CN=Crorust Debug, O=Crorust, C=US".into()),
+            publisher: None,
             version: Some("1.0.0.0".into()),
             processor_architecture: Some("x64".into()),
         },
@@ -79,30 +77,111 @@ fn test_assemble_windows_package_end_to_end() {
 }
 
 #[test]
-#[allow(deprecated)]
-fn test_hash_payload_blocks_parallel_accuracy() {
-    let buffer = vec![0x42u8; 200 * 1024];
-    let hashes = hash_payload_blocks_parallel(&buffer);
-    assert_eq!(hashes.len(), 4);
-    assert!(!hashes[0].hash.is_empty());
+fn test_appx_manifest_emits_applications_before_capabilities() {
+    use crorust_windows::package::{
+        ManifestApplicationEntry, ManifestCapability, ManifestResourceLanguage,
+        TargetPlatformFamilyConstraint,
+    };
+
+    let mut manifest = WindowsPackageManifestDocument {
+        identity: PackageIdentityDescriptor {
+            name: Some("Contoso.OrderCheck".into()),
+            publisher: Some("CN=Contoso".into()),
+            version: Some("1.0.0.0".into()),
+            processor_architecture: Some("x64".into()),
+        },
+        ..Default::default()
+    };
+    manifest.properties.display_name = Some("OrderCheck".into());
+    manifest
+        .dependencies
+        .target_device_family
+        .push(TargetPlatformFamilyConstraint::default());
+    manifest.resources.resource.push(ManifestResourceLanguage {
+        language: "en-US".into(),
+    });
+    manifest
+        .applications
+        .application
+        .push(ManifestApplicationEntry {
+            id: Some("App".into()),
+            executable: Some("app.exe".into()),
+            ..Default::default()
+        });
+    manifest.capabilities.push(ManifestCapability::Restricted {
+        name: "runFullTrust".into(),
+    });
+
+    let xml = quick_xml::se::to_string(&manifest).expect("serialize AppxManifest.xml");
+    let pos_identity = xml.find("<Identity").expect("<Identity");
+    let pos_properties = xml.find("<Properties>").expect("<Properties>");
+    let pos_dependencies = xml.find("<Dependencies>").expect("<Dependencies>");
+    let pos_resources = xml.find("<Resources>").expect("<Resources>");
+    let pos_applications = xml.find("<Applications>").expect("<Applications>");
+    let pos_capabilities = xml.find("<Capabilities>").expect("<Capabilities>");
+
+    assert!(pos_identity < pos_properties);
+    assert!(pos_properties < pos_dependencies);
+    assert!(pos_dependencies < pos_resources);
+    assert!(pos_resources < pos_applications);
+    assert!(
+        pos_applications < pos_capabilities,
+        "AppxManifestSchema.xsd requires <Applications> before <Capabilities>, got: {xml}"
+    );
 }
 
 #[test]
-#[allow(deprecated)]
-fn test_hash_file_blocks_streaming_parity() {
+fn test_sign_package_file_rejects_missing_manifest_and_publisher_mismatch() {
+    use crorust_windows::package::WindowsPackageContainer;
     use std::io::Write;
-    let mut temp = tempfile::NamedTempFile::new().expect("tempfile");
-    let data = vec![0xaau8; 500 * 1024];
-    temp.write_all(&data).expect("write temp");
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
 
-    let file = std::fs::File::open(temp.path()).expect("open temp");
-    let streamed_blocks = crorust_windows::package::block_map::hash_file_blocks_streaming(file)
-        .expect("streaming blocks");
-    let direct_blocks = hash_payload_blocks_parallel(&data);
+    let tmp = tempdir().expect("tempdir");
 
-    assert_eq!(streamed_blocks.len(), direct_blocks.len());
-    for (s, d) in streamed_blocks.iter().zip(direct_blocks.iter()) {
-        assert_eq!(s.hash, d.hash);
-        assert_eq!(s.size, d.size);
+    // 1. Archive missing AppxManifest.xml must be rejected.
+    let no_manifest_path = tmp.path().join("no_manifest.msix");
+    {
+        let f = File::create(&no_manifest_path).expect("create zip");
+        let mut zw = ZipWriter::new(f);
+        zw.start_file("app.exe", SimpleFileOptions::default())
+            .expect("start app.exe");
+        zw.write_all(b"MZ\x90\x00").expect("write app.exe");
+        zw.finish().expect("finish zip");
     }
+    let debug_signer = IdentityKeypair::new(DEBUG_PEM).expect("debug signer");
+    let err =
+        WindowsPackageContainer::sign_package_file(&no_manifest_path, Some(debug_signer), true)
+            .expect_err("resigning MSIX without AppxManifest.xml must fail");
+    assert!(
+        err.to_string().contains("missing AppxManifest.xml"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Archive with AppxManifest.xml whose Identity/@Publisher does not match the signer must fail.
+    let mismatch_path = tmp.path().join("mismatch_publisher.msix");
+    {
+        let f = File::create(&mismatch_path).expect("create zip");
+        let mut zw = ZipWriter::new(f);
+        zw.start_file("AppxManifest.xml", SimpleFileOptions::default())
+            .expect("start AppxManifest.xml");
+        zw.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+  <Identity Name="Contoso.Test" Publisher="CN=Wrong Publisher" Version="1.0.0.0" />
+</Package>"#,
+        )
+        .expect("write manifest");
+        zw.start_file("app.exe", SimpleFileOptions::default())
+            .expect("start app.exe");
+        zw.write_all(b"MZ\x90\x00").expect("write app.exe");
+        zw.finish().expect("finish zip");
+    }
+    let debug_signer = IdentityKeypair::new(DEBUG_PEM).expect("debug signer");
+    let err = WindowsPackageContainer::sign_package_file(&mismatch_path, Some(debug_signer), true)
+        .expect_err("resigning MSIX with mismatched Publisher must fail");
+    assert!(
+        err.to_string().contains("Publisher mismatch"),
+        "unexpected error: {err}"
+    );
 }

@@ -30,6 +30,76 @@ impl MavenMetadataDocument {
     pub fn last_updated(&self) -> Option<&str> {
         self.versioning.last_updated.as_deref()
     }
+
+    /// Resolves the timestamped artifact filename version (e.g. `1.2.3-20240501.123456-42`)
+    /// from a version-level `-SNAPSHOT` `maven-metadata.xml` document.
+    /// Returns `None` for `<localCopy>true</localCopy>` or when no snapshot metadata is present.
+    pub fn resolve_snapshot_version(
+        &self,
+        base_snapshot_version: &str,
+        extension: &str,
+        classifier: Option<&str>,
+    ) -> Option<String> {
+        if let Some(ref list) = self.versioning.snapshot_versions {
+            if let Some(entry) = list.snapshot_version.iter().find(|e| {
+                let entry_cls = e
+                    .classifier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                e.extension.trim().eq_ignore_ascii_case(extension)
+                    && entry_cls == classifier
+                    && !e.value.trim().is_empty()
+            }) {
+                return Some(entry.value.trim().to_string());
+            }
+        }
+        if let Some(ref snap) = self.versioning.snapshot {
+            if snap.local_copy == Some(true) {
+                return None;
+            }
+            if let (Some(ts), Some(bn)) = (snap.timestamp.as_deref(), snap.build_number.as_deref())
+            {
+                let ts = ts.trim();
+                let bn = bn.trim();
+                if !ts.is_empty() && !bn.is_empty() {
+                    let stem = base_snapshot_version
+                        .strip_suffix("-SNAPSHOT")
+                        .unwrap_or(base_snapshot_version);
+                    return Some(format!("{stem}-{ts}-{bn}"));
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SnapshotMetadata {
+    #[serde(default)]
+    pub timestamp: Option<String>,
+    #[serde(rename = "buildNumber", default)]
+    pub build_number: Option<String>,
+    #[serde(rename = "localCopy", default)]
+    pub local_copy: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SnapshotVersionEntry {
+    #[serde(default)]
+    pub classifier: Option<String>,
+    #[serde(default)]
+    pub extension: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub updated: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct SnapshotVersionList {
+    #[serde(rename = "snapshotVersion", default)]
+    pub snapshot_version: Vec<SnapshotVersionEntry>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -42,6 +112,10 @@ pub struct ReleaseTimeline {
     pub versions: VersionEnumeration,
     #[serde(rename = "lastUpdated", default)]
     pub last_updated: Option<String>,
+    #[serde(default)]
+    pub snapshot: Option<SnapshotMetadata>,
+    #[serde(rename = "snapshotVersions", default)]
+    pub snapshot_versions: Option<SnapshotVersionList>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -81,6 +155,57 @@ mod tests {
         assert_eq!(doc.versions()[0], "1.11.0");
         assert_eq!(doc.versions()[3], "1.13.1");
         assert_eq!(doc.last_updated(), Some("20240501120000"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_snapshot_metadata_and_resolve_timestamped_version() -> Result<()> {
+        let xml_payload = r#"<?xml version="1.0" encoding="UTF-8"?>
+<metadata>
+  <groupId>com.example</groupId>
+  <artifactId>snap-lib</artifactId>
+  <version>1.2.3-SNAPSHOT</version>
+  <versioning>
+    <snapshot>
+      <timestamp>20240501.123456</timestamp>
+      <buildNumber>42</buildNumber>
+    </snapshot>
+    <lastUpdated>20240501123456</lastUpdated>
+    <snapshotVersions>
+      <snapshotVersion>
+        <extension>pom</extension>
+        <value>1.2.3-20240501.123456-42</value>
+      </snapshotVersion>
+      <snapshotVersion>
+        <classifier>sources</classifier>
+        <extension>jar</extension>
+        <value>1.2.3-20240501.123456-41</value>
+      </snapshotVersion>
+      <snapshotVersion>
+        <extension>aar</extension>
+        <value>1.2.3-20240501.123456-42</value>
+      </snapshotVersion>
+    </snapshotVersions>
+  </versioning>
+</metadata>"#;
+
+        let doc: MavenMetadataDocument = quick_xml::de::from_str(xml_payload)?;
+        assert_eq!(
+            doc.resolve_snapshot_version("1.2.3-SNAPSHOT", "aar", None)
+                .as_deref(),
+            Some("1.2.3-20240501.123456-42")
+        );
+        assert_eq!(
+            doc.resolve_snapshot_version("1.2.3-SNAPSHOT", "jar", Some("sources"))
+                .as_deref(),
+            Some("1.2.3-20240501.123456-41")
+        );
+        // Falls back to <snapshot> timestamp/buildNumber for unlisted extensions.
+        assert_eq!(
+            doc.resolve_snapshot_version("1.2.3-SNAPSHOT", "jar", None)
+                .as_deref(),
+            Some("1.2.3-20240501.123456-42")
+        );
         Ok(())
     }
 }

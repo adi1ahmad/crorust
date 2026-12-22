@@ -101,9 +101,18 @@ pub fn locate_package_manifest_in_workspace(
                     .context("Missing [workspace] section in root manifest")?;
 
                 if ws_section.default_members.len() == 1 {
-                    let default_pkg = &ws_section.default_members[0];
+                    let default_member_rel = &ws_section.default_members[0];
+                    // Per Cargo's specification, `workspace.default-members` entries are
+                    // relative directory paths from the workspace root (e.g. `crates/app`).
+                    let default_member_dir = ws_dir.join(default_member_rel);
+                    if let Ok(canon_default) = canonicalize_safe_path(&default_member_dir) {
+                        if let Some((path, m)) = members.get(&canon_default) {
+                            return Ok((path.clone(), m.clone()));
+                        }
+                    }
+                    // Fallback: match by package name for backwards compatibility.
                     for (path, m) in members.values() {
-                        if m.package.as_ref().map(|p| &p.name) == Some(default_pkg) {
+                        if m.package.as_ref().map(|p| &p.name) == Some(default_member_rel) {
                             return Ok((path.clone(), m.clone()));
                         }
                     }

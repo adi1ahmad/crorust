@@ -29,6 +29,7 @@ fn test_assemble_linux_package_end_to_end() {
             backend: SquashfsBackend::PureRust,
             compression: SquashfsCompression::Gzip,
         }),
+        signing_identity: None,
     };
 
     let descriptor = assemble_linux_package(&spec).expect("assemble linux package");
@@ -38,4 +39,197 @@ fn test_assemble_linux_package_end_to_end() {
 
     let bytes = std::fs::read(&output_appimage).expect("read appimage");
     assert_eq!(&bytes[0..4], &[0x7f, b'E', b'L', b'F']);
+
+    // Default unsigned build must leave .sha256_sig cleanly zeroed (verify_appimage_signature reports unsigned)
+    let err = crorust_linux::verify_appimage_signature(&output_appimage)
+        .expect_err("unsigned AppImage must not pass signature verification");
+    assert!(
+        err.to_string().contains("unsigned"),
+        "expected unsigned error, got: {err}"
+    );
+}
+
+#[test]
+fn test_appimage_openpgp_v4_signing_rsa_p256_p384_and_tamper_detection() {
+    use crorust_common::IdentityKeypair;
+
+    let tmp = tempdir().expect("tempdir");
+    let dummy_bin = tmp.path().join("signed_app");
+    std::fs::write(&dummy_bin, b"#!/bin/sh\necho 'signed'\n").expect("write bin");
+
+    let identities = [
+        ("rsa2048", IdentityKeypair::debug_identity().clone()),
+        ("ecdsa_p256", IdentityKeypair::test_ecdsa_p256_identity()),
+        ("ecdsa_p384", IdentityKeypair::test_ecdsa_p384_identity()),
+    ];
+
+    // External `gpg` CLI interop is Unix-only: on Windows, Git for Windows ships an MSYS2
+    // `gpg.exe` that misinterprets native Windows `GNUPGHOME` paths as relative POSIX paths.
+    let has_gpg = cfg!(unix) && which::which("gpg").is_ok();
+
+    for (label, signer) in &identities {
+        let out = tmp.path().join(format!("Signed_{label}.AppImage"));
+        let spec = LinuxPackageSpec {
+            application_name: "SignedApp",
+            target_arch: "x86_64",
+            binary_path: &dummy_bin,
+            icon_path: None,
+            shared_libraries: &[],
+            desktop_file_content: None,
+            output_path: &out,
+            options: Some(AppImageOptions {
+                backend: SquashfsBackend::PureRust,
+                compression: SquashfsCompression::Gzip,
+            }),
+            signing_identity: Some(signer),
+        };
+        assemble_linux_package(&spec)
+            .unwrap_or_else(|e| panic!("assemble signed AppImage ({label}) failed: {e:#}"));
+
+        // 1. Pure-Rust OpenPGP v4 verifier must pass
+        crorust_linux::verify_appimage_signature(&out)
+            .unwrap_or_else(|e| panic!("verify_appimage_signature ({label}) failed: {e:#}"));
+
+        // 2. Real `gpg --import` + `gpg --verify` interop test when gpg is available on Linux
+        if has_gpg {
+            let gnupg_home = tmp.path().join(format!("gnupg_{label}"));
+            std::fs::create_dir_all(&gnupg_home).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&gnupg_home, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+
+            // Extract .sig_key, .sha256_sig, and compute zeroed 64-byte hex digest
+            let raw_bytes = std::fs::read(&out).unwrap();
+            let sig_start = raw_bytes
+                .windows(b"-----BEGIN PGP SIGNATURE-----".len())
+                .position(|w| w == b"-----BEGIN PGP SIGNATURE-----")
+                .expect("PGP SIGNATURE armor present");
+            let sig_end = raw_bytes[sig_start..]
+                .windows(b"-----END PGP SIGNATURE-----\n".len())
+                .position(|w| w == b"-----END PGP SIGNATURE-----\n")
+                .map(|p| sig_start + p + b"-----END PGP SIGNATURE-----\n".len())
+                .expect("PGP SIGNATURE footer present");
+            let key_start = raw_bytes
+                .windows(b"-----BEGIN PGP PUBLIC KEY BLOCK-----".len())
+                .position(|w| w == b"-----BEGIN PGP PUBLIC KEY BLOCK-----")
+                .expect("PGP PUBLIC KEY BLOCK armor present");
+            let key_end = raw_bytes[key_start..]
+                .windows(b"-----END PGP PUBLIC KEY BLOCK-----\n".len())
+                .position(|w| w == b"-----END PGP PUBLIC KEY BLOCK-----\n")
+                .map(|p| key_start + p + b"-----END PGP PUBLIC KEY BLOCK-----\n".len())
+                .expect("PGP PUBLIC KEY BLOCK footer present");
+
+            let sig_file = tmp.path().join(format!("{label}.sig"));
+            let key_file = tmp.path().join(format!("{label}.asc"));
+            let msg_file = tmp.path().join(format!("{label}.sha256"));
+            std::fs::write(&sig_file, &raw_bytes[sig_start..sig_end]).unwrap();
+            std::fs::write(&key_file, &raw_bytes[key_start..key_end]).unwrap();
+
+            // Zero both 16 KiB sections to compute the exact 64-byte ASCII hex SHA-256 digest
+            let (hex_digest, _) = crorust_common::hash_file_streaming_zeroing_ranges(
+                &out,
+                &[(sig_start as u64, 16384), (key_start as u64, 16384)],
+            )
+            .unwrap();
+            std::fs::write(&msg_file, hex_digest.as_bytes()).unwrap();
+
+            let import_out = std::process::Command::new("gpg")
+                .env("GNUPGHOME", &gnupg_home)
+                .args(["--batch", "--import"])
+                .arg(&key_file)
+                .output()
+                .expect("run gpg --import");
+            assert!(
+                import_out.status.success(),
+                "gpg --import failed for {label}: {}",
+                String::from_utf8_lossy(&import_out.stderr)
+            );
+
+            let verify_out = std::process::Command::new("gpg")
+                .env("GNUPGHOME", &gnupg_home)
+                .args(["--batch", "--verify"])
+                .arg(&sig_file)
+                .arg(&msg_file)
+                .output()
+                .expect("run gpg --verify");
+            assert!(
+                verify_out.status.success(),
+                "gpg --verify failed for {label}: {}",
+                String::from_utf8_lossy(&verify_out.stderr)
+            );
+        }
+
+        // 3. Flipping 1 byte in SquashFS payload MUST fail verification
+        let mut tampered = std::fs::read(&out).unwrap();
+        let last_idx = tampered.len() - 1;
+        tampered[last_idx] ^= 0x01;
+        let tampered_path = tmp.path().join(format!("Tampered_{label}.AppImage"));
+        std::fs::write(&tampered_path, &tampered).unwrap();
+        assert!(
+            crorust_linux::verify_appimage_signature(&tampered_path).is_err(),
+            "Tampered AppImage ({label}) must fail OpenPGP verification"
+        );
+    }
+}
+
+#[test]
+fn test_appimage_builder_rejects_traversal_identifier_and_dest() {
+    use crorust_linux::appimage::AppImageContainerBuilder;
+    use std::path::Path;
+
+    let tmp = tempdir().expect("tempdir");
+
+    for bad_name in ["", ".", "..", "../escape", "a/b", "a\\b", "bad\0name"] {
+        assert!(
+            AppImageContainerBuilder::new(tmp.path(), bad_name.to_string(), "x86_64".to_string())
+                .is_err(),
+            "new() must reject invalid identifier `{bad_name:?}`"
+        );
+        assert!(
+            AppImageContainerBuilder::open_or_new(
+                tmp.path(),
+                bad_name.to_string(),
+                "x86_64".to_string()
+            )
+            .is_err(),
+            "open_or_new() must reject invalid identifier `{bad_name:?}`"
+        );
+    }
+
+    let builder =
+        AppImageContainerBuilder::new(tmp.path(), "valid_app".to_string(), "x86_64".to_string())
+            .expect("valid builder");
+    let src_file = tmp.path().join("payload.bin");
+    std::fs::write(&src_file, b"hello").expect("write payload");
+    let src_dir = tmp.path().join("payload_dir");
+    std::fs::create_dir_all(&src_dir).expect("create payload_dir");
+    std::fs::write(src_dir.join("a.txt"), b"a").expect("write a.txt");
+
+    for bad_file_dest in [
+        "",
+        ".",
+        "..",
+        "../outside",
+        "sub/../../outside",
+        "/etc/passwd",
+    ] {
+        assert!(
+            builder
+                .install_file(&src_file, Path::new(bad_file_dest))
+                .is_err(),
+            "install_file must reject unsafe destination `{bad_file_dest}`"
+        );
+    }
+
+    for bad_dir_dest in ["..", "../outside", "sub/../../outside", "/tmp/outside"] {
+        assert!(
+            builder
+                .install_directory(&src_dir, Path::new(bad_dir_dest))
+                .is_err(),
+            "install_directory must reject unsafe destination `{bad_dir_dest}`"
+        );
+    }
 }

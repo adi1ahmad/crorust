@@ -69,11 +69,11 @@ pub fn render_hero(ui: &mut Ui, nav: &mut NavigationState) {
 
         if ui
             .link(
-                RichText::new("📦 crates.io v0.0.2")
+                RichText::new("📦 crates.io v0.0.3")
                     .color(Color32::from_rgb(56, 139, 253))
                     .strong(),
             )
-            .on_hover_text("Open crorust v0.0.2 on crates.io: https://crates.io/crates/crorust")
+            .on_hover_text("Open crorust v0.0.3 on crates.io: https://crates.io/crates/crorust")
             .clicked()
         {
             ui.ctx()
@@ -82,15 +82,15 @@ pub fn render_hero(ui: &mut Ui, nav: &mut NavigationState) {
         ui.label(RichText::new("•").weak());
         if ui
             .link(
-                RichText::new("📖 docs.rs API v0.0.2")
+                RichText::new("📖 docs.rs API v0.0.3")
                     .color(Color32::from_rgb(52, 168, 83))
                     .strong(),
             )
-            .on_hover_text("Browse API docs on docs.rs: https://docs.rs/crorust/0.0.2/crorust/")
+            .on_hover_text("Browse API docs on docs.rs: https://docs.rs/crorust/latest/crorust/")
             .clicked()
         {
             ui.ctx().open_url(egui::OpenUrl::new_tab(
-                "https://docs.rs/crorust/0.0.2/crorust/",
+                "https://docs.rs/crorust/latest/crorust/",
             ));
         }
         ui.label(RichText::new("•").weak());

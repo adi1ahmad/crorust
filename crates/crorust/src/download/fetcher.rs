@@ -1,4 +1,5 @@
 use super::http::{create_hardened_http_client, VerifiableDownload};
+use super::ToolManager;
 use crate::{task, SessionExecutionContext};
 use anyhow::{Context, Result};
 use crorust_mvn::Download;
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 pub struct SdkToolchainFetcher<'a> {
     pub(super) client: Client,
+    pub(super) tool_manager: ToolManager,
     pub(super) env: &'a SessionExecutionContext,
 }
 
@@ -74,8 +76,11 @@ impl Download for SdkToolchainFetcher<'_> {
             for item in items {
                 if !item.dest.exists() {
                     self.ensure_online(&item.url, &item.dest)?;
-                } else if let Some(ref expected) = item.expected_sha256 {
-                    crate::download::http::verify_file_digest_streaming(&item.dest, expected)?;
+                } else if let Some(ref expected) = item.expected_checksum {
+                    crate::download::http::verify_file_digest_streaming(
+                        &item.dest,
+                        expected.as_hex(),
+                    )?;
                 }
             }
             return Ok(());
@@ -125,9 +130,9 @@ impl Download for SdkToolchainFetcher<'_> {
                         pb.set_message(format!("{:.1} MiB", mib));
                     };
 
-                    let verifier =
-                        VerifiableDownload::new_quiet(&item.url, item.expected_sha256.as_deref())
-                            .with_chunk_callback(&chunk_callback);
+                    let expected_hex = item.expected_checksum.as_ref().map(|c| c.as_hex());
+                    let verifier = VerifiableDownload::new_quiet(&item.url, expected_hex)
+                        .with_chunk_callback(&chunk_callback);
 
                     let res =
                         verifier.download_with_auth(&self.client, &item.dest, item.auth.as_ref());
@@ -185,9 +190,12 @@ impl<'a> Download for &'a SdkToolchainFetcher<'a> {
 impl<'a> SdkToolchainFetcher<'a> {
     pub fn new(env: &'a SessionExecutionContext) -> Result<Self> {
         let client = create_hardened_http_client()?;
-        let download_dir = env.cache_directory().join("download");
-        std::fs::create_dir_all(download_dir)?;
-        Ok(Self { env, client })
+        let tool_manager = ToolManager::new_with_client(env, client.clone())?;
+        Ok(Self {
+            client,
+            tool_manager,
+            env,
+        })
     }
 
     pub(crate) fn session_env(&self) -> &SessionExecutionContext {
@@ -268,7 +276,7 @@ edition = "2021"
         fetcher.download_batch(&[crorust_mvn::DownloadBatchItem {
             url: unreachable.to_string(),
             dest: cached.clone(),
-            expected_sha256: None,
+            expected_checksum: None,
             auth: None,
         }])?;
         Ok(())
@@ -303,7 +311,7 @@ edition = "2021"
             .download_batch(&[crorust_mvn::DownloadBatchItem {
                 url: unreachable.to_string(),
                 dest: missing,
-                expected_sha256: None,
+                expected_checksum: None,
                 auth: None,
             }])
             .unwrap_err();

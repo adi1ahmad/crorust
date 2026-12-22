@@ -1,6 +1,6 @@
 # croRust High-Level Architecture Overview
 
-> **Ecosystem Links:** [Official Website (crorust.com)](https://crorust.com) | [Crates.io Package](https://crates.io/crates/crorust) | [Docs.rs API Reference (v0.0.2)](https://docs.rs/crorust/0.0.2/crorust/) | [GitHub Repository](https://github.com/adi1ahmad/crorust)
+> **Ecosystem Links:** [Official Website (crorust.com)](https://crorust.com) | [Crates.io Package](https://crates.io/crates/crorust) | [Docs.rs API Reference (v0.0.3)](https://docs.rs/crorust/latest/crorust/) | [GitHub Repository](https://github.com/adi1ahmad/crorust)
 
 ## 1. The Core Problem: The Cross-Compilation Wall
 
@@ -126,7 +126,7 @@ sequenceDiagram
 
 The orchestrator cleanly separates three core responsibilities across `crates/crorust`:
 
-### 1. Toolchain & Sysroot Resolution (`core/env` + `download/manager`)
+### 1. Toolchain & Sysroot Resolution (`core/env` + `toolchain/`)
 Locates or downloads platform SDKs and sysroots:
 - Android NDK sysroot headers and cross-compilers.
 - Apple `MacOSX.sdk` / `iPhoneOS.sdk` / `iPhoneSimulator.sdk`.
@@ -154,18 +154,19 @@ crorust/
 │   ├── packaging-internals.md          # Pure-Rust packaging internals
 │   ├── devices-and-debugging.md        # ADB, usbmuxd, and LLDB debugging
 │   ├── configuration-guide.md          # manifest.toml reference
-│   ├── template-guide.md               # Reference app (crorust.ruxt) guide
+│   ├── template-guide.md               # Starter templates (minimal & showcase) guide
 │   ├── cache-and-ci.md                 # Caching and CI matrix manual
 │   └── crates/                         # Crate-specific architectural manuals
 ├── crates/
 │   ├── crorust/                        # Orchestrator CLI & LLVM driver
-│   ├── crorust-android/                # AXML, ARSC, APK Sig v2, AAB
-│   ├── crorust-apple/                  # macOS/iOS .app, codesign, Notarization
-│   ├── crorust-windows/                # MSIX OPC, 64KB block map, PRI, Authenticode
-│   ├── crorust-linux/                  # AppDir, SquashFS backhand, Type 2 AppImage
+│   ├── crorust-android/                # AXML, ARSC, .9.png, APK Sig v2/v3/v3.1, AAB
+│   ├── crorust-apple/                  # Clean-room .app, Mach-O codesign, HFSX DMG, stapling
+│   ├── crorust-windows/                # MSIX OPC, 64KB block map, optional experimental MRM PRI, Authenticode + RFC 3161
+│   ├── crorust-linux/                  # AppDir, Gzip SquashFS, Type 2 AppImage + OpenPGP v4
 │   ├── crorust-mvn/                    # PubGrub Maven dependency resolution
-│   ├── crorust-common/                 # Alignment sinks, ELF parser, Clang VFS
-│   └── crorust-runtime-stub/           # Minimal ELF AppImage runtime launcher
+│   ├── crorust-common/                 # Alignment sinks, CMS/TSA crypto, ELF parser, Clang VFS
+│   └── crorust-runtime-stub/           # Minimal FUSE-free ELF AppImage runtime launcher
 └── templates/
-    └── crorust.ruxt/                   # Embedded reference application
+    ├── minimal/                        # Embedded stable-Rust default starter + canonical manifest.toml
+    └── crorust.ruxt/                   # Full egui/wgpu/GameActivity showcase (--template showcase)
 ```

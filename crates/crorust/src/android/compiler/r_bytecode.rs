@@ -379,24 +379,109 @@ impl RClassBytecodeWriter {
             array_field_indices.push((name_idx, fieldref, vals.clone()));
         }
 
+        // Partition array construction across private static helper methods (`initStyleables0()[[I`, ...)
+        // when total elements are large so every method stays well below JVMS §4.7.3's 65,535-byte
+        // `code_length` ceiling while `<clinit>` itself performs every `putstatic` on `static final`
+        // fields (JVMS §4.9.2 / §6.5).
+        const MAX_ELEMENTS_PER_HELPER: usize = 3_500;
+        let total_elements: usize = array_field_indices.iter().map(|(_, _, v)| v.len()).sum();
+        let use_helpers = total_elements > MAX_ELEMENTS_PER_HELPER;
+
+        let mut helper_methods: Vec<(u16, u16, Vec<u8>)> = Vec::new(); // (name_idx, desc_idx, bytecode)
         let mut clinit_bytecode = Vec::new();
+
         if !array_fields.is_empty() {
-            for (_, fieldref, vals) in &array_field_indices {
-                let arr_len =
-                    i32::try_from(vals.len()).context("Styleable array length exceeds i32::MAX")?;
-                push_int(&mut clinit_bytecode, &mut cp, arr_len)?;
-                clinit_bytecode.push(0xBCu8); // newarray
-                clinit_bytecode.push(10u8); // T_INT
-                for (i, val) in vals.iter().enumerate() {
-                    clinit_bytecode.push(0x59u8); // dup
-                    push_int(&mut clinit_bytecode, &mut cp, i as i32)?;
-                    push_int(&mut clinit_bytecode, &mut cp, *val as i32)?;
-                    clinit_bytecode.push(0x4Fu8); // iastore
+            if !use_helpers {
+                for (_, fieldref, vals) in &array_field_indices {
+                    let arr_len = i32::try_from(vals.len())
+                        .context("Styleable array length exceeds i32::MAX")?;
+                    push_int(&mut clinit_bytecode, &mut cp, arr_len)?;
+                    clinit_bytecode.push(0xBCu8); // newarray
+                    clinit_bytecode.push(10u8); // T_INT
+                    for (i, val) in vals.iter().enumerate() {
+                        clinit_bytecode.push(0x59u8); // dup
+                        push_int(&mut clinit_bytecode, &mut cp, i as i32)?;
+                        push_int(&mut clinit_bytecode, &mut cp, *val as i32)?;
+                        clinit_bytecode.push(0x4Fu8); // iastore
+                    }
+                    clinit_bytecode.push(0xB3u8); // putstatic
+                    clinit_bytecode.extend_from_slice(&fieldref.to_be_bytes());
                 }
-                clinit_bytecode.push(0xB3u8); // putstatic
-                clinit_bytecode.extend_from_slice(&fieldref.to_be_bytes());
+                clinit_bytecode.push(0xB1u8); // return
+            } else {
+                let helper_desc = "()[[I";
+                let helper_desc_idx = cp.add_utf8(helper_desc)?;
+                let int_arr_class_idx = cp.add_class("[I")?;
+
+                // Group arrays into chunks of <= MAX_ELEMENTS_PER_HELPER elements
+                let mut batches: Vec<&[(u16, u16, Vec<u32>)]> = Vec::new();
+                let mut start = 0usize;
+                while start < array_field_indices.len() {
+                    let mut end = start;
+                    let mut count = 0usize;
+                    while end < array_field_indices.len() {
+                        let next_len = array_field_indices[end].2.len().max(1);
+                        if end > start && count + next_len > MAX_ELEMENTS_PER_HELPER {
+                            break;
+                        }
+                        count += next_len;
+                        end += 1;
+                    }
+                    batches.push(&array_field_indices[start..end]);
+                    start = end;
+                }
+
+                for (batch_idx, batch) in batches.iter().enumerate() {
+                    let helper_name = format!("initStyleables{batch_idx}");
+                    let helper_name_idx = cp.add_utf8(&helper_name)?;
+                    let helper_methodref =
+                        cp.add_methodref(internal_class_name, &helper_name, helper_desc)?;
+
+                    let mut hcode = Vec::new();
+                    push_int(&mut hcode, &mut cp, batch.len() as i32)?;
+                    hcode.push(0xBDu8); // anewarray
+                    hcode.extend_from_slice(&int_arr_class_idx.to_be_bytes());
+
+                    for (slot, (_, _, vals)) in batch.iter().enumerate() {
+                        hcode.push(0x59u8); // dup (int[][])
+                        push_int(&mut hcode, &mut cp, slot as i32)?;
+                        let arr_len = i32::try_from(vals.len())
+                            .context("Styleable array length exceeds i32::MAX")?;
+                        push_int(&mut hcode, &mut cp, arr_len)?;
+                        hcode.push(0xBCu8); // newarray
+                        hcode.push(10u8); // T_INT
+                        for (i, val) in vals.iter().enumerate() {
+                            hcode.push(0x59u8); // dup (int[])
+                            push_int(&mut hcode, &mut cp, i as i32)?;
+                            push_int(&mut hcode, &mut cp, *val as i32)?;
+                            hcode.push(0x4Fu8); // iastore
+                        }
+                        hcode.push(0x53u8); // aastore (store int[] into int[][])
+                    }
+                    hcode.push(0xB0u8); // areturn
+
+                    let hcode_len = u32::try_from(hcode.len())
+                        .context("Styleable helper bytecode length overflow")?;
+                    anyhow::ensure!(
+                        hcode_len < 65536,
+                        "JVM helper {helper_name} Code attribute length ({hcode_len}) exceeds 65535-byte limit in {internal_class_name}"
+                    );
+                    helper_methods.push((helper_name_idx, helper_desc_idx, hcode));
+
+                    // In <clinit>: invoke helper and store each returned int[] into its static final field
+                    clinit_bytecode.push(0xB8u8); // invokestatic
+                    clinit_bytecode.extend_from_slice(&helper_methodref.to_be_bytes());
+                    for (slot, (_, fieldref, _)) in batch.iter().enumerate() {
+                        clinit_bytecode.push(0x59u8); // dup (int[][])
+                        push_int(&mut clinit_bytecode, &mut cp, slot as i32)?;
+                        clinit_bytecode.push(0x32u8); // aaload
+                        clinit_bytecode.push(0xB3u8); // putstatic
+                        clinit_bytecode.extend_from_slice(&fieldref.to_be_bytes());
+                    }
+                    clinit_bytecode.push(0x57u8); // pop (int[][])
+                }
+                clinit_bytecode.push(0xB1u8); // return
             }
-            clinit_bytecode.push(0xB1u8); // return
         }
 
         let mut out = Vec::new();
@@ -420,7 +505,11 @@ impl RClassBytecodeWriter {
             out.extend_from_slice(&0u16.to_be_bytes());
         }
 
-        let methods_count = if array_fields.is_empty() { 1u16 } else { 2u16 };
+        let methods_count = if array_fields.is_empty() {
+            1u16
+        } else {
+            u16::try_from(2 + helper_methods.len()).context("JVM methods_count exceeds u16::MAX")?
+        };
         out.extend_from_slice(&methods_count.to_be_bytes());
         write_default_init_method(
             &mut out,
@@ -452,6 +541,24 @@ impl RClassBytecodeWriter {
             out.extend_from_slice(&clinit_bytecode);
             out.extend_from_slice(&0u16.to_be_bytes());
             out.extend_from_slice(&0u16.to_be_bytes());
+
+            for (h_name_idx, h_desc_idx, hcode) in helper_methods {
+                let h_len = hcode.len() as u32;
+                out.extend_from_slice(&0x000Au16.to_be_bytes()); // ACC_PRIVATE | ACC_STATIC
+                out.extend_from_slice(&h_name_idx.to_be_bytes());
+                out.extend_from_slice(&h_desc_idx.to_be_bytes());
+                out.extend_from_slice(&1u16.to_be_bytes());
+
+                out.extend_from_slice(&code_attr_name.to_be_bytes());
+                let attr_len = 2 + 2 + 4 + h_len + 2 + 2;
+                out.extend_from_slice(&attr_len.to_be_bytes());
+                out.extend_from_slice(&7u16.to_be_bytes()); // max_stack = 7 (int[][], dup, slot, int[], dup, idx, val)
+                out.extend_from_slice(&0u16.to_be_bytes()); // max_locals = 0
+                out.extend_from_slice(&h_len.to_be_bytes());
+                out.extend_from_slice(&hcode);
+                out.extend_from_slice(&0u16.to_be_bytes());
+                out.extend_from_slice(&0u16.to_be_bytes());
+            }
         }
 
         write_class_attributes(&mut out, inner_attr_idx, &inner_entries)?;

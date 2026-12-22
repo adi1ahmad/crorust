@@ -1,4 +1,4 @@
-use crorust::download::env::{is_nix_store_path, LinuxDistro};
+use crorust::toolchain::env::{is_nix_store_path, LinuxDistro};
 
 #[test]
 fn test_is_nix_store_path_detection() {
@@ -40,7 +40,7 @@ fn test_nixos_diagnostic_error_formatting() {
         in_nix_shell: false,
     };
 
-    let err = crorust::download::env::check_nixos_tool_execution_for_distro(
+    let err = crorust::toolchain::env::check_nixos_tool_execution_for_distro(
         dummy_distro,
         "adb",
         "android-tools",
@@ -51,7 +51,7 @@ fn test_nixos_diagnostic_error_formatting() {
     assert!(err_msg.contains("pkgs.android-tools"));
     assert!(err_msg.contains("The tool `adb` is required"));
 
-    let formatted = crorust::download::env::format_nixos_tool_error("adb", "android-tools");
+    let formatted = crorust::toolchain::env::format_nixos_tool_error("adb", "android-tools");
     assert!(formatted.contains("crorust: NixOS Detected"));
     assert!(formatted.contains("programs.nix-ld.enable = true"));
 
@@ -60,7 +60,7 @@ fn test_nixos_diagnostic_error_formatting() {
         in_nix_shell: false,
     };
     assert!(
-        crorust::download::env::check_nixos_tool_execution_for_distro(
+        crorust::toolchain::env::check_nixos_tool_execution_for_distro(
             capable_distro,
             "adb",
             "android-tools",

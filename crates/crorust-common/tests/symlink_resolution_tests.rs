@@ -86,7 +86,7 @@ fn test_copy_symlink_entry_relative_link_creation() -> Result<()> {
 }
 
 #[test]
-fn test_zip_add_directory_follows_symlinks_deterministically() -> Result<()> {
+fn test_zip_add_directory_follows_contained_symlinks_deterministically() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let src = temp.path().join("src_assets");
     fs::create_dir_all(&src)?;
@@ -97,14 +97,12 @@ fn test_zip_add_directory_follows_symlinks_deterministically() -> Result<()> {
 
     #[cfg(unix)]
     {
-        let external_target = temp.path().join("external.txt");
-        fs::write(&external_target, b"EXTERNAL_TARGET")?;
-        std::os::unix::fs::symlink(&external_target, src.join("sym_ext.txt"))?;
+        std::os::unix::fs::symlink(Path::new("a.txt"), src.join("sym_internal.txt"))?;
     }
 
     let zip_file = temp.path().join("out.zip");
     {
-        let mut zip = BoundaryZipArchive::new(&zip_file, false)?;
+        let mut zip = BoundaryZipArchive::new(&zip_file)?;
         zip.add_directory(&src, Path::new("assets"), ArchiveEntryOptions::Unaligned)?;
         zip.finish()?;
     }
@@ -112,7 +110,7 @@ fn test_zip_add_directory_follows_symlinks_deterministically() -> Result<()> {
     let mut archive = ZipArchive::new(File::open(&zip_file)?)?;
     let mut names = Vec::new();
     for i in 0..archive.len() {
-        names.push(archive.by_index(i)?.name().to_string());
+        names.push(archive.by_index(i)?.name()?.into_owned());
     }
 
     let mut sorted_names = names.clone();
@@ -128,8 +126,22 @@ fn test_zip_add_directory_follows_symlinks_deterministically() -> Result<()> {
     #[cfg(unix)]
     {
         assert_eq!(
-            fs::read(extract_dir.join("assets").join("sym_ext.txt"))?,
-            b"EXTERNAL_TARGET"
+            fs::read(extract_dir.join("assets").join("sym_internal.txt"))?,
+            b"AAA"
+        );
+
+        // Escaping symlinks pointing outside `src_assets` must be rejected (H3).
+        let external_target = temp.path().join("external.txt");
+        fs::write(&external_target, b"EXTERNAL_TARGET")?;
+        std::os::unix::fs::symlink(&external_target, src.join("sym_ext.txt"))?;
+        let zip_escape = temp.path().join("escape.zip");
+        let mut zip = BoundaryZipArchive::new(&zip_escape)?;
+        let err = zip
+            .add_directory(&src, Path::new("assets"), ArchiveEntryOptions::Unaligned)
+            .expect_err("escaping symlink must be rejected");
+        assert!(
+            err.to_string().contains("escapes source directory"),
+            "unexpected error: {err:#}"
         );
     }
 

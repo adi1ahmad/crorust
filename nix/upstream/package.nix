@@ -16,21 +16,21 @@
 , pkg-config
 , makeWrapper
 , zstd
-, bzip2
 , xz
 , cargo
 , rustc
 , llvmPackages
 , squashfsTools
 , jdk17
-, gradle
-, android-tools
-, darwin
+, kotlin
+, gradle ? null
+, withGradle ? false
+, android-tools ? null
 }:
 
 rustPlatform.buildRustPackage rec {
   pname = "crorust";
-  version = "0.0.2";
+  version = "0.0.3";
 
   src = fetchFromGitHub {
     owner = "adi1ahmad";
@@ -46,25 +46,26 @@ rustPlatform.buildRustPackage rec {
   # Ensure artifacts are emitted to standard target/ for Nixpkgs cargo-install-hook
   CARGO_TARGET_DIR = "target";
 
-  cargoTestFlags = [
-    "-p" "crorust"
-    "-p" "crorust-windows"
-    "-p" "crorust-common"
-  ];
+  # Explicitly test all 8 workspace crates (do NOT omit cargoTestFlags, because nixpkgs
+  # cargoCheckHook otherwise inherits cargoBuildFlags = [ "-p" "crorust" ]).
+  cargoTestFlags = [ "--workspace" ];
 
   nativeBuildInputs = [
     pkg-config
     makeWrapper
   ];
 
+  nativeCheckInputs = lib.optional (
+    android-tools != null && lib.meta.availableOn stdenv.hostPlatform android-tools
+  ) android-tools;
+
+  preCheck = ''
+    export HOME=$TMPDIR
+  '';
+
   buildInputs = [
     zstd
-    bzip2
     xz
-  ] ++ lib.optionals stdenv.hostPlatform.isDarwin [
-    darwin.apple_sdk.frameworks.CoreFoundation
-    darwin.apple_sdk.frameworks.Security
-    darwin.apple_sdk.frameworks.SystemConfiguration
   ];
 
   postInstall = ''
@@ -76,9 +77,10 @@ rustPlatform.buildRustPackage rec {
         llvmPackages.lld
         llvmPackages.llvm
         jdk17
-        gradle
-        android-tools
-      ] ++ lib.optional (!stdenv.hostPlatform.isDarwin) squashfsTools)} \
+        kotlin
+      ] ++ lib.optional (android-tools != null && lib.meta.availableOn stdenv.hostPlatform android-tools) android-tools
+        ++ lib.optional (withGradle && gradle != null) gradle
+        ++ lib.optional (!stdenv.hostPlatform.isDarwin) squashfsTools)} \
       --set-default JAVA_HOME ${jdk17.home}
   '';
 

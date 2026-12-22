@@ -1,4 +1,4 @@
-use crorust::download::env::EnvSynthesizer;
+use crorust::toolchain::env::EnvSynthesizer;
 use std::path::PathBuf;
 
 #[test]

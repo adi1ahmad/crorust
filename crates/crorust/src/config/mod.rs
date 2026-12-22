@@ -6,7 +6,9 @@ mod toolchain;
 
 pub use android::{
     AndroidActivityConfig, AndroidDebugIdentityConfig, AndroidGameActivityConfig,
-    AndroidPlatformConfig, GradleConfig, RepositoryEntry,
+    AndroidPlatformConfig, AndroidSdkLevels, AndroidSigningConfig, AndroidSigningSchemeConfig,
+    GradleConfig, RepositoryEntry, DEFAULT_ANDROID_COMPILE_SDK, DEFAULT_ANDROID_MIN_SDK,
+    DEFAULT_ANDROID_TARGET_SDK,
 };
 pub use platforms::{
     ContainerEntryAlignment, IosPlatformConfig, LinuxLibcVariant, LinuxPlatformConfig,
@@ -20,7 +22,7 @@ pub use toolchain::{
 
 use crate::core::target::TargetPlatform;
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_GRADLE_VERSION: &str = "8.7";
@@ -46,7 +48,7 @@ pub const DEFAULT_ANDROID_CONFIG_CHANGES: &[&str] = &[
     "uiMode",
 ];
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestConfig {
     pub package: Option<String>,
@@ -159,10 +161,6 @@ impl ManifestConfig {
 
     pub fn app_icon(&self, _platform: TargetPlatform) -> Option<&Path> {
         self.icon.as_deref()
-    }
-
-    pub fn external_runtime_libs(&self, _platform: TargetPlatform) -> Vec<PathBuf> {
-        Vec::new()
     }
 
     pub fn toolchain(&self) -> &ToolchainConfig {

@@ -180,6 +180,74 @@ const ICON_DENSITIES: &[IconDensitySpec] = &[
     },
 ];
 
+pub fn gradle_task_for_target(format: PackageFormat, opt: TargetOpt) -> Result<&'static str> {
+    match (format, opt) {
+        (PackageFormat::Apk, TargetOpt::Debug) => Ok("assembleDebug"),
+        (PackageFormat::Apk, TargetOpt::Release) => Ok("assembleRelease"),
+        (PackageFormat::Aab, TargetOpt::Debug) => Ok("bundleDebug"),
+        (PackageFormat::Aab, TargetOpt::Release) => Ok("bundleRelease"),
+        _ => anyhow::bail!("Unsupported package format for Gradle runner"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn generate_app_build_gradle(
+    app_pkg: &str,
+    compile_api: u32,
+    min_api: u32,
+    target_api: u32,
+    vcode: u32,
+    vname: &str,
+    jvm_target: &str,
+    configured_asset_dirs: &[String],
+    dependencies: &[String],
+) -> String {
+    let esc_pkg = escape_groovy_string(app_pkg);
+    let esc_vname = escape_groovy_string(vname);
+
+    let mut dep_directives = String::new();
+    for coordinate in dependencies {
+        let esc_coord = escape_groovy_string(coordinate);
+        dep_directives.push_str(&format!("    implementation '{esc_coord}'\n"));
+    }
+
+    let mut asset_source_set = String::new();
+    if !configured_asset_dirs.is_empty() {
+        asset_source_set
+            .push_str("    sourceSets {\n        main {\n            assets.srcDirs += [\n");
+        for dir in configured_asset_dirs {
+            let esc_dir = escape_groovy_string(dir);
+            asset_source_set.push_str(&format!("                '{esc_dir}',\n"));
+        }
+        asset_source_set.push_str("            ]\n        }\n    }\n");
+    }
+
+    let (jvm_version_token, kotlin_target_token) = match jvm_target {
+        "17" => ("JavaVersion.VERSION_17", "17"),
+        "11" => ("JavaVersion.VERSION_11", "11"),
+        "21" => ("JavaVersion.VERSION_21", "21"),
+        _ => ("JavaVersion.VERSION_1_8", "1.8"),
+    };
+
+    format!(
+        "plugins {{\n    id 'com.android.application'\n    id 'org.jetbrains.kotlin.android'\n}}\n\nandroid {{\n    namespace '{esc_pkg}'\n    compileSdk {compile_api}\n\n    defaultConfig {{\n        applicationId '{esc_pkg}'\n        minSdk {min_api}\n        targetSdk {target_api}\n        versionCode {vcode}\n        versionName '{esc_vname}'\n    }}\n\n    compileOptions {{\n        sourceCompatibility {jvm_version_token}\n        targetCompatibility {jvm_version_token}\n    }}\n\n    kotlinOptions {{\n        jvmTarget = '{kotlin_target_token}'\n    }}\n\n    buildFeatures {{\n        buildConfig = true\n    }}\n\n{asset_source_set}}}\n\ndependencies {{\n{dep_directives}}}\n"
+    )
+}
+
+fn clean_gradle_staging_dirs(dirs: &[&Path]) -> Result<()> {
+    for dir in dirs {
+        if dir.exists() {
+            std::fs::remove_dir_all(dir).with_context(|| {
+                format!(
+                    "Failed cleaning stale Gradle staging directory `{}`",
+                    dir.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn resolve_output_artifact(app_dir: &Path, format: PackageFormat, opt: TargetOpt) -> PathBuf {
     let subfolder = match format {
         PackageFormat::Aab => "bundle",
@@ -220,6 +288,8 @@ pub fn build(
     let res_dest = src_main_dir.join("res");
     let assets_dest = src_main_dir.join("assets");
 
+    clean_gradle_staging_dirs(&[&kt_dest, &jni_dest, &assets_dest])?;
+    let _ = std::fs::remove_dir_all(project_dir.join("baseAssets"));
     std::fs::create_dir_all(&kt_dest)?;
     let android_cfg = env.manifest_config().android_platform_config();
 
@@ -244,15 +314,19 @@ pub fn build(
         format!("sdk.dir={sdk_unix_path}\n"),
     )?;
 
-    if assets_dest.exists() {
-        let _ = std::fs::remove_dir_all(&assets_dest);
-    }
-    let _ = std::fs::remove_dir_all(project_dir.join("baseAssets"));
-
+    let sdk_levels = android_cfg.resolved_sdk_levels();
     let mut app_manifest = android_cfg.manifest.clone();
     let app_pkg = app_manifest.package.take().unwrap_or_default();
-    let target_api = app_manifest.sdk.target_sdk_version.take().unwrap_or(34);
-    let min_api = app_manifest.sdk.min_sdk_version.take().unwrap_or(23);
+    let target_api = app_manifest
+        .sdk
+        .target_sdk_version
+        .take()
+        .unwrap_or(sdk_levels.target_sdk);
+    let min_api = app_manifest
+        .sdk
+        .min_sdk_version
+        .take()
+        .unwrap_or(sdk_levels.min_sdk);
     let vcode = app_manifest.version_code.take().unwrap_or(1);
     let vname = app_manifest
         .version_name
@@ -261,18 +335,13 @@ pub fn build(
     let compile_api = app_manifest
         .compile_sdk_version
         .take()
-        .unwrap_or(target_api);
+        .unwrap_or(sdk_levels.compile_sdk);
 
     app_manifest.compile_sdk_version = None;
     app_manifest.compile_sdk_version_codename = None;
     app_manifest.platform_build_version_code = None;
     app_manifest.platform_build_version_name = None;
     app_manifest.application.debuggable = None;
-
-    let mut dep_directives = String::new();
-    for coordinate in &android_cfg.dependencies {
-        dep_directives.push_str(&format!("    implementation '{coordinate}'\n"));
-    }
 
     let mut configured_asset_dirs = Vec::new();
     for asset_entry in &android_cfg.assets {
@@ -304,7 +373,12 @@ pub fn build(
             } else {
                 let leaf = match custom_target {
                     Some(t) => t,
-                    None => Path::new(source_abs.file_name().unwrap()),
+                    None => Path::new(source_abs.file_name().with_context(|| {
+                        format!(
+                            "Source asset path missing file name: {}",
+                            source_abs.display()
+                        )
+                    })?),
                 };
                 let target_path = assets_dest.join(leaf);
                 crorust_common::safe_symlink_or_copy(&source_abs, &target_path)?;
@@ -313,37 +387,38 @@ pub fn build(
             let destination_leaf = match custom_target {
                 Some(t) => {
                     if t.as_os_str().is_empty() || t == Path::new(".") {
-                        PathBuf::from(source_abs.file_name().unwrap())
+                        PathBuf::from(source_abs.file_name().with_context(|| {
+                            format!(
+                                "Source asset path missing file name: {}",
+                                source_abs.display()
+                            )
+                        })?)
                     } else {
                         t.to_path_buf()
                     }
                 }
-                None => PathBuf::from(source_abs.file_name().unwrap()),
+                None => PathBuf::from(source_abs.file_name().with_context(|| {
+                    format!(
+                        "Source asset path missing file name: {}",
+                        source_abs.display()
+                    )
+                })?),
             };
             let target_path = assets_dest.join(destination_leaf);
             crorust_common::safe_symlink_or_copy(&source_abs, &target_path)?;
         }
     }
 
-    let mut asset_source_set = String::new();
-    if !configured_asset_dirs.is_empty() {
-        asset_source_set
-            .push_str("    sourceSets {\n        main {\n            assets.srcDirs += [\n");
-        for dir in configured_asset_dirs {
-            asset_source_set.push_str(&format!("                '{dir}',\n"));
-        }
-        asset_source_set.push_str("            ]\n        }\n    }\n");
-    }
-
-    let (jvm_version_token, kotlin_target_token) = match android_cfg.jvm_target() {
-        "17" => ("JavaVersion.VERSION_17", "17"),
-        "11" => ("JavaVersion.VERSION_11", "11"),
-        "21" => ("JavaVersion.VERSION_21", "21"),
-        _ => ("JavaVersion.VERSION_1_8", "1.8"),
-    };
-
-    let build_gradle_body = format!(
-        "plugins {{\n    id 'com.android.application'\n    id 'org.jetbrains.kotlin.android'\n}}\n\nandroid {{\n    namespace '{app_pkg}'\n    compileSdk {compile_api}\n\n    defaultConfig {{\n        applicationId '{app_pkg}'\n        minSdk {min_api}\n        targetSdk {target_api}\n        versionCode {vcode}\n        versionName '{vname}'\n    }}\n\n    compileOptions {{\n        sourceCompatibility {jvm_version_token}\n        targetCompatibility {jvm_version_token}\n    }}\n\n    kotlinOptions {{\n        jvmTarget = '{kotlin_target_token}'\n    }}\n\n    buildFeatures {{\n        buildConfig = true\n    }}\n\n{asset_source_set}}}\n\ndependencies {{\n{dep_directives}}}\n"
+    let build_gradle_body = generate_app_build_gradle(
+        &app_pkg,
+        compile_api,
+        min_api,
+        target_api,
+        vcode,
+        &vname,
+        android_cfg.jvm_target(),
+        &configured_asset_dirs,
+        &android_cfg.dependencies,
     );
 
     if let Some(icon_asset) = env.icon.as_ref() {
@@ -361,16 +436,18 @@ pub fn build(
             icon_manifest.as_bytes(),
         )?;
 
-        for spec in ICON_DENSITIES {
+        let constraints: Vec<crorust_common::TransformConstraint> = ICON_DENSITIES
+            .iter()
+            .map(|spec| crorust_common::TransformConstraint::new(spec.dimension))
+            .collect();
+        let rendered = raster.render_batch_parallel(&constraints)?;
+        for (spec, (_, png_bytes)) in ICON_DENSITIES.iter().zip(rendered) {
             let target_dir = res_dest.join(format!("mipmap-{}", spec.bucket));
             std::fs::create_dir_all(&target_dir)?;
             for variant_tag in ["background", "foreground", "monochrome"] {
-                let mut out_file = std::fs::File::create(
+                std::fs::write(
                     target_dir.join(format!("ic_launcher_{variant_tag}.png")),
-                )?;
-                raster.write(
-                    &mut out_file,
-                    crorust_common::TransformConstraint::new(spec.dimension),
+                    &png_bytes,
                 )?;
             }
         }
@@ -409,20 +486,17 @@ pub fn build(
 
     let build_format = env.build_target().package_format();
     let build_opt = env.build_target().optimization_profile();
-    let runner_task = match build_format {
-        PackageFormat::Aab => "bundle",
-        PackageFormat::Apk => "assemble",
-        _ => anyhow::bail!("Unsupported package format for Gradle runner"),
-    };
+    let runner_task = gradle_task_for_target(build_format, build_opt)?;
 
     let host_os = TargetPlatform::detect_host()?;
     let host_cpu = TargetArch::detect_host()?;
 
     let jdk_home = if let Some(found) = env.locate_java_jdk() {
         found
-    } else if let Some(artifact) = crate::download::catalog::ToolCatalog::get_jdk(host_os, host_cpu)
+    } else if let Some(artifact) =
+        crate::toolchain::catalog::ToolCatalog::get_jdk(host_os, host_cpu)
     {
-        let manager = crate::download::manager::ToolManager::new(env)?;
+        let manager = crate::toolchain::manager::ToolManager::new(env)?;
         manager.ensure_tool(&artifact)?
     } else {
         anyhow::bail!("Compatible Java Development Kit missing from environment");
@@ -439,7 +513,7 @@ pub fn build(
     let custom_distribution_url = gradle_cfg.and_then(|g| g.distribution_url.as_deref());
 
     let (gradle_root, gradle_binary) = if let Some(url) = custom_distribution_url {
-        let manager = crate::download::manager::ToolManager::new(env)?;
+        let manager = crate::toolchain::manager::ToolManager::new(env)?;
         use sha2::{Digest, Sha256};
         let url_hash = hex::encode(&Sha256::digest(url.as_bytes())[..4]);
         let dest_dir = env
@@ -447,7 +521,7 @@ pub fn build(
             .join("tools")
             .join("gradle")
             .join(format!("custom-{}-{}", gradle_version, url_hash));
-        manager.ensure_dynamic_zip(&format!("gradle-{}", gradle_version), url, &dest_dir)?;
+        manager.ensure_dynamic_zip(&format!("gradle-{}", gradle_version), url, &dest_dir, None)?;
         let bin_name = if cfg!(target_os = "windows") {
             "gradle.bat"
         } else {
@@ -473,7 +547,7 @@ pub fn build(
             (nested, bin_path)
         }
     } else if let Ok(bin) = which::which("gradle") {
-        let real = std::fs::canonicalize(&bin).unwrap_or(bin);
+        let real = dunce::canonicalize(&bin).unwrap_or(bin);
         let root = real
             .parent()
             .and_then(|p| p.parent())
@@ -481,7 +555,7 @@ pub fn build(
             .unwrap_or_else(|| real.clone());
         (root, real)
     } else {
-        let gradle_desc = crate::download::catalog::ToolCatalog::get_gradle(gradle_version)
+        let gradle_desc = crate::toolchain::catalog::ToolCatalog::get_gradle(gradle_version)
             .with_context(|| {
                 format!(
                     "Gradle version `{}` is not in the built-in catalog (supported: 8.7, 8.8). \
@@ -489,7 +563,7 @@ pub fn build(
                     gradle_version
                 )
             })?;
-        let manager = crate::download::manager::ToolManager::new(env)?;
+        let manager = crate::toolchain::manager::ToolManager::new(env)?;
         let extracted = manager.ensure_tool(&gradle_desc)?;
         let bin_path = if cfg!(target_os = "windows") {
             extracted.join("bin").join("gradle.bat")
@@ -505,7 +579,7 @@ pub fn build(
     }
     execution.arg(runner_task);
 
-    let mut synthesizer = crate::download::env::EnvSynthesizer::new();
+    let mut synthesizer = crate::toolchain::env::EnvSynthesizer::new();
     synthesizer
         .prepend_path(jdk_home.join("bin"))
         .prepend_path(gradle_root.join("bin"))
@@ -541,5 +615,61 @@ mod tests {
 
         let xml_no_mono = generate_adaptive_icon_manifest("bg2", "fg2", None);
         assert!(!xml_no_mono.contains("<monochrome"));
+    }
+
+    #[test]
+    fn test_gradle_task_for_target_selects_exact_variant() {
+        assert_eq!(
+            gradle_task_for_target(PackageFormat::Apk, TargetOpt::Debug).unwrap(),
+            "assembleDebug"
+        );
+        assert_eq!(
+            gradle_task_for_target(PackageFormat::Apk, TargetOpt::Release).unwrap(),
+            "assembleRelease"
+        );
+        assert_eq!(
+            gradle_task_for_target(PackageFormat::Aab, TargetOpt::Debug).unwrap(),
+            "bundleDebug"
+        );
+        assert_eq!(
+            gradle_task_for_target(PackageFormat::Aab, TargetOpt::Release).unwrap(),
+            "bundleRelease"
+        );
+    }
+
+    #[test]
+    fn test_generate_app_build_gradle_escapes_groovy_strings() {
+        let gradle = generate_app_build_gradle(
+            "com.example.o'reilly",
+            34,
+            23,
+            34,
+            7,
+            "1.0'beta\\2",
+            "17",
+            &["C:/user's/assets".to_string()],
+            &["com.example:lib'a:1.0.0".to_string()],
+        );
+        assert!(gradle.contains("namespace 'com.example.o\\'reilly'"));
+        assert!(gradle.contains("applicationId 'com.example.o\\'reilly'"));
+        assert!(gradle.contains("versionName '1.0\\'beta\\\\2'"));
+        assert!(gradle.contains("'C:/user\\'s/assets'"));
+        assert!(gradle.contains("implementation 'com.example:lib\\'a:1.0.0'"));
+    }
+
+    #[test]
+    fn test_clean_gradle_staging_dirs_removes_stale_kotlin_and_jni_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let kt = tmp.path().join("kotlin");
+        let jni = tmp.path().join("jniLibs").join("x86");
+        std::fs::create_dir_all(&kt)?;
+        std::fs::create_dir_all(&jni)?;
+        std::fs::write(kt.join("Stale.kt"), "class Stale")?;
+        std::fs::write(jni.join("libstale.so"), b"ELF")?;
+
+        clean_gradle_staging_dirs(&[&kt, &tmp.path().join("jniLibs")])?;
+        assert!(!kt.exists());
+        assert!(!tmp.path().join("jniLibs").exists());
+        Ok(())
     }
 }

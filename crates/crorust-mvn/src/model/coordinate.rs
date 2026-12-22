@@ -482,18 +482,50 @@ impl<'a> RemoteArtifactRef<'a> {
         }
     }
 
-    pub fn url(&self, repository_base_url: &str, extension: &str) -> String {
+    pub fn is_snapshot(&self) -> bool {
+        self.version.as_raw().ends_with("-SNAPSHOT")
+    }
+
+    pub fn snapshot_metadata_file_name(&self) -> String {
+        format!(
+            "{}-{}-{}.metadata.xml",
+            self.package.group,
+            self.package.name,
+            self.version.as_raw()
+        )
+    }
+
+    pub fn snapshot_metadata_url(&self, repository_base_url: &str) -> String {
         let base = repository_base_url.trim_end_matches('/');
         let group_dir = self.package.group.replace('.', "/");
         let ver = self.version.as_raw();
+        format!(
+            "{base}/{group_dir}/{name}/{ver}/maven-metadata.xml",
+            name = self.package.name,
+        )
+    }
+
+    pub fn url(&self, repository_base_url: &str, extension: &str) -> String {
+        self.url_with_file_version(repository_base_url, self.version.as_raw(), extension)
+    }
+
+    pub fn url_with_file_version(
+        &self,
+        repository_base_url: &str,
+        file_version: &str,
+        extension: &str,
+    ) -> String {
+        let base = repository_base_url.trim_end_matches('/');
+        let group_dir = self.package.group.replace('.', "/");
+        let dir_ver = self.version.as_raw();
         if let Some(cls) = self.classifier {
             format!(
-                "{base}/{group_dir}/{name}/{ver}/{name}-{ver}-{cls}.{extension}",
+                "{base}/{group_dir}/{name}/{dir_ver}/{name}-{file_version}-{cls}.{extension}",
                 name = self.package.name,
             )
         } else {
             format!(
-                "{base}/{group_dir}/{name}/{ver}/{name}-{ver}.{extension}",
+                "{base}/{group_dir}/{name}/{dir_ver}/{name}-{file_version}.{extension}",
                 name = self.package.name,
             )
         }

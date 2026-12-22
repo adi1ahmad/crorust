@@ -1,4 +1,5 @@
 use anyhow::Result;
+use base64::prelude::*;
 use crorust_mvn::{
     Download, MavenCoordinates, RepositoryClient, RepositoryHttpCredentials, SemverVersion,
 };
@@ -40,12 +41,12 @@ impl Download for TestHttpClient {
         if let Some(auth) = auth {
             match auth {
                 RepositoryHttpCredentials::Basic { username, password } => {
-                    let creds = format!("{username}:{password}");
-                    let b64 = base64::encode(&creds);
+                    let creds = format!("{username}:{}", password.as_str());
+                    let b64 = BASE64_STANDARD.encode(&creds);
                     req.push_str(&format!("Authorization: Basic {b64}\r\n"));
                 }
                 RepositoryHttpCredentials::Bearer { token } => {
-                    req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+                    req.push_str(&format!("Authorization: Bearer {}\r\n", token.as_str()));
                 }
             }
         }
@@ -149,7 +150,7 @@ fn test_maven_auth_resolution_success() -> Result<()> {
         &server_url,
         RepositoryHttpCredentials::Basic {
             username: "testuser".to_string(),
-            password: "secretpass".to_string(),
+            password: "secretpass".to_string().into(),
         },
     );
 

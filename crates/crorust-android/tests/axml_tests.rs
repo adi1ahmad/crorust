@@ -920,3 +920,146 @@ fn test_opengles_version_serializes_and_compiles_as_int_hex() {
     }
     assert!(found, "glEsVersion attribute not found in compiled AXML");
 }
+
+#[test]
+fn test_axml_android_and_app_same_local_name_no_resmap_collision() {
+    let mut pool = crorust_android::protocol::StringPoolBuilder::new_utf8();
+    let android_name = pool.intern_resource_attr(0x0101_0003, "name");
+    let app_name = pool.intern_resource_attr(0x7f01_0012, "name");
+    let plain_name = pool.intern_general("name");
+    assert_ne!(
+        android_name, app_name,
+        "distinct res_ids must get distinct slots in 0..N-1"
+    );
+    assert!(
+        plain_name >= 2,
+        "un-namespaced attribute must live at index >= N"
+    );
+
+    // End-to-end AXML compilation with android:name, app:name, and un-namespaced style
+    let xml = r#"<LinearLayout
+        xmlns:android="http://schemas.android.com/apk/res/android"
+        xmlns:app="http://schemas.android.com/apk/res-auto"
+        android:name="android_val"
+        app:name="app_val"
+        style="plain_style">
+        Hello CDATA
+    </LinearLayout>"#;
+    let mut symbols = crorust_android::ResourceSymbols::default();
+    symbols.add_symbol("attr", "name", 0x7f01_0012);
+    let table = ResourceCatalogTable::default();
+    let chunk = crorust_android::compile_xml_with_symbols(xml, &table, Some(&symbols))
+        .expect("compile_xml_with_symbols should succeed");
+
+    let mut bytes = Vec::new();
+    chunk.write(&mut bytes).expect("write AXML");
+    let parsed = AndroidChunk::parse(&mut Cursor::new(&bytes)).expect("parse AXML");
+    let AndroidChunk::Xml(children) = parsed else {
+        panic!("expected Xml");
+    };
+    let (strings, res_map) = match (&children[0], &children[1]) {
+        (AndroidChunk::StringPool(s, _), AndroidChunk::XmlResourceMap(m)) => (s, m),
+        _ => panic!("expected StringPool + XmlResourceMap"),
+    };
+    assert_eq!(
+        res_map.len(),
+        2,
+        "must have both android:name and app:name in res_map"
+    );
+    assert_eq!(res_map[0], 0x0101_0003);
+    assert_eq!(res_map[1], 0x7f01_0012);
+    assert_eq!(strings[0], "name");
+    assert_eq!(strings[1], "name");
+
+    // Verify nested XmlCdata chunk was emitted
+    assert!(
+        children
+            .iter()
+            .any(|c| matches!(c, AndroidChunk::XmlCdata(_, _))),
+        "Text child must be emitted as XmlCdata (0x0104)"
+    );
+}
+
+#[test]
+fn test_axml_nested_namespace_and_lifo_end_namespaces() {
+    let xml = r#"<root xmlns:android="http://schemas.android.com/apk/res/android">
+        <child xmlns:app="http://schemas.android.com/apk/res-auto"
+               xmlns:custom="http://example.com/custom"
+               app:customFlag="true" />
+    </root>"#;
+    let mut symbols = crorust_android::ResourceSymbols::default();
+    symbols.add_symbol("attr", "customFlag", 0x7f01_0001);
+    let table = ResourceCatalogTable::default();
+    let chunk = crorust_android::compile_xml_with_symbols(xml, &table, Some(&symbols))
+        .expect("nested xmlns must compile");
+    let AndroidChunk::Xml(children) = chunk else {
+        panic!("expected Xml");
+    };
+    let AndroidChunk::StringPool(strings, _) = &children[0] else {
+        panic!("expected StringPool");
+    };
+
+    let mut ns_events = Vec::new();
+    for c in &children {
+        match c {
+            AndroidChunk::XmlStartNamespace(_, r) => {
+                ns_events.push(("start", strings[r.prefix_string_index as usize].clone()));
+            }
+            AndroidChunk::XmlEndNamespace(_, r) => {
+                ns_events.push(("end", strings[r.prefix_string_index as usize].clone()));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        ns_events,
+        vec![
+            ("start", "android".to_string()),
+            ("start", "app".to_string()),
+            ("start", "custom".to_string()),
+            ("end", "custom".to_string()),
+            ("end", "app".to_string()),
+            ("end", "android".to_string()),
+        ],
+        "Namespace start/end must be nested and closed in strict LIFO order"
+    );
+}
+
+#[test]
+fn test_aab_manifest_parity_compile_sdk_and_exported_none() {
+    let mut manifest = AndroidXmlManifestDescriptor {
+        package: Some("com.example.parity".to_string()),
+        compile_sdk_version: Some(35),
+        compile_sdk_version_codename: Some("15".to_string()),
+        platform_build_version_code: Some(35),
+        platform_build_version_name: Some("15".to_string()),
+        ..Default::default()
+    };
+    manifest
+        .application
+        .activities
+        .push(ActivityComponentDescriptor {
+            name: Some(".InternalActivity".to_string()),
+            exported: None,
+            ..Default::default()
+        });
+
+    let proto_bytes =
+        crorust_android::aab::proto::encode_manifest_xml(&manifest).expect("encode AAB manifest");
+    let text = String::from_utf8_lossy(&proto_bytes);
+    assert!(text.contains("compileSdkVersion"));
+    assert!(text.contains("compileSdkVersionCodename"));
+    assert!(text.contains("platformBuildVersionCode"));
+    assert!(text.contains("platformBuildVersionName"));
+    assert!(
+        !text.contains("exported"),
+        "Activity with exported: None must not force android:exported=\"true\" in AAB"
+    );
+
+    // Also verify theme style + attr chunks are emitted in resources.pb when symbols == None
+    let res_pb = crorust_android::aab::proto::encode_resource_table(&manifest, true, None)
+        .expect("encode AAB resource table");
+    let res_text = String::from_utf8_lossy(&res_pb);
+    assert!(res_text.contains("windowActionBar"));
+    assert!(res_text.contains("Theme.AppCompat.NoActionBar"));
+}

@@ -73,7 +73,7 @@ fn test_rayon_parallel_merkle_hashing_consistency() {
     let tmp = tempdir().expect("tempdir");
     let test_apk = tmp.path().join("merkle_test.apk");
 
-    let mut zip = crorust_common::BoundaryZipArchive::new(&test_apk, true).expect("create zip");
+    let mut zip = crorust_common::BoundaryZipArchive::new(&test_apk).expect("create zip");
     zip.create_file(
         std::path::Path::new("dummy.txt"),
         crorust_common::ArchiveEntryOptions::Compressed,

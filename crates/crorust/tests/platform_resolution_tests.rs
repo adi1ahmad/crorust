@@ -1,7 +1,7 @@
 use clap::Parser;
 use crorust::config::ManifestConfig;
-use crorust::download::catalog::ToolCatalog;
-use crorust::download::dynamic_platform::{parse_platform_from_xml, PlatformResolutionCache};
+use crorust::toolchain::catalog::ToolCatalog;
+use crorust::toolchain::dynamic_platform::{parse_platform_from_xml, PlatformResolutionCache};
 use crorust::ProjectBuildArguments;
 
 #[test]

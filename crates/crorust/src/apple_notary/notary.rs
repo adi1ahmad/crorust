@@ -1,0 +1,371 @@
+use crate::apple_notary::jwt::{current_unix_secs, mint_es256_jwt_at, AppleApiKeyConfig};
+use crate::apple_notary::retry::{send_with_retry, RetryPolicy};
+use crate::apple_notary::s3_sigv4::{
+    create_s3_no_redirect_http_client, upload_file_to_s3_with_options, S3UploadCredentials,
+    S3UploadOptions,
+};
+use anyhow::{bail, Context, Result};
+use crorust_common::{ArchiveEntryOptions, BoundaryZipArchive, TempPathGuard};
+use reqwest::blocking::Client;
+use serde::Deserialize;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+pub const NOTARIZE_TIMEOUT: Duration = Duration::from_secs(900);
+const NOTARY_SUBMISSIONS_URL: &str = "https://appstoreconnect.apple.com/notary/v2/submissions";
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+const JWT_REFRESH_THRESHOLD_SECS: u64 = 120;
+
+pub(crate) struct NotarySubmitOptions<'a> {
+    pub submissions_url: &'a str,
+    pub s3_options: S3UploadOptions<'a>,
+    pub poll_interval: Duration,
+    pub jwt_refresh_threshold_secs: u64,
+    pub retry_policy: RetryPolicy,
+}
+
+impl Default for NotarySubmitOptions<'_> {
+    fn default() -> Self {
+        Self {
+            submissions_url: NOTARY_SUBMISSIONS_URL,
+            s3_options: S3UploadOptions::default(),
+            poll_interval: POLL_INTERVAL,
+            jwt_refresh_threshold_secs: JWT_REFRESH_THRESHOLD_SECS,
+            retry_policy: RetryPolicy::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmissionCreateResponse {
+    data: SubmissionCreateData,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmissionCreateData {
+    id: String,
+    attributes: SubmissionCreateAttributes,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmissionCreateAttributes {
+    aws_access_key_id: Zeroizing<String>,
+    aws_secret_access_key: Zeroizing<String>,
+    aws_session_token: Zeroizing<String>,
+    bucket: String,
+    object: String,
+}
+
+impl fmt::Debug for SubmissionCreateAttributes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SubmissionCreateAttributes")
+            .field("aws_access_key_id", &"<redacted>")
+            .field("aws_secret_access_key", &"<redacted>")
+            .field("aws_session_token", &"<redacted>")
+            .field("bucket", &self.bucket)
+            .field("object", &self.object)
+            .finish()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmissionStatusResponse {
+    data: SubmissionStatusData,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmissionStatusData {
+    attributes: SubmissionStatusAttributes,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmissionStatusAttributes {
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmissionLogsResponse {
+    data: SubmissionLogsData,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmissionLogsData {
+    attributes: SubmissionLogsAttributes,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmissionLogsAttributes {
+    developer_log_url: String,
+}
+
+/// Submits `artifact_path` (`.dmg`, `.zip`, or `.app` directory — zipped automatically)
+/// to Apple's Notary v2 API, uploads to temporary S3 via SigV4 (using a dedicated
+/// no-redirect HTTP client so 301 region redirects are re-signed cleanly), polls until
+/// terminal status (refreshing ES256 JWTs before expiry), and returns the submission ID
+/// on `"Accepted"`.
+pub fn submit_and_wait(
+    client: &Client,
+    api_key: &AppleApiKeyConfig,
+    artifact_path: &Path,
+    timeout: Duration,
+) -> Result<String> {
+    let s3_client = create_s3_no_redirect_http_client()?;
+    submit_and_wait_with_options(
+        client,
+        &s3_client,
+        api_key,
+        artifact_path,
+        timeout,
+        NotarySubmitOptions::default(),
+        current_unix_secs,
+    )
+}
+
+pub(crate) fn submit_and_wait_with_options<F>(
+    client: &Client,
+    s3_client: &Client,
+    api_key: &AppleApiKeyConfig,
+    artifact_path: &Path,
+    timeout: Duration,
+    opts: NotarySubmitOptions<'_>,
+    mut clock: F,
+) -> Result<String>
+where
+    F: FnMut() -> Result<u64>,
+{
+    let (_temp_zip_guard, upload_path, submission_name) = prepare_upload_artifact(artifact_path)?;
+    let (sha256_hex, file_size) = crorust_common::hash_file_streaming(&upload_path)?;
+
+    tracing::info!(
+        path = %artifact_path.display(),
+        submission_name = %submission_name,
+        size_bytes = file_size,
+        sha256 = %sha256_hex,
+        "Submitting artifact to Apple Notary v2"
+    );
+
+    let mut jwt = mint_es256_jwt_at(api_key, clock()?)?;
+
+    // 1. POST /notary/v2/submissions
+    let create_body = serde_json::to_vec(&serde_json::json!({
+        "submissionName": submission_name,
+        "sha256": sha256_hex,
+    }))?;
+    let create_resp = send_with_retry(
+        opts.retry_policy,
+        "Apple Notary v2 POST /submissions",
+        || {
+            client
+                .post(opts.submissions_url)
+                .bearer_auth(jwt.token.as_str())
+                .header("content-type", "application/json")
+                .body(create_body.clone())
+                .send()
+        },
+    )
+    .context("Failed calling Apple Notary v2 POST /submissions")?;
+    let create_status = create_resp.status();
+    let create_text = Zeroizing::new(create_resp.text().unwrap_or_default());
+    anyhow::ensure!(
+        create_status.is_success(),
+        "Apple Notary v2 submission creation failed with HTTP {create_status}:\n{}",
+        create_text.as_str()
+    );
+    let created: SubmissionCreateResponse = serde_json::from_str(&create_text)
+        .context("Failed parsing Apple Notary v2 submission creation response")?;
+
+    let submission_id = created.data.id;
+    let creds = S3UploadCredentials {
+        access_key_id: created.data.attributes.aws_access_key_id,
+        secret_access_key: created.data.attributes.aws_secret_access_key,
+        session_token: created.data.attributes.aws_session_token,
+        bucket: created.data.attributes.bucket,
+        object: created.data.attributes.object,
+    };
+
+    // 2. Upload artifact to Apple's temporary S3 bucket (using no-redirect S3 client)
+    upload_file_to_s3_with_options(s3_client, &creds, &upload_path, opts.s3_options).with_context(
+        || format!("Failed uploading artifact to S3 for submission {submission_id}"),
+    )?;
+    tracing::info!(
+        submission_id = %submission_id,
+        "Artifact uploaded to Apple Notary S3; polling status"
+    );
+
+    // 3. Poll GET /notary/v2/submissions/{id} until terminal status
+    let start = Instant::now();
+    let base_trimmed = opts.submissions_url.trim_end_matches('/');
+    let status_url = format!("{base_trimmed}/{submission_id}");
+    loop {
+        let now_unix = clock()?;
+        if jwt.remaining_secs(now_unix) < opts.jwt_refresh_threshold_secs {
+            jwt = mint_es256_jwt_at(api_key, now_unix)?;
+        }
+
+        let poll_resp = send_with_retry(opts.retry_policy, "Apple Notary v2 status poll", || {
+            client
+                .get(&status_url)
+                .bearer_auth(jwt.token.as_str())
+                .send()
+        })
+        .with_context(|| format!("Failed polling Notary v2 status for {submission_id}"))?;
+        let poll_status = poll_resp.status();
+        let poll_text = poll_resp.text().unwrap_or_default();
+        anyhow::ensure!(
+            poll_status.is_success(),
+            "Apple Notary v2 status poll failed with HTTP {poll_status}:\n{poll_text}"
+        );
+        let status_body: SubmissionStatusResponse = serde_json::from_str(&poll_text)
+            .context("Failed parsing Apple Notary v2 status response")?;
+        let status = status_body.data.attributes.status;
+        let elapsed = start.elapsed();
+
+        tracing::debug!(
+            submission_id = %submission_id,
+            elapsed_secs = elapsed.as_secs(),
+            status = %status,
+            "Polled Apple Notary v2 status"
+        );
+
+        if status != "In Progress" {
+            let log_text = fetch_submission_logs(
+                client,
+                base_trimmed,
+                jwt.token.as_str(),
+                &submission_id,
+                opts.retry_policy,
+            )
+            .unwrap_or_else(|e| format!("<failed to fetch developer logs: {e}>"));
+            tracing::info!(
+                target: "crorust::apple_notary::log",
+                submission_id = %submission_id,
+                status = %status,
+                "Apple notarization log:\n{log_text}"
+            );
+
+            if status == "Accepted" {
+                return Ok(submission_id);
+            }
+            bail!(
+                "Apple notarization failed with status '{status}' (submission_id: {submission_id}).\nDeveloper log:\n{log_text}"
+            );
+        }
+
+        anyhow::ensure!(
+            elapsed < timeout,
+            "Apple notarization timed out after {} seconds (submission_id: {submission_id})",
+            elapsed.as_secs()
+        );
+        std::thread::sleep(opts.poll_interval);
+    }
+}
+
+fn fetch_submission_logs(
+    client: &Client,
+    submissions_base_url: &str,
+    jwt_token: &str,
+    submission_id: &str,
+    retry_policy: RetryPolicy,
+) -> Result<String> {
+    let logs_url = format!("{submissions_base_url}/{submission_id}/logs");
+    let resp = send_with_retry(retry_policy, "Notary v2 /logs", || {
+        client.get(&logs_url).bearer_auth(jwt_token).send()
+    })
+    .context("Failed fetching Notary v2 submission logs endpoint")?;
+    let status = resp.status();
+    let text = resp.text().unwrap_or_default();
+    anyhow::ensure!(
+        status.is_success(),
+        "Notary v2 /logs returned HTTP {status}: {text}"
+    );
+    let parsed: SubmissionLogsResponse =
+        serde_json::from_str(&text).context("Failed parsing Notary v2 /logs JSON")?;
+    let log_resp = send_with_retry(retry_policy, "Notary v2 developerLogUrl", || {
+        client.get(&parsed.data.attributes.developer_log_url).send()
+    })
+    .context("Failed downloading Notary v2 developerLogUrl")?;
+    let log_status = log_resp.status();
+    let log_body = log_resp.text().unwrap_or_default();
+    anyhow::ensure!(
+        log_status.is_success(),
+        "Notary v2 developerLogUrl returned HTTP {log_status}"
+    );
+    Ok(log_body)
+}
+
+fn prepare_upload_artifact(
+    artifact_path: &Path,
+) -> Result<(Option<TempPathGuard>, PathBuf, String)> {
+    let base_name = artifact_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .context("Artifact path has no valid filename")?;
+
+    if artifact_path.is_dir() {
+        let tmp_zip = crorust_common::unique_temp_path(&std::env::temp_dir(), "crorust-notary")
+            .with_extension("zip");
+        let guard = TempPathGuard::new(tmp_zip.clone());
+
+        let mut zip = BoundaryZipArchive::new(&tmp_zip)?;
+        let exe_names = read_macos_executable_name(artifact_path);
+        let exe_refs: Vec<&str> = exe_names.iter().map(String::as_str).collect();
+        zip.add_directory_preserving_unix_metadata(
+            artifact_path,
+            Path::new(base_name),
+            ArchiveEntryOptions::Compressed,
+            &exe_refs,
+        )
+        .with_context(|| {
+            format!(
+                "Failed zipping .app bundle for Notary v2 submission: {}",
+                artifact_path.display()
+            )
+        })?;
+        zip.finish()?;
+
+        let submission_name = format!("{base_name}.zip");
+        Ok((Some(guard), tmp_zip, submission_name))
+    } else {
+        Ok((None, artifact_path.to_path_buf(), base_name.to_string()))
+    }
+}
+
+fn read_macos_executable_name(app_dir: &Path) -> Vec<String> {
+    let plist_path = app_dir.join("Contents").join("Info.plist");
+    let Ok(val) = plist::Value::from_file(plist_path) else {
+        return Vec::new();
+    };
+    val.as_dictionary()
+        .and_then(|d| d.get("CFBundleExecutable"))
+        .and_then(|v| v.as_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_submission_create_attributes_debug_redacts_aws_secrets() {
+        let attrs = SubmissionCreateAttributes {
+            aws_access_key_id: Zeroizing::new("ASIASECRETKEYID".to_string()),
+            aws_secret_access_key: Zeroizing::new("wJalrXUtnFEMI/SECRET".to_string()),
+            aws_session_token: Zeroizing::new("FwoGZXIvSESSIONTOKEN".to_string()),
+            bucket: "notary-bucket".to_string(),
+            object: "uploads/app.dmg".to_string(),
+        };
+        let dbg = format!("{attrs:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(dbg.contains("notary-bucket"));
+        assert!(!dbg.contains("ASIASECRETKEYID"));
+        assert!(!dbg.contains("wJalrXUtnFEMI/SECRET"));
+        assert!(!dbg.contains("FwoGZXIvSESSIONTOKEN"));
+    }
+}

@@ -17,8 +17,10 @@ pub fn verify_apk_boundary_alignments(apk_path: &Path) -> Result<bool> {
 
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
-        let name = entry.name().to_string();
-        let data_start = entry.data_start();
+        let name = entry.name()?.into_owned();
+        let data_start = entry
+            .data_start()
+            .with_context(|| format!("missing data_start offset for ZIP entry '{name}'"))?;
         let method = entry.compression();
 
         if name == "resources.arsc" {

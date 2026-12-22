@@ -42,9 +42,9 @@ impl FullApkAudit {
 
         for i in 0..zip.len() {
             let entry = zip.by_index(i)?;
-            let name = entry.name().to_string();
+            let name = entry.name()?.into_owned();
             let compression = entry.compression();
-            let offset = entry.data_start();
+            let offset = entry.data_start().unwrap_or(0);
 
             if name.starts_with("lib/") && name.ends_with(".so") {
                 audit.native_libraries.insert(name.clone());
@@ -310,8 +310,8 @@ fn test_apk_zip_entry_alignment_invariants() -> Result<()> {
 
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
-        let name = entry.name().to_string();
-        let offset = entry.data_start();
+        let name = entry.name()?.into_owned();
+        let offset = entry.data_start().expect("entry data_start");
         let compression = entry.compression();
 
         if name.starts_with("lib/") && name.ends_with(".so") {

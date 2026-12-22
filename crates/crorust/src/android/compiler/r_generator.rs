@@ -1,7 +1,91 @@
 use super::r_bytecode::RClassBytecodeWriter;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+
+/// Sanitizes an Android resource name for use as a JVM field identifier in `R$<type>.class` / `R.java`.
+/// ARSC `key_strings` and `resources.pb` preserve literal `$` and `.`, while JVM fields replace them with `_`.
+pub(crate) fn sanitize_jvm_field_name(name: &str) -> String {
+    name.replace(['.', '$', '-'], "_")
+}
+
+/// Validates a Java package name against the strict ASCII identifier grammar
+/// `[A-Za-z_][A-Za-z0-9_]*` per dot-separated segment. This rejects path separators,
+/// drive prefixes, traversal tokens, and empty segments before a package name is ever
+/// converted into a directory path.
+pub(crate) fn validate_java_package_name(pkg: &str) -> Result<Vec<&str>> {
+    anyhow::ensure!(!pkg.is_empty(), "AAR Java package name must not be empty");
+    let mut segments = Vec::new();
+    for seg in pkg.split('.') {
+        anyhow::ensure!(
+            !seg.is_empty(),
+            "Invalid AAR Java package name `{pkg}`: empty segment or leading/trailing dot"
+        );
+        let mut chars = seg.chars();
+        let first = chars.next().unwrap();
+        anyhow::ensure!(
+            first.is_ascii_alphabetic() || first == '_',
+            "Invalid AAR Java package segment `{seg}` in `{pkg}`: must start with ASCII letter or `_`"
+        );
+        anyhow::ensure!(
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "Invalid AAR Java package segment `{seg}` in `{pkg}`: contains disallowed characters"
+        );
+        segments.push(seg);
+    }
+    Ok(segments)
+}
+
+/// Validates an Android resource type (used as both an `R$<type>` class name and a file
+/// name component) against the ASCII identifier grammar `[A-Za-z_][A-Za-z0-9_]*`.
+fn validate_resource_type_name(res_type: &str) -> Result<()> {
+    anyhow::ensure!(
+        !res_type.is_empty(),
+        "AAR resource type name must not be empty"
+    );
+    let mut chars = res_type.chars();
+    let first = chars.next().unwrap();
+    anyhow::ensure!(
+        first.is_ascii_alphabetic() || first == '_',
+        "Invalid AAR resource type `{res_type}`: must start with ASCII letter or `_`"
+    );
+    anyhow::ensure!(
+        chars.all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "Invalid AAR resource type `{res_type}`: contains disallowed characters"
+    );
+    Ok(())
+}
+
+/// Resolves `out_dir/<pkg as path>` and verifies the canonical package directory stays
+/// contained within the canonical output root (AGENTS.md invariant 24: pre-create the
+/// destination before canonicalizing so `/var` -> `/private/var` and Windows `\\?\`
+/// prefixes cannot trigger false positives).
+fn resolve_contained_pkg_dir(out_dir: &Path, pkg: &str) -> Result<(PathBuf, String)> {
+    let segments = validate_java_package_name(pkg)?;
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("Failed creating R output root `{}`", out_dir.display()))?;
+    let canonical_root = dunce::canonicalize(out_dir).with_context(|| {
+        format!(
+            "Failed canonicalizing R output root `{}`",
+            out_dir.display()
+        )
+    })?;
+
+    let mut pkg_dir = canonical_root.clone();
+    for seg in &segments {
+        pkg_dir.push(seg);
+    }
+    std::fs::create_dir_all(&pkg_dir)
+        .with_context(|| format!("Failed creating package directory `{}`", pkg_dir.display()))?;
+    let canonical_pkg_dir = dunce::canonicalize(&pkg_dir)?;
+    anyhow::ensure!(
+        canonical_pkg_dir.starts_with(&canonical_root),
+        "Refusing to write R outputs outside `{}` (resolved `{}`)",
+        canonical_root.display(),
+        canonical_pkg_dir.display()
+    );
+    Ok((canonical_pkg_dir, segments.join("/")))
+}
 
 pub struct RClassGenerator {
     all_entries: BTreeMap<String, BTreeSet<String>>,
@@ -152,34 +236,114 @@ impl RClassGenerator {
         })
     }
 
-    pub fn assign_resource_ids(&self) -> BTreeMap<(String, String), u32> {
+    /// Merges all resource entries, `<attr>` declarations, and `<declare-styleable>` definitions
+    /// from a parsed `ResourceTableIr` into this generator so `R.class` and `resources.arsc` share
+    /// a single source of truth for IDs (including zero-AAR apps with local `res/`).
+    pub fn merge_resource_table_ir(
+        &mut self,
+        ir: &crorust_android::ResourceTableIr,
+        root_package: &str,
+    ) {
+        for (res_type, entries) in &ir.entries {
+            for entry_name in entries.keys() {
+                self.all_entries
+                    .entry(res_type.clone())
+                    .or_default()
+                    .insert(entry_name.clone());
+                self.pkg_entries
+                    .entry(root_package.to_string())
+                    .or_default()
+                    .entry(res_type.clone())
+                    .or_default()
+                    .insert(entry_name.clone());
+            }
+        }
+        for attr_name in ir.attrs.keys() {
+            self.all_entries
+                .entry("attr".to_string())
+                .or_default()
+                .insert(attr_name.clone());
+            self.pkg_entries
+                .entry(root_package.to_string())
+                .or_default()
+                .entry("attr".to_string())
+                .or_default()
+                .insert(attr_name.clone());
+        }
+        for ((pkg, styleable_name), members) in &ir.styleables {
+            let arr_entry = self
+                .pkg_styleable_arrays
+                .entry(pkg.clone())
+                .or_default()
+                .entry(styleable_name.clone())
+                .or_default();
+            let idx_entry = self
+                .pkg_styleable_indices
+                .entry(pkg.clone())
+                .or_default()
+                .entry(styleable_name.clone())
+                .or_default();
+            for member in members {
+                let field_suffix = member.replace([':', '.'], "_");
+                let field_name = format!("{styleable_name}_{field_suffix}");
+                idx_entry.entry(field_name).or_insert_with(|| {
+                    let pos = arr_entry.len() as u32;
+                    let init_id = if let Some(android_attr) = member.strip_prefix("android:") {
+                        crorust_android::lookup_framework_attribute(android_attr).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    arr_entry.push(init_id);
+                    pos
+                });
+            }
+        }
+    }
+
+    pub fn assign_resource_ids(&self) -> Result<BTreeMap<(String, String), u32>> {
         let mut id_map = BTreeMap::new();
 
         for (type_idx, (res_type, names)) in (1_u32..).zip(self.all_entries.iter()) {
-            for (entry_idx, name) in (1_u32..).zip(names.iter()) {
+            anyhow::ensure!(
+                type_idx <= 0xFF,
+                "Android resource type_id ({type_idx}) exceeds 0xFF limit for `{res_type}`"
+            );
+            for (entry_idx, name) in (0_u32..).zip(names.iter()) {
+                anyhow::ensure!(
+                    entry_idx <= 0xFFFF,
+                    "Android resource entry_id ({entry_idx}) exceeds 0xFFFF limit in type `{res_type}`"
+                );
                 let id = (0x7f << 24) | (type_idx << 16) | entry_idx;
                 id_map.insert((res_type.clone(), name.clone()), id);
             }
         }
 
-        id_map
+        Ok(id_map)
     }
 
-    pub fn export_resource_symbols(&self) -> crorust_android::ResourceSymbols {
+    pub fn export_resource_symbols(&self) -> Result<crorust_android::ResourceSymbols> {
+        self.export_resource_symbols_with_ir(None)
+    }
+
+    pub fn export_resource_symbols_with_ir(
+        &self,
+        table_ir: Option<crorust_android::ResourceTableIr>,
+    ) -> Result<crorust_android::ResourceSymbols> {
         let types: Vec<String> = self.all_entries.keys().cloned().collect();
-        let id_map = self.assign_resource_ids();
-        crorust_android::ResourceSymbols {
+        let id_map = self.assign_resource_ids()?;
+        Ok(crorust_android::ResourceSymbols {
             types,
             id_map,
             string_values: BTreeMap::new(),
             file_resources: BTreeMap::new(),
-        }
+            table_ir,
+        })
     }
 
     pub fn resolve_styleables(&mut self, id_map: &BTreeMap<(String, String), u32>) {
-        // Step 1: Resolve placeholder 0x0 values in every package's isolated arrays and
-        // re-sort each array in strictly ascending numerical order (required by Android
-        // AssetManager2::ResolveAttrs / obtainStyledAttributes), remapping indices.
+        // Step 1: Resolve EVERY non-framework `(id >> 24) != 0x01` attribute (both 0x0 placeholders
+        // and stale library-local `0x7f04xxxx` IDs) as well as `android_*` 0x0 placeholders across
+        // every package's styleable arrays, then sort strictly ascending and remap indices.
         for (pkg, arrays) in &mut self.pkg_styleable_arrays {
             if let Some(pkg_indices) = self.pkg_styleable_indices.get_mut(pkg) {
                 for (styleable_name, values) in arrays.iter_mut() {
@@ -187,9 +351,19 @@ impl RClassGenerator {
                         let prefix = format!("{}_", styleable_name);
                         for (field_name, idx) in indices.iter() {
                             let idx = *idx as usize;
-                            if idx < values.len() && values[idx] == 0 {
+                            if idx < values.len() {
                                 if let Some(suffix) = field_name.strip_prefix(&prefix) {
-                                    if !suffix.starts_with("android_") {
+                                    if let Some(android_attr) = suffix.strip_prefix("android_") {
+                                        if values[idx] == 0 {
+                                            if let Some(fw_id) =
+                                                crorust_android::lookup_framework_attribute(
+                                                    android_attr,
+                                                )
+                                            {
+                                                values[idx] = fw_id;
+                                            }
+                                        }
+                                    } else if (values[idx] >> 24) != 0x01 {
                                         if let Some(attr_id) =
                                             id_map.get(&("attr".to_string(), suffix.to_string()))
                                         {
@@ -286,12 +460,15 @@ impl RClassGenerator {
     }
 
     pub fn write_sources(&mut self, out_dir: &Path, root_package: &str) -> Result<Vec<PathBuf>> {
-        let id_map = self.assign_resource_ids();
+        let id_map = self.assign_resource_ids()?;
         self.resolve_styleables(&id_map);
 
         let mut java_files = Vec::new();
 
         for (pkg, types) in &self.pkg_entries {
+            if pkg == root_package {
+                continue;
+            }
             let pkg_arrays = self.pkg_styleable_arrays.get(pkg);
             let mut flattened_indices = BTreeMap::new();
             if let Some(styleables) = self.pkg_styleable_indices.get(pkg) {
@@ -313,17 +490,17 @@ impl RClassGenerator {
             java_files.push(file_path);
         }
 
-        if !self.pkg_entries.contains_key(root_package) {
-            let file_path = self.write_single_r_java(
-                out_dir,
-                root_package,
-                &self.all_entries,
-                Some(&self.root_styleable_arrays),
-                Some(&self.root_styleable_indices),
-                &id_map,
-            )?;
-            java_files.push(file_path);
-        }
+        // Always emit the root package R.java from the merged union of all entries and
+        // styleables so app code can reference AAR resources even when local resources exist.
+        let file_path = self.write_single_r_java(
+            out_dir,
+            root_package,
+            &self.all_entries,
+            Some(&self.root_styleable_arrays),
+            Some(&self.root_styleable_indices),
+            &id_map,
+        )?;
+        java_files.push(file_path);
 
         Ok(java_files)
     }
@@ -337,9 +514,7 @@ impl RClassGenerator {
         styleable_indices: Option<&BTreeMap<String, u32>>,
         id_map: &BTreeMap<(String, String), u32>,
     ) -> Result<PathBuf> {
-        let pkg_rel = pkg.replace('.', "/");
-        let pkg_dir = out_dir.join(&pkg_rel);
-        std::fs::create_dir_all(&pkg_dir)?;
+        let (pkg_dir, _pkg_rel) = resolve_contained_pkg_dir(out_dir, pkg)?;
         let r_file = pkg_dir.join("R.java");
 
         let mut s = String::new();
@@ -347,15 +522,21 @@ impl RClassGenerator {
         s.push_str("public final class R {\n");
 
         for (res_type, names) in types {
+            validate_resource_type_name(res_type)?;
             s.push_str(&format!("    public static final class {} {{\n", res_type));
+            let mut emitted_fields = BTreeSet::new();
             for name in names {
+                let jvm_name = sanitize_jvm_field_name(name);
+                if !emitted_fields.insert(jvm_name.clone()) {
+                    continue;
+                }
                 let id = id_map
                     .get(&(res_type.clone(), name.clone()))
                     .copied()
                     .unwrap_or(0);
                 s.push_str(&format!(
                     "        public static int {} = 0x{:08x};\n",
-                    name, id
+                    jvm_name, id
                 ));
             }
             s.push_str("    }\n");
@@ -397,10 +578,13 @@ impl RClassGenerator {
     }
 
     pub fn emit_bytecode(&mut self, out_classes_dir: &Path, root_package: &str) -> Result<()> {
-        let id_map = self.assign_resource_ids();
+        let id_map = self.assign_resource_ids()?;
         self.resolve_styleables(&id_map);
 
         for (pkg, types) in &self.pkg_entries {
+            if pkg == root_package {
+                continue;
+            }
             let pkg_arrays = self.pkg_styleable_arrays.get(pkg);
             let mut flattened_indices = BTreeMap::new();
             if let Some(styleables) = self.pkg_styleable_indices.get(pkg) {
@@ -421,16 +605,15 @@ impl RClassGenerator {
             )?;
         }
 
-        if !self.pkg_entries.contains_key(root_package) {
-            self.emit_single_package_bytecode(
-                out_classes_dir,
-                root_package,
-                &self.all_entries,
-                Some(&self.root_styleable_arrays),
-                Some(&self.root_styleable_indices),
-                &id_map,
-            )?;
-        }
+        // Always emit root package R.class from the full merged union across app + AARs.
+        self.emit_single_package_bytecode(
+            out_classes_dir,
+            root_package,
+            &self.all_entries,
+            Some(&self.root_styleable_arrays),
+            Some(&self.root_styleable_indices),
+            &id_map,
+        )?;
 
         Ok(())
     }
@@ -444,9 +627,12 @@ impl RClassGenerator {
         styleable_indices: Option<&BTreeMap<String, u32>>,
         id_map: &BTreeMap<(String, String), u32>,
     ) -> Result<()> {
-        let pkg_rel = pkg.replace('.', "/");
-        let pkg_dir = out_classes_dir.join(&pkg_rel);
-        std::fs::create_dir_all(&pkg_dir)?;
+        let (pkg_dir, pkg_rel) = resolve_contained_pkg_dir(out_classes_dir, pkg)?;
+
+        // Validate every resource type before it is used in a class name or file name.
+        for res_type in types.keys() {
+            validate_resource_type_name(res_type)?;
+        }
 
         let r_class_name = format!("{}/R", pkg_rel);
         let has_arrays = styleable_arrays.is_some_and(|a| !a.is_empty());
@@ -474,14 +660,20 @@ impl RClassGenerator {
         std::fs::write(pkg_dir.join("R.class"), r_bytes)?;
 
         for (res_type, names) in types {
+            validate_resource_type_name(res_type)?;
             let inner_class_name = format!("{}/R${}", pkg_rel, res_type);
             let mut fields = Vec::with_capacity(names.len());
+            let mut emitted_fields = BTreeSet::new();
             for name in names {
+                let jvm_name = sanitize_jvm_field_name(name);
+                if !emitted_fields.insert(jvm_name.clone()) {
+                    continue;
+                }
                 let id = id_map
                     .get(&(res_type.clone(), name.clone()))
                     .copied()
                     .unwrap_or(0);
-                fields.push((name.clone(), id));
+                fields.push((jvm_name, id));
             }
             let inner_entry = super::r_bytecode::InnerClassEntry {
                 inner_class: inner_class_name.as_str(),
@@ -538,6 +730,48 @@ mod tests {
     use crate::android::compiler::quote_jvm_argfile_token;
 
     #[test]
+    fn rejects_malicious_aar_package_and_resource_type_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_pkgs = [
+            "",
+            "../escape",
+            "com..escape",
+            "com/evil/pkg",
+            "com\\evil\\pkg",
+            "/tmp/pwn",
+            "C:\\Windows\\System32",
+            ".leading.dot",
+            "trailing.dot.",
+            "com.123numeric",
+        ];
+        for pkg in bad_pkgs {
+            assert!(
+                resolve_contained_pkg_dir(tmp.path(), pkg).is_err(),
+                "expected package `{pkg}` to be rejected"
+            );
+        }
+
+        let bad_types = [
+            "",
+            "../evil",
+            "string/../../x",
+            "a\\b",
+            "1bad",
+            "layout.xml",
+        ];
+        for rt in bad_types {
+            assert!(
+                validate_resource_type_name(rt).is_err(),
+                "expected resource type `{rt}` to be rejected"
+            );
+        }
+
+        let (dir, rel) = resolve_contained_pkg_dir(tmp.path(), "com.example.my_lib").unwrap();
+        assert_eq!(rel, "com/example/my_lib");
+        assert!(dir.ends_with(Path::new("com").join("example").join("my_lib")));
+    }
+
+    #[test]
     fn test_r_class_generator_parsing() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let r_txt_path = tmp.path().join("R.txt");
@@ -554,7 +788,7 @@ int styleable ActionBar_actionBarSize 1
         let r_txt_files = vec![("androidx.appcompat".to_string(), r_txt_path)];
         let mut generator = RClassGenerator::parse(&r_txt_files)?;
 
-        let id_map = generator.assign_resource_ids();
+        let id_map = generator.assign_resource_ids()?;
         assert!(id_map.contains_key(&("anim".to_string(), "abc_fade_in".to_string())));
         assert!(id_map.contains_key(&("attr".to_string(), "actionBarSize".to_string())));
         assert!(
@@ -779,5 +1013,281 @@ int styleable ActionBar_actionBarSize 1
         assert_eq!(remapped["MyView_android_id"], 0);
         assert_eq!(remapped["MyView_customLow"], 1);
         assert_eq!(remapped["MyView_customHigh"], 2);
+    }
+
+    #[test]
+    fn test_resolve_styleables_remaps_stale_library_ids_and_android_zero_placeholders() {
+        let mut gen = RClassGenerator::parse(&[]).unwrap();
+        let pkg = "androidx.appcompat".to_string();
+        // Stale library-local ID 0x7f04_0099 and android_* 0x0 placeholder
+        gen.pkg_styleable_arrays
+            .entry(pkg.clone())
+            .or_default()
+            .insert("ActionBar".to_string(), vec![0x7f04_0099, 0]);
+        let mut idx_map = BTreeMap::new();
+        idx_map.insert("ActionBar_customElevation".to_string(), 0);
+        idx_map.insert("ActionBar_android_enabled".to_string(), 1);
+        gen.pkg_styleable_indices
+            .entry(pkg.clone())
+            .or_default()
+            .insert("ActionBar".to_string(), idx_map);
+
+        let mut id_map = BTreeMap::new();
+        id_map.insert(
+            ("attr".to_string(), "customElevation".to_string()),
+            0x7f01_0000,
+        );
+
+        gen.resolve_styleables(&id_map);
+
+        let expected_android_enabled =
+            crorust_android::lookup_framework_attribute("enabled").unwrap();
+        let pkg_arr = &gen.pkg_styleable_arrays[&pkg]["ActionBar"];
+        assert_eq!(pkg_arr, &vec![expected_android_enabled, 0x7f01_0000]);
+        assert_eq!(
+            gen.pkg_styleable_indices[&pkg]["ActionBar"]["ActionBar_android_enabled"],
+            0
+        );
+        assert_eq!(
+            gen.pkg_styleable_indices[&pkg]["ActionBar"]["ActionBar_customElevation"],
+            1
+        );
+        assert_eq!(
+            gen.root_styleable_arrays["ActionBar"],
+            vec![expected_android_enabled, 0x7f01_0000]
+        );
+    }
+
+    #[test]
+    fn test_zero_aar_local_res_generates_0_based_ids_and_sanitizes_jvm_field_names() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let app_res = tmp.path().join("res");
+        std::fs::create_dir_all(app_res.join("values"))?;
+        std::fs::create_dir_all(app_res.join("drawable"))?;
+        std::fs::write(
+            app_res.join("values/values.xml"),
+            r#"<resources>
+                <string name="app_name">LocalApp</string>
+                <style name="Theme.Material3.DayNight"/>
+                <declare-styleable name="FancyBox">
+                    <attr name="boxRadius" format="dimension"/>
+                    <attr name="android:enabled"/>
+                </declare-styleable>
+            </resources>"#,
+        )?;
+        std::fs::write(
+            app_res.join("drawable/$avd_icon__0.xml"),
+            r#"<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp"/>"#,
+        )?;
+
+        let artifacts = crate::android::mvn::ResolvedArtifacts::default();
+        let symbols = crate::android::compiler::build_resource_symbols(
+            &artifacts,
+            &app_res,
+            "com.example.local",
+        )?;
+
+        // 0-based entry IDs (first entry in a type has entry_id == 0)
+        let style_id = symbols
+            .get_resource_id("style", "Theme.Material3.DayNight")
+            .expect("dotted style in id_map");
+        assert_eq!(style_id & 0xffff, 0);
+        assert!(symbols.table_ir.is_some());
+
+        // Emit R.java / R.class and verify `$` and `.` are sanitized to `_` in JVM identifiers
+        let mut gen = RClassGenerator::parse(&[])?;
+        gen.merge_resource_table_ir(symbols.table_ir.as_ref().unwrap(), "com.example.local");
+        let src_dir = tmp.path().join("r_src");
+        gen.write_sources(&src_dir, "com.example.local")?;
+        let r_java = std::fs::read_to_string(src_dir.join("com/example/local/R.java"))?;
+        assert!(r_java.contains("Theme_Material3_DayNight"));
+        assert!(r_java.contains("_avd_icon__0"));
+
+        let classes_dir = tmp.path().join("classes");
+        gen.emit_bytecode(&classes_dir, "com.example.local")?;
+        assert!(classes_dir
+            .join("com/example/local/R$style.class")
+            .is_file());
+        assert!(classes_dir
+            .join("com/example/local/R$styleable.class")
+            .is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn test_large_styleable_class_chunks_clinit_below_65535_bytes() -> Result<()> {
+        // 500 styleable arrays x 25 elements = 12,500 elements (> 10,000, would exceed 65,535 bytes in monolithic <clinit>)
+        let mut array_fields = Vec::with_capacity(500);
+        for s in 0..500u32 {
+            let vals: Vec<u32> = (0..25u32).map(|i| 0x7f01_0000 + (s * 25 + i)).collect();
+            array_fields.push((format!("Styleable_{s}"), vals));
+        }
+        let bytes = RClassBytecodeWriter::emit_styleable_class(
+            "com/example/R$styleable",
+            &[],
+            &array_fields,
+            &[],
+        )?;
+        assert_eq!(&bytes[0..4], &[0xCA, 0xFE, 0xBA, 0xBE]);
+        // Verify helper method names appear in constant pool
+        let lossy = String::from_utf8_lossy(&bytes);
+        assert!(lossy.contains("initStyleables0"));
+        assert!(lossy.contains("initStyleables1"));
+        assert!(lossy.contains("()[[I"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_styleable_helper_max_stack_is_7() -> Result<()> {
+        // 200 styleables x 20 elements = 4,000 elements (> 3,500 threshold that triggers helper chunking)
+        let mut array_fields = Vec::with_capacity(200);
+        for s in 0..200u32 {
+            let vals: Vec<u32> = (0..20u32).map(|i| 0x7f01_0000 + (s * 20 + i)).collect();
+            array_fields.push((format!("Styleable_{s}"), vals));
+        }
+        let bytes = RClassBytecodeWriter::emit_styleable_class(
+            "com/example/R$styleable",
+            &[],
+            &array_fields,
+            &[],
+        )?;
+
+        // Parse the JVM classfile constant pool + method table to read exact Code.max_stack.
+        let mut pos = 8usize; // skip magic (4) + minor (2) + major (2)
+        let read_u16 = |b: &[u8], p: &mut usize| -> u16 {
+            let v = u16::from_be_bytes([b[*p], b[*p + 1]]);
+            *p += 2;
+            v
+        };
+        let read_u32 = |b: &[u8], p: &mut usize| -> u32 {
+            let v = u32::from_be_bytes([b[*p], b[*p + 1], b[*p + 2], b[*p + 3]]);
+            *p += 4;
+            v
+        };
+
+        let cp_count = read_u16(&bytes, &mut pos);
+        let mut utf8_cp: BTreeMap<u16, String> = BTreeMap::new();
+        let mut idx = 1u16;
+        while idx < cp_count {
+            let tag = bytes[pos];
+            pos += 1;
+            match tag {
+                1 => {
+                    let len = read_u16(&bytes, &mut pos) as usize;
+                    let s = String::from_utf8(bytes[pos..pos + len].to_vec())?;
+                    pos += len;
+                    utf8_cp.insert(idx, s);
+                }
+                3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => pos += 4,
+                5 | 6 => {
+                    pos += 8;
+                    idx += 1; // long/double occupy 2 CP slots
+                }
+                7 | 8 | 16 | 19 | 20 => pos += 2,
+                15 => pos += 3,
+                other => anyhow::bail!("Unexpected constant pool tag {other}"),
+            }
+            idx += 1;
+        }
+
+        pos += 6; // access_flags + this_class + super_class
+        let interfaces_count = read_u16(&bytes, &mut pos);
+        pos += interfaces_count as usize * 2;
+        let fields_count = read_u16(&bytes, &mut pos);
+        for _ in 0..fields_count {
+            pos += 6; // access + name + desc
+            let attrs = read_u16(&bytes, &mut pos);
+            for _ in 0..attrs {
+                pos += 2;
+                let alen = read_u32(&bytes, &mut pos) as usize;
+                pos += alen;
+            }
+        }
+
+        let methods_count = read_u16(&bytes, &mut pos);
+        let mut checked_helpers = 0usize;
+        for _ in 0..methods_count {
+            let _access = read_u16(&bytes, &mut pos);
+            let name_idx = read_u16(&bytes, &mut pos);
+            let _desc_idx = read_u16(&bytes, &mut pos);
+            let mname = utf8_cp.get(&name_idx).map(String::as_str).unwrap_or("");
+            let attrs = read_u16(&bytes, &mut pos);
+            for _ in 0..attrs {
+                let attr_name_idx = read_u16(&bytes, &mut pos);
+                let alen = read_u32(&bytes, &mut pos) as usize;
+                let attr_name = utf8_cp
+                    .get(&attr_name_idx)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if attr_name == "Code" && mname.starts_with("initStyleables") {
+                    let max_stack = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]);
+                    assert_eq!(
+                        max_stack, 7,
+                        "Helper method {mname} must declare max_stack = 7"
+                    );
+                    checked_helpers += 1;
+                }
+                pos += alen;
+            }
+        }
+        assert!(
+            checked_helpers >= 1,
+            "Expected at least one initStyleables helper method"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_root_r_class_emits_aar_union_when_table_ir_present() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let aar_r_txt = tmp.path().join("appcompat_R.txt");
+        std::fs::write(
+            &aar_r_txt,
+            "int string abc_action_bar_home_description 0x0\nint attr colorPrimary 0x0\nint[] styleable ActionBar { 0x0 }\nint styleable ActionBar_colorPrimary 0\n",
+        )?;
+
+        let app_res = tmp.path().join("app_res");
+        std::fs::create_dir_all(app_res.join("values"))?;
+        std::fs::write(
+            app_res.join("values/strings.xml"),
+            r#"<resources><string name="app_name">Demo</string></resources>"#,
+        )?;
+
+        let artifacts = crate::android::mvn::ResolvedArtifacts::default();
+        let symbols = crate::android::compiler::build_resource_symbols(
+            &artifacts,
+            &app_res,
+            "com.example.app",
+        )?;
+        let ir = symbols.table_ir.as_ref().expect("table_ir");
+
+        let mut gen = RClassGenerator::parse(&[("androidx.appcompat".to_string(), aar_r_txt)])?;
+        // Merging table_ir registers `com.example.app` in `pkg_entries`; root R must still
+        // emit the full union including AAR entries (`abc_action_bar_home_description`).
+        gen.merge_resource_table_ir(ir, "com.example.app");
+
+        let src_dir = tmp.path().join("r_src");
+        gen.write_sources(&src_dir, "com.example.app")?;
+        let root_r_java = std::fs::read_to_string(src_dir.join("com/example/app/R.java"))?;
+        assert!(
+            root_r_java.contains("app_name"),
+            "Root R.java must include local app resources"
+        );
+        assert!(
+            root_r_java.contains("abc_action_bar_home_description"),
+            "Root R.java must include AAR union resources when table_ir is present"
+        );
+        assert!(
+            root_r_java.contains("ActionBar_colorPrimary"),
+            "Root R.java must include AAR styleable indices"
+        );
+
+        let classes_dir = tmp.path().join("classes");
+        gen.emit_bytecode(&classes_dir, "com.example.app")?;
+        let r_string_bytes = std::fs::read(classes_dir.join("com/example/app/R$string.class"))?;
+        let r_string_lossy = String::from_utf8_lossy(&r_string_bytes);
+        assert!(r_string_lossy.contains("app_name"));
+        assert!(r_string_lossy.contains("abc_action_bar_home_description"));
+        Ok(())
     }
 }

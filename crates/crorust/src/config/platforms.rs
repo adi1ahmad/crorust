@@ -2,13 +2,13 @@ use super::{DEFAULT_IOS_MIN, DEFAULT_MACOS_MIN, DEFAULT_WIN_SDK};
 use crorust_apple::DarwinPropertyList;
 use crorust_common::ArchiveEntryOptions;
 use crorust_windows::WindowsPackageManifestDocument;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub use crate::core::target::LinuxLibcVariant;
 pub use crorust_linux::{SquashfsBackend, SquashfsCompression};
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinuxPlatformConfig {
     pub libc: Option<LinuxLibcVariant>,
@@ -16,7 +16,7 @@ pub struct LinuxPlatformConfig {
     pub compression: Option<SquashfsCompression>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MacosPlatformConfig {
     pub sdk: Option<PathBuf>,
@@ -35,7 +35,7 @@ impl MacosPlatformConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IosPlatformConfig {
     pub sdk: Option<PathBuf>,
@@ -57,12 +57,13 @@ impl IosPlatformConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowsPlatformConfig {
     pub sdk_version: Option<String>,
     pub publisher: Option<String>,
     pub sdk: Option<PathBuf>,
+    pub timestamp_url: Option<String>,
     #[serde(default)]
     pub manifest: WindowsPackageManifestDocument,
 }
@@ -73,7 +74,7 @@ impl WindowsPlatformConfig {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageCompressionMode {
     Unaligned,
@@ -81,7 +82,7 @@ pub enum StorageCompressionMode {
     Compressed,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum ContainerEntryAlignment {
     Aligned(u16),
@@ -104,7 +105,7 @@ impl ContainerEntryAlignment {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum PackagingAssetMapping {
     Direct(PathBuf),
@@ -149,7 +150,7 @@ impl PackagingAssetMapping {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WebPlatformConfig {
     pub port: Option<u16>,

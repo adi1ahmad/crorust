@@ -3,6 +3,7 @@ name = "crorust-linux"
 description = "Pure-Rust library for assembling Linux AppDirs and SquashFS Type-2 AppImages for CroRust."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -19,10 +20,9 @@ rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 [dependencies]
 anyhow.workspace = true
 backhand.workspace = true
-crorust-common.workspace = true
-hex.workspace = true
+base64.workspace = true
+crorust-common = { workspace = true, features = ["crypto", "elf"] }
 serde.workspace = true
-sha2.workspace = true
 tracing.workspace = true
 walkdir.workspace = true
 which.workspace = true

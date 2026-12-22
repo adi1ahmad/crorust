@@ -1,0 +1,1076 @@
+mod checksum;
+mod pom_resolver;
+mod provider;
+mod transport;
+
+pub use checksum::{parse_maven_checksum_file, verify_file_digest, ExpectedChecksum};
+pub use transport::{Download, DownloadBatchItem, DownloadError};
+
+use crate::lockfile::MavenLockfile;
+use crate::model::coordinate::{MavenCoordinates, RemoteArtifactRef, SemverVersion};
+use crate::model::dependency::{DependencyExclusion, DependencyRequirement, DependencyScopeKind};
+use crate::model::pom::EffectivePom;
+use crate::registry::cache::PersistentMavenCache;
+use anyhow::{ensure, Context, Result};
+use provider::{insert_or_intersect_dep, ExclusionAwareProvider, SolverPackage};
+use pubgrub::error::PubGrubError;
+use pubgrub::report::{DefaultStringReporter, Reporter};
+use pubgrub::solver::Dependencies;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, RwLock};
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum RepositoryHttpCredentials {
+    Basic {
+        username: String,
+        password: zeroize::Zeroizing<String>,
+    },
+    Bearer {
+        token: zeroize::Zeroizing<String>,
+    },
+}
+
+impl std::fmt::Debug for RepositoryHttpCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Basic { username, .. } => f
+                .debug_struct("Basic")
+                .field("username", username)
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::Bearer { .. } => f
+                .debug_struct("Bearer")
+                .field("token", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteArtifactRepository {
+    pub url: String,
+    pub auth: Option<RepositoryHttpCredentials>,
+}
+
+impl RemoteArtifactRepository {
+    pub fn new(raw_url: impl Into<String>) -> Self {
+        let mut trimmed_url = raw_url.into();
+        while trimmed_url.ends_with('/') {
+            trimmed_url.pop();
+        }
+        Self {
+            url: trimmed_url,
+            auth: None,
+        }
+    }
+
+    pub fn with_auth(raw_url: impl Into<String>, auth: RepositoryHttpCredentials) -> Self {
+        let mut trimmed_url = raw_url.into();
+        while trimmed_url.ends_with('/') {
+            trimmed_url.pop();
+        }
+        Self {
+            url: trimmed_url,
+            auth: Some(auth),
+        }
+    }
+}
+
+pub const GOOGLE_MAVEN: &str = "https://maven.google.com";
+
+pub const MAVEN_CENTRAL: &str = "https://repo1.maven.org/maven2";
+
+pub const GRADLE_PLUGIN_PORTAL: &str = "https://plugins.gradle.org/m2";
+
+/// Structured metadata for a resolved Maven artifact on disk.
+#[derive(Clone, Debug)]
+pub struct ResolvedArtifact {
+    pub coordinate: MavenCoordinates,
+    pub version: SemverVersion,
+    pub packaging: String,
+    pub classifier: Option<String>,
+    pub scope: DependencyScopeKind,
+    pub path: PathBuf,
+    pub sha256: Option<String>,
+    pub source_url: Option<String>,
+}
+
+pub struct RepositoryClient<D: Download> {
+    pub(super) fetcher: D,
+    pub(super) cache_directory: PathBuf,
+    pub(super) offline: bool,
+    pub metadata_ttl_secs: u64,
+    pub refresh_dependencies: bool,
+    pub(super) root_exclusions: Vec<DependencyExclusion>,
+    pub(super) active_repositories: Vec<RemoteArtifactRepository>,
+    registered_urls: Vec<String>,
+    pub(super) pinned_dependencies:
+        HashMap<(MavenCoordinates, SemverVersion), Dependencies<MavenCoordinates, SemverVersion>>,
+    /// Structured root requirements (preserving scopes and exclusions for post-solve reachability).
+    pub(super) pinned_requirements:
+        HashMap<(MavenCoordinates, SemverVersion), Vec<DependencyRequirement>>,
+    /// Maps group ID (e.g. "org.jetbrains.kotlin") to the index in active_repositories
+    repo_affinity: RwLock<HashMap<String, usize>>,
+    /// Maps exact artifact coordinate & version to the index in active_repositories where its POM was found
+    artifact_repo: RwLock<HashMap<(MavenCoordinates, SemverVersion), usize>>,
+    /// In-memory cache of resolved Effective POMs (after `<parent>`, `${...}`, and BOM expansion)
+    pub(super) effective_pom_cache:
+        RwLock<HashMap<(MavenCoordinates, SemverVersion), Arc<EffectivePom>>>,
+    /// Persistent metadata cache backed by `<cache_dir>/cache.toml`
+    pub(super) persistent_cache: RwLock<PersistentMavenCache>,
+}
+
+impl<D: Download> RepositoryClient<D> {
+    pub fn new(cache_dir: PathBuf, fetcher: D) -> Result<Self> {
+        std::fs::create_dir_all(&cache_dir).with_context(|| {
+            format!(
+                "Failed creating Maven cache directory: {}",
+                cache_dir.display()
+            )
+        })?;
+        let persistent =
+            PersistentMavenCache::load_or_create(&cache_dir.join(PersistentMavenCache::FILE_NAME));
+        Ok(Self {
+            cache_directory: cache_dir,
+            offline: false,
+            metadata_ttl_secs: 86_400,
+            refresh_dependencies: false,
+            root_exclusions: Vec::new(),
+            fetcher,
+            active_repositories: Vec::new(),
+            registered_urls: Vec::new(),
+            pinned_dependencies: HashMap::new(),
+            pinned_requirements: HashMap::new(),
+            repo_affinity: RwLock::new(HashMap::new()),
+            artifact_repo: RwLock::new(HashMap::new()),
+            effective_pom_cache: RwLock::new(HashMap::new()),
+            persistent_cache: RwLock::new(persistent),
+        })
+    }
+
+    pub fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    pub fn with_metadata_ttl_secs(mut self, ttl_secs: u64) -> Self {
+        self.metadata_ttl_secs = ttl_secs;
+        self
+    }
+
+    pub fn with_refresh_dependencies(mut self, refresh: bool) -> Self {
+        self.refresh_dependencies = refresh;
+        self
+    }
+
+    pub fn add_root_exclusion(&mut self, exclusion: DependencyExclusion) {
+        if !self.root_exclusions.contains(&exclusion) {
+            self.root_exclusions.push(exclusion);
+        }
+    }
+
+    pub fn with_root_exclusions(mut self, exclusions: Vec<DependencyExclusion>) -> Self {
+        for ex in exclusions {
+            self.add_root_exclusion(ex);
+        }
+        self
+    }
+
+    pub fn root_exclusions(&self) -> &[DependencyExclusion] {
+        &self.root_exclusions
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Validates that a Maven-derived cache filename is a single normal path
+    /// component with no path separators, traversal segments, drive prefixes,
+    /// or NUL bytes before joining it onto `self.cache_directory`.
+    pub(super) fn safe_cache_path(&self, file_name: &str) -> Result<PathBuf> {
+        ensure!(
+            !file_name.is_empty()
+                && !file_name.contains(['/', '\\', '\0', ':'])
+                && file_name != "."
+                && file_name != "..",
+            "Security Violation: unsafe Maven cache filename `{file_name}`"
+        );
+        let mut comps = Path::new(file_name).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(_)), None) => {
+                Ok(self.cache_directory.join(file_name))
+            }
+            _ => anyhow::bail!("Security Violation: unsafe Maven cache filename `{file_name}`"),
+        }
+    }
+
+    /// Determines the optimal repository search order for a given group ID.
+    pub fn prioritized_repositories(&self, group: &str) -> Vec<(usize, &RemoteArtifactRepository)> {
+        // 1. Check dynamic affinity cache
+        if let Ok(guard) = self.repo_affinity.read() {
+            if let Some(&preferred_idx) = guard.get(group) {
+                if preferred_idx < self.active_repositories.len() {
+                    let mut order = Vec::with_capacity(self.active_repositories.len());
+                    order.push((preferred_idx, &self.active_repositories[preferred_idx]));
+                    for (i, repo) in self.active_repositories.iter().enumerate() {
+                        if i != preferred_idx {
+                            order.push((i, repo));
+                        }
+                    }
+                    return order;
+                }
+            }
+        }
+
+        // 2. Check static well-known prefixes
+        let prefers_central = group.starts_with("org.jetbrains")
+            || group.starts_with("org.apache")
+            || group.starts_with("commons-")
+            || group.starts_with("org.jspecify")
+            || group.starts_with("com.google.guava");
+
+        let prefers_google = group.starts_with("androidx.")
+            || group.starts_with("com.android.")
+            || group.starts_with("com.google.android.")
+            || group.starts_with("android.arch.");
+
+        let mut order: Vec<(usize, &RemoteArtifactRepository)> =
+            self.active_repositories.iter().enumerate().collect();
+
+        if prefers_central {
+            order.sort_by_key(|(_, repo)| !repo.url.contains("repo1.maven.org"));
+        } else if prefers_google {
+            order.sort_by_key(|(_, repo)| !repo.url.contains("maven.google.com"));
+        }
+
+        order
+    }
+
+    /// Records that an artifact group was successfully resolved from a specific repository.
+    pub fn record_affinity(&self, group: &str, repo_idx: usize) {
+        if let Ok(mut guard) = self.repo_affinity.write() {
+            guard.insert(group.to_string(), repo_idx);
+        }
+    }
+
+    /// Records the exact repository where an artifact's POM descriptor was discovered.
+    pub fn record_artifact_repository(
+        &self,
+        package: &MavenCoordinates,
+        version: &SemverVersion,
+        repo_idx: usize,
+    ) {
+        if let Ok(mut guard) = self.artifact_repo.write() {
+            guard.insert((package.clone(), version.clone()), repo_idx);
+        }
+    }
+
+    /// Retrieves the recorded repository index for a specific package version, if known.
+    pub fn get_artifact_repository(
+        &self,
+        package: &MavenCoordinates,
+        version: &SemverVersion,
+    ) -> Option<usize> {
+        self.artifact_repo
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&(package.clone(), version.clone())).copied())
+    }
+
+    pub fn add_repository(&mut self, endpoint: impl Into<String>) {
+        let repo = RemoteArtifactRepository::new(endpoint);
+        if !repo.url.is_empty() && !self.registered_urls.iter().any(|u| u == &repo.url) {
+            self.registered_urls.push(repo.url.clone());
+            self.active_repositories.push(repo);
+        }
+    }
+
+    pub fn add_repository_with_auth(
+        &mut self,
+        endpoint: impl Into<String>,
+        credentials: RepositoryHttpCredentials,
+    ) {
+        let repo = RemoteArtifactRepository::with_auth(endpoint, credentials);
+        if !repo.url.is_empty() && !self.registered_urls.iter().any(|u| u == &repo.url) {
+            self.registered_urls.push(repo.url.clone());
+            self.active_repositories.push(repo);
+        }
+    }
+
+    pub fn add_repositories<I, S>(&mut self, endpoints: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for ep in endpoints {
+            self.add_repository(ep);
+        }
+    }
+
+    pub fn add_default_repositories(&mut self) {
+        self.add_repository(GOOGLE_MAVEN);
+        self.add_repository(MAVEN_CENTRAL);
+    }
+
+    pub fn repositories(&self) -> &[String] {
+        &self.registered_urls
+    }
+
+    pub fn add_package(
+        &mut self,
+        package: MavenCoordinates,
+        version: SemverVersion,
+        requirements: Vec<DependencyRequirement>,
+    ) -> Result<()> {
+        let mut mapped_deps: pubgrub::solver::DependencyConstraints<
+            MavenCoordinates,
+            SemverVersion,
+        > = Default::default();
+        let mut stored_reqs = Vec::with_capacity(requirements.len());
+        for req in requirements {
+            let scope = req.effective_scope();
+            if matches!(
+                scope,
+                DependencyScopeKind::Test | DependencyScopeKind::Import
+            ) {
+                continue;
+            }
+            let coord = req.package();
+            if coord == package {
+                continue;
+            }
+            let range = req.range()?;
+            insert_or_intersect_dep(&mut mapped_deps, coord, range);
+            stored_reqs.push(req);
+        }
+        self.pinned_dependencies.insert(
+            (package.clone(), version.clone()),
+            Dependencies::Known(mapped_deps),
+        );
+        self.pinned_requirements
+            .insert((package, version), stored_reqs);
+        Ok(())
+    }
+
+    pub fn resolve(
+        &self,
+        root_coordinate: MavenCoordinates,
+        target_version: SemverVersion,
+    ) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .resolve_detailed(root_coordinate, target_version)?
+            .into_iter()
+            .map(|a| a.path)
+            .collect())
+    }
+
+    pub fn resolve_detailed(
+        &self,
+        root_coordinate: MavenCoordinates,
+        target_version: SemverVersion,
+    ) -> Result<Vec<ResolvedArtifact>> {
+        let provider = ExclusionAwareProvider { client: self };
+        let raw_solution = pubgrub::solver::resolve(
+            &provider,
+            SolverPackage::Canonical(root_coordinate.clone()),
+            target_version.clone(),
+        )
+        .map_err(|err| {
+            if let PubGrubError::NoSolution(mut derivation_tree) = err {
+                derivation_tree.collapse_no_versions();
+                anyhow::anyhow!("{}", DefaultStringReporter::report(&derivation_tree))
+            } else {
+                anyhow::anyhow!("PubGrub resolution error: {:?}", err)
+            }
+        })?;
+
+        let mut solution: pubgrub::type_aliases::SelectedDependencies<
+            MavenCoordinates,
+            SemverVersion,
+        > = Default::default();
+        for (pkg, ver) in raw_solution {
+            match pkg {
+                SolverPackage::Canonical(coord) | SolverPackage::Excluded(coord, _) => {
+                    solution.insert(coord, ver);
+                }
+                SolverPackage::VersionLock(_) => {}
+            }
+        }
+
+        let reachable_scopes =
+            self.compute_reachable_scopes(&root_coordinate, &target_version, &solution)?;
+
+        // 1. Classify packages into already-cached vs needing download
+        let mut download_items = Vec::new();
+        let mut resolved_artifacts = Vec::with_capacity(reachable_scopes.len());
+        let mut aars_needing_unpack = Vec::new();
+        let mut direct_dep_coords: HashMap<(String, String), Vec<(String, String)>> =
+            HashMap::new();
+
+        for (coord, ver) in &solution {
+            if self
+                .pinned_dependencies
+                .contains_key(&(coord.clone(), ver.clone()))
+            {
+                continue;
+            }
+            let Some((scope, classifiers)) = reachable_scopes.get(coord) else {
+                // Pruned because every path from root excluded this coordinate.
+                continue;
+            };
+            let scope = *scope;
+
+            let base_ref = RemoteArtifactRef::new(coord, ver);
+            let eff_pom = self.resolve_effective_pom(base_ref, 0)?;
+            let packaging =
+                crate::model::pom::artifact_extension_for_packaging(eff_pom.packaging.as_str());
+            if packaging == "pom" {
+                continue;
+            }
+            direct_dep_coords.insert(
+                (
+                    coord.group_id().to_string(),
+                    coord.artifact_id().to_string(),
+                ),
+                eff_pom
+                    .dependencies
+                    .iter()
+                    .map(|d| (d.group.to_string(), d.name.to_string()))
+                    .collect(),
+            );
+
+            let repo_choice = if let Some(repo_idx) = self.get_artifact_repository(coord, ver) {
+                if repo_idx < self.active_repositories.len() {
+                    Some(&self.active_repositories[repo_idx])
+                } else if !self.active_repositories.is_empty() {
+                    Some(self.prioritized_repositories(coord.group_id())[0].1)
+                } else {
+                    None
+                }
+            } else if !self.active_repositories.is_empty() {
+                Some(self.prioritized_repositories(coord.group_id())[0].1)
+            } else {
+                None
+            };
+
+            for classifier in classifiers {
+                let artifact_ref = base_ref.with_classifier(classifier.as_deref());
+                let local_path = self.safe_cache_path(&artifact_ref.file_name(packaging))?;
+
+                let (chosen_url, chosen_auth) = match repo_choice {
+                    Some(repo) => (
+                        Some(self.resolve_artifact_url(artifact_ref, repo, packaging)),
+                        repo.auth.clone(),
+                    ),
+                    None => (None, None),
+                };
+
+                if !local_path.exists() {
+                    anyhow::ensure!(
+                        !self.offline,
+                        "Offline mode: missing Maven artifact {} (expected at {})",
+                        artifact_ref,
+                        local_path.display()
+                    );
+                    let target_url = chosen_url.clone().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "No Maven repositories available to download {}",
+                            artifact_ref
+                        )
+                    })?;
+
+                    let item = DownloadBatchItem::new(target_url, local_path.clone())
+                        .with_auth(chosen_auth);
+                    download_items.push(item);
+                }
+
+                if packaging == "aar" {
+                    let unpacked_jar = self.safe_cache_path(&artifact_ref.file_name("jar"))?;
+                    if !unpacked_jar.exists() {
+                        aars_needing_unpack.push((local_path.clone(), unpacked_jar));
+                    }
+                }
+
+                resolved_artifacts.push(ResolvedArtifact {
+                    coordinate: coord.clone(),
+                    version: ver.clone(),
+                    packaging: packaging.to_string(),
+                    classifier: classifier.clone(),
+                    scope,
+                    path: local_path,
+                    sha256: None,
+                    source_url: chosen_url,
+                });
+            }
+        }
+
+        // 1b. Fetch sidecar checksums (.sha256 / .sha1) concurrently across all missing artifacts
+        if !download_items.is_empty() && !self.offline {
+            use rayon::prelude::*;
+            let digests: Vec<Option<ExpectedChecksum>> = download_items
+                .par_iter()
+                .map(|item| self.fetch_sidecar_checksum(&item.url, item.auth.as_ref()))
+                .collect();
+            for (item, digest) in download_items.iter_mut().zip(digests) {
+                item.expected_checksum = digest;
+            }
+        }
+
+        // 2. Perform concurrent bounded batch download for missing artifacts
+        // Tracks destinations downloaded and verified against the winning repository during
+        // fallback so step 2b does not re-check them against a stale pre-fallback checksum.
+        let mut fallback_verified_dests: HashSet<PathBuf> = HashSet::new();
+        if !download_items.is_empty() {
+            tracing::info!(
+                "Downloading {} missing Maven artifacts in parallel...",
+                download_items.len()
+            );
+            if let Err(batch_err) = self.download_batch_locked(&download_items) {
+                if is_checksum_auth_or_offline_error(&batch_err) {
+                    for item in &download_items {
+                        if let Some(ref expected) = item.expected_checksum {
+                            if item.dest.is_file()
+                                && verify_file_digest(&item.dest, expected).is_err()
+                            {
+                                let _ = std::fs::remove_file(&item.dest);
+                            }
+                        }
+                    }
+                    return Err(batch_err);
+                }
+                tracing::warn!(
+                    "Batch download encountered an issue, falling back to individual artifact resolution: {batch_err}"
+                );
+                for (coord, ver) in &solution {
+                    if self
+                        .pinned_dependencies
+                        .contains_key(&(coord.clone(), ver.clone()))
+                    {
+                        continue;
+                    }
+                    let Some((_, classifiers)) = reachable_scopes.get(coord) else {
+                        continue;
+                    };
+                    let base_ref = RemoteArtifactRef::new(coord, ver);
+                    let eff_pom = self.resolve_effective_pom(base_ref, 0)?;
+                    let packaging = crate::model::pom::artifact_extension_for_packaging(
+                        eff_pom.packaging.as_str(),
+                    );
+                    if packaging != "pom" {
+                        for classifier in classifiers {
+                            let artifact_ref = base_ref.with_classifier(classifier.as_deref());
+                            let local_path =
+                                self.safe_cache_path(&artifact_ref.file_name(packaging))?;
+                            let existed_before = local_path.is_file();
+                            self.artifact(artifact_ref, packaging)?;
+                            if !existed_before {
+                                // `self.artifact` already fetched and verified the winning repo's
+                                // sidecar checksum before committing `local_path`.
+                                fallback_verified_dests.insert(local_path);
+                            }
+                            if let Some(winning_idx) = self.get_artifact_repository(coord, ver) {
+                                if let Some(repo) = self.active_repositories.get(winning_idx) {
+                                    let winning_url =
+                                        self.resolve_artifact_url(artifact_ref, repo, packaging);
+                                    if let Some(entry) = resolved_artifacts.iter_mut().find(|a| {
+                                        &a.coordinate == coord
+                                            && &a.version == ver
+                                            && &a.classifier == classifier
+                                    }) {
+                                        entry.source_url = Some(winning_url);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2b. Verify expected sidecar checksums for batch-downloaded items and purge ALL corrupted
+        // items before returning.
+        let mut first_checksum_err: Option<anyhow::Error> = None;
+        for item in &download_items {
+            if fallback_verified_dests.contains(&item.dest) {
+                continue;
+            }
+            if let Some(ref expected) = item.expected_checksum {
+                if let Err(err) = verify_file_digest(&item.dest, expected) {
+                    let _ = std::fs::remove_file(&item.dest);
+                    if first_checksum_err.is_none() {
+                        first_checksum_err = Some(err.context(format!(
+                            "Checksum verification failed for downloaded Maven artifact `{}`",
+                            item.dest.display()
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_checksum_err {
+            return Err(err);
+        }
+
+        for art in &mut resolved_artifacts {
+            if art.path.is_file() {
+                let (digest, _) =
+                    crorust_common::hash_file_streaming(&art.path).with_context(|| {
+                        format!(
+                            "Failed computing SHA-256 digest for `{}`",
+                            art.path.display()
+                        )
+                    })?;
+                art.sha256 = Some(digest);
+            }
+        }
+
+        // Persist updated metadata cache
+        if let Ok(guard) = self.persistent_cache.read() {
+            let _ = guard.save_merged(&self.cache_directory.join(PersistentMavenCache::FILE_NAME));
+        }
+
+        // 3. Parallel extract classes.jar from newly downloaded AARs
+        if !aars_needing_unpack.is_empty() {
+            use rayon::prelude::*;
+            aars_needing_unpack
+                .par_iter()
+                .try_for_each(|(aar_path, target_jar)| {
+                    extract_aar_classes_jar(aar_path, target_jar)
+                })?;
+        }
+
+        let mut coord_to_indices: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+        for (idx, art) in resolved_artifacts.iter().enumerate() {
+            coord_to_indices
+                .entry((art.coordinate.group_id(), art.coordinate.artifact_id()))
+                .or_default()
+                .push(idx);
+        }
+        let mut deps_of: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (idx, art) in resolved_artifacts.iter().enumerate() {
+            let key = (
+                art.coordinate.group_id().to_string(),
+                art.coordinate.artifact_id().to_string(),
+            );
+            if let Some(children) = direct_dep_coords.get(&key) {
+                let mut child_indices = Vec::new();
+                for (cg, ca) in children {
+                    if let Some(indices) = coord_to_indices.get(&(cg.as_str(), ca.as_str())) {
+                        child_indices.extend_from_slice(indices);
+                    }
+                }
+                if !child_indices.is_empty() {
+                    deps_of.insert(idx, child_indices);
+                }
+            }
+        }
+        let resolved_artifacts = topological_sort_artifacts(&resolved_artifacts, &deps_of);
+
+        tracing::info!(
+            "Resolved {} dependencies successfully",
+            resolved_artifacts.len()
+        );
+        Ok(resolved_artifacts)
+    }
+
+    /// Materializes a previously resolved `MavenLockfile` directly from cache (or downloads
+    /// missing artifacts using pinned SHA-256 verification) without querying `maven-metadata.xml`
+    /// or re-running PubGrub.
+    pub fn materialize_locked(&self, lockfile: &MavenLockfile) -> Result<Vec<ResolvedArtifact>> {
+        let mut download_items = Vec::new();
+        let mut resolved = Vec::with_capacity(lockfile.artifacts.len());
+        let mut aars_needing_unpack = Vec::new();
+
+        for locked in &lockfile.artifacts {
+            let coord = MavenCoordinates::new(&locked.group, &locked.name);
+            let ver = SemverVersion::from_str(&locked.version)?;
+            let artifact_ref =
+                RemoteArtifactRef::new(&coord, &ver).with_classifier(locked.classifier.as_deref());
+            let local_path = self.safe_cache_path(&artifact_ref.file_name(&locked.packaging))?;
+
+            if local_path.is_file() {
+                if !locked.sha256.is_empty() {
+                    let expected = ExpectedChecksum::Sha256(locked.sha256.clone());
+                    if let Err(err) = verify_file_digest(&local_path, &expected) {
+                        let _ = std::fs::remove_file(&local_path);
+                        if locked.packaging == "aar" {
+                            if let Ok(jar_path) =
+                                self.safe_cache_path(&artifact_ref.file_name("jar"))
+                            {
+                                let _ = std::fs::remove_file(jar_path);
+                            }
+                        }
+                        return Err(err).with_context(|| {
+                            format!(
+                                "Cached Maven artifact `{}` failed lockfile SHA-256 verification",
+                                local_path.display()
+                            )
+                        });
+                    }
+                }
+            } else {
+                ensure!(
+                    !self.offline,
+                    "Offline mode enabled: locked Maven artifact {}:{}:{} ({}) is missing from `{}`",
+                    locked.group,
+                    locked.name,
+                    locked.version,
+                    locked.packaging,
+                    local_path.display()
+                );
+
+                let (url, auth) = if let Some(ref u) = locked.url {
+                    let matching_auth = self
+                        .active_repositories
+                        .iter()
+                        .find(|r| url_matches_repo_prefix(u, &r.url))
+                        .and_then(|r| r.auth.clone());
+                    (u.clone(), matching_auth)
+                } else {
+                    ensure!(
+                        !self.active_repositories.is_empty(),
+                        "No Maven repositories configured to download locked artifact {artifact_ref}"
+                    );
+                    let repos = self.prioritized_repositories(coord.group_id());
+                    let repo = repos[0].1;
+                    (
+                        artifact_ref.url(&repo.url, &locked.packaging),
+                        repo.auth.clone(),
+                    )
+                };
+
+                // A lockfile entry with no digest would let any mirror swap the bytes silently,
+                // so refuse to download it rather than trusting the first response.
+                ensure!(
+                    !locked.sha256.is_empty(),
+                    "Lockfile entry {}:{}:{} has an empty sha256; refusing to download an unverified artifact (re-resolve to regenerate the lockfile)",
+                    locked.group,
+                    locked.name,
+                    locked.version
+                );
+                let mut item = DownloadBatchItem::new(url, local_path.clone()).with_auth(auth);
+                item.expected_checksum = Some(ExpectedChecksum::Sha256(locked.sha256.clone()));
+                download_items.push(item);
+            }
+
+            if locked.packaging == "aar" {
+                let unpacked_jar = self.safe_cache_path(&artifact_ref.file_name("jar"))?;
+                if !unpacked_jar.exists() {
+                    aars_needing_unpack.push((local_path.clone(), unpacked_jar));
+                }
+            }
+
+            resolved.push(ResolvedArtifact {
+                coordinate: coord,
+                version: ver,
+                packaging: locked.packaging.clone(),
+                classifier: locked.classifier.clone(),
+                scope: locked.parsed_scope(),
+                path: local_path,
+                sha256: if locked.sha256.is_empty() {
+                    None
+                } else {
+                    Some(locked.sha256.clone())
+                },
+                source_url: locked.url.clone(),
+            });
+        }
+
+        if !download_items.is_empty() {
+            let mut fallback_verified_dests: HashSet<PathBuf> = HashSet::new();
+            if let Err(err) = self.download_batch_locked(&download_items) {
+                for item in &download_items {
+                    if let Some(ref expected) = item.expected_checksum {
+                        if item.dest.is_file() && verify_file_digest(&item.dest, expected).is_err()
+                        {
+                            let _ = std::fs::remove_file(&item.dest);
+                        }
+                    }
+                }
+                if is_checksum_auth_or_offline_error(&err) || self.active_repositories.is_empty() {
+                    return Err(err);
+                }
+
+                // Multi-repo fallback when a locked URL or primary repo returns 404 / transport
+                // error. Every candidate is still verified against the lockfile's pinned SHA-256.
+                tracing::warn!(
+                    "Locked batch download failed ({err}); falling back across configured repositories"
+                );
+                for (locked, entry) in lockfile.artifacts.iter().zip(resolved.iter_mut()) {
+                    if entry.path.is_file() {
+                        continue;
+                    }
+                    let expected = ExpectedChecksum::Sha256(locked.sha256.clone());
+                    let artifact_ref = RemoteArtifactRef::new(&entry.coordinate, &entry.version)
+                        .with_classifier(locked.classifier.as_deref());
+                    let repos = self.prioritized_repositories(entry.coordinate.group_id());
+                    let mut downloaded = false;
+                    let mut last_err: Option<anyhow::Error> = None;
+
+                    for (_idx, repo) in repos {
+                        let candidate_url =
+                            self.resolve_artifact_url(artifact_ref, repo, &locked.packaging);
+                        match self.download_to_cache_locked(
+                            &candidate_url,
+                            &entry.path,
+                            repo.auth.as_ref(),
+                            false,
+                            Some(&expected),
+                            false,
+                        ) {
+                            Ok(()) => {
+                                entry.source_url = Some(candidate_url);
+                                fallback_verified_dests.insert(entry.path.clone());
+                                downloaded = true;
+                                break;
+                            }
+                            Err(repo_err) => {
+                                if is_checksum_auth_or_offline_error(&repo_err) {
+                                    return Err(repo_err);
+                                }
+                                last_err = Some(repo_err);
+                            }
+                        }
+                    }
+                    if !downloaded {
+                        return Err(last_err.unwrap_or(err)).with_context(|| {
+                            format!(
+                                "Failed downloading locked Maven artifact {}:{}:{} across all repositories",
+                                locked.group, locked.name, locked.version
+                            )
+                        });
+                    }
+                }
+            }
+            let mut first_checksum_err: Option<anyhow::Error> = None;
+            for item in &download_items {
+                if fallback_verified_dests.contains(&item.dest) {
+                    continue;
+                }
+                if let Some(ref expected) = item.expected_checksum {
+                    if let Err(err) = verify_file_digest(&item.dest, expected) {
+                        let _ = std::fs::remove_file(&item.dest);
+                        if first_checksum_err.is_none() {
+                            first_checksum_err = Some(err.context(format!(
+                                "Checksum verification failed for locked Maven artifact `{}`",
+                                item.dest.display()
+                            )));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_checksum_err {
+                return Err(err);
+            }
+        }
+
+        if !aars_needing_unpack.is_empty() {
+            use rayon::prelude::*;
+            aars_needing_unpack
+                .par_iter()
+                .try_for_each(|(aar_path, target_jar)| {
+                    extract_aar_classes_jar(aar_path, target_jar)
+                })?;
+        }
+
+        Ok(resolved)
+    }
+
+    pub fn package(&self, package: &MavenCoordinates, version: &SemverVersion) -> Result<PathBuf> {
+        let artifact = RemoteArtifactRef::new(package, version);
+        let pom = self.pom(artifact)?;
+        self.artifact(artifact, pom.packaging())
+    }
+}
+
+pub(super) fn is_not_found_error(err: &anyhow::Error) -> bool {
+    if let Some(dl_err) = err.downcast_ref::<DownloadError>() {
+        return matches!(dl_err, DownloadError::NotFound { .. });
+    }
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    lower.contains("404") || lower.contains("not found")
+}
+
+fn is_checksum_auth_or_offline_error(err: &anyhow::Error) -> bool {
+    if let Some(dl_err) = err.downcast_ref::<DownloadError>() {
+        return matches!(
+            dl_err,
+            DownloadError::ChecksumMismatch { .. }
+                | DownloadError::AuthFailed { .. }
+                | DownloadError::OfflineMiss { .. }
+        );
+    }
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    lower.contains("sha-256")
+        || lower.contains("sha256")
+        || lower.contains("sha-1")
+        || lower.contains("sha1")
+        || lower.contains("checksum")
+        || lower.contains("digest")
+        || lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("offline mode")
+}
+
+/// Checks that `artifact_url` lies under `repo_url` on a proper path boundary so
+/// `https://maven.corp.com.evil.com/...` never matches `https://maven.corp.com`.
+fn url_matches_repo_prefix(artifact_url: &str, repo_url: &str) -> bool {
+    let repo_trimmed = repo_url.trim_end_matches('/');
+    if artifact_url == repo_trimmed {
+        return true;
+    }
+    artifact_url
+        .strip_prefix(repo_trimmed)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(super) fn extract_aar_classes_jar(aar_path: &Path, target_jar: &Path) -> Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    match crorust_common::unpack_single_entry_secure(aar_path, "classes.jar") {
+        Ok(jar_bytes) => {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp_jar =
+                target_jar.with_extension(format!("jar.tmp.{}.{}", std::process::id(), seq));
+            if let Err(err) = std::fs::write(&tmp_jar, jar_bytes)
+                .map_err(anyhow::Error::from)
+                .and_then(|()| crorust_common::atomic_replace_file(&tmp_jar, target_jar))
+            {
+                let _ = std::fs::remove_file(&tmp_jar);
+                return Err(err);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            if msg.contains("not found in archive") {
+                Ok(())
+            } else {
+                Err(err).with_context(|| {
+                    format!(
+                        "Failed inspecting AAR archive `{}` for classes.jar",
+                        aar_path.display()
+                    )
+                })
+            }
+        }
+    }
+}
+
+/// Orders resolved artifacts leaves-first (dependencies before dependents), breaking ties
+/// deterministically by `(group_id, artifact_id, version)` using a min-heap (`Reverse`).
+pub(crate) fn topological_sort_artifacts(
+    nodes: &[ResolvedArtifact],
+    deps_of: &BTreeMap<usize, Vec<usize>>,
+) -> Vec<ResolvedArtifact> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let n = nodes.len();
+    let mut indegree = vec![0usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (&parent, children) in deps_of {
+        for &child in children {
+            if child != parent && child < n && parent < n {
+                dependents[child].push(parent);
+                indegree[parent] += 1;
+            }
+        }
+    }
+    let key = |i: usize| {
+        (
+            nodes[i].coordinate.group_id(),
+            nodes[i].coordinate.artifact_id(),
+            nodes[i].version.as_raw(),
+            i,
+        )
+    };
+    let mut heap: BinaryHeap<Reverse<(&str, &str, &str, usize)>> = BinaryHeap::new();
+    for (i, &deg) in indegree.iter().enumerate() {
+        if deg == 0 {
+            heap.push(Reverse(key(i)));
+        }
+    }
+    let mut ordered = Vec::with_capacity(n);
+    let mut visited = vec![false; n];
+    while let Some(Reverse((_, _, _, u))) = heap.pop() {
+        visited[u] = true;
+        ordered.push(nodes[u].clone());
+        for &v in &dependents[u] {
+            indegree[v] -= 1;
+            if indegree[v] == 0 {
+                heap.push(Reverse(key(v)));
+            }
+        }
+    }
+    let mut rest: Vec<usize> = (0..n).filter(|&i| !visited[i]).collect();
+    rest.sort_by_key(|&i| key(i));
+    for i in rest {
+        ordered.push(nodes[i].clone());
+    }
+    ordered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{topological_sort_artifacts, url_matches_repo_prefix, ResolvedArtifact};
+    use crate::lockfile::MavenLockfile;
+    use crate::model::coordinate::{MavenCoordinates, SemverVersion};
+    use crate::model::dependency::DependencyScopeKind;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::str::FromStr;
+
+    #[test]
+    fn test_url_matches_repo_prefix_blocks_domain_spoofing() {
+        assert!(url_matches_repo_prefix(
+            "https://maven.corp.com/org/demo/1.0/demo-1.0.jar",
+            "https://maven.corp.com"
+        ));
+        assert!(url_matches_repo_prefix(
+            "https://maven.corp.com/org/demo/1.0/demo-1.0.jar",
+            "https://maven.corp.com/"
+        ));
+        assert!(!url_matches_repo_prefix(
+            "https://maven.corp.com.evil.com/org/demo/1.0/demo-1.0.jar",
+            "https://maven.corp.com"
+        ));
+        assert!(!url_matches_repo_prefix(
+            "https://maven.corp.com:8443/org/demo/1.0/demo-1.0.jar",
+            "https://maven.corp.com"
+        ));
+    }
+
+    #[test]
+    fn test_topological_sort_places_core_before_appcompat_and_lockfile_preserves_order() {
+        let mk = |group: &str, name: &str, ver: &str| ResolvedArtifact {
+            coordinate: MavenCoordinates::new(group, name),
+            version: SemverVersion::from_str(ver).unwrap(),
+            packaging: "aar".to_string(),
+            classifier: None,
+            scope: DependencyScopeKind::Compile,
+            path: PathBuf::from(format!("{name}.aar")),
+            sha256: Some("deadbeef".to_string()),
+            source_url: None,
+        };
+        // Alphabetically appcompat < core < material, but material -> appcompat -> core
+        let nodes = vec![
+            mk("androidx.appcompat", "appcompat", "1.7.0"),
+            mk("androidx.core", "core", "1.13.1"),
+            mk("com.google.android.material", "material", "1.12.0"),
+        ];
+        let mut deps_of = BTreeMap::new();
+        deps_of.insert(0, vec![1]); // appcompat depends on core
+        deps_of.insert(2, vec![0, 1]); // material depends on appcompat & core
+
+        let ordered = topological_sort_artifacts(&nodes, &deps_of);
+        let names: Vec<&str> = ordered.iter().map(|a| a.coordinate.artifact_id()).collect();
+        assert_eq!(names, vec!["core", "appcompat", "material"]);
+
+        let lock = MavenLockfile::from_resolved("fp".to_string(), &ordered);
+        let locked_names: Vec<&str> = lock.artifacts.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(locked_names, vec!["core", "appcompat", "material"]);
+    }
+}

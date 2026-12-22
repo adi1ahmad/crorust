@@ -6,6 +6,7 @@
 
 use crate::core::BuildEnv;
 use anyhow::{bail, Context, Result};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -13,6 +14,35 @@ use std::process::Command;
 /// Uses a caret requirement (`^0.10.0` => `>=0.10.0, <0.11.0`) with `--locked`
 /// so patch releases remain eligible if an individual version is later yanked.
 pub const XWIN_VERSION_REQ: &str = "^0.10.0";
+
+/// Normalizes a 4-part Windows SDK version (e.g. `10.0.22621.0`) to the 3-part format
+/// `xwin --sdk-version` expects (e.g. `10.0.22621`).
+fn normalize_xwin_sdk_version(version: &str) -> &str {
+    version.strip_suffix(".0").unwrap_or(version)
+}
+
+/// Builds the `xwin` invocation arguments used to splat the Windows SDK sysroot.
+///
+/// Kept as a pure helper so unit tests can verify `--sdk-version` pinning and path wiring
+/// without executing `xwin` or touching the network.
+pub(crate) fn build_xwin_splat_args(
+    cache_download_dir: &Path,
+    staging: &Path,
+    sdk_version: &str,
+) -> Vec<OsString> {
+    vec![
+        "--accept-license".into(),
+        "--arch".into(),
+        "x86_64,aarch64".into(),
+        "--sdk-version".into(),
+        normalize_xwin_sdk_version(sdk_version).into(),
+        "--cache-dir".into(),
+        cache_download_dir.as_os_str().to_os_string(),
+        "splat".into(),
+        "--output".into(),
+        staging.as_os_str().to_os_string(),
+    ]
+}
 
 pub struct XWinManager {
     target_dir: PathBuf,
@@ -75,90 +105,83 @@ impl XWinManager {
             .target_dir
             .parent()
             .context("xwin target_dir has no parent directory")?;
-        std::fs::create_dir_all(parent)?;
-        let lock_path = parent.join(".xwin.lock");
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| format!("Failed to open xwin lock file: {}", lock_path.display()))?;
-        let mut lock = fd_lock::RwLock::new(lock_file);
-        let _guard = lock
-            .write()
-            .context("Failed to acquire xwin staging lock")?;
 
-        // Re-check after acquiring lock in case a concurrent build completed it
-        if self.is_installed() {
-            return Ok(self.target_dir.clone());
-        }
+        crorust_common::with_file_lock(parent, ".xwin", || {
+            // Re-check after acquiring lock in case a concurrent build completed it
+            if self.is_installed() {
+                return Ok(self.target_dir.clone());
+            }
 
-        let staging = parent.join(format!(".xwin-staging-{}", std::process::id()));
-        if staging.exists() {
-            let _ = std::fs::remove_dir_all(&staging);
-        }
-        std::fs::create_dir_all(&staging).with_context(|| {
-            format!("Failed to create staging directory: {}", staging.display())
-        })?;
+            let staging = crorust_common::unique_temp_path(parent, ".xwin-staging");
+            if staging.exists() {
+                let _ = std::fs::remove_dir_all(&staging);
+            }
+            std::fs::create_dir_all(&staging).with_context(|| {
+                format!("Failed to create staging directory: {}", staging.display())
+            })?;
+            let mut staging_guard = crorust_common::TempPathGuard::new(staging.clone());
 
-        std::fs::create_dir_all(&self.cache_download_dir)?;
+            std::fs::create_dir_all(&self.cache_download_dir)?;
 
-        let mut cmd = Command::new(&xwin_bin);
-        cmd.arg("--accept-license")
-            .arg("--arch")
-            .arg("x86_64,aarch64")
-            .arg("--cache-dir")
-            .arg(&self.cache_download_dir)
-            .arg("splat")
-            .arg("--output")
-            .arg(&staging);
+            let mut cmd = Command::new(&xwin_bin);
+            cmd.args(build_xwin_splat_args(
+                &self.cache_download_dir,
+                &staging,
+                &self.version,
+            ));
 
-        let status = cmd.status().with_context(|| {
-            format!(
-                "Failed to execute `{} --accept-license splat`",
-                xwin_bin.display()
-            )
-        })?;
-
-        if !status.success() {
-            bail!("`xwin splat` failed with status code: {}", status);
-        }
-
-        // Verify required layout was produced
-        let crt_include = staging.join("crt").join("include");
-        let sdk_include = staging.join("sdk").join("include");
-        if !crt_include.exists() || !sdk_include.exists() {
-            bail!(
-                "`xwin splat` completed but required directories (crt/include, sdk/include) were not found in `{}`",
-                staging.display()
-            );
-        }
-
-        if self.target_dir.exists() {
-            let _ = std::fs::remove_dir_all(&self.target_dir);
-        }
-        if let Some(parent) = self.target_dir.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        crate::download::atomic_rename_with_backoff(&staging, &self.target_dir).with_context(
-            || {
+            let status = cmd.status().with_context(|| {
                 format!(
-                    "Failed to move staged Windows SDK from `{}` to `{}`",
-                    staging.display(),
-                    self.target_dir.display()
+                    "Failed to execute `{} --accept-license splat`",
+                    xwin_bin.display()
                 )
-            },
-        )?;
+            })?;
 
-        // Write completion marker only after the target directory is fully in place
-        // (guards against interrupted copy fallbacks on Windows / cross-device moves).
-        std::fs::write(self.target_dir.join(".complete"), b"ok\n")?;
+            if !status.success() {
+                bail!("`xwin splat` failed with status code: {}", status);
+            }
 
-        println!(
-            "==> Windows SDK sysroot ready at `{}`",
-            self.target_dir.display()
-        );
-        Ok(self.target_dir.clone())
+            // Verify required layout was produced
+            let crt_include = staging.join("crt").join("include");
+            let sdk_include = staging.join("sdk").join("include");
+            if !crt_include.exists() || !sdk_include.exists() {
+                bail!(
+                    "`xwin splat` completed but required directories (crt/include, sdk/include) were not found in `{}`",
+                    staging.display()
+                );
+            }
+
+            if self.target_dir.exists() {
+                let _ = std::fs::remove_dir_all(&self.target_dir);
+            }
+            if let Some(parent) = self.target_dir.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            super::atomic::atomic_rename_with_backoff(&staging, &self.target_dir).with_context(
+                || {
+                    format!(
+                        "Failed to move staged Windows SDK from `{}` to `{}`",
+                        staging.display(),
+                        self.target_dir.display()
+                    )
+                },
+            )?;
+            staging_guard.disarm();
+
+            // Write `.complete` only after `target_dir` is fully populated so fallback copies
+            // cannot publish `.complete` before payload files finish copying.
+            let complete_marker = format!("sdk_version={}\n", self.version);
+            if let Err(err) = std::fs::write(self.target_dir.join(".complete"), complete_marker) {
+                let _ = std::fs::remove_dir_all(&self.target_dir);
+                return Err(err).context("Failed writing Windows SDK .complete marker");
+            }
+
+            println!(
+                "==> Windows SDK sysroot ready at `{}`",
+                self.target_dir.display()
+            );
+            Ok(self.target_dir.clone())
+        })
     }
 
     fn ensure_xwin_binary(&self) -> Result<PathBuf> {
@@ -181,35 +204,48 @@ impl XWinManager {
             );
         }
 
-        println!(
-            "==> `xwin` not found on PATH. Automatically installing xwin ({}) via cargo...",
-            XWIN_VERSION_REQ
-        );
-        let status = Command::new("cargo")
-            .args(["install", "xwin", "--locked", "--version", XWIN_VERSION_REQ])
-            .status()
-            .context("Failed to invoke `cargo install xwin`")?;
+        let lock_dir = self.target_dir.parent().unwrap_or_else(|| Path::new("."));
+        super::atomic::with_tool_lock(lock_dir, ".xwin-bin", || {
+            if let Ok(bin) = which::which("xwin") {
+                return Ok(bin);
+            }
+            if let Some(home) = dirs::home_dir() {
+                let cargo_xwin = home.join(".cargo").join("bin").join(&xwin_exe);
+                if cargo_xwin.exists() {
+                    return Ok(cargo_xwin);
+                }
+            }
 
-        if !status.success() {
-            bail!(
-                "Failed to automatically install `xwin` ({}) via cargo. \
-                 Verify network access to crates.io or install `xwin` manually on PATH.",
+            println!(
+                "==> `xwin` not found on PATH. Automatically installing xwin ({}) via cargo...",
                 XWIN_VERSION_REQ
             );
-        }
+            let status = Command::new("cargo")
+                .args(["install", "xwin", "--locked", "--version", XWIN_VERSION_REQ])
+                .status()
+                .context("Failed to invoke `cargo install xwin`")?;
 
-        if let Ok(bin) = which::which("xwin") {
-            return Ok(bin);
-        }
-
-        if let Some(home) = dirs::home_dir() {
-            let cargo_xwin = home.join(".cargo").join("bin").join(&xwin_exe);
-            if cargo_xwin.exists() {
-                return Ok(cargo_xwin);
+            if !status.success() {
+                bail!(
+                    "Failed to automatically install `xwin` ({}) via cargo. \
+                     Verify network access to crates.io or install `xwin` manually on PATH.",
+                    XWIN_VERSION_REQ
+                );
             }
-        }
 
-        bail!("`cargo install xwin` finished but `xwin` executable could not be located.");
+            if let Ok(bin) = which::which("xwin") {
+                return Ok(bin);
+            }
+
+            if let Some(home) = dirs::home_dir() {
+                let cargo_xwin = home.join(".cargo").join("bin").join(&xwin_exe);
+                if cargo_xwin.exists() {
+                    return Ok(cargo_xwin);
+                }
+            }
+
+            bail!("`cargo install xwin` finished but `xwin` executable could not be located.");
+        })
     }
 }
 
@@ -227,5 +263,46 @@ mod tests {
             XWIN_VERSION_REQ.starts_with('^'),
             "XWIN_VERSION_REQ should use a caret semver range so patch updates survive a yank"
         );
+    }
+
+    #[test]
+    fn test_normalize_xwin_sdk_version() {
+        assert_eq!(normalize_xwin_sdk_version("10.0.22621.0"), "10.0.22621");
+        assert_eq!(normalize_xwin_sdk_version("10.0.22621"), "10.0.22621");
+        assert_eq!(normalize_xwin_sdk_version("10.0.19041.1"), "10.0.19041.1");
+    }
+
+    #[test]
+    fn test_build_xwin_splat_args_pins_sdk_version_and_paths() {
+        let cache = Path::new("/tmp/xwin-cache");
+        let staging = Path::new("/tmp/windows-sdk-staging");
+        let args = build_xwin_splat_args(cache, staging, "10.0.22621.0");
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let sdk_idx = args
+            .iter()
+            .position(|a| a == "--sdk-version")
+            .expect("--sdk-version must be passed to xwin");
+        assert_eq!(args[sdk_idx + 1], "10.0.22621");
+
+        let cache_idx = args
+            .iter()
+            .position(|a| a == "--cache-dir")
+            .expect("--cache-dir must be passed to xwin");
+        assert_eq!(args[cache_idx + 1], cache.to_string_lossy().into_owned());
+
+        let splat_idx = args
+            .iter()
+            .position(|a| a == "splat")
+            .expect("splat subcommand must be present");
+        assert!(sdk_idx < splat_idx, "--sdk-version must precede subcommand");
+        assert_eq!(
+            args.get(splat_idx + 1).map(String::as_str),
+            Some("--output")
+        );
+        assert_eq!(args[splat_idx + 2], staging.to_string_lossy().into_owned());
     }
 }

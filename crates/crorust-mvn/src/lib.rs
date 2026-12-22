@@ -39,6 +39,9 @@ pub mod lockfile;
 pub mod manual {
     #![doc = include_str!("../docs/mvn.md")]
 }
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
 pub mod model;
 pub mod registry;
 pub mod solver;
@@ -60,9 +63,10 @@ pub use model::{
 };
 
 pub use registry::{
-    CachedMetadataEntry, Download, DownloadBatchItem, MavenMetadataDocument, PersistentMavenCache,
-    ReleaseTimeline, RemoteArtifactRepository, RepositoryClient, RepositoryHttpCredentials,
-    ResolvedArtifact, GOOGLE_MAVEN, GRADLE_PLUGIN_PORTAL, MAVEN_CENTRAL,
+    CachedMetadataEntry, Download, DownloadBatchItem, DownloadError, ExpectedChecksum,
+    MavenMetadataDocument, PersistentMavenCache, ReleaseTimeline, RemoteArtifactRepository,
+    RepositoryClient, RepositoryHttpCredentials, ResolvedArtifact, GOOGLE_MAVEN,
+    GRADLE_PLUGIN_PORTAL, MAVEN_CENTRAL,
 };
 
 pub use solver::format_resolution_conflict;
@@ -110,12 +114,31 @@ mod tests {
             "https://nexus.corp/maven",
             RepositoryHttpCredentials::Basic {
                 username: "user".into(),
-                password: "pass".into(),
+                password: "pass".to_string().into(),
             },
         );
         assert_eq!(auth_resolver.repositories().len(), 1);
         assert_eq!(auth_resolver.repositories()[0], "https://nexus.corp/maven");
 
         Ok(())
+    }
+
+    #[test]
+    fn test_repository_credentials_debug_redacts_secrets() {
+        let basic = RepositoryHttpCredentials::Basic {
+            username: "deploy-bot".into(),
+            password: "super-secret-password-999".to_string().into(),
+        };
+        let basic_dbg = format!("{basic:?}");
+        assert!(basic_dbg.contains("deploy-bot"));
+        assert!(basic_dbg.contains("<redacted>"));
+        assert!(!basic_dbg.contains("super-secret-password-999"));
+
+        let bearer = RepositoryHttpCredentials::Bearer {
+            token: "ghp_verySecretBearerToken12345".to_string().into(),
+        };
+        let bearer_dbg = format!("{bearer:?}");
+        assert!(bearer_dbg.contains("<redacted>"));
+        assert!(!bearer_dbg.contains("ghp_verySecretBearerToken12345"));
     }
 }

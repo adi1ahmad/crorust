@@ -99,7 +99,7 @@ fn render_crate_detail(ui: &mut Ui, info: &CrateInfo) {
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new("📖 docs.rs").small()).clicked() {
                         ui.ctx().open_url(egui::OpenUrl::new_tab(
-                            "https://docs.rs/crorust/0.0.2/crorust/",
+                            "https://docs.rs/crorust/latest/crorust/",
                         ));
                     }
                     if ui.button(RichText::new("📦 crates.io").small()).clicked() {
@@ -135,7 +135,7 @@ fn render_crate_detail(ui: &mut Ui, info: &CrateInfo) {
                         }
                         if ui.button(RichText::new("📖 docs.rs").small()).clicked() {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                "https://docs.rs/crorust/0.0.2/crorust/",
+                                "https://docs.rs/crorust/latest/crorust/",
                             ));
                         }
                     });

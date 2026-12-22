@@ -10,6 +10,31 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
+/// Loads the `manifest.toml` (or `[package.metadata.crorust]` fallback) for a directory.
+///
+/// A missing file means "no configuration", but a malformed file must fail loudly:
+/// silently ignoring a typo here would drop user overrides such as `bin` or `package`.
+fn load_optional_manifest_config(dir: &Path) -> Result<Option<crate::config::ManifestConfig>> {
+    let manifest_toml = dir.join("manifest.toml");
+    if manifest_toml.is_file() {
+        return crate::config::ManifestConfig::parse_file(&manifest_toml)
+            .with_context(|| format!("Failed parsing `{}`", manifest_toml.display()))
+            .map(Some);
+    }
+    let cargo_toml = dir.join("Cargo.toml");
+    if cargo_toml.is_file() {
+        return crate::config::ManifestConfig::parse_cargo_metadata(&cargo_toml).with_context(
+            || {
+                format!(
+                    "Failed parsing [package.metadata.crorust] in `{}`",
+                    cargo_toml.display()
+                )
+            },
+        );
+    }
+    Ok(None)
+}
+
 #[derive(Debug)]
 pub struct CargoWorkspaceSession {
     selected_package_name: String,
@@ -60,8 +85,13 @@ impl CargoWorkspaceSession {
         let mut workspace_manifest_info = utils::locate_nearest_workspace_root(&discovery_dir)?;
 
         if let Some((ref ws_file, ref ws_dom)) = workspace_manifest_info {
-            let ws_folder = ws_file.parent().unwrap();
-            let pkg_folder = nearest_manifest_info.0.parent().unwrap();
+            let ws_folder = ws_file
+                .parent()
+                .context("Workspace Cargo.toml path has no parent directory")?;
+            let pkg_folder = nearest_manifest_info
+                .0
+                .parent()
+                .context("Package Cargo.toml path has no parent directory")?;
             if ws_dom.is_excluded(ws_folder, pkg_folder)? {
                 workspace_manifest_info = None;
             }
@@ -69,41 +99,38 @@ impl CargoWorkspaceSession {
 
         let detected_workspace_root = workspace_manifest_info
             .as_ref()
-            .map(|(p, _)| p.parent().unwrap().to_path_buf());
+            .map(|(p, _)| {
+                p.parent()
+                    .context("Workspace manifest path has no parent directory")
+                    .map(Path::to_path_buf)
+            })
+            .transpose()?;
 
+        // Resolve the selected package first: CLI `-p`, then the manifest in the discovery
+        // directory, then the workspace-root manifest. Parse errors are propagated rather
+        // than silently downgraded to "no override".
         let mut manifest_package_override = None;
-        let mut manifest_bin_override = None;
-
-        if requested_package.is_none() || requested_bin.is_none() {
-            let search_manifest_toml = discovery_dir.join("manifest.toml");
-            let ws_manifest_toml = detected_workspace_root
+        if requested_package.is_none() {
+            let discovery_config = load_optional_manifest_config(&discovery_dir)?;
+            manifest_package_override = discovery_config
                 .as_ref()
-                .map(|root| root.join("manifest.toml"));
+                .and_then(|cfg| cfg.package_id())
+                .map(str::to_string);
 
-            let parsed_config = if search_manifest_toml.is_file() {
-                crate::config::ManifestConfig::parse_file(&search_manifest_toml).ok()
-            } else if let Some(ws_path) = ws_manifest_toml.filter(|p| p.is_file()) {
-                crate::config::ManifestConfig::parse_file(&ws_path).ok()
-            } else {
-                let pkg_cargo = discovery_dir.join("Cargo.toml");
-                crate::config::ManifestConfig::parse_cargo_metadata(&pkg_cargo)
-                    .ok()
-                    .flatten()
-            };
-
-            if let Some(cfg) = parsed_config {
-                manifest_package_override = cfg.package_id().map(|s| s.to_string());
-                manifest_bin_override = cfg.bin().map(|s| s.to_string());
+            if manifest_package_override.is_none() {
+                if let Some(workspace_root) = detected_workspace_root.as_ref() {
+                    let workspace_config = load_optional_manifest_config(workspace_root)?;
+                    manifest_package_override = workspace_config
+                        .as_ref()
+                        .and_then(|cfg| cfg.package_id())
+                        .map(str::to_string);
+                }
             }
         }
 
         let effective_package_name = requested_package
-            .map(|s| s.to_string())
+            .map(str::to_string)
             .or(manifest_package_override);
-
-        let effective_binary_name = requested_bin
-            .map(|s| s.to_string())
-            .or(manifest_bin_override);
 
         let (chosen_manifest_path, parsed_manifest) = match workspace_manifest_info {
             Some(ref ws_info) => utils::locate_package_manifest_in_workspace(
@@ -128,6 +155,25 @@ impl CargoWorkspaceSession {
             .parent()
             .context("Manifest path has no parent")?;
 
+        // Resolve any `bin` override from the selected member's manifest merged over the
+        // workspace-root manifest. This happens after member selection so a member-level
+        // `manifest.toml` is honored whether invoked from the workspace root (`-p member`)
+        // or from inside the member directory.
+        let effective_binary_name = if let Some(req_bin) = requested_bin {
+            Some(req_bin.to_string())
+        } else {
+            let workspace_manifest_config = match detected_workspace_root.as_ref() {
+                Some(workspace_root) => load_optional_manifest_config(workspace_root)?,
+                None => None,
+            };
+            let member_manifest_config = load_optional_manifest_config(package_root_dir)?;
+            let mut merged_config = workspace_manifest_config.unwrap_or_default();
+            if let Some(member_config) = member_manifest_config {
+                merged_config.merge(member_config);
+            }
+            merged_config.bin().map(str::to_string)
+        };
+
         let resolved_binary_target = if let Some(ref req_bin) = effective_binary_name {
             let available_bins =
                 utils::discover_available_binaries(package_root_dir, &parsed_manifest)?;
@@ -144,17 +190,23 @@ impl CargoWorkspaceSession {
                 );
             }
             Some(req_bin.clone())
+        } else if let Some(primary) = parsed_manifest.primary_bin_name() {
+            Some(primary.to_string())
+        } else if package_root_dir.join("src").join("main.rs").is_file() {
+            Some(resolved_package_name.clone())
         } else {
-            parsed_manifest
-                .primary_bin_name()
-                .map(|s| s.to_string())
-                .or_else(|| {
-                    if package_root_dir.join("src").join("main.rs").is_file() {
-                        Some(resolved_package_name.clone())
-                    } else {
-                        None
-                    }
-                })
+            let available_bins =
+                utils::discover_available_binaries(package_root_dir, &parsed_manifest)?;
+            match available_bins.len() {
+                0 => None,
+                1 => Some(available_bins[0].clone()),
+                _ => bail!(
+                    "package `{}` contains multiple binaries ({}) and no `default-run` or `src/main.rs`. \
+                     Pass `--bin <NAME>` or set `bin = \"<NAME>\"` in `manifest.toml`.",
+                    resolved_package_name,
+                    available_bins.join(", ")
+                ),
+            }
         };
 
         let cargo_cfg = CargoWorkspaceConfig::locate_workspace_cargo_config(package_root_dir)?;
@@ -162,33 +214,42 @@ impl CargoWorkspaceSession {
             c.apply_cargo_environment_overrides()?;
         }
 
-        let resolved_target_dir = explicit_target_dir
+        let explicit_or_env_target_dir = explicit_target_dir
             .or_else(|| {
                 let env_var = std::env::var_os("CARGO_BUILD_TARGET_DIR");
                 env_var
                     .or_else(|| std::env::var_os("CARGO_TARGET_DIR"))
                     .map(PathBuf::from)
             })
-            .map(|td| {
+            .map(|td| -> Result<PathBuf> {
                 if td.is_relative() {
-                    std::env::current_dir().unwrap().join(td)
+                    Ok(std::env::current_dir()
+                        .context("Unable to access current working directory")?
+                        .join(td))
                 } else {
-                    td
+                    Ok(td)
                 }
             })
+            .transpose()?;
+
+        let resolved_target_dir = match explicit_or_env_target_dir
             .or_else(|| cargo_cfg.as_ref().and_then(|c| c.resolved_target_dir()))
-            .unwrap_or_else(|| {
-                workspace_manifest_info
+        {
+            Some(dir) => dir,
+            None => {
+                let base_manifest = workspace_manifest_info
                     .as_ref()
                     .map(|(p, _)| p)
-                    .unwrap_or(&chosen_manifest_path)
+                    .unwrap_or(&chosen_manifest_path);
+                let base_dir = base_manifest
                     .parent()
-                    .unwrap()
-                    .join(
-                        utils::resolve_target_dir_name(cargo_cfg.as_ref().map(|c| &c.config))
-                            .unwrap(),
-                    )
-            });
+                    .context("Base manifest path has no parent directory")?;
+                let target_dir_name =
+                    utils::resolve_target_dir_name(cargo_cfg.as_ref().map(|c| &c.config))
+                        .context("Failed to resolve Cargo target directory name")?;
+                base_dir.join(target_dir_name)
+            }
+        };
 
         Ok(Self {
             selected_package_name: resolved_package_name,
@@ -339,12 +400,26 @@ impl CargoWorkspaceSession {
         let profile_folder =
             architecture_folder.join(compile_target.optimization_profile().to_string());
         let selected_artifact = specified_artifact.unwrap_or_else(|| {
-            if crate_kind == CompilationCrateKind::Bin {
-                if let Some(ref binary_name) = self.selected_binary_target {
-                    return CompilationArtifact::PackageRoot(binary_name.clone());
+            match crate_kind {
+                CompilationCrateKind::Bin => {
+                    if let Some(ref binary_name) = self.selected_binary_target {
+                        return CompilationArtifact::PackageRoot(binary_name.clone());
+                    }
+                    if let Some(target) = self.package_manifest_cache.bin.first() {
+                        return CompilationArtifact::PackageRoot(target.name.clone());
+                    }
                 }
-                if let Some(target) = self.package_manifest_cache.bin.first() {
-                    return CompilationArtifact::PackageRoot(target.name.clone());
+                CompilationCrateKind::Lib
+                | CompilationCrateKind::Staticlib
+                | CompilationCrateKind::Cdylib => {
+                    if let Some(custom_lib_name) = self
+                        .package_manifest_cache
+                        .lib
+                        .as_ref()
+                        .and_then(|l| l.name.as_ref())
+                    {
+                        return CompilationArtifact::PackageRoot(custom_lib_name.clone());
+                    }
                 }
             }
             CompilationArtifact::PackageRoot(self.selected_package_name.clone())
@@ -406,5 +481,257 @@ impl CargoWorkspaceSession {
         }
 
         Ok(discovered_paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::target::{TargetArch, TargetOpt, TargetPlatform};
+
+    fn write_src_bin_crate(dir: &Path, package_name: &str, bins: &[&str]) -> Result<()> {
+        std::fs::create_dir_all(dir.join("src").join("bin"))?;
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{package_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+            ),
+        )?;
+        for bin in bins {
+            std::fs::write(
+                dir.join("src").join("bin").join(format!("{bin}.rs")),
+                "fn main() {}",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_implicit_single_src_bin_target_is_auto_selected_and_passed_to_cargo() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        write_src_bin_crate(root, "demo-crate", &["demo"])?;
+
+        let session = CargoWorkspaceSession::new(
+            None,
+            None,
+            Vec::new(),
+            false,
+            Some(root.join("Cargo.toml")),
+            Some(root.join("target")),
+            true,
+        )?;
+        assert_eq!(session.package_identifier(), "demo-crate");
+        assert_eq!(session.selected_bin(), Some("demo"));
+
+        // The implicit selection must make it all the way into the Cargo invocation,
+        // otherwise the build would compile every binary or the wrong one.
+        let compile_target = TargetCompilationUnit::new(
+            TargetPlatform::detect_host()?,
+            TargetArch::detect_host()?,
+            TargetOpt::Debug,
+        );
+        let invocation =
+            session.create_compilation_invocation(compile_target, &root.join("cargo-out"))?;
+        let args: Vec<String> = invocation
+            .execution_command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--bin" && pair[1] == "demo"),
+            "cargo invocation must select implicit bin `demo`: {args:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_multiple_implicit_src_bins_return_actionable_error() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        write_src_bin_crate(root, "multi-bin-crate", &["alpha", "beta"])?;
+
+        let err = CargoWorkspaceSession::new(
+            None,
+            None,
+            Vec::new(),
+            false,
+            Some(root.join("Cargo.toml")),
+            None,
+            true,
+        )
+        .expect_err("multiple implicit binaries without --bin must be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("contains multiple binaries"),
+            "unexpected error: {msg}"
+        );
+        assert!(
+            msg.contains("alpha") && msg.contains("beta"),
+            "error must list every available binary: {msg}"
+        );
+        assert!(
+            msg.contains("--bin") && msg.contains("manifest.toml"),
+            "error must tell the user how to disambiguate: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_workspace_member_manifest_bin_override_from_root_and_member_dir() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"member\"]\n",
+        )?;
+        let member_dir = root.join("member");
+        write_src_bin_crate(&member_dir, "member", &["worker", "other"])?;
+        std::fs::write(member_dir.join("manifest.toml"), "bin = \"worker\"\n")?;
+
+        let from_workspace_root = CargoWorkspaceSession::new(
+            Some("member"),
+            None,
+            Vec::new(),
+            false,
+            Some(root.join("Cargo.toml")),
+            None,
+            true,
+        )?;
+        assert_eq!(from_workspace_root.package_identifier(), "member");
+        assert_eq!(from_workspace_root.selected_bin(), Some("worker"));
+
+        let from_member_dir = CargoWorkspaceSession::new(
+            None,
+            None,
+            Vec::new(),
+            false,
+            Some(member_dir.join("Cargo.toml")),
+            None,
+            true,
+        )?;
+        assert_eq!(from_member_dir.package_identifier(), "member");
+        assert_eq!(from_member_dir.selected_bin(), Some("worker"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_malformed_manifest_toml_returns_error_instead_of_being_ignored() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src"))?;
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"bad-config\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )?;
+        std::fs::write(root.join("src/main.rs"), "fn main() {}")?;
+        // Invalid TOML value: previously swallowed by `.ok()`.
+        std::fs::write(root.join("manifest.toml"), "bin = \n")?;
+
+        let err = CargoWorkspaceSession::new(
+            None,
+            None,
+            Vec::new(),
+            false,
+            Some(root.join("Cargo.toml")),
+            None,
+            true,
+        )
+        .expect_err("malformed manifest.toml must surface a parse error");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Failed parsing") && msg.contains("manifest.toml"),
+            "error must identify the malformed manifest: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_malformed_member_manifest_toml_returns_error_from_workspace_root() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"member\"]\n",
+        )?;
+        let member_dir = root.join("member");
+        std::fs::create_dir_all(member_dir.join("src"))?;
+        std::fs::write(
+            member_dir.join("Cargo.toml"),
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )?;
+        std::fs::write(member_dir.join("src/main.rs"), "fn main() {}")?;
+        // Unknown field triggers `deny_unknown_fields`.
+        std::fs::write(member_dir.join("manifest.toml"), "bni = \"worker\"\n")?;
+
+        let err = CargoWorkspaceSession::new(
+            Some("member"),
+            None,
+            Vec::new(),
+            false,
+            Some(root.join("Cargo.toml")),
+            None,
+            true,
+        )
+        .expect_err("malformed member manifest.toml must surface a parse error");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Failed parsing") && msg.contains("member"),
+            "error must identify the malformed member manifest: {msg}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_resolve_compiled_artifact_respects_custom_lib_name() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let pkg_dir = tmp.path().join("my-app");
+        std::fs::create_dir_all(pkg_dir.join("src"))?;
+        std::fs::write(
+            pkg_dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "my-app"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "custom_native"
+crate-type = ["cdylib"]
+"#,
+        )?;
+        std::fs::write(pkg_dir.join("src/lib.rs"), "")?;
+
+        let target_dir = tmp.path().join("target");
+        let expected_so = target_dir
+            .join("aarch64-linux-android")
+            .join("debug")
+            .join("libcustom_native.so");
+        std::fs::create_dir_all(expected_so.parent().unwrap())?;
+        std::fs::write(&expected_so, b"ELF")?;
+
+        let session = CargoWorkspaceSession::new(
+            None,
+            None,
+            Vec::new(),
+            false,
+            Some(pkg_dir.join("Cargo.toml")),
+            Some(target_dir.clone()),
+            true,
+        )?;
+        let android_target = TargetCompilationUnit::new(
+            TargetPlatform::Android,
+            TargetArch::Arm64,
+            TargetOpt::Debug,
+        );
+        let resolved = session.resolve_compiled_artifact_path(
+            &target_dir,
+            android_target,
+            None,
+            CompilationCrateKind::Cdylib,
+        )?;
+        assert_eq!(resolved, expected_so);
+        Ok(())
     }
 }

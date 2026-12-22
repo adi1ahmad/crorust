@@ -1,0 +1,600 @@
+//! Pure-Rust CPIO (POSIX `odc` and SVR4 `newc`/`crc`) archive extractor
+//! with symlink containment, Windows filename filtering, and bounded extraction limits.
+
+use super::PkgSecurityError;
+use anyhow::{bail, Context, Result};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+struct CpioHeaderMeta {
+    ino: u64,
+    mode: u32,
+    filesize: u64,
+    namesize: usize,
+    pad_name_boundary: Option<usize>,
+    pad_data: bool,
+}
+
+pub struct CpioExtractor;
+
+impl CpioExtractor {
+    pub fn extract<R: Read>(reader: R, destination: &Path) -> Result<()> {
+        Self::extract_internal(
+            reader,
+            destination,
+            crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
+            true,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extract_with_limits_for_test<R: Read>(
+        reader: R,
+        destination: &Path,
+        limits: crorust_common::ArchiveExtractionLimits,
+        allow_os_hardlink: bool,
+    ) -> Result<()> {
+        Self::extract_internal(reader, destination, limits, allow_os_hardlink)
+    }
+
+    fn extract_internal<R: Read>(
+        mut reader: R,
+        destination: &Path,
+        limits: crorust_common::ArchiveExtractionLimits,
+        allow_os_hardlink: bool,
+    ) -> Result<()> {
+        std::fs::create_dir_all(destination)?;
+        let canonical_dest =
+            dunce::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
+
+        let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut seen_inodes: std::collections::HashMap<u64, PathBuf> =
+            std::collections::HashMap::new();
+        let mut magic = [0u8; 6];
+        let mut entry_count: usize = 0;
+        let mut total_extracted: u64 = 0;
+
+        loop {
+            match reader.read_exact(&mut magic) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e).context("Error reading CPIO magic"),
+            }
+            entry_count += 1;
+            if entry_count > limits.max_entries {
+                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                    "CPIO archive entry count exceeded limit {}",
+                    limits.max_entries
+                ))));
+            }
+
+            let meta = if &magic == b"070707" {
+                // POSIX odc format (76 bytes total header): read remaining 70 bytes
+                let mut rest = [0u8; 70];
+                reader
+                    .read_exact(&mut rest)
+                    .context("Truncated CPIO odc header")?;
+
+                let ino_str =
+                    std::str::from_utf8(&rest[6..12]).context("Malformed CPIO odc ino")?;
+                let ino = u64::from_str_radix(ino_str.trim(), 8)
+                    .context("Failed parsing CPIO odc ino")?;
+
+                let mode_str =
+                    std::str::from_utf8(&rest[12..18]).context("Malformed CPIO odc mode")?;
+                let mode = u32::from_str_radix(mode_str.trim(), 8)
+                    .context("Failed parsing CPIO odc mode")?;
+
+                let namesize_str =
+                    std::str::from_utf8(&rest[53..59]).context("Malformed CPIO odc namesize")?;
+                let namesize = usize::from_str_radix(namesize_str.trim(), 8)
+                    .context("Failed parsing CPIO odc namesize")?;
+
+                let filesize_str =
+                    std::str::from_utf8(&rest[59..70]).context("Malformed CPIO odc filesize")?;
+                let filesize = u64::from_str_radix(filesize_str.trim(), 8)
+                    .context("Failed parsing CPIO odc filesize")?;
+
+                CpioHeaderMeta {
+                    ino,
+                    mode,
+                    filesize,
+                    namesize,
+                    pad_name_boundary: None,
+                    pad_data: false,
+                }
+            } else if &magic == b"070701" || &magic == b"070702" {
+                // SVR4 newc / crc format (110 bytes total header): read remaining 104 bytes
+                let mut rest = [0u8; 104];
+                reader
+                    .read_exact(&mut rest)
+                    .context("Truncated CPIO newc header")?;
+
+                let ino_str =
+                    std::str::from_utf8(&rest[0..8]).context("Malformed CPIO newc ino")?;
+                let ino = u64::from_str_radix(ino_str.trim(), 16)
+                    .context("Failed parsing CPIO newc ino")?;
+
+                let mode_str =
+                    std::str::from_utf8(&rest[8..16]).context("Malformed CPIO newc mode")?;
+                let mode = u32::from_str_radix(mode_str.trim(), 16)
+                    .context("Failed parsing CPIO newc mode")?;
+
+                let filesize_str =
+                    std::str::from_utf8(&rest[48..56]).context("Malformed CPIO newc filesize")?;
+                let filesize = u64::from_str_radix(filesize_str.trim(), 16)
+                    .context("Failed parsing CPIO newc filesize")?;
+
+                let namesize_str =
+                    std::str::from_utf8(&rest[88..96]).context("Malformed CPIO newc namesize")?;
+                let namesize = usize::from_str_radix(namesize_str.trim(), 16)
+                    .context("Failed parsing CPIO newc namesize")?;
+
+                CpioHeaderMeta {
+                    ino,
+                    mode,
+                    filesize,
+                    namesize,
+                    pad_name_boundary: Some(110),
+                    pad_data: true,
+                }
+            } else {
+                bail!("Invalid CPIO magic: {:?}", String::from_utf8_lossy(&magic));
+            };
+
+            const MAX_CPIO_NAME_BYTES: usize = 65_536;
+            if meta.namesize > MAX_CPIO_NAME_BYTES {
+                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                    "CPIO entry name length ({}) exceeds safety limit",
+                    meta.namesize
+                ))));
+            }
+            let mut name_buf = vec![0u8; meta.namesize];
+            reader.read_exact(&mut name_buf)?;
+
+            if let Some(header_len) = meta.pad_name_boundary {
+                let header_plus_name = header_len + meta.namesize;
+                let name_pad = ((header_plus_name + 3) & !3) - header_plus_name;
+                if name_pad > 0 {
+                    let mut pad = [0u8; 4];
+                    reader.read_exact(&mut pad[..name_pad])?;
+                }
+            }
+
+            let raw_name = String::from_utf8_lossy(&name_buf)
+                .trim_matches('\0')
+                .to_string();
+
+            if raw_name == "TRAILER!!!" {
+                break;
+            }
+
+            let normalized = raw_name.replace('\\', "/");
+            let mut clean = normalized.as_str();
+            while let Some(stripped) = clean.strip_prefix("./") {
+                clean = stripped;
+            }
+            while let Some(stripped) = clean.strip_prefix('/') {
+                clean = stripped;
+            }
+
+            if clean.is_empty() || clean == "." {
+                if meta.pad_data {
+                    Self::skip_payload_padding(&mut reader, meta.filesize)?;
+                }
+                continue;
+            }
+
+            let has_parent_dir = Path::new(clean)
+                .components()
+                .any(|c| c == std::path::Component::ParentDir);
+            if has_parent_dir {
+                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                    "Zip slip attempt detected in CPIO entry: {clean}"
+                ))));
+            }
+
+            let file_type = meta.mode & 0o170000;
+
+            // Prune unneeded documentation / manual pages that are never used by compilers or linkers
+            // and skip entries with Windows-illegal filename characters (such as Perl manpages with `::`).
+            if Self::is_skippable_sdk_entry(clean)
+                || (cfg!(windows) && Self::has_invalid_windows_filename_chars(clean))
+            {
+                Self::skip_entry_payload(&mut reader, meta.filesize, file_type, meta.pad_data)?;
+                continue;
+            }
+
+            // Convert to native OS path separators to prevent Win32 \\?\ path syntax errors (os error 123)
+            #[cfg(windows)]
+            let clean_native = clean.replace('/', "\\");
+            #[cfg(not(windows))]
+            let clean_native = clean.to_string();
+
+            let target_path = canonical_dest.join(&clean_native);
+
+            if file_type == 0o040000 {
+                crorust_common::boundary_archive::ensure_no_symlink_ancestors(
+                    &canonical_dest,
+                    &target_path,
+                )?;
+                if let Ok(existing) = std::fs::symlink_metadata(&target_path) {
+                    if existing.file_type().is_symlink() {
+                        return Err(anyhow::Error::new(PkgSecurityError(format!(
+                            "Refusing to create directory over pre-existing symlink '{}'",
+                            target_path.display()
+                        ))));
+                    }
+                }
+                std::fs::create_dir_all(&target_path)?;
+                if meta.pad_data {
+                    Self::skip_payload_padding(&mut reader, meta.filesize)?;
+                }
+            } else if file_type == 0o120000 {
+                const MAX_CPIO_SYMLINK_BYTES: u64 = 65_536;
+                if meta.filesize > MAX_CPIO_SYMLINK_BYTES {
+                    return Err(anyhow::Error::new(PkgSecurityError(format!(
+                        "CPIO symlink target length ({}) exceeds safety limit",
+                        meta.filesize
+                    ))));
+                }
+                let mut link_target_buf = vec![0u8; meta.filesize as usize];
+                reader.read_exact(&mut link_target_buf)?;
+                if meta.pad_data {
+                    Self::skip_payload_padding(&mut reader, meta.filesize)?;
+                }
+
+                let link_target_str = String::from_utf8_lossy(&link_target_buf)
+                    .trim_matches('\0')
+                    .to_string();
+                deferred_symlinks.push((target_path, PathBuf::from(link_target_str)));
+            } else {
+                // Hardlink optimization: in CPIO, repeated inodes emit filesize == 0
+                if meta.filesize == 0 && meta.ino != 0 && seen_inodes.contains_key(&meta.ino) {
+                    let src = &seen_inodes[&meta.ino];
+                    if src == &target_path {
+                        if meta.pad_data {
+                            Self::skip_payload_padding(&mut reader, meta.filesize)?;
+                        }
+                        continue;
+                    }
+                    if let Some(parent) = target_path.parent() {
+                        crorust_common::boundary_archive::ensure_no_symlink_ancestors(
+                            &canonical_dest,
+                            parent,
+                        )?;
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    if let Ok(m) = std::fs::symlink_metadata(&target_path) {
+                        if m.file_type().is_symlink() {
+                            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                                "Refusing to overwrite pre-existing symlink '{}'",
+                                target_path.display()
+                            ))));
+                        }
+                        if m.is_file() {
+                            std::fs::remove_file(&target_path)?;
+                        }
+                    }
+                    let linked = allow_os_hardlink && std::fs::hard_link(src, &target_path).is_ok();
+                    if !linked {
+                        let src_len = std::fs::metadata(src)?.len();
+                        let new_total = total_extracted.checked_add(src_len).ok_or_else(|| {
+                            anyhow::Error::new(PkgSecurityError(
+                                "CPIO hardlink total byte overflow".into(),
+                            ))
+                        })?;
+                        if new_total > limits.max_total_bytes {
+                            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                                "CPIO archive total extracted bytes exceeded limit {} via hardlink copy",
+                                limits.max_total_bytes
+                            ))));
+                        }
+                        std::fs::copy(src, &target_path).with_context(|| {
+                            format!(
+                                "Failed hard linking `{}` to `{}`",
+                                target_path.display(),
+                                src.display()
+                            )
+                        })?;
+                        total_extracted = new_total;
+                    }
+                    if meta.pad_data {
+                        Self::skip_payload_padding(&mut reader, meta.filesize)?;
+                    }
+                    continue;
+                }
+
+                if let Some(parent) = target_path.parent() {
+                    crorust_common::boundary_archive::ensure_no_symlink_ancestors(
+                        &canonical_dest,
+                        parent,
+                    )?;
+                    std::fs::create_dir_all(parent)?;
+                }
+                if let Ok(m) = std::fs::symlink_metadata(&target_path) {
+                    if m.file_type().is_symlink() {
+                        return Err(anyhow::Error::new(PkgSecurityError(format!(
+                            "Refusing to overwrite pre-existing symlink '{}'",
+                            target_path.display()
+                        ))));
+                    }
+                }
+                let remaining_total = limits
+                    .max_total_bytes
+                    .checked_sub(total_extracted)
+                    .ok_or_else(|| {
+                        anyhow::Error::new(PkgSecurityError(format!(
+                            "CPIO archive total extracted bytes exceeded limit {}",
+                            limits.max_total_bytes
+                        )))
+                    })?;
+                let effective_cap = limits.max_entry_bytes.min(remaining_total);
+                if meta.filesize > effective_cap {
+                    return Err(anyhow::Error::new(PkgSecurityError(format!(
+                        "CPIO entry '{}' size {} exceeds extraction byte limit {}",
+                        clean, meta.filesize, effective_cap
+                    ))));
+                }
+
+                let mut out_file = std::fs::File::create(&target_path).with_context(|| {
+                    format!("Failed creating extracted file `{}`", target_path.display())
+                })?;
+
+                let mut take = (&mut reader).take(meta.filesize);
+                let copied = std::io::copy(&mut take, &mut out_file)?;
+                if copied > effective_cap {
+                    drop(out_file);
+                    let _ = std::fs::remove_file(&target_path);
+                    return Err(anyhow::Error::new(PkgSecurityError(format!(
+                        "CPIO entry '{}' exceeded extraction byte limit ({} > {} bytes)",
+                        clean, copied, effective_cap
+                    ))));
+                }
+                total_extracted += copied;
+                if meta.pad_data {
+                    Self::skip_payload_padding(&mut reader, meta.filesize)?;
+                }
+
+                if meta.filesize > 0 && meta.ino != 0 {
+                    seen_inodes.insert(meta.ino, target_path.clone());
+                }
+
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let safe_mode = meta.mode & 0o0777;
+                    if safe_mode != 0 {
+                        let perms = std::fs::Permissions::from_mode(safe_mode);
+                        let _ = std::fs::set_permissions(&target_path, perms);
+                    }
+                }
+            }
+        }
+
+        Self::resolve_symlinks(&canonical_dest, deferred_symlinks)?;
+        Ok(())
+    }
+
+    /// Check if path belongs to SDK documentation or manual pages that are not needed for compiling or linking.
+    pub fn is_skippable_sdk_entry(clean: &str) -> bool {
+        let p = clean.to_ascii_lowercase();
+        p.contains("/share/man/")
+            || p.starts_with("share/man/")
+            || p.starts_with("usr/share/man/")
+            || p.contains("/share/doc/")
+            || p.starts_with("share/doc/")
+            || p.starts_with("usr/share/doc/")
+            || p.contains("/share/info/")
+            || p.starts_with("share/info/")
+            || p.starts_with("usr/share/info/")
+    }
+
+    /// Checks if any segment of the relative entry path contains Windows-reserved characters:
+    /// `:`, `<`, `>`, `"`, `|`, `?`, `*`.
+    pub fn has_invalid_windows_filename_chars(clean: &str) -> bool {
+        clean.split(['/', '\\']).any(|segment| {
+            segment
+                .chars()
+                .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+        })
+    }
+
+    /// Consumes and discards payload data and padding for skipped archive entries.
+    fn skip_entry_payload<R: Read>(
+        reader: &mut R,
+        filesize: u64,
+        file_type: u32,
+        pad_data: bool,
+    ) -> Result<()> {
+        if file_type == 0o040000 {
+            // Directory: no payload
+            if pad_data {
+                Self::skip_payload_padding(reader, filesize)?;
+            }
+        } else {
+            // File or symlink: consume exact payload bytes
+            if filesize > 0 {
+                let mut take = reader.take(filesize);
+                std::io::copy(&mut take, &mut std::io::sink())?;
+            }
+            if pad_data {
+                Self::skip_payload_padding(reader, filesize)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_payload_padding<R: Read>(reader: &mut R, filesize: u64) -> Result<()> {
+        let pad = ((filesize + 3) & !3) - filesize;
+        if pad > 0 {
+            let mut pad_buf = [0u8; 4];
+            reader.read_exact(&mut pad_buf[..pad as usize])?;
+        }
+        Ok(())
+    }
+
+    fn resolve_symlinks(
+        canonical_dest: &Path,
+        mut deferred: Vec<(PathBuf, PathBuf)>,
+    ) -> Result<()> {
+        let mut created_links: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let max_passes = 12;
+        for _ in 0..max_passes {
+            if deferred.is_empty() {
+                break;
+            }
+            let mut remaining = Vec::new();
+
+            let prev_len = deferred.len();
+            for (link_path, target_rel) in deferred {
+                if let Ok(existing_meta) = std::fs::symlink_metadata(&link_path) {
+                    if existing_meta.file_type().is_dir() {
+                        return Err(anyhow::Error::new(PkgSecurityError(format!(
+                            "CPIO symlink '{}' conflicts with existing directory",
+                            link_path.display()
+                        ))));
+                    }
+                }
+                let validated_src =
+                    crorust_common::boundary_archive::validate_contained_symlink_target(
+                        canonical_dest,
+                        &link_path,
+                        &target_rel,
+                    )?;
+
+                if let Some(parent) = link_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+
+                let base_parent = link_path.parent().unwrap_or(Path::new("."));
+                #[cfg(windows)]
+                let target_clean = PathBuf::from(target_rel.to_string_lossy().replace('/', "\\"));
+                #[cfg(not(windows))]
+                let target_clean = PathBuf::from(target_rel.to_string_lossy().replace('\\', "/"));
+
+                let resolved = if validated_src.exists() {
+                    Some(validated_src.clone())
+                } else {
+                    crorust_common::case_fold_lookup(base_parent, &target_clean).filter(|p| {
+                        dunce::canonicalize(p)
+                            .map(|c| {
+                                crorust_common::boundary_archive::is_path_contained(
+                                    &c,
+                                    canonical_dest,
+                                )
+                            })
+                            .unwrap_or(false)
+                    })
+                };
+
+                let native_ok = {
+                    #[cfg(unix)]
+                    {
+                        if link_path.exists() || link_path.is_symlink() {
+                            let _ = std::fs::remove_file(&link_path);
+                            let _ = std::fs::remove_dir_all(&link_path);
+                        }
+                        std::os::unix::fs::symlink(&target_rel, &link_path).is_ok()
+                    }
+                    #[cfg(windows)]
+                    {
+                        if let Some(ref target) = resolved {
+                            if link_path.exists() || link_path.is_symlink() {
+                                let _ = std::fs::remove_file(&link_path);
+                                let _ = std::fs::remove_dir_all(&link_path);
+                            }
+                            if target.is_dir() {
+                                std::os::windows::fs::symlink_dir(&target_clean, &link_path).is_ok()
+                            } else {
+                                // For files on Windows (especially .tbd library stubs), materialize by copying
+                                // rather than relying on unprivileged NTFS symlinks which may not resolve across toolchains.
+                                false
+                            }
+                        } else {
+                            // Target does not exist on disk yet; defer to next pass
+                            false
+                        }
+                    }
+                    #[cfg(not(any(unix, windows)))]
+                    {
+                        false
+                    }
+                };
+
+                if native_ok {
+                    created_links.push((target_rel, link_path));
+                    continue;
+                }
+
+                if let Some(target) = resolved {
+                    if link_path.exists() || link_path.is_symlink() {
+                        let _ = std::fs::remove_file(&link_path);
+                        let _ = std::fs::remove_dir_all(&link_path);
+                    }
+                    if target.is_dir() {
+                        // Guard 1: Prevent copying an ancestor directory into its own descendant
+                        // (e.g. `Ruby.framework/Versions/2.6/Headers/ruby/ruby -> .`), which would
+                        // create a self-referential directory cycle when symlinks are materialized as copies.
+                        if let (Ok(canon_parent), Ok(canon_target)) = (
+                            dunce::canonicalize(base_parent),
+                            dunce::canonicalize(&target),
+                        ) {
+                            if crorust_common::boundary_archive::is_path_contained(
+                                &canon_parent,
+                                &canon_target,
+                            ) {
+                                continue;
+                            }
+                        }
+
+                        // Guard 2: Skip duplicating top-level `.sdk` directory aliases on Windows
+                        // (e.g. `MacOSX14.sdk -> MacOSX14.5.sdk`), since `find_named_sdk_directory`
+                        // locates the primary `MacOSX*.sdk` directory directly.
+                        let is_sdk_alias = link_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().ends_with(".sdk"))
+                            .unwrap_or(false)
+                            && target
+                                .file_name()
+                                .map(|n| n.to_string_lossy().ends_with(".sdk"))
+                                .unwrap_or(false);
+                        if is_sdk_alias {
+                            continue;
+                        }
+
+                        crorust_common::copy_dir_all(&target, &link_path)?;
+                    } else {
+                        std::fs::copy(&target, &link_path).with_context(|| {
+                            format!(
+                                "Failed copying resolved symlink `{}` to `{}`",
+                                target.display(),
+                                link_path.display()
+                            )
+                        })?;
+                    }
+                } else {
+                    remaining.push((link_path, target_rel));
+                }
+            }
+
+            if remaining.len() == prev_len {
+                for (link_path, target_rel) in remaining {
+                    tracing::warn!(
+                        "Dangling symlink in Apple package: `{}` -> `{}`",
+                        link_path.display(),
+                        target_rel.display()
+                    );
+                }
+                break;
+            }
+            deferred = remaining;
+        }
+
+        crorust_common::boundary_archive::verify_extracted_symlinks_contained(
+            canonical_dest,
+            &created_links,
+        )?;
+        Ok(())
+    }
+}

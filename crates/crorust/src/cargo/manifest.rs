@@ -63,7 +63,10 @@ impl CargoPackageManifest {
                 .context("Workspace member glob contains invalid UTF-8")?;
 
             for entry in glob::glob(glob_str)? {
-                let member_dir = entry?;
+                let member_dir = super::utils::canonicalize_safe_path(&entry?)?;
+                if self.is_excluded(&root, &member_dir)? {
+                    continue;
+                }
                 let toml_path = member_dir.join("Cargo.toml");
                 if toml_path.is_file() {
                     let member_manifest =
@@ -163,7 +166,7 @@ impl CargoPackageManifest {
             if let Some(glob_str) = full_glob.to_str() {
                 for candidate in glob::glob(glob_str)?.flatten() {
                     if let Ok(canon) = super::utils::canonicalize_safe_path(&candidate) {
-                        if canon == pkg_root {
+                        if pkg_root == canon || pkg_root.starts_with(&canon) {
                             return Ok(true);
                         }
                     }
@@ -262,5 +265,66 @@ mod tests {
         "#;
         let manifest: CargoPackageManifest = toml::from_str(toml_str).unwrap();
         assert_eq!(manifest.primary_bin_name(), Some("standalone"));
+    }
+
+    #[test]
+    fn test_workspace_default_members_relative_path_and_exclude_glob() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let ws_root = super::super::utils::canonicalize_safe_path(tmp.path())?;
+
+        // Workspace root with glob members, exclude, and relative-path default-members
+        // where directory name ("app-dir") differs from package name ("actual-app-pkg").
+        std::fs::write(
+            ws_root.join("Cargo.toml"),
+            r#"
+[workspace]
+members = ["crates/*"]
+exclude = ["crates/excluded-crate"]
+default-members = ["crates/app-dir"]
+"#,
+        )?;
+
+        let app_dir = ws_root.join("crates/app-dir");
+        std::fs::create_dir_all(&app_dir)?;
+        std::fs::write(
+            app_dir.join("Cargo.toml"),
+            "[package]\nname = \"actual-app-pkg\"\nversion = \"0.1.0\"\n",
+        )?;
+
+        let lib_dir = ws_root.join("crates/helper-lib");
+        std::fs::create_dir_all(&lib_dir)?;
+        std::fs::write(
+            lib_dir.join("Cargo.toml"),
+            "[package]\nname = \"helper-lib\"\nversion = \"0.1.0\"\n",
+        )?;
+
+        let excluded_dir = ws_root.join("crates/excluded-crate");
+        std::fs::create_dir_all(&excluded_dir)?;
+        std::fs::write(
+            excluded_dir.join("Cargo.toml"),
+            "[package]\nname = \"excluded-crate\"\nversion = \"0.1.0\"\n",
+        )?;
+
+        let ws_toml = ws_root.join("Cargo.toml");
+        let ws_manifest = CargoPackageManifest::deserialize_from_toml_file(&ws_toml)?;
+        let members = ws_manifest.resolve_workspace_members(&ws_root)?;
+
+        assert_eq!(members.len(), 2, "excluded-crate must be filtered out");
+        assert!(members.contains_key(&app_dir));
+        assert!(members.contains_key(&lib_dir));
+        assert!(!members.contains_key(&excluded_dir));
+
+        let (selected_path, selected_manifest) =
+            super::super::utils::locate_package_manifest_in_workspace(
+                &(ws_toml.clone(), ws_manifest.clone()),
+                (ws_toml, ws_manifest),
+                None,
+            )?;
+        assert_eq!(selected_path, app_dir.join("Cargo.toml"));
+        assert_eq!(
+            selected_manifest.package.as_ref().map(|p| p.name.as_str()),
+            Some("actual-app-pkg")
+        );
+        Ok(())
     }
 }

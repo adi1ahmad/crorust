@@ -52,6 +52,8 @@ pub struct SessionExecutionContext {
     pub(crate) verbose: bool,
     pub(crate) offline: bool,
     pub(crate) skip_artifact_verification: bool,
+    #[cfg(test)]
+    pub(crate) disable_host_sdk_discovery: bool,
 }
 
 impl SessionExecutionContext {
@@ -106,15 +108,23 @@ impl SessionExecutionContext {
 
         let build_dir = cargo.target_directory().join("crorust");
 
-        let opt = args.build_target.opt_for_mode(mode);
-        config.harmonize_with_cargo_package(
+        // Resolve target platform/environment (including iOS Device vs Simulator) before
+        // harmonizing manifest defaults so Info.plist and PackagingStamp reflect the true target.
+        let build_target = args.build_target.build_target_with_mode(&config, mode)?;
+        let custom_lib_name = cargo
+            .package_manifest_data()
+            .lib
+            .as_ref()
+            .and_then(|l| l.name.as_deref());
+        config.harmonize_with_cargo_package_for_target(
             package,
+            custom_lib_name,
             cargo.workspace_manifest_data(),
-            opt,
+            build_target.optimization_profile(),
+            build_target.target_apple_env(),
             cargo.package_root_path(),
             cargo.workspace_root_path(),
         )?;
-        let build_target = args.build_target.build_target_with_mode(&config, mode)?;
         let icon = config
             .app_icon(build_target.target_platform())
             .map(|icon| cargo.package_root_path().join(icon));
@@ -138,7 +148,26 @@ impl SessionExecutionContext {
             verbose,
             offline,
             skip_artifact_verification,
+            #[cfg(test)]
+            disable_host_sdk_discovery: false,
         })
+    }
+
+    pub(crate) fn host_sdk_discovery_enabled(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.disable_host_sdk_discovery
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_host_sdk_discovery_disabled(mut self) -> Self {
+        self.disable_host_sdk_discovery = true;
+        self
     }
 
     pub fn resolve_cache_dir_from_options(
@@ -291,21 +320,14 @@ impl SessionExecutionContext {
         let base_destination = if fmt.allows_multiarch_payload() {
             self.target_platform_dir()
         } else if target_platform == TargetPlatform::Web {
-            if let Some(custom_dist) = &self.manifest_config().web.dist {
-                if custom_dist.is_relative() {
-                    self.project_root_dir().join(custom_dist)
-                } else {
-                    custom_dist.clone()
-                }
-            } else {
-                self.project_root_dir()
-                    .join(".cache")
-                    .join("web-static")
-                    .join("dist")
-            }
-        } else {
-            let active_spec = self.build_target().iter_compile_targets().next().unwrap();
+            crate::packaging::web::resolve_web_dist_dir(
+                &self.manifest_config().web,
+                self.project_root_dir(),
+            )
+        } else if let Some(active_spec) = self.build_target().iter_compile_targets().next() {
             self.target_arch_dir(active_spec.target_arch())
+        } else {
+            self.target_platform_dir()
         };
         base_destination.join(format!("{}.{}", self.app_name(), fmt.file_extension()))
     }
@@ -345,29 +367,24 @@ impl SessionExecutionContext {
     }
 
     pub fn android_compile_sdk_version(&self) -> u32 {
-        let android_cfg = self.manifest_config().android_platform_config();
-        android_cfg
+        self.manifest_config()
+            .android_platform_config()
+            .resolved_sdk_levels()
             .compile_sdk
-            .or(android_cfg.manifest.compile_sdk_version)
-            .or(android_cfg.target_sdk)
-            .or(android_cfg.manifest.sdk.target_sdk_version)
-            .unwrap_or(35)
     }
 
     pub fn android_target_sdk_version(&self) -> u32 {
-        let android_cfg = self.manifest_config().android_platform_config();
-        android_cfg
+        self.manifest_config()
+            .android_platform_config()
+            .resolved_sdk_levels()
             .target_sdk
-            .or(android_cfg.manifest.sdk.target_sdk_version)
-            .unwrap_or(34)
     }
 
     pub fn android_min_sdk_version(&self) -> u32 {
-        let android_cfg = self.manifest_config().android_platform_config();
-        android_cfg
+        self.manifest_config()
+            .android_platform_config()
+            .resolved_sdk_levels()
             .min_sdk
-            .or(android_cfg.manifest.sdk.min_sdk_version)
-            .unwrap_or(21)
     }
 }
 

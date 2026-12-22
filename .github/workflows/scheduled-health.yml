@@ -1,0 +1,31 @@
+name: Scheduled Upstream Health Check
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-upstreams:
+    name: "Verify Upstream Toolchain URLs & xwin Crate Health"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Verify catalog.rs upstream SDK/NDK/JDK URLs
+        run: bash scripts/check-release-assets.sh
+
+      - name: Verify pinned xwin version is not yanked on crates.io
+        run: |
+          set -euo pipefail
+          XWIN_VER="$(grep -oE 'XWIN_VERSION_REQ[^"]*"\^?[0-9]+\.[0-9]+\.[0-9]+"' crates/crorust/src/download/xwin.rs | head -n1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')"
+          [[ -n "$XWIN_VER" ]] || { echo "FAIL: could not parse XWIN_VERSION_REQ from crates/crorust/src/download/xwin.rs" >&2; exit 1; }
+          curl -sSf -A "crorust-ci-health" "https://crates.io/api/v1/crates/xwin/${XWIN_VER}" \
+            | python3 -c "import json,sys; v=json.load(sys.stdin)['version']; assert not v['yanked'], f'xwin {v[\"num\"]} is yanked!'; print('OK: xwin', v['num'], 'active')"

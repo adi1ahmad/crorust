@@ -1,12 +1,11 @@
-use crate::download::catalog::{ArchiveKind, ExtractionPolicy, ToolArtifact, ToolCategory};
 use crate::download::{extract_atomic, VerifiableDownload};
+use crate::toolchain::catalog::{ArchiveKind, ExtractionPolicy, ToolArtifact, ToolCategory};
 use crate::SessionExecutionContext;
 use anyhow::Result;
 use reqwest::blocking::Client;
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use tar::Archive;
 use zstd::Decoder;
 
 /// Manages downloading, verification, caching, and atomic staging of external SDKs and tools.
@@ -29,16 +28,23 @@ pub struct ToolManager {
 impl ToolManager {
     /// Creates a new `ToolManager` configured from the active execution session context.
     pub fn new(env: &SessionExecutionContext) -> Result<Self> {
+        let client = crate::download::create_hardened_http_client()?;
+        Self::new_with_client(env, client)
+    }
+
+    /// Creates a new `ToolManager` reusing an existing hardened `reqwest::blocking::Client`.
+    pub fn new_with_client(env: &SessionExecutionContext, client: Client) -> Result<Self> {
         let host_triple = env.cargo_session().host_triple();
         let mirror_url = env.manifest_config().toolchain().mirror_url.clone();
         let is_offline =
             env.is_offline() || env.manifest_config().toolchain().is_offline_enforced();
         let skip_artifact_verification = env.skip_artifact_verification();
-        let mut mgr = Self::with_cache_dir(
+        let mut mgr = Self::with_cache_dir_and_client(
             env.cache_directory().to_path_buf(),
             host_triple,
             mirror_url,
             is_offline,
+            client,
         )?;
         mgr.skip_artifact_verification = skip_artifact_verification;
         Ok(mgr)
@@ -50,6 +56,18 @@ impl ToolManager {
         host_triple: &str,
         mirror_url: Option<String>,
         is_offline: bool,
+    ) -> Result<Self> {
+        let client = crate::download::create_hardened_http_client()?;
+        Self::with_cache_dir_and_client(cache_dir, host_triple, mirror_url, is_offline, client)
+    }
+
+    /// Initializes a `ToolManager` with an explicit cache path and a caller-supplied HTTP client.
+    pub fn with_cache_dir_and_client(
+        cache_dir: PathBuf,
+        host_triple: &str,
+        mirror_url: Option<String>,
+        is_offline: bool,
+        client: Client,
     ) -> Result<Self> {
         let cache_tools_dir = cache_dir.join("tools").join(host_triple);
         let cache_download_dir = cache_dir.join("download");
@@ -64,7 +82,7 @@ impl ToolManager {
             mirror_url,
             is_offline,
             skip_artifact_verification: false,
-            client: crate::download::create_hardened_http_client()?,
+            client,
             cache_tools_dir,
             cache_sysroots_dir,
             cache_download_dir,
@@ -80,14 +98,16 @@ impl ToolManager {
         match artifact.category {
             ToolCategory::Sysroot => cache_root
                 .join("sysroots")
-                .join(artifact.name)
-                .join(artifact.version),
-            ToolCategory::Ndk => Self::canonical_ndk_dir(cache_root, host_triple, artifact.version),
+                .join(artifact.name.as_ref())
+                .join(artifact.version.as_ref()),
+            ToolCategory::Ndk => {
+                Self::canonical_ndk_dir(cache_root, host_triple, artifact.version.as_ref())
+            }
             _ => cache_root
                 .join("tools")
                 .join(host_triple)
-                .join(artifact.name)
-                .join(artifact.version),
+                .join(artifact.name.as_ref())
+                .join(artifact.version.as_ref()),
         }
     }
 
@@ -104,13 +124,16 @@ impl ToolManager {
         match artifact.category {
             ToolCategory::Sysroot => self
                 .cache_sysroots_dir
-                .join(artifact.name)
-                .join(artifact.version),
-            ToolCategory::Ndk => self.cache_tools_dir.join("ndk").join(artifact.version),
+                .join(artifact.name.as_ref())
+                .join(artifact.version.as_ref()),
+            ToolCategory::Ndk => self
+                .cache_tools_dir
+                .join("ndk")
+                .join(artifact.version.as_ref()),
             _ => self
                 .cache_tools_dir
-                .join(artifact.name)
-                .join(artifact.version),
+                .join(artifact.name.as_ref())
+                .join(artifact.version.as_ref()),
         }
     }
 
@@ -121,7 +144,7 @@ impl ToolManager {
         }
 
         if artifact.category == ToolCategory::Sysroot {
-            let unversioned = self.cache_sysroots_dir.join(artifact.name);
+            let unversioned = self.cache_sysroots_dir.join(artifact.name.as_ref());
             if unversioned.join(".complete").exists() {
                 return Some(unversioned);
             }
@@ -161,60 +184,69 @@ impl ToolManager {
         let archive_name = artifact.archive_filename();
         let archive_file = self.cache_download_dir.join(archive_name);
 
-        let mut needs_download = !archive_file.exists();
-        if !needs_download && !self.skip_artifact_verification && !artifact.sha256.is_empty() {
-            if let Err(err) =
-                super::http::verify_file_digest_streaming(&archive_file, artifact.sha256)
-            {
-                let _ = std::fs::remove_file(&archive_file);
+        // Serialize archive verification & download across threads and processes.
+        super::atomic::with_tool_lock(&lock_dir, &format!("download-{archive_name}"), || {
+            if target_dir.join(".complete").exists() {
+                return Ok(());
+            }
+            let mut needs_download = !archive_file.exists();
+            if !needs_download && !self.skip_artifact_verification && !artifact.sha256.is_empty() {
+                if let Err(err) = super::http::verify_file_digest_streaming(
+                    &archive_file,
+                    artifact.sha256.as_ref(),
+                ) {
+                    let _ = std::fs::remove_file(&archive_file);
+                    if self.is_offline {
+                        anyhow::bail!(
+                            "Offline mode: cached archive `{}` failed digest verification: {err}",
+                            archive_file.display()
+                        );
+                    }
+                    tracing::warn!(
+                        archive = %archive_file.display(),
+                        error = %err,
+                        "Cached tool archive failed digest verification; re-downloading"
+                    );
+                    needs_download = true;
+                }
+            }
+
+            if needs_download {
                 if self.is_offline {
                     anyhow::bail!(
-                        "Offline mode: cached archive `{}` failed digest verification: {err}",
+                        "Offline build failed: Required tool `{}` version `{}` is not cached locally.\n\
+                         Expected location: {} (or pre-seeded archive: {})\n\
+                         Offline mode is enforced via manifest.toml (`toolchain.offline = true`) or `--offline` flag.\n\
+                         Please provision this tool on an internet-connected host or pre-seed the cache.",
+                        artifact.name,
+                        artifact.version,
+                        target_dir.display(),
                         archive_file.display()
                     );
                 }
-                tracing::warn!(
-                    archive = %archive_file.display(),
-                    error = %err,
-                    "Cached tool archive failed digest verification; re-downloading"
-                );
-                needs_download = true;
+                let expected_sha = if self.skip_artifact_verification || artifact.sha256.is_empty()
+                {
+                    if self.skip_artifact_verification {
+                        eprintln!(
+                            "\x1b[33m⚠️  [crorust] Supply Chain Notice: Verification bypassed for `{}` (--skip-artifact-verification active). Supply chain guarantees are reduced.\x1b[0m",
+                            artifact.name
+                        );
+                    }
+                    None
+                } else {
+                    Some(artifact.sha256.as_ref())
+                };
+                let verifier = VerifiableDownload::new(&download_url, expected_sha);
+                verifier.download(&self.client, &archive_file)?;
             }
-        }
-
-        if needs_download {
-            if self.is_offline {
-                anyhow::bail!(
-                    "Offline build failed: Required tool `{}` version `{}` is not cached locally.\n\
-                     Expected location: {} (or pre-seeded archive: {})\n\
-                     Offline mode is enforced via manifest.toml (`toolchain.offline = true`) or `--offline` flag.\n\
-                     Please provision this tool on an internet-connected host or pre-seed the cache.",
-                    artifact.name,
-                    artifact.version,
-                    target_dir.display(),
-                    archive_file.display()
-                );
-            }
-            let expected_sha = if self.skip_artifact_verification || artifact.sha256.is_empty() {
-                if self.skip_artifact_verification {
-                    eprintln!(
-                        "\x1b[33m⚠️  [crorust] Supply Chain Notice: Verification bypassed for `{}` (--skip-artifact-verification active). Supply chain guarantees are reduced.\x1b[0m",
-                        artifact.name
-                    );
-                }
-                None
-            } else {
-                Some(artifact.sha256)
-            };
-            let verifier = VerifiableDownload::new(&download_url, expected_sha);
-            verifier.download(&self.client, &archive_file)?;
-        }
+            Ok(())
+        })?;
 
         extract_atomic(
             &archive_file,
             target_dir,
             &lock_dir,
-            artifact.name,
+            artifact.name.as_ref(),
             |archive, staging| {
                 self.unpack_archive(archive, staging, artifact)?;
                 #[cfg(unix)]
@@ -309,29 +341,76 @@ impl ToolManager {
             .collect()
     }
 
-    pub fn ensure_dynamic_zip(&self, name: &str, url: &str, target_dir: &Path) -> Result<()> {
+    pub fn ensure_dynamic_zip(
+        &self,
+        name: &str,
+        url: &str,
+        target_dir: &Path,
+        expected_sha256: Option<&str>,
+    ) -> Result<()> {
         if target_dir.join(".complete").exists() {
             return Ok(());
         }
 
-        if self.is_offline {
-            anyhow::bail!(
-                "Offline build failed: Required archive `{}` is not cached locally.\n\
-                 Expected location: {}\n\
-                 Offline mode is enforced via manifest.toml (`toolchain.offline = true`) or `--offline` flag.",
-                name,
-                target_dir.display()
-            );
-        }
-
         let lock_dir = self.cache_dir.join("locks");
-        let archive_name = url.rsplit_once('/').map(|(_, f)| f).unwrap_or(name);
-        let archive_file = self.cache_download_dir.join(archive_name);
+        let archive_name = safe_archive_filename(url, name)?;
+        let archive_file = self.cache_download_dir.join(&archive_name);
+        let expected_sha = if self.skip_artifact_verification {
+            None
+        } else {
+            expected_sha256.filter(|s| !s.is_empty())
+        };
 
-        if !archive_file.exists() {
-            let verifier = VerifiableDownload::new(url, None);
-            verifier.download(&self.client, &archive_file)?;
-        }
+        super::atomic::with_tool_lock(&lock_dir, &format!("download-{archive_name}"), || {
+            if target_dir.join(".complete").exists() {
+                return Ok(());
+            }
+
+            let mut needs_download = !archive_file.exists();
+            if !needs_download {
+                if let Some(expected) = expected_sha {
+                    if let Err(err) =
+                        super::http::verify_file_digest_streaming(&archive_file, expected)
+                    {
+                        let _ = std::fs::remove_file(&archive_file);
+                        if self.is_offline {
+                            anyhow::bail!(
+                                "Offline mode: cached archive `{}` failed digest verification: {err}",
+                                archive_file.display()
+                            );
+                        }
+                        tracing::warn!(
+                            archive = %archive_file.display(),
+                            error = %err,
+                            "Cached dynamic archive failed digest verification; re-downloading"
+                        );
+                        needs_download = true;
+                    }
+                }
+            }
+
+            if needs_download {
+                if self.is_offline {
+                    anyhow::bail!(
+                        "Offline build failed: Required archive `{}` is not cached locally.\n\
+                         Expected location: {} (or pre-seeded archive: {})\n\
+                         Offline mode is enforced via manifest.toml (`toolchain.offline = true`) or `--offline` flag.",
+                        name,
+                        target_dir.display(),
+                        archive_file.display()
+                    );
+                }
+                if self.skip_artifact_verification {
+                    eprintln!(
+                        "\x1b[33m⚠️  [crorust] Supply Chain Notice: Verification bypassed for `{}` (--skip-artifact-verification active). Supply chain guarantees are reduced.\x1b[0m",
+                        name
+                    );
+                }
+                let verifier = VerifiableDownload::new(url, expected_sha);
+                verifier.download(&self.client, &archive_file)?;
+            }
+            Ok(())
+        })?;
 
         extract_atomic(
             &archive_file,
@@ -354,34 +433,34 @@ impl ToolManager {
             ArchiveKind::TarGz => {
                 let file = BufReader::new(File::open(archive_path)?);
                 let gz = flate2::read::GzDecoder::new(file);
-                let mut archive = Archive::new(gz);
-                self.unpack_tar_with_strip(
-                    &mut archive,
+                crorust_common::tar_archive::unpack_tar_reader_with_limits(
+                    gz,
                     staging_dir,
                     artifact.strip_components,
                     artifact.extraction_policy,
+                    crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
                 )?;
             }
             ArchiveKind::TarZst => {
                 let file = BufReader::new(File::open(archive_path)?);
                 let zst = Decoder::new(file)?;
-                let mut archive = Archive::new(zst);
-                self.unpack_tar_with_strip(
-                    &mut archive,
+                crorust_common::tar_archive::unpack_tar_reader_with_limits(
+                    zst,
                     staging_dir,
                     artifact.strip_components,
                     artifact.extraction_policy,
+                    crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
                 )?;
             }
             ArchiveKind::TarXz => {
                 let file = BufReader::new(File::open(archive_path)?);
                 let xz = xz2::read::XzDecoder::new(file);
-                let mut archive = Archive::new(xz);
-                self.unpack_tar_with_strip(
-                    &mut archive,
+                crorust_common::tar_archive::unpack_tar_reader_with_limits(
+                    xz,
                     staging_dir,
                     artifact.strip_components,
                     artifact.extraction_policy,
+                    crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
                 )?;
             }
             ArchiveKind::Zip => {
@@ -392,7 +471,18 @@ impl ToolManager {
                 )?;
             }
             ArchiveKind::RawBinary => {
-                let target_file = staging_dir.join(artifact.binary_rel_paths[0]);
+                let rel_path = artifact.binary_rel_paths.first().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "RawBinary tool artifact `{}` must declare at least one entry in `binary_rel_paths`",
+                        artifact.name
+                    )
+                })?;
+                anyhow::ensure!(
+                    !rel_path.is_empty(),
+                    "RawBinary tool artifact `{}` has an empty target path in `binary_rel_paths`",
+                    artifact.name
+                );
+                let target_file = staging_dir.join(rel_path);
                 if let Some(parent) = target_file.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
@@ -400,16 +490,6 @@ impl ToolManager {
             }
         }
         Ok(())
-    }
-
-    fn unpack_tar_with_strip<R: std::io::Read>(
-        &self,
-        archive: &mut Archive<R>,
-        staging_dir: &Path,
-        strip: usize,
-        policy: ExtractionPolicy,
-    ) -> Result<()> {
-        unpack_tar_archive_with_strip(archive, staging_dir, strip, policy)
     }
 
     #[cfg(unix)]
@@ -427,235 +507,33 @@ impl ToolManager {
     }
 }
 
-pub fn unpack_tar_archive_with_strip<R: std::io::Read>(
-    archive: &mut Archive<R>,
-    staging_dir: &Path,
-    strip: usize,
-    policy: ExtractionPolicy,
-) -> Result<()> {
-    use anyhow::Context;
-    use std::path::Component;
-
-    std::fs::create_dir_all(staging_dir).with_context(|| {
-        format!(
-            "Failed creating TAR staging directory `{}`",
-            staging_dir.display()
-        )
-    })?;
-    let canonical_staging = dunce::canonicalize(staging_dir).with_context(|| {
-        format!(
-            "Failed canonicalizing TAR staging directory `{}`",
-            staging_dir.display()
-        )
-    })?;
-
-    let skip_symlinks = policy.skip_symlinks_on_non_linux && !cfg!(target_os = "linux");
-    let skip_colons = policy.skip_colons_on_windows && cfg!(target_os = "windows");
-    let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut deferred_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let entry_type = entry.header().entry_type();
-        if skip_symlinks && entry_type == tar::EntryType::Symlink {
-            continue;
-        }
-        let path = entry.path()?;
-        if skip_colons {
-            if let Some(s) = path.to_str() {
-                if s.contains(':') {
-                    continue;
-                }
-            }
-        }
-        let mut stripped_path = PathBuf::new();
-        for comp in path.components().skip(strip) {
-            match comp {
-                Component::Normal(seg) => stripped_path.push(seg),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    anyhow::bail!(
-                        "Security violation: unsafe TAR entry path `{}` after stripping {} component(s)",
-                        path.display(),
-                        strip
-                    );
-                }
-            }
-        }
-        if stripped_path.as_os_str().is_empty() {
-            continue;
-        }
-        let out_path = canonical_staging.join(&stripped_path);
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
-            let canon_parent = dunce::canonicalize(parent).with_context(|| {
-                format!(
-                    "Failed canonicalizing TAR parent directory `{}`",
-                    parent.display()
-                )
-            })?;
-            anyhow::ensure!(
-                crorust_common::boundary_archive::is_path_contained(
-                    &canon_parent,
-                    &canonical_staging
-                ),
-                "Security violation: TAR entry `{}` escapes staging directory `{}`",
-                path.display(),
-                canonical_staging.display()
-            );
-        }
-
-        if entry_type.is_dir() {
-            std::fs::create_dir_all(&out_path)?;
-        } else if entry_type == tar::EntryType::Symlink {
-            if let Some(target) = entry.link_name()? {
-                deferred_symlinks.push((out_path, target.into_owned()));
-            }
-        } else if entry_type == tar::EntryType::Link {
-            if let Some(target) = entry.link_name()? {
-                deferred_hardlinks.push((out_path, target.into_owned()));
-            }
-        } else {
-            entry.unpack(&out_path)?;
-        }
-    }
-
-    for (hardlink_path, target_rel) in deferred_hardlinks {
-        let mut stripped_target = PathBuf::new();
-        for comp in target_rel.components().skip(strip) {
-            match comp {
-                Component::Normal(seg) => stripped_target.push(seg),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    anyhow::bail!(
-                        "Security violation: unsafe TAR hardlink target `{}` after stripping {} component(s)",
-                        target_rel.display(),
-                        strip
-                    );
-                }
-            }
-        }
-        let resolved_target = canonical_staging.join(&stripped_target);
-        if let Ok(canon_target) = dunce::canonicalize(&resolved_target) {
-            anyhow::ensure!(
-                crorust_common::boundary_archive::is_path_contained(
-                    &canon_target,
-                    &canonical_staging
-                ),
-                "Security violation: TAR hardlink target `{}` escapes staging directory",
-                canon_target.display()
-            );
-        }
-        if let Some(parent) = hardlink_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        if hardlink_path.exists() {
-            let _ = std::fs::remove_file(&hardlink_path);
-        }
-        if resolved_target.exists() {
-            if std::fs::hard_link(&resolved_target, &hardlink_path).is_err() {
-                std::fs::copy(&resolved_target, &hardlink_path)?;
-            }
-        } else {
-            tracing::warn!(
-                "Hardlink target missing in archive: `{}` -> `{}` (skipped)",
-                hardlink_path.display(),
-                resolved_target.display()
-            );
-        }
-    }
-
-    let mut created_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (symlink_path, target_rel) in deferred_symlinks {
-        let contained_target = crorust_common::boundary_archive::validate_contained_symlink_target(
-            &canonical_staging,
-            &symlink_path,
-            &target_rel,
-        )?;
-
-        if let Some(parent) = symlink_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let native_success = {
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&target_rel, &symlink_path).is_ok()
-            }
-            #[cfg(windows)]
-            {
-                let normalized_rel = PathBuf::from(
-                    target_rel
-                        .to_string_lossy()
-                        .replace('/', std::path::MAIN_SEPARATOR_STR),
-                );
-                if contained_target.is_dir() {
-                    std::os::windows::fs::symlink_dir(&normalized_rel, &symlink_path).is_ok()
-                } else {
-                    std::os::windows::fs::symlink_file(&normalized_rel, &symlink_path).is_ok()
-                }
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                false
-            }
-        };
-
-        if native_success {
-            created_symlinks.push((target_rel, symlink_path));
-            continue;
-        }
-
-        let normalized_rel = if cfg!(windows) {
-            PathBuf::from(
-                target_rel
-                    .to_string_lossy()
-                    .replace('/', std::path::MAIN_SEPARATOR_STR),
-            )
-        } else {
-            target_rel.clone()
-        };
-
-        let base_parent = symlink_path.parent().unwrap_or(Path::new("."));
-        let resolved_target = if contained_target.exists() {
-            Some(contained_target)
-        } else {
-            crorust_common::case_fold_lookup(base_parent, &normalized_rel).filter(|p| {
-                dunce::canonicalize(p)
-                    .map(|c| {
-                        crorust_common::boundary_archive::is_path_contained(&c, &canonical_staging)
-                    })
-                    .unwrap_or(false)
-            })
-        };
-
-        if let Some(target) = resolved_target {
-            tracing::debug!(
-                "Symlink unprivileged fallback: copying `{}` to `{}`",
-                target.display(),
-                symlink_path.display()
-            );
-            if target.is_dir() {
-                crorust_common::copy_dir_all(&target, &symlink_path)?;
-            } else {
-                std::fs::copy(&target, &symlink_path)?;
-            }
-        } else {
-            tracing::warn!(
-                "Dangling symlink in archive: `{}` -> `{}` (skipped)",
-                symlink_path.display(),
-                target_rel.display()
-            );
-        }
-    }
-
-    crorust_common::boundary_archive::verify_extracted_symlinks_contained(
-        &canonical_staging,
-        &created_symlinks,
-    )?;
-
-    Ok(())
+/// Extracts a safe local archive filename from `url` (stripping `?query` and `#fragment`),
+/// falling back to `fallback` if the URL has no path segment, and rejecting traversal or
+/// Windows-illegal characters.
+pub(crate) fn safe_archive_filename(url: &str, fallback: &str) -> Result<String> {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let candidate = without_query
+        .rsplit_once('/')
+        .map(|(_, seg)| seg)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    anyhow::ensure!(
+        !candidate.is_empty()
+            && candidate != "."
+            && candidate != ".."
+            && !candidate.contains('/')
+            && !candidate.contains('\\')
+            && !candidate.contains(':')
+            && !candidate.contains('\0'),
+        "Unsafe archive filename '{candidate}' derived from URL '{url}'"
+    );
+    Ok(candidate.to_string())
 }
+
+pub use crorust_common::tar_archive::{
+    unpack_tar_archive_with_limits, unpack_tar_archive_with_strip,
+};
 
 pub fn extract_any_archive_with_strip(
     archive_path: &Path,
@@ -684,29 +562,49 @@ pub fn extract_any_archive_with_strip(
     {
         let file = BufReader::new(File::open(archive_path)?);
         let xz = xz2::read::XzDecoder::new(file);
-        let mut archive = Archive::new(xz);
-        unpack_tar_archive_with_strip(&mut archive, staging_dir, strip, policy)
+        crorust_common::tar_archive::unpack_tar_reader_with_limits(
+            xz,
+            staging_dir,
+            strip,
+            policy,
+            crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
+        )
     } else if header.starts_with(b"\x28\xb5\x2f\xfd")
         || filename.ends_with(".tar.zst")
         || filename.ends_with(".zst")
     {
         let file = BufReader::new(File::open(archive_path)?);
         let zst = Decoder::new(file)?;
-        let mut archive = Archive::new(zst);
-        unpack_tar_archive_with_strip(&mut archive, staging_dir, strip, policy)
+        crorust_common::tar_archive::unpack_tar_reader_with_limits(
+            zst,
+            staging_dir,
+            strip,
+            policy,
+            crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
+        )
     } else if header.starts_with(b"\x1f\x8b")
         || filename.ends_with(".tar.gz")
         || filename.ends_with(".tgz")
     {
         let file = BufReader::new(File::open(archive_path)?);
         let gz = flate2::read::GzDecoder::new(file);
-        let mut archive = Archive::new(gz);
-        unpack_tar_archive_with_strip(&mut archive, staging_dir, strip, policy)
+        crorust_common::tar_archive::unpack_tar_reader_with_limits(
+            gz,
+            staging_dir,
+            strip,
+            policy,
+            crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
+        )
     } else {
         // Fallback: try tar archive directly, or zip
         if let Ok(file) = File::open(archive_path) {
-            let mut archive = Archive::new(BufReader::new(file));
-            match unpack_tar_archive_with_strip(&mut archive, staging_dir, strip, policy) {
+            match crorust_common::tar_archive::unpack_tar_reader_with_limits(
+                BufReader::new(file),
+                staging_dir,
+                strip,
+                policy,
+                crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
+            ) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
                     let msg = format!("{err:#}");
@@ -731,6 +629,7 @@ pub fn extract_any_archive_with_strip(
 mod security_tests {
     use super::*;
     use std::io::Cursor;
+    use tar::Archive;
 
     fn build_raw_tar_entry(
         path: &str,
@@ -842,10 +741,10 @@ mod security_tests {
         )?;
         let artifact = ToolArtifact {
             category: ToolCategory::PlatformTools,
-            name: "platforms/android-dynamic",
-            version: "36",
-            url: "https://example.invalid/platform-36.zip",
-            sha256: "",
+            name: std::borrow::Cow::Borrowed("platforms/android-dynamic"),
+            version: std::borrow::Cow::Borrowed("36"),
+            url: std::borrow::Cow::Borrowed("https://example.invalid/platform-36.zip"),
+            sha256: std::borrow::Cow::Borrowed(""),
             archive_kind: ArchiveKind::Zip,
             strip_components: 1,
             binary_rel_paths: &["android.jar"],
@@ -866,6 +765,126 @@ mod security_tests {
         // Missing binary must still fail
         std::fs::remove_file(custom_dir.join("android.jar"))?;
         assert!(mgr.verify_installed_tool(&artifact, &custom_dir).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_tar_bomb_and_symlink_over_dir_rejected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        // 1. TAR bomb exceeding max_entry_bytes must error and delete partial file
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let payload = vec![0u8; 32 * 1024];
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o6755);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, "huge.bin", &payload[..])?;
+            builder.finish()?;
+        }
+        let limits = crorust_common::ArchiveExtractionLimits {
+            max_entry_bytes: 4096,
+            max_total_bytes: 8192,
+            max_entries: 16,
+        };
+        let stage_bomb = dir.path().join("stage_bomb");
+        let mut archive = Archive::new(Cursor::new(&tar_buf));
+        let err = unpack_tar_archive_with_limits(
+            &mut archive,
+            &stage_bomb,
+            0,
+            ExtractionPolicy::default(),
+            limits,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeded extraction byte limit"));
+        assert!(!stage_bomb.join("huge.bin").exists());
+
+        // 2. Deferred TAR symlink conflicting with existing directory must be rejected
+        let mut sym_tar = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut sym_tar);
+            let mut fhdr = tar::Header::new_gnu();
+            fhdr.set_size(4);
+            fhdr.set_mode(0o644);
+            fhdr.set_cksum();
+            builder.append_data(&mut fhdr, "real_dir/file.txt", &b"data"[..])?;
+
+            let mut shdr = tar::Header::new_gnu();
+            shdr.set_entry_type(tar::EntryType::Symlink);
+            shdr.set_size(0);
+            shdr.set_mode(0o777);
+            builder.append_link(&mut shdr, "real_dir", "other")?;
+            builder.finish()?;
+        }
+        let stage_sym = dir.path().join("stage_sym");
+        let mut sym_archive = Archive::new(Cursor::new(&sym_tar));
+        let err = unpack_tar_archive_with_limits(
+            &mut sym_archive,
+            &stage_sym,
+            0,
+            ExtractionPolicy::default(),
+            crorust_common::ArchiveExtractionLimits::DEFAULT,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("conflicts with existing directory"),
+            "unexpected error: {err}"
+        );
+        assert!(stage_sym.join("real_dir/file.txt").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn test_unpack_raw_binary_rejects_empty_binary_rel_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mgr = ToolManager::with_cache_dir(
+            dir.path().to_path_buf(),
+            "x86_64-unknown-linux-gnu",
+            None,
+            true,
+        )?;
+        let raw_file = dir.path().join("tool.bin");
+        std::fs::write(&raw_file, b"binary-payload")?;
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&staging)?;
+
+        // Empty `binary_rel_paths` must return an error instead of panicking on index 0.
+        let empty_paths_artifact = ToolArtifact {
+            category: ToolCategory::PlatformTools,
+            name: std::borrow::Cow::Borrowed("empty-raw"),
+            version: std::borrow::Cow::Borrowed("1.0"),
+            url: std::borrow::Cow::Borrowed("https://example.invalid/tool.bin"),
+            sha256: std::borrow::Cow::Borrowed(""),
+            archive_kind: ArchiveKind::RawBinary,
+            strip_components: 0,
+            binary_rel_paths: &[],
+            extraction_policy: ExtractionPolicy::default(),
+        };
+        let err = mgr
+            .unpack_archive(&raw_file, &staging, &empty_paths_artifact)
+            .expect_err("RawBinary with empty binary_rel_paths must error");
+        assert!(
+            err.to_string().contains("binary_rel_paths"),
+            "unexpected error: {err}"
+        );
+
+        // An empty string entry must also be rejected cleanly.
+        let blank_path_artifact = ToolArtifact {
+            binary_rel_paths: &[""],
+            ..empty_paths_artifact
+        };
+        let err = mgr
+            .unpack_archive(&raw_file, &staging, &blank_path_artifact)
+            .expect_err("RawBinary with blank target path must error");
+        assert!(
+            err.to_string().contains("empty target path"),
+            "unexpected error: {err}"
+        );
 
         Ok(())
     }

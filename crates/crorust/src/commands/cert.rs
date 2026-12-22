@@ -1,14 +1,62 @@
+use crate::apple_notary::jwt::{mint_es256_jwt, AppleApiKeyConfig};
+use crate::apple_notary::s3_sigv4::unix_secs_to_utc_ymd_hms;
 use anyhow::{bail, Context, Result};
-use clap::Subcommand;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use clap::{Subcommand, ValueEnum};
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+use zeroize::Zeroizing;
 
-#[cfg(feature = "platform-apple")]
-use app_store_connect::certs_api::CertificateType;
+const APP_STORE_CONNECT_CERTS_URL: &str = "https://api.appstoreconnect.apple.com/v1/certificates";
+
+/// Apple App Store Connect certificate types matching the exact CLI names
+/// previously exposed by `app-store-connect`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CertificateType {
+    #[value(name = "development")]
+    Development,
+    #[value(name = "distribution")]
+    Distribution,
+    #[value(name = "ios-development")]
+    IosDevelopment,
+    #[value(name = "ios-distribution")]
+    IosDistribution,
+    #[value(name = "mac-app-distribution")]
+    MacAppDistribution,
+    #[value(name = "mac-installer-distribution")]
+    MacInstallerDistribution,
+    #[value(name = "mac-app-development")]
+    MacAppDevelopment,
+    #[value(name = "developer-id-k-ext")]
+    DeveloperIdKext,
+    #[value(name = "developer-id-application")]
+    DeveloperIdApplication,
+    #[value(name = "developer-id-installer")]
+    DeveloperIdInstaller,
+}
+
+impl CertificateType {
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Development => "DEVELOPMENT",
+            Self::Distribution => "DISTRIBUTION",
+            Self::IosDevelopment => "IOS_DEVELOPMENT",
+            Self::IosDistribution => "IOS_DISTRIBUTION",
+            Self::MacAppDistribution => "MAC_APP_DISTRIBUTION",
+            Self::MacInstallerDistribution => "MAC_INSTALLER_DISTRIBUTION",
+            Self::MacAppDevelopment => "MAC_APP_DEVELOPMENT",
+            Self::DeveloperIdKext => "DEVELOPER_ID_KEXT",
+            Self::DeveloperIdApplication => "DEVELOPER_ID_APPLICATION",
+            Self::DeveloperIdInstaller => "DEVELOPER_ID_INSTALLER",
+        }
+    }
+}
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CertSubcommand {
     /// Generate an Apple App Store Connect unified API key JSON from a private key (.p8)
-    #[cfg(feature = "platform-apple")]
     #[clap(name = "apple-api-key")]
     CreateAppleApiKey {
         /// App Store Connect Issuer ID (UUID)
@@ -29,7 +77,6 @@ pub enum CertSubcommand {
     },
 
     /// Fetch and generate an Apple code-signing certificate using an App Store Connect API key
-    #[cfg(feature = "platform-apple")]
     #[clap(name = "apple-cert")]
     GenerateAppleCert {
         /// Path to the App Store Connect API key JSON
@@ -40,7 +87,11 @@ pub enum CertSubcommand {
         #[clap(long)]
         r#type: CertificateType,
 
-        /// Destination path to write the generated PEM certificate
+        /// Optional path to an existing PKCS#8 RSA-2048 private key PEM (if omitted, generates a fresh key via host `openssl`)
+        #[clap(long)]
+        private_key: Option<PathBuf>,
+
+        /// Destination path to write the generated PEM certificate bundle
         #[clap(long)]
         pem: PathBuf,
     },
@@ -67,7 +118,6 @@ pub enum CertSubcommand {
 
 pub fn run(action: CertSubcommand) -> Result<()> {
     match action {
-        #[cfg(feature = "platform-apple")]
         CertSubcommand::CreateAppleApiKey {
             issuer_id,
             key_id,
@@ -81,13 +131,13 @@ pub fn run(action: CertSubcommand) -> Result<()> {
             );
         }
 
-        #[cfg(feature = "platform-apple")]
         CertSubcommand::GenerateAppleCert {
             api_key,
             r#type,
+            private_key,
             pem,
         } => {
-            app_store_connect::certs_api::generate_signing_certificate(&api_key, r#type, &pem)?;
+            generate_signing_certificate(&api_key, r#type, private_key.as_deref(), &pem)?;
             println!(
                 "Successfully generated Apple signing certificate at: {}",
                 pem.display()
@@ -111,17 +161,175 @@ pub fn create_apple_api_key(
     private_key: &Path,
     api_key: &Path,
 ) -> Result<()> {
-    #[cfg(feature = "platform-apple")]
-    {
-        app_store_connect::UnifiedApiKey::from_ecdsa_pem_path(issuer_id, key_id, private_key)?
-            .write_json_file(api_key)?;
-        Ok(())
+    let pem_text = Zeroizing::new(std::fs::read_to_string(private_key).with_context(|| {
+        format!(
+            "Failed reading App Store Connect .p8 private key at {}",
+            private_key.display()
+        )
+    })?);
+    crorust_common::crypto::pki::validate_p256_pkcs8_pem(&pem_text).with_context(|| {
+        format!(
+            "Invalid ECDSA P-256 PKCS#8 private key in {}",
+            private_key.display()
+        )
+    })?;
+
+    let cfg = AppleApiKeyConfig {
+        issuer_id: issuer_id.to_string(),
+        key_id: key_id.to_string(),
+        private_key: pem_text,
+    };
+    cfg.write_json_file(api_key)?;
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateCertificateResponse {
+    data: CreateCertificateData,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateCertificateData {
+    attributes: CreateCertificateAttributes,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateCertificateAttributes {
+    certificate_content: String,
+}
+
+pub fn generate_signing_certificate(
+    api_key_path: &Path,
+    cert_type: CertificateType,
+    private_key_path: Option<&Path>,
+    out_pem: &Path,
+) -> Result<()> {
+    let api_key = AppleApiKeyConfig::from_json_path(api_key_path)?;
+
+    let private_key_pem = Zeroizing::new(match private_key_path {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("Failed reading private key PEM from {}", path.display()))?,
+        None => generate_rsa2048_pkcs8_via_openssl()?,
+    });
+    let private_key_der = decode_first_pem_block(&private_key_pem, "PRIVATE KEY")
+        .context("Failed decoding PKCS#8 PRIVATE KEY PEM block")?;
+
+    let csr_der =
+        crorust_common::crypto::pki::build_pkcs10_csr_der(&private_key_der, "CroRust Code Signing")
+            .context("Failed building PKCS#10 CSR from private key")?;
+    let csr_pem = encode_pem_block("CERTIFICATE REQUEST", &csr_der);
+
+    let jwt = mint_es256_jwt(&api_key)?;
+    let client = crate::download::http::create_http_client_with_timeout(Duration::from_secs(60))?;
+    let payload = serde_json::json!({
+        "data": {
+            "type": "certificates",
+            "attributes": {
+                "certificateType": cert_type.as_api_str(),
+                "csrContent": csr_pem,
+            }
+        }
+    });
+
+    let resp = client
+        .post(APP_STORE_CONNECT_CERTS_URL)
+        .bearer_auth(jwt.token.as_str())
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&payload)?)
+        .send()
+        .context("Failed sending certificate signing request to App Store Connect")?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    anyhow::ensure!(
+        status.is_success(),
+        "App Store Connect POST /v1/certificates failed with HTTP {status}:\n{body}"
+    );
+
+    let parsed: CreateCertificateResponse = serde_json::from_str(&body)
+        .context("Failed parsing App Store Connect certificate response JSON")?;
+    let cert_der = STANDARD
+        .decode(parsed.data.attributes.certificate_content.trim())
+        .context("Failed base64-decoding returned certificateContent DER")?;
+    let cert_pem = encode_pem_block("CERTIFICATE", &cert_der);
+
+    write_signing_pem_bundle(out_pem, &private_key_pem, &cert_pem)
+}
+
+fn write_signing_pem_bundle(out_pem: &Path, private_key_pem: &str, cert_pem: &str) -> Result<()> {
+    let combined = Zeroizing::new(format!("{}\n{}", private_key_pem.trim_end(), cert_pem));
+    crorust_common::fs::write_secret_file(out_pem, combined.as_bytes()).with_context(|| {
+        format!(
+            "Failed writing signing key + certificate PEM to {}",
+            out_pem.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn generate_rsa2048_pkcs8_via_openssl() -> Result<String> {
+    let openssl = which::which("openssl").context(
+        "Host `openssl` binary not found in PATH. Install OpenSSL or pass an existing RSA-2048 PKCS#8 private key via `--private-key <PATH>`.",
+    )?;
+    let output = crorust_common::create_platform_command(&openssl)
+        .args([
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+        ])
+        .output()
+        .context("Failed invoking `openssl genpkey` to generate RSA-2048 private key")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "`openssl genpkey` failed (exit {:?}): {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).context("`openssl genpkey` emitted non-UTF-8 output")
+}
+
+fn encode_pem_block(label: &str, der: &[u8]) -> String {
+    let b64 = STANDARD.encode(der);
+    let mut out = format!("-----BEGIN {label}-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).expect("base64 is valid ASCII"));
+        out.push('\n');
     }
-    #[cfg(not(feature = "platform-apple"))]
-    {
-        let _ = (issuer_id, key_id, private_key, api_key);
-        bail!("Apple platform features are disabled in this build");
+    out.push_str(&format!("-----END {label}-----\n"));
+    out
+}
+
+fn decode_first_pem_block(pem_text: &str, required_label_substring: &str) -> Result<Vec<u8>> {
+    let mut in_block = false;
+    let mut b64 = String::new();
+    for line in pem_text.lines() {
+        let trimmed = line.trim();
+        if !in_block {
+            if trimmed.starts_with("-----BEGIN ")
+                && trimmed.ends_with("-----")
+                && trimmed.contains(required_label_substring)
+            {
+                in_block = true;
+            }
+        } else if trimmed.starts_with("-----END ") {
+            return STANDARD
+                .decode(b64.as_bytes())
+                .context("Invalid base64 inside PEM block");
+        } else {
+            b64.push_str(trimmed);
+        }
     }
+    bail!("No PEM block matching '{required_label_substring}' found")
+}
+
+fn format_unix_utc_iso8601(unix_secs: i64) -> String {
+    if unix_secs < 0 {
+        return format!("{unix_secs} (unix)");
+    }
+    let (y, m, d, h, min, s) = unix_secs_to_utc_ymd_hms(unix_secs as u64);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{s:02}Z")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,57 +346,26 @@ pub struct CertificateSummary {
 }
 
 pub fn parse_certificate_summaries(bytes: &[u8]) -> Result<Vec<CertificateSummary>> {
-    use sha1::Sha1;
-    use sha2::{Digest, Sha256};
-    use x509_certificate::X509Certificate;
+    let encoding = match std::str::from_utf8(bytes) {
+        Ok(text) if text.contains("-----BEGIN CERTIFICATE-----") => "PEM",
+        _ => "DER",
+    };
 
-    let (encoding, certs): (&'static str, Vec<(Vec<u8>, X509Certificate)>) =
-        if let Ok(pem_str) = std::str::from_utf8(bytes) {
-            if pem_str.contains("-----BEGIN") {
-                let parsed_pems = pem::parse_many(pem_str)
-                    .context("Failed to parse PEM blocks from certificate file")?;
-                let mut out = Vec::new();
-                for block in parsed_pems {
-                    if block.tag.contains("CERTIFICATE") {
-                        let cert = X509Certificate::from_der(&block.contents)
-                            .context("Failed to decode X.509 DER inside PEM block")?;
-                        out.push((block.contents, cert));
-                    }
-                }
-                anyhow::ensure!(!out.is_empty(), "PEM input contains no CERTIFICATE blocks");
-                ("PEM", out)
-            } else {
-                let cert = X509Certificate::from_der(bytes)
-                    .context("Failed to decode X.509 DER certificate")?;
-                ("DER", vec![(bytes.to_vec(), cert)])
-            }
-        } else {
-            let cert = X509Certificate::from_der(bytes)
-                .context("Failed to decode X.509 DER certificate")?;
-            ("DER", vec![(bytes.to_vec(), cert)])
-        };
-
-    let summaries = certs
+    let parsed = crorust_common::crypto::pki::parse_x509_certificate_summaries(bytes)?;
+    Ok(parsed
         .into_iter()
-        .map(|(der_bytes, cert)| {
-            let sha256_fingerprint = hex::encode(Sha256::digest(&der_bytes));
-            let sha1_fingerprint = hex::encode(Sha1::digest(&der_bytes));
-            let validity = &cert.as_ref().tbs_certificate.validity;
-            CertificateSummary {
-                encoding,
-                subject: cert.subject_name().user_friendly_str().unwrap_or_default(),
-                issuer: cert.issuer_name().user_friendly_str().unwrap_or_default(),
-                serial: hex::encode(cert.serial_number_asn1().as_slice()),
-                not_before: format!("{:?}", validity.not_before),
-                not_after: format!("{:?}", validity.not_after),
-                key_algorithm: cert.key_algorithm().map(|alg| alg.to_string()),
-                sha256_fingerprint,
-                sha1_fingerprint,
-            }
+        .map(|s| CertificateSummary {
+            encoding,
+            subject: s.subject,
+            issuer: s.issuer,
+            serial: s.serial_hex,
+            not_before: format_unix_utc_iso8601(s.not_before_utc),
+            not_after: format_unix_utc_iso8601(s.not_after_utc),
+            key_algorithm: Some(s.key_algorithm),
+            sha256_fingerprint: s.sha256_fingerprint,
+            sha1_fingerprint: s.sha1_fingerprint,
         })
-        .collect();
-
-    Ok(summaries)
+        .collect())
 }
 
 pub fn parse_certificate_summary(bytes: &[u8]) -> Result<CertificateSummary> {
@@ -271,6 +448,98 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_certificate_type_cli_names_and_api_strings() {
+        let cases = [
+            ("development", CertificateType::Development, "DEVELOPMENT"),
+            (
+                "distribution",
+                CertificateType::Distribution,
+                "DISTRIBUTION",
+            ),
+            (
+                "ios-development",
+                CertificateType::IosDevelopment,
+                "IOS_DEVELOPMENT",
+            ),
+            (
+                "ios-distribution",
+                CertificateType::IosDistribution,
+                "IOS_DISTRIBUTION",
+            ),
+            (
+                "mac-app-distribution",
+                CertificateType::MacAppDistribution,
+                "MAC_APP_DISTRIBUTION",
+            ),
+            (
+                "mac-installer-distribution",
+                CertificateType::MacInstallerDistribution,
+                "MAC_INSTALLER_DISTRIBUTION",
+            ),
+            (
+                "mac-app-development",
+                CertificateType::MacAppDevelopment,
+                "MAC_APP_DEVELOPMENT",
+            ),
+            (
+                "developer-id-k-ext",
+                CertificateType::DeveloperIdKext,
+                "DEVELOPER_ID_KEXT",
+            ),
+            (
+                "developer-id-application",
+                CertificateType::DeveloperIdApplication,
+                "DEVELOPER_ID_APPLICATION",
+            ),
+            (
+                "developer-id-installer",
+                CertificateType::DeveloperIdInstaller,
+                "DEVELOPER_ID_INSTALLER",
+            ),
+        ];
+
+        for (cli_name, expected_variant, expected_api) in cases {
+            let parsed = CertificateType::from_str(cli_name, true)
+                .unwrap_or_else(|e| panic!("failed parsing CLI name `{cli_name}`: {e}"));
+            assert_eq!(parsed, expected_variant);
+            assert_eq!(parsed.as_api_str(), expected_api);
+        }
+    }
+
+    #[test]
+    fn test_create_apple_api_key_validates_p256_and_writes_json() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p256 = crorust_common::IdentityKeypair::test_ecdsa_p256_identity();
+        let p8_path = tmp.path().join("AuthKey.p8");
+        let p8_pem = encode_pem_block("PRIVATE KEY", p256.private_key_pkcs8_der());
+        std::fs::write(&p8_path, &p8_pem)?;
+
+        let out_json = tmp.path().join("api_key.json");
+        create_apple_api_key(
+            "11111111-2222-3333-4444-555555555555",
+            "KEY1234567",
+            &p8_path,
+            &out_json,
+        )?;
+
+        let loaded = AppleApiKeyConfig::from_json_path(&out_json)?;
+        assert_eq!(loaded.issuer_id, "11111111-2222-3333-4444-555555555555");
+        assert_eq!(loaded.key_id, "KEY1234567");
+        assert_eq!(loaded.private_key.as_str(), p8_pem);
+
+        // Non-P-256 key (e.g., RSA) must be rejected.
+        let rsa = crorust_common::IdentityKeypair::debug_identity();
+        let bad_p8 = tmp.path().join("rsa.p8");
+        std::fs::write(
+            &bad_p8,
+            encode_pem_block("PRIVATE KEY", rsa.private_key_pkcs8_der()),
+        )?;
+        assert!(create_apple_api_key("iss", "kid", &bad_p8, &out_json).is_err());
+
+        Ok(())
+    }
+
+    #[test]
     fn test_cert_inspect_parses_builtin_debug_pem_and_der() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let pem_path = tmp.path().join("debug.pem");
@@ -297,15 +566,12 @@ mod tests {
             .all(|c| c.is_ascii_hexdigit()));
 
         let pem_text = std::str::from_utf8(&pem_bytes)?;
-        let cert_block = pem::parse_many(pem_text)?
-            .into_iter()
-            .find(|b| b.tag.contains("CERTIFICATE"))
-            .expect("debug.pem should contain CERTIFICATE");
+        let cert_der = decode_first_pem_block(pem_text, "CERTIFICATE")?;
         let der_path = tmp.path().join("debug.der");
-        std::fs::write(&der_path, &cert_block.contents)?;
+        std::fs::write(&der_path, &cert_der)?;
         inspect_certificate(&der_path)?;
 
-        let der_summary = parse_certificate_summary(&cert_block.contents)?;
+        let der_summary = parse_certificate_summary(&cert_der)?;
         assert_eq!(der_summary.encoding, "DER");
         assert_eq!(der_summary.subject, pem_summary.subject);
         assert_eq!(der_summary.issuer, pem_summary.issuer);
@@ -315,6 +581,24 @@ mod tests {
             der_summary.sha256_fingerprint,
             pem_summary.sha256_fingerprint
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_signing_pem_bundle_creates_0600_mode() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir()?;
+        let out_pem = tmp.path().join("nested").join("signing.pem");
+        write_signing_pem_bundle(
+            &out_pem,
+            "-----BEGIN PRIVATE KEY-----\nTEST\n-----END PRIVATE KEY-----\n",
+            "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n",
+        )?;
+
+        let mode = std::fs::metadata(&out_pem)?.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         Ok(())
     }
 }

@@ -106,6 +106,7 @@ impl TargetDevice {
                     )
                 })
             } else {
+                validate_desktop_host_match(target_platform, TargetPlatform::detect_host()?)?;
                 Ok(Self::host())
             }
         } else if let Some(first_target) = connected.into_iter().next() {
@@ -331,6 +332,19 @@ impl TargetDevice {
     }
 }
 
+pub(crate) fn validate_desktop_host_match(
+    target_platform: TargetPlatform,
+    host_platform: TargetPlatform,
+) -> Result<()> {
+    if target_platform != host_platform {
+        bail!(
+            "Cannot execute `{target_platform}` desktop application directly on `{host_platform}` host. \
+             Use `crorust build -p {target_platform}` to cross-compile and package artifacts instead."
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +372,25 @@ mod tests {
         if TargetDevice::list_connected_targets().unwrap().is_empty() {
             assert!(dev.targets_current_host());
         }
+    }
+
+    #[test]
+    fn test_validate_desktop_host_match_rejects_foreign_desktop() {
+        assert!(validate_desktop_host_match(TargetPlatform::Linux, TargetPlatform::Linux).is_ok());
+        assert!(
+            validate_desktop_host_match(TargetPlatform::Windows, TargetPlatform::Windows).is_ok()
+        );
+
+        let err = validate_desktop_host_match(TargetPlatform::Windows, TargetPlatform::Linux)
+            .expect_err("running Windows desktop target on Linux host must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("crorust build -p windows"),
+            "error should guide user to `crorust build -p windows`, got: {msg}"
+        );
+
+        let err_mac = validate_desktop_host_match(TargetPlatform::Macos, TargetPlatform::Linux)
+            .expect_err("running macOS desktop target on Linux host must fail");
+        assert!(err_mac.to_string().contains("crorust build -p macos"));
     }
 }

@@ -1,10 +1,52 @@
 use super::{PackagingContext, PackagingOutput, PlatformPackager};
+use crate::config::WebPlatformConfig;
 use crate::core::env::SessionExecutionContext;
 use crate::core::target::{TargetOpt, TargetPlatform};
 use crate::packaging_cache::{IncrementalDecision, PackagingStamp};
 use anyhow::{Context, Result};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Returns `true` if `project_root` contains a Trunk entrypoint (`Trunk.toml` or `index.html`).
+pub fn has_trunk_project(project_root: &Path) -> bool {
+    project_root.join("Trunk.toml").exists() || project_root.join("index.html").exists()
+}
+
+/// Locates the `trunk` executable on `PATH`, returning an actionable installation hint if missing.
+pub fn find_trunk_binary(action: &str) -> Result<PathBuf> {
+    which::which("trunk").map_err(|_| {
+        anyhow::anyhow!(
+            "{action} web applications requires `trunk` to be installed on PATH.\n\
+             Install via:\n\
+               cargo install trunk\n\
+             Or via your host package manager:\n\
+               Linux:   cargo install trunk\n\
+               macOS:   brew install trunk\n\
+               Windows: winget install trunk.trunk\n\
+             Or ensure Trunk.toml / index.html exists in the project root."
+        )
+    })
+}
+
+/// Default web static distribution directory under `<project_root>/.cache/web-static/dist`.
+pub fn default_web_dist_dir(project_root: &Path) -> PathBuf {
+    project_root.join(".cache").join("web-static").join("dist")
+}
+
+/// Resolves the web distribution directory from `[web].dist` (relative to `project_root`),
+/// falling back to `default_web_dist_dir(project_root)`.
+pub fn resolve_web_dist_dir(config: &WebPlatformConfig, project_root: &Path) -> PathBuf {
+    match &config.dist {
+        Some(custom_dist) => {
+            if custom_dist.is_relative() {
+                project_root.join(custom_dist)
+            } else {
+                custom_dist.clone()
+            }
+        }
+        None => default_web_dist_dir(project_root),
+    }
+}
 
 #[derive(Default)]
 pub struct WebPackager;
@@ -39,21 +81,7 @@ impl PlatformPackager for WebPackager {
         _decision: IncrementalDecision,
         _stamp: PackagingStamp,
     ) -> Result<PackagingOutput> {
-        let web_dist = env.manifest_config().web.dist.as_ref();
-        let out_dir = match web_dist {
-            Some(custom_dist) => {
-                if custom_dist.is_relative() {
-                    env.project_root_dir().join(custom_dist)
-                } else {
-                    custom_dist.clone()
-                }
-            }
-            None => env
-                .project_root_dir()
-                .join(".cache")
-                .join("web-static")
-                .join("dist"),
-        };
+        let out_dir = resolve_web_dist_dir(&env.manifest_config().web, env.project_root_dir());
         std::fs::create_dir_all(&out_dir)?;
 
         // Pre-create .cache directory before starting Trunk so Trunk's internal canonicalize
@@ -61,22 +89,8 @@ impl PlatformPackager for WebPackager {
         let cache_dir = env.project_root_dir().join(".cache");
         let _ = std::fs::create_dir_all(&cache_dir);
 
-        let has_trunk_toml = env.project_root_dir().join("Trunk.toml").exists();
-        let has_index_html = env.project_root_dir().join("index.html").exists();
-
-        if has_trunk_toml || has_index_html {
-            let trunk_bin = which::which("trunk").map_err(|_| {
-                anyhow::anyhow!(
-                    "Packaging web applications requires `trunk` to be installed on PATH.\n\
-                     Install via:\n\
-                       cargo install trunk\n\
-                     Or via your host package manager:\n\
-                       Linux:   cargo install trunk\n\
-                       macOS:   brew install trunk\n\
-                       Windows: winget install trunk.trunk\n\
-                     Or ensure Trunk.toml / index.html exists in the project root."
-                )
-            })?;
+        if has_trunk_project(env.project_root_dir()) {
+            let trunk_bin = find_trunk_binary("Packaging")?;
 
             let mut trunk = std::process::Command::new(trunk_bin);
             trunk.current_dir(env.project_root_dir());
@@ -94,11 +108,6 @@ impl PlatformPackager for WebPackager {
                 "trunk build failed with exit code {:?}",
                 status.code()
             );
-        } else if has_index_html {
-            std::fs::copy(
-                env.project_root_dir().join("index.html"),
-                out_dir.join("index.html"),
-            )?;
         }
 
         let sw_src = env.project_root_dir().join("sw.js");
@@ -129,6 +138,15 @@ impl PlatformPackager for WebPackager {
         );
         Ok(())
     }
+
+    fn verify_cached_outputs(
+        &self,
+        env: &SessionExecutionContext,
+        _ctx: &PackagingContext,
+    ) -> Result<()> {
+        let out_dir = resolve_web_dist_dir(&env.manifest_config().web, env.project_root_dir());
+        self.verify(&out_dir)
+    }
 }
 
 pub fn precompress_file(source: &Path) -> Result<()> {
@@ -140,14 +158,12 @@ pub fn precompress_file(source: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let gz_target = source.with_file_name(format!(
-        "{}.gz",
-        source.file_name().unwrap().to_string_lossy()
-    ));
-    let br_target = source.with_file_name(format!(
-        "{}.br",
-        source.file_name().unwrap().to_string_lossy()
-    ));
+    let file_name = source
+        .file_name()
+        .with_context(|| format!("Source asset missing file name: {}", source.display()))?
+        .to_string_lossy();
+    let gz_target = source.with_file_name(format!("{file_name}.gz"));
+    let br_target = source.with_file_name(format!("{file_name}.br"));
 
     // 1. Gzip compression (Maximum compression level 9)
     {

@@ -10,6 +10,52 @@ fi
 PLATFORM="$1"
 DIR="$2"
 
+DISK_DEV=""
+TMP_KC_DIR=""
+TMP_KEYCHAIN=""
+CI_CERT=""
+ORIG_KEYCHAINS=()
+
+cleanup() {
+  if [ -n "$DISK_DEV" ]; then
+    hdiutil detach "$DISK_DEV" -force >/dev/null 2>&1 || true
+    DISK_DEV=""
+  fi
+  if [ -n "$CI_CERT" ]; then
+    sudo security remove-trusted-cert -d "$CI_CERT" >/dev/null 2>&1 || true
+    CI_CERT=""
+  fi
+  if [ -n "$TMP_KEYCHAIN" ]; then
+    if [ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]; then
+      security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+    fi
+    security delete-keychain "$TMP_KEYCHAIN" >/dev/null 2>&1 || true
+    TMP_KEYCHAIN=""
+  fi
+  if [ -n "$TMP_KC_DIR" ]; then
+    rm -rf "$TMP_KC_DIR" >/dev/null 2>&1 || true
+    TMP_KC_DIR=""
+  fi
+}
+trap cleanup EXIT
+
+if [ "$PLATFORM" = "macos" ] && [ -f "$DIR/ci-test-signer.crt" ]; then
+  CI_CERT="$DIR/ci-test-signer.crt"
+  echo "==> Importing ephemeral CI signer cert into temporary keychain: $CI_CERT"
+  # macOS BSD mktemp only expands trailing X characters, so allocate a directory.
+  TMP_KC_DIR="$(mktemp -d /tmp/crorust-ci-verify.XXXXXX)"
+  TMP_KEYCHAIN="$TMP_KC_DIR/verify.keychain-db"
+  security create-keychain -p "ci-temp-pass" "$TMP_KEYCHAIN"
+  security unlock-keychain -p "ci-temp-pass" "$TMP_KEYCHAIN"
+  while IFS= read -r kc; do
+    kc="${kc#\"}"
+    kc="${kc%\"}"
+    [ -n "$kc" ] && ORIG_KEYCHAINS+=("$kc")
+  done < <(security list-keychains -d user | sed 's/^[[:space:]]*//')
+  security list-keychains -d user -s "$TMP_KEYCHAIN" ${ORIG_KEYCHAINS[@]+"${ORIG_KEYCHAINS[@]}"}
+  sudo security add-trusted-cert -d -r trustRoot -k "$TMP_KEYCHAIN" "$CI_CERT"
+fi
+
 APP=$(find "$DIR" -maxdepth 2 -type d -name "*.app" -print | awk 'NR==1{print}')
 if [ -z "$APP" ]; then
   echo "FAIL: No .app bundle found in $DIR" >&2
@@ -25,15 +71,46 @@ fi
 echo "==> Validating Info.plist: $PLIST"
 plutil -lint "$PLIST"
 
-echo "==> Verifying code signature (codesign --verify --deep --strict): $APP"
-codesign --verify --deep --strict --verbose=2 "$APP"
+echo "==> Verifying code signature (codesign --verify --deep --strict --verbose=4): $APP"
+/usr/bin/codesign --verify --deep --strict --verbose=4 "$APP"
+/usr/bin/codesign -d -r - "$APP"
+/usr/bin/codesign -d --entitlements :- --der "$APP" >/dev/null 2>&1 || true
 
 if [ "$PLATFORM" = "macos" ]; then
+  # Inspect executable name from Info.plist and run deterministic non-GUI --smoke check
+  EXE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")"
+  EXE_PATH="$APP/Contents/MacOS/$EXE_NAME"
+  test -x "$EXE_PATH"
+  echo "==> Running deterministic macOS Apple Silicon --smoke execution check: $EXE_PATH --smoke"
+  "$EXE_PATH" --smoke
+
   DMG=$(find "$DIR" -maxdepth 2 -type f -name "*.dmg" -print | awk 'NR==1{print}')
   test -n "$DMG"
   echo "==> Verifying macOS DMG structure (hdiutil verify): $DMG"
   hdiutil verify "$DMG"
-  echo "PASS: macOS .app and .dmg verified ($DIR)"
+
+  echo "==> Verifying macOS DMG container code signature: $DMG"
+  /usr/bin/codesign --verify --verbose=4 "$DMG"
+
+  echo "==> Attaching Read-Only HFSX DMG & verifying filesystem (fsck_hfs -n) + mounted .app: $DMG"
+  ATTACH_OUT="$(hdiutil attach -readonly -nobrowse "$DMG")"
+  echo "$ATTACH_OUT"
+  DISK_DEV="$(echo "$ATTACH_OUT" | awk '/Apple_HFS/{print $1; exit}')"
+  MOUNT_PT="$(echo "$ATTACH_OUT" | awk -F'\t' '/\/Volumes\//{print $NF; exit}')"
+  test -n "$DISK_DEV" || { echo "FAIL: could not determine attached HFSX device node for $DMG" >&2; exit 1; }
+  test -n "$MOUNT_PT" && test -d "$MOUNT_PT" || { echo "FAIL: could not determine mountpoint for $DMG" >&2; exit 1; }
+
+  fsck_hfs -n "$DISK_DEV"
+
+  MOUNTED_APP="$(find "$MOUNT_PT" -maxdepth 1 -type d -name "*.app" -print | awk 'NR==1{print}')"
+  test -n "$MOUNTED_APP" && test -d "$MOUNTED_APP" || { echo "FAIL: no .app inside mounted DMG $MOUNT_PT" >&2; exit 1; }
+  test -L "$MOUNT_PT/Applications" || { echo "FAIL: missing /Applications symlink inside mounted DMG $MOUNT_PT" >&2; exit 1; }
+  /usr/bin/codesign --verify --deep --strict --verbose=4 "$MOUNTED_APP"
+  test -x "$MOUNTED_APP/Contents/MacOS/$EXE_NAME" || { echo "FAIL: mounted executable lost +x mode" >&2; exit 1; }
+
+  hdiutil detach "$DISK_DEV" -force >/dev/null 2>&1 || true
+  DISK_DEV=""
+  echo "PASS: macOS .app, --smoke execution, HFSX .dmg, and mounted bundle verified ($DIR)"
 else
   IPA=$(find "$DIR" -maxdepth 2 -type f -name "*.ipa" -print | awk 'NR==1{print}')
   test -n "$IPA"

@@ -585,7 +585,30 @@ pub fn prune_cache_dir(base: &Path) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("lock") {
-                    let _ = std::fs::remove_file(&path);
+                    // Probe with a non-blocking exclusive lock before unlinking so we never
+                    // remove a lock file held by an active concurrent build process.
+                    if let Ok(file) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&path)
+                    {
+                        let mut rw_lock = fd_lock::RwLock::new(file);
+                        #[cfg(unix)]
+                        {
+                            let try_lock = rw_lock.try_write();
+                            if let Ok(_guard) = try_lock {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let unlocked = rw_lock.try_write().is_ok();
+                            drop(rw_lock);
+                            if unlocked {
+                                let _ = std::fs::remove_file(&path);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -635,7 +658,7 @@ pub fn run_import_xcode(
         sysroots_dir.display()
     );
 
-    let imported = crate::download::apple_pkg::ApplePkgExtractor::import_xcode_sdks(
+    let imported = crate::toolchain::apple_pkg::ApplePkgExtractor::import_xcode_sdks(
         xcode_path,
         &sysroots_dir,
     )?;
@@ -786,5 +809,37 @@ mod tests {
 
         assert!(!web_static.exists(), "web-static must be removed");
         assert!(cargo_target.exists(), ".cache/target must remain untouched");
+    }
+
+    #[test]
+    fn test_prune_cache_dir_preserves_actively_held_lock_and_removes_stale_lock() {
+        let temp = tempdir().unwrap();
+        let lock_dir = temp.path().join("locks");
+        std::fs::create_dir_all(&lock_dir).unwrap();
+
+        let active_lock_path = lock_dir.join("active.lock");
+        let stale_lock_path = lock_dir.join("stale.lock");
+        std::fs::write(&stale_lock_path, b"").unwrap();
+
+        let active_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&active_lock_path)
+            .unwrap();
+        let mut active_rw = fd_lock::RwLock::new(active_file);
+        let _guard = active_rw.write().unwrap();
+
+        prune_cache_dir(temp.path());
+
+        assert!(
+            active_lock_path.exists(),
+            "actively held lock file must not be unlinked by prune_cache_dir"
+        );
+        assert!(
+            !stale_lock_path.exists(),
+            "unheld stale lock file must be pruned"
+        );
     }
 }

@@ -3,7 +3,7 @@ use super::msix_container::WindowsPackageContainer;
 use anyhow::{Context, Result};
 use crorust_common::identity_keypair::IdentityKeypair;
 use crorust_common::ArchiveEntryOptions;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowsPayloadEntry {
@@ -20,12 +20,7 @@ pub struct WindowsPackageSpec<'a> {
     pub output_path: &'a Path,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackageOutputDescriptor {
-    pub path: PathBuf,
-    pub sha256: String,
-    pub file_size_bytes: u64,
-}
+pub use crorust_common::PackageOutputDescriptor;
 
 pub fn assemble_windows_package(spec: &WindowsPackageSpec) -> Result<PackageOutputDescriptor> {
     if let Some(parent) = spec.output_path.parent() {
@@ -37,14 +32,19 @@ pub fn assemble_windows_package(spec: &WindowsPackageSpec) -> Result<PackageOutp
         })?;
     }
 
-    let mut msix =
-        WindowsPackageContainer::new(spec.output_path.to_path_buf(), spec.manifest.clone(), true)
-            .with_context(|| {
-            format!(
-                "failed to initialize MSIX container at {}",
-                spec.output_path.display()
-            )
-        })?;
+    let alg = super::block_map::MsixDigestAlgorithm::from_signer(spec.signing_identity);
+    let mut msix = WindowsPackageContainer::new_with_algorithm(
+        spec.output_path.to_path_buf(),
+        spec.manifest.clone(),
+        true,
+        alg,
+    )
+    .with_context(|| {
+        format!(
+            "failed to initialize MSIX container at {}",
+            spec.output_path.display()
+        )
+    })?;
 
     for entry in spec.payload_files {
         let dest = Path::new(&entry.relative_path);

@@ -1,0 +1,305 @@
+name: Nightly Secondary Target Matrix
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS runner override ('auto' uses vars.MACOS_RUNNER or defaults to macos-15)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - macos-15
+          - macos-26
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: 0
+  RUST_NIGHTLY: nightly-2026-10-15
+
+jobs:
+  build-cli:
+    name: "Build CLI (ubuntu-24.04)"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      macos_runner: ${{ steps.macos_runner.outputs.runner }}
+    steps:
+      - name: Resolve macOS runner
+        id: macos_runner
+        shell: bash
+        env:
+          INPUT_RUNNER: ${{ inputs.macos_runner }}
+          VAR_RUNNER: ${{ vars.MACOS_RUNNER }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_RUNNER}" && "${INPUT_RUNNER}" != "auto" ]]; then
+            RUNNER="${INPUT_RUNNER}"
+          elif [[ -n "${VAR_RUNNER}" ]]; then
+            RUNNER="${VAR_RUNNER}"
+          else
+            RUNNER="macos-15"
+          fi
+          case "${RUNNER}" in
+            macos-15|macos-26) ;;
+            *)
+              echo "FAIL: Unsupported macOS runner '${RUNNER}'. Allowed: macos-15, macos-26." >&2
+              exit 1
+              ;;
+          esac
+          echo "Resolved macOS runner: ${RUNNER}"
+          echo "runner=${RUNNER}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Verify RUST_NIGHTLY parity with templates/crorust.ruxt/rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          PINNED="$(grep -E '^channel\s*=' templates/crorust.ruxt/rust-toolchain.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [[ "$PINNED" != "${RUST_NIGHTLY}" ]]; then
+            echo "FAIL: nightly-matrix.yml RUST_NIGHTLY (${RUST_NIGHTLY}) != templates/crorust.ruxt/rust-toolchain.toml (${PINNED})" >&2
+            exit 1
+          fi
+          echo "OK: RUST_NIGHTLY parity verified (${PINNED})"
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Configure Cargo Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ". -> .cache/target"
+          shared-key: "crorust-nightly-cli-ubuntu-24.04"
+          cache-on-failure: false
+
+      - name: Install Linux linker (clang + lld)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang lld
+
+      - name: Build crorust CLI in release mode
+        run: cargo build --release --locked -p crorust
+
+      - name: Stage CLI binary
+        run: |
+          mkdir -p bin
+          cp .cache/target/release/crorust bin/crorust
+          strip bin/crorust
+
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: crorust-nightly-linux-x64
+          path: bin/crorust
+          retention-days: 3
+          if-no-files-found: error
+
+  secondary-matrix:
+    name: "Secondary Target (${{ matrix.platform }}-${{ matrix.arch }})"
+    needs: [build-cli]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux,   arch: x64-musl, rust_target: x86_64-unknown-linux-musl }
+          - { platform: linux,   arch: arm64,    rust_target: aarch64-unknown-linux-gnu }
+          - { platform: windows, arch: arm64,    rust_target: aarch64-pc-windows-msvc }
+          - { platform: macos,   arch: x64,      rust_target: x86_64-apple-darwin }
+          - { platform: ios,     arch: sim,      rust_target: aarch64-apple-ios-sim }
+          - { platform: android, arch: x64,      rust_target: x86_64-linux-android }
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Dogfood build, verify & upload
+        uses: ./.github/actions/dogfood-build
+        with:
+          platform: ${{ matrix.platform }}
+          arch: ${{ matrix.arch }}
+          rust_target: ${{ matrix.rust_target }}
+          cli_artifact: crorust-nightly-linux-x64
+          host_slug: nightly-linux-x64
+          nightly: ${{ env.RUST_NIGHTLY }}
+          cache_dir: ${{ github.workspace }}/.cache/crorust
+          tool_cache_key: nightly-tools-${{ hashFiles('crates/crorust/src/toolchain/**', 'templates/crorust.ruxt/manifest.toml') }}
+
+  # ============================================================================
+  # TIER 4.5: Native Container Verification for Secondary Targets
+  # ============================================================================
+  tier4_5-verify-linux-x64-musl-and-android:
+    name: "Tier 4.5: Verify Secondary Targets (Linux x64-musl AppImage + Android x64 APK/AAB)"
+    needs: [secondary-matrix]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Linux verification tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            binutils squashfs-tools xvfb unzip \
+            libgl1-mesa-dri mesa-vulkan-drivers libgl1 libegl1 libxkbcommon-x11-0
+
+      - name: Download bundletool
+        run: |
+          set -euo pipefail
+          BUNDLETOOL_VER="1.17.2"
+          BUNDLETOOL_SHA256="2d4ad908faea64047c1cc9cb747e6aa667c6ab192e09607bd16b67246a8cd6ae"
+          curl -fsSL --retry 3 --retry-delay 2 -o bundletool.jar \
+            "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VER}/bundletool-all-${BUNDLETOOL_VER}.jar"
+          echo "${BUNDLETOOL_SHA256}  bundletool.jar" | sha256sum -c -
+
+      - name: Download Linux x64-musl artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ruxt-linux-x64-musl-via-nightly-linux-x64
+          path: downloaded_artifacts/linux-x64-musl
+
+      - name: Download Android x64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ruxt-android-x64-via-nightly-linux-x64
+          path: downloaded_artifacts/android-x64
+
+      - name: Verify Linux x64-musl AppImage
+        run: |
+          set -euo pipefail
+          APPIMAGE="$(find downloaded_artifacts/linux-x64-musl -maxdepth 2 -type f -name '*.AppImage' -print | awk 'NR==1{print}')"
+          test -n "$APPIMAGE"
+          bash scripts/verify-containers/verify_appimage.sh "$APPIMAGE"
+
+      - name: Verify Android x64 APK & AAB
+        run: |
+          set -euo pipefail
+          APK="$(find downloaded_artifacts/android-x64 -maxdepth 2 -type f -name '*.apk' -print | awk 'NR==1{print}')"
+          AAB="$(find downloaded_artifacts/android-x64 -maxdepth 2 -type f -name '*.aab' -print | awk 'NR==1{print}')"
+          test -n "$APK"
+          test -n "$AAB"
+          bash scripts/verify-containers/verify_android.sh "$APK" "$AAB" "$PWD/bundletool.jar"
+
+  tier4_5-verify-linux-arm64:
+    name: "Tier 4.5: Verify Secondary Target (Linux arm64 AppImage)"
+    needs: [secondary-matrix]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Linux verification tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            binutils squashfs-tools xvfb unzip \
+            libgl1-mesa-dri mesa-vulkan-drivers libgl1 libegl1 libxkbcommon-x11-0
+
+      - name: Download Linux arm64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ruxt-linux-arm64-via-nightly-linux-x64
+          path: downloaded_artifacts/linux-arm64
+
+      - name: Verify Linux arm64 AppImage natively on ARM64
+        run: |
+          set -euo pipefail
+          APPIMAGE="$(find downloaded_artifacts/linux-arm64 -maxdepth 2 -type f -name '*.AppImage' -print | awk 'NR==1{print}')"
+          test -n "$APPIMAGE"
+          bash scripts/verify-containers/verify_appimage.sh "$APPIMAGE"
+
+  tier4_5-verify-windows:
+    name: "Tier 4.5: Verify Secondary Target (Windows arm64 MSIX)"
+    needs: [secondary-matrix]
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download Windows arm64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ruxt-windows-arm64-via-nightly-linux-x64
+          path: downloaded_artifacts/windows-arm64
+
+      - name: Verify Windows arm64 MSIX package
+        shell: pwsh
+        run: |
+          $msixFiles = @(Get-ChildItem -Path downloaded_artifacts/windows-arm64 -Recurse -Filter "*.msix")
+          if ($msixFiles.Count -ne 1) {
+            throw "Expected 1 Windows arm64 .msix artifact, found $($msixFiles.Count)!"
+          }
+          & .\scripts\verify-containers\verify_msix.ps1 -MsixPath $msixFiles[0].FullName
+
+  tier4_5-verify-apple:
+    name: "Tier 4.5: Verify Secondary Targets (macOS x64 APP/DMG + iOS Simulator APP)"
+    needs: [build-cli, secondary-matrix]
+    runs-on: ${{ needs.build-cli.outputs.macos_runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download macOS x64 artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ruxt-macos-x64-via-nightly-linux-x64
+          path: downloaded_artifacts/macos-x64
+
+      - name: Download iOS simulator artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ruxt-ios-sim-via-nightly-linux-x64
+          path: downloaded_artifacts/ios-sim
+
+      - name: Verify macOS x64 bundle & DMG
+        run: |
+          set -euo pipefail
+          dir="downloaded_artifacts/macos-x64"
+          for tar_file in "$dir"/*.app.tar; do
+            test -f "$tar_file"
+            tar -xf "$tar_file" -C "$dir"
+          done
+          bash scripts/verify-containers/verify_apple.sh macos "$dir"
+
+      - name: Verify iOS simulator .app bundle (plist, codesign, Mach-O)
+        run: |
+          set -euo pipefail
+          dir="downloaded_artifacts/ios-sim"
+          for tar_file in "$dir"/*.app.tar; do
+            test -f "$tar_file"
+            tar -xf "$tar_file" -C "$dir"
+          done
+          # Simulator builds intentionally omit .ipa; verify Info.plist, codesign, and Mach-O directly.
+          APP="$(find "$dir" -maxdepth 2 -type d -name '*.app' -print | awk 'NR==1{print}')"
+          test -n "$APP"
+          plutil -lint "$APP/Info.plist"
+          /usr/bin/codesign --verify --deep --strict --verbose=4 "$APP"
+          EXE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          file "$APP/$EXE_NAME" | grep -E "Mach-O 64-bit"
+          echo "PASS: iOS simulator .app verified ($APP)"

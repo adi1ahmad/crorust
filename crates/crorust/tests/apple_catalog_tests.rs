@@ -1,4 +1,4 @@
-use crorust::download::apple_catalog::{
+use crorust::toolchain::apple_catalog::{
     AppleCdnResolver, MINIMUM_MACOS_SDK_PKG_SIZE_BYTES, VERIFIED_FALLBACK_APPLE_SDK_SHA256,
     VERIFIED_FALLBACK_APPLE_SDK_URL,
 };

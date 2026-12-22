@@ -131,16 +131,115 @@ fn test_eocd_missing_signature_in_large_file_fails() {
 }
 
 #[test]
-fn test_eocd_non_standard_trailing_overlay_fallback() {
+fn test_eocd_unreferenced_trailing_overlay_rejected() {
     let comment = b"Standard comment";
     let mut data = vec![0x44; 1024];
     let eocd = create_synthetic_eocd(256, 128, comment);
-    let expected_eocd_pos = data.len() as u64;
     data.extend_from_slice(&eocd);
     data.extend_from_slice(b"EXTRA_OVERLAY_16");
 
     let mut cursor = Cursor::new(data);
-    let pos = locate_central_directory_anchor(&mut cursor)
-        .expect("Should fallback to rightmost signature");
-    assert_eq!(pos, expected_eocd_pos);
+    assert!(
+        locate_central_directory_anchor(&mut cursor).is_err(),
+        "Unreferenced trailing bytes beyond EOCD comment_len must be rejected"
+    );
+}
+
+fn build_synthetic_zip64(
+    cd_start: u64,
+    cd_size: u64,
+    total_entries_16: u16,
+    cd_offset_32: u32,
+    total_disks: u32,
+    override_zip64_offset: Option<u64>,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; (cd_start + cd_size) as usize];
+    let zip64_eocd_offset = buf.len() as u64;
+    // 56-byte ZIP64 EOCD Record
+    let mut rec = [0u8; 56];
+    rec[0..4].copy_from_slice(&0x0606_4b50u32.to_le_bytes());
+    rec[4..12].copy_from_slice(&44u64.to_le_bytes()); // size of remaining record
+    rec[40..48].copy_from_slice(&cd_size.to_le_bytes());
+    rec[48..56].copy_from_slice(&cd_start.to_le_bytes());
+    buf.extend_from_slice(&rec);
+
+    // 20-byte ZIP64 EOCD Locator
+    let mut loc = [0u8; 20];
+    loc[0..4].copy_from_slice(&0x0706_4b50u32.to_le_bytes());
+    loc[4..8].copy_from_slice(&0u32.to_le_bytes()); // disk with zip64 eocd
+    loc[8..16].copy_from_slice(
+        &override_zip64_offset
+            .unwrap_or(zip64_eocd_offset)
+            .to_le_bytes(),
+    );
+    loc[16..20].copy_from_slice(&total_disks.to_le_bytes());
+    buf.extend_from_slice(&loc);
+
+    // 22-byte standard EOCD with ZIP64 sentinel(s)
+    let mut eocd = [0u8; 22];
+    eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+    eocd[8..10].copy_from_slice(&total_entries_16.to_le_bytes());
+    eocd[10..12].copy_from_slice(&total_entries_16.to_le_bytes());
+    eocd[12..16].copy_from_slice(&(cd_size.min(u32::MAX as u64) as u32).to_le_bytes());
+    eocd[16..20].copy_from_slice(&cd_offset_32.to_le_bytes());
+    buf.extend_from_slice(&eocd);
+    buf
+}
+
+#[test]
+fn test_zip64_eocd_65535_entry_sentinel() {
+    let data = build_synthetic_zip64(128, 64, u16::MAX, 128, 1, None);
+    let mut cur = Cursor::new(data);
+    let loc =
+        CentralDirectoryLocator::new(&mut cur).expect("ZIP64 65535-entry sentinel must parse");
+    assert!(loc.is_zip64);
+    assert_eq!(loc.cd_start, 128);
+    assert_eq!(loc.cd_size, 64);
+    assert_eq!(loc.zip64_eocd_start, Some(192));
+}
+
+#[test]
+fn test_zip64_eocd_offset_overflow_sentinel() {
+    let data = build_synthetic_zip64(256, 96, 10, u32::MAX, 1, None);
+    let mut cur = Cursor::new(data);
+    let loc = CentralDirectoryLocator::new(&mut cur).expect("ZIP64 offset sentinel must parse");
+    assert!(loc.is_zip64);
+    assert_eq!(loc.cd_start, 256);
+    assert_eq!(loc.cd_size, 96);
+    assert_eq!(loc.zip64_eocd_start, Some(352));
+}
+
+#[test]
+fn test_zip64_rejects_multidisk_and_out_of_bounds_offset() {
+    let multi = build_synthetic_zip64(64, 32, u16::MAX, 64, 2, None);
+    assert!(CentralDirectoryLocator::new(&mut Cursor::new(multi)).is_err());
+
+    let oob = build_synthetic_zip64(64, 32, u16::MAX, 64, 1, Some(999_999));
+    assert!(CentralDirectoryLocator::new(&mut Cursor::new(oob)).is_err());
+}
+
+#[test]
+fn test_eocd_comment_spoofing_rejected() {
+    // Real EOCD whose comment contains a fake PK\x05\x06 signature with invalid comment_len
+    let mut fake_inside_comment = vec![0x50, 0x4b, 0x05, 0x06];
+    fake_inside_comment.extend_from_slice(&[0u8; 16]);
+    fake_inside_comment.extend_from_slice(&999u16.to_le_bytes()); // bogus comment length
+
+    let mut buf = vec![0u8; 64]; // dummy zip payload
+    let real_eocd_offset = buf.len() as u64;
+    let mut eocd = [0u8; 22];
+    eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+    eocd[20..22].copy_from_slice(&(fake_inside_comment.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&eocd);
+    buf.extend_from_slice(&fake_inside_comment);
+
+    let found = locate_central_directory_anchor(&mut Cursor::new(&buf)).unwrap();
+    assert_eq!(found, real_eocd_offset);
+
+    // Trailing unreferenced bytes after a 0-length comment EOCD must be rejected
+    let mut trailing = vec![0u8; 32];
+    trailing.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+    trailing.extend_from_slice(&[0u8; 18]);
+    trailing.extend_from_slice(&[0xAA; 16]);
+    assert!(locate_central_directory_anchor(&mut Cursor::new(&trailing)).is_err());
 }

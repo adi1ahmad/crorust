@@ -22,6 +22,10 @@ pub struct GradleVariant {
     pub attributes: HashMap<String, serde_json::Value>,
     #[serde(rename = "available-at", default)]
     pub available_at: Option<GradleAvailableAt>,
+    #[serde(default)]
+    pub dependencies: Vec<GradleDependency>,
+    #[serde(default)]
+    pub dependency_constraints: Vec<GradleDependencyConstraint>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -30,6 +34,120 @@ pub struct GradleAvailableAt {
     pub group: String,
     pub module: String,
     pub version: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradleVersionConstraint {
+    #[serde(default)]
+    pub requires: Option<String>,
+    #[serde(default)]
+    pub strictly: Option<String>,
+    #[serde(default)]
+    pub prefers: Option<String>,
+    #[serde(default)]
+    pub rejects: Vec<String>,
+}
+
+impl GradleVersionConstraint {
+    /// Translates Gradle's rich version constraint (`strictly`, `requires`, `prefers`) into a
+    /// Maven version/range expression. `strictly` maps to an exact bracket range unless it is
+    /// already a Maven/Gradle range.
+    pub fn to_maven_version(&self) -> Option<String> {
+        if let Some(ref s) = self.strictly {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                if trimmed.starts_with('[') || trimmed.starts_with('(') {
+                    return Some(trimmed.to_string());
+                }
+                return Some(format!("[{trimmed}]"));
+            }
+        }
+        if let Some(ref r) = self.requires {
+            let trimmed = r.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Some(ref p) = self.prefers {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradleExclude {
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub module: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradleArtifactSelector {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(rename = "type", default)]
+    pub artifact_type: Option<String>,
+    #[serde(default)]
+    pub extension: Option<String>,
+    #[serde(default)]
+    pub classifier: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradleThirdPartyCompatibility {
+    #[serde(default)]
+    pub artifact_selector: Option<GradleArtifactSelector>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradleDependency {
+    pub group: String,
+    pub module: String,
+    #[serde(default)]
+    pub version: Option<GradleVersionConstraint>,
+    #[serde(default)]
+    pub excludes: Vec<GradleExclude>,
+    #[serde(default)]
+    pub attributes: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub third_party_compatibility: Option<GradleThirdPartyCompatibility>,
+}
+
+impl GradleDependency {
+    pub fn is_platform_bom(&self) -> bool {
+        self.attributes
+            .get("org.gradle.category")
+            .and_then(|v| v.as_str())
+            .is_some_and(|c| c == "platform" || c == "enforced-platform")
+    }
+
+    pub fn classifier(&self) -> Option<&str> {
+        self.third_party_compatibility
+            .as_ref()
+            .and_then(|t| t.artifact_selector.as_ref())
+            .and_then(|s| s.classifier.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradleDependencyConstraint {
+    pub group: String,
+    pub module: String,
+    #[serde(default)]
+    pub version: Option<GradleVersionConstraint>,
 }
 
 impl GradleModuleMetadata {
@@ -107,6 +225,44 @@ impl GradleModuleMetadata {
             }
         }
 
+        best.map(|(_, v)| v)
+    }
+
+    /// Selects a platform/BOM variant (`org.gradle.category == "platform"` or `"enforced-platform"`)
+    /// so Gradle-published BOMs that carry `dependencyConstraints` in `.module` files can populate
+    /// managed dependency versions.
+    pub fn select_platform_variant(&self) -> Option<&GradleVariant> {
+        let mut best: Option<(u32, &GradleVariant)> = None;
+        for variant in &self.variants {
+            let category = variant
+                .attributes
+                .get("org.gradle.category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if category != "platform" && category != "enforced-platform" {
+                continue;
+            }
+            let usage = variant
+                .attributes
+                .get("org.gradle.usage")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mut score = 0u32;
+            if usage == "java-runtime" || usage.is_empty() {
+                score += 100;
+            } else if usage == "java-api" {
+                score += 50;
+            }
+            if category == "platform" {
+                score += 10;
+            }
+            if !variant.dependency_constraints.is_empty() {
+                score += 20;
+            }
+            if best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, variant));
+            }
+        }
         best.map(|(_, v)| v)
     }
 }
@@ -188,5 +344,82 @@ mod tests {
         let meta = GradleModuleMetadata::from_json(json).unwrap();
         let selected = meta.select_android_jvm_variant().unwrap();
         assert_eq!(selected.name, "releaseRuntimeElements");
+    }
+
+    #[test]
+    fn test_parse_variant_dependencies_and_constraints() {
+        let json = r#"{
+            "formatVersion": "1.1",
+            "variants": [
+                {
+                    "name": "runtimeElements",
+                    "attributes": {
+                        "org.gradle.category": "library",
+                        "org.gradle.usage": "java-runtime"
+                    },
+                    "dependencies": [
+                        {
+                            "group": "org.jetbrains.kotlin",
+                            "module": "kotlin-stdlib",
+                            "version": { "requires": "2.0.21" },
+                            "excludes": [
+                                { "group": "org.jetbrains", "module": "annotations" }
+                            ]
+                        },
+                        {
+                            "group": "com.example",
+                            "module": "strict-lib",
+                            "version": { "strictly": "1.2.3" },
+                            "thirdPartyCompatibility": {
+                                "artifactSelector": {
+                                    "name": "strict-lib",
+                                    "type": "jar",
+                                    "extension": "jar",
+                                    "classifier": "jvm"
+                                }
+                            }
+                        }
+                    ],
+                    "dependencyConstraints": [
+                        {
+                            "group": "androidx.core",
+                            "module": "core",
+                            "version": { "requires": "1.13.1" }
+                        }
+                    ]
+                }
+            ]
+        }"#;
+        let meta = GradleModuleMetadata::from_json(json).unwrap();
+        let variant = meta.select_android_jvm_variant().unwrap();
+        assert_eq!(variant.dependencies.len(), 2);
+        assert_eq!(
+            variant.dependencies[0]
+                .version
+                .as_ref()
+                .and_then(|v| v.to_maven_version())
+                .as_deref(),
+            Some("2.0.21")
+        );
+        assert_eq!(variant.dependencies[0].excludes.len(), 1);
+        assert_eq!(
+            variant.dependencies[1]
+                .version
+                .as_ref()
+                .and_then(|v| v.to_maven_version())
+                .as_deref(),
+            Some("[1.2.3]")
+        );
+        assert_eq!(variant.dependencies[1].classifier(), Some("jvm"));
+        assert_eq!(variant.dependency_constraints.len(), 1);
+        assert_eq!(variant.dependency_constraints[0].group, "androidx.core");
+        assert_eq!(
+            variant.dependency_constraints[0]
+                .version
+                .as_ref()
+                .and_then(|v| v.to_maven_version())
+                .as_deref(),
+            Some("1.13.1")
+        );
     }
 }

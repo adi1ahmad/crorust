@@ -1,6 +1,6 @@
 use super::{GradleConfig, ManifestConfig, DEFAULT_ANDROID_CONFIG_CHANGES};
 use crate::cargo::manifest::{CargoPackageManifest, CargoPackageSection, WorkspaceInheritable};
-use crate::core::target::TargetOpt;
+use crate::core::target::{AppleTargetEnv, TargetOpt};
 use anyhow::{Context, Result};
 use crorust_android::manifest::{
     ActivityComponentDescriptor, AndroidIntentFilterDescriptor, AndroidMetaDataDescriptor,
@@ -17,9 +17,31 @@ impl ManifestConfig {
         project_root: &Path,
         workspace_root: Option<&Path>,
     ) -> Result<()> {
+        self.harmonize_with_cargo_package_for_target(
+            manifest_package,
+            None,
+            workspace_manifest,
+            opt,
+            None,
+            project_root,
+            workspace_root,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn harmonize_with_cargo_package_for_target(
+        &mut self,
+        manifest_package: &CargoPackageSection,
+        custom_lib_name: Option<&str>,
+        workspace_manifest: Option<&CargoPackageManifest>,
+        opt: TargetOpt,
+        apple_env: Option<AppleTargetEnv>,
+        project_root: &Path,
+        workspace_root: Option<&Path>,
+    ) -> Result<()> {
         let is_game = self.android.game_activity();
 
-        if is_game && self.android.gradle.is_none() {
+        if is_game && self.android.use_gradle.unwrap_or(false) && self.android.gradle.is_none() {
             self.android.gradle = Some(GradleConfig::default());
         }
         if is_game {
@@ -100,6 +122,7 @@ impl ManifestConfig {
 
         self.harmonize_android_manifest(
             manifest_package,
+            custom_lib_name,
             &effective_display_name,
             &effective_version,
             opt,
@@ -110,6 +133,7 @@ impl ManifestConfig {
             manifest_package,
             &effective_display_name,
             &effective_version,
+            apple_env,
         );
 
         self.harmonize_macos_plist(
@@ -131,6 +155,7 @@ impl ManifestConfig {
     fn harmonize_android_manifest(
         &mut self,
         pkg: &CargoPackageSection,
+        custom_lib_name: Option<&str>,
         display_name: &str,
         version: &str,
         opt: TargetOpt,
@@ -138,11 +163,16 @@ impl ManifestConfig {
     ) {
         let configured_activity_name = self.android.activity.as_ref().and_then(|a| a.name.clone());
         let root_version_code = self.version_code;
+        let root_package = self.package.clone();
+        let sdk_levels = self.android.resolved_sdk_levels();
+        let explicit_min_sdk = self.android.min_sdk;
+        let explicit_target_sdk = self.android.target_sdk;
+        let explicit_compile_sdk = self.android.compile_sdk;
 
         let manifest = &mut self.android.manifest;
-        manifest
-            .package
-            .get_or_insert_with(|| format!("com.example.{}", pkg.name.replace('-', "_")));
+        manifest.package.get_or_insert_with(|| {
+            root_package.unwrap_or_else(|| format!("com.example.{}", pkg.name.replace('-', "_")))
+        });
 
         manifest
             .version_name
@@ -155,16 +185,32 @@ impl ManifestConfig {
             }
         }
 
-        let min_api = self.android.min_sdk.unwrap_or(21);
-        let target_api = self.android.target_sdk.unwrap_or(34);
-        let compile_api = self.android.compile_sdk.unwrap_or(35.max(target_api));
-
-        manifest.compile_sdk_version.get_or_insert(compile_api);
+        if let Some(min_sdk) = explicit_min_sdk {
+            manifest.sdk.min_sdk_version = Some(min_sdk);
+        } else {
+            manifest
+                .sdk
+                .min_sdk_version
+                .get_or_insert(sdk_levels.min_sdk);
+        }
+        if let Some(target_sdk) = explicit_target_sdk {
+            manifest.sdk.target_sdk_version = Some(target_sdk);
+        } else {
+            manifest
+                .sdk
+                .target_sdk_version
+                .get_or_insert(sdk_levels.target_sdk);
+        }
+        if let Some(compile_sdk) = explicit_compile_sdk {
+            manifest.compile_sdk_version = Some(compile_sdk);
+        } else {
+            manifest
+                .compile_sdk_version
+                .get_or_insert(sdk_levels.compile_sdk);
+        }
         manifest
             .platform_build_version_code
-            .get_or_insert(compile_api);
-        manifest.sdk.target_sdk_version.get_or_insert(target_api);
-        manifest.sdk.min_sdk_version.get_or_insert(min_api);
+            .get_or_insert(sdk_levels.compile_sdk);
 
         let app = &mut manifest.application;
         app.label.get_or_insert_with(|| display_name.to_string());
@@ -179,38 +225,42 @@ impl ManifestConfig {
         if app.activities.is_empty() {
             app.activities.push(ActivityComponentDescriptor::default());
         }
-        let act = app.activities.get_mut(0).unwrap();
-        act.config_changes
-            .get_or_insert_with(|| DEFAULT_ANDROID_CONFIG_CHANGES.join("|"));
-        act.launch_mode.get_or_insert_with(|| "singleTop".into());
-        act.name.get_or_insert_with(|| {
-            configured_activity_name.unwrap_or_else(|| {
-                if is_game {
-                    String::from("com.google.androidgamesdk.GameActivity")
-                } else {
-                    String::from("android.app.NativeActivity")
-                }
-            })
-        });
-        act.window_soft_input_mode
-            .get_or_insert_with(|| "adjustResize".into());
-        act.hardware_accelerated.get_or_insert(true);
-        act.exported.get_or_insert(true);
-
-        if !act
-            .meta_data
-            .iter()
-            .any(|m| m.name.as_deref() == Some("android.app.lib_name"))
-        {
-            act.meta_data.push(AndroidMetaDataDescriptor {
-                name: Some("android.app.lib_name".to_string()),
-                value: Some(pkg.name.replace('-', "_")),
-                resource: None,
+        if let Some(act) = app.activities.first_mut() {
+            act.config_changes
+                .get_or_insert_with(|| DEFAULT_ANDROID_CONFIG_CHANGES.join("|"));
+            act.launch_mode.get_or_insert_with(|| "singleTop".into());
+            act.name.get_or_insert_with(|| {
+                configured_activity_name.unwrap_or_else(|| {
+                    if is_game {
+                        String::from("com.google.androidgamesdk.GameActivity")
+                    } else {
+                        String::from("android.app.NativeActivity")
+                    }
+                })
             });
-        }
-        if act.intent_filters.is_empty() {
-            act.intent_filters
-                .push(AndroidIntentFilterDescriptor::launcher());
+            act.window_soft_input_mode
+                .get_or_insert_with(|| "adjustResize".into());
+            act.hardware_accelerated.get_or_insert(true);
+            act.exported.get_or_insert(true);
+
+            if !act
+                .meta_data
+                .iter()
+                .any(|m| m.name.as_deref() == Some("android.app.lib_name"))
+            {
+                let effective_lib = custom_lib_name
+                    .map(|n| n.replace('-', "_"))
+                    .unwrap_or_else(|| pkg.name.replace('-', "_"));
+                act.meta_data.push(AndroidMetaDataDescriptor {
+                    name: Some("android.app.lib_name".to_string()),
+                    value: Some(effective_lib),
+                    resource: None,
+                });
+            }
+            if act.intent_filters.is_empty() {
+                act.intent_filters
+                    .push(AndroidIntentFilterDescriptor::launcher());
+            }
         }
     }
 
@@ -219,7 +269,15 @@ impl ManifestConfig {
         pkg: &CargoPackageSection,
         display_name: &str,
         version: &str,
+        apple_env: Option<AppleTargetEnv>,
     ) {
+        let is_simulator = apple_env == Some(AppleTargetEnv::Simulator);
+        let (supported_platform, platform_name) = if is_simulator {
+            ("iPhoneSimulator", "iphonesimulator")
+        } else {
+            ("iPhoneOS", "iphoneos")
+        };
+
         let min_ver = self.ios.minimum_os_version().to_string();
         let info = &mut self.ios.info;
         if info.bundle_identifier.is_none() {
@@ -227,6 +285,7 @@ impl ManifestConfig {
                 self.ios
                     .bundle_identifier
                     .clone()
+                    .or_else(|| self.package.clone())
                     .unwrap_or_else(|| pkg.name.clone()),
             );
         }
@@ -243,17 +302,19 @@ impl ManifestConfig {
             info.bundle_version = Some(version.to_string());
         }
         if info.supported_platforms.is_empty() {
-            info.supported_platforms.push("iPhoneOS".into());
+            info.supported_platforms.push(supported_platform.into());
         }
 
+        let sdk_ver = self
+            .ios
+            .sdk_version
+            .as_deref()
+            .unwrap_or(crate::toolchain::catalog::DEFAULT_IOS_SDK_VERSION)
+            .to_string();
         info.set_default("DTCompiler", "com.apple.compilers.llvm.clang.1_0");
-        info.set_default("DTPlatformBuild", "19C51");
-        info.set_default("DTPlatformName", "iphoneos");
-        info.set_default("DTPlatformVersion", "15.2");
-        info.set_default("DTSDKBuild", "19C51");
-        info.set_default("DTSDKName", "iphoneos15.2");
-        info.set_default("DTXcode", "1321");
-        info.set_default("DTXcodeBuild", "13C100");
+        info.set_default("DTPlatformName", platform_name);
+        info.set_default("DTPlatformVersion", sdk_ver.clone());
+        info.set_default("DTSDKName", format!("{platform_name}{sdk_ver}"));
 
         if info.requires_ios.is_none() {
             info.requires_ios = Some(true);
@@ -269,10 +330,12 @@ impl ManifestConfig {
             ]),
         );
         info.set_default("UILaunchStoryboardName", "");
-        info.set_default(
-            "UIRequiredDeviceCapabilities",
-            plist::Value::Array(vec![plist::Value::String("arm64".into())]),
-        );
+        if !is_simulator {
+            info.set_default(
+                "UIRequiredDeviceCapabilities",
+                plist::Value::Array(vec![plist::Value::String("arm64".into())]),
+            );
+        }
 
         info.set_default(
             "UISupportedInterfaceOrientations~ipad",
@@ -306,6 +369,7 @@ impl ManifestConfig {
                 self.macos
                     .bundle_identifier
                     .clone()
+                    .or_else(|| self.package.clone())
                     .unwrap_or_else(|| pkg.name.clone()),
             );
         }
@@ -485,4 +549,165 @@ fn normalize_msix_version(semver: &str) -> String {
         parts.push(0);
     }
     format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_package() -> CargoPackageSection {
+        CargoPackageSection {
+            name: "my-demo-app".to_string(),
+            version: WorkspaceInheritable::Value("1.2.3".to_string()),
+            description: None,
+            default_run: None,
+        }
+    }
+
+    #[test]
+    fn test_harmonize_ios_simulator_plist_uses_iphonesimulator() -> Result<()> {
+        let pkg = sample_package();
+        let mut cfg = ManifestConfig::default();
+        cfg.harmonize_with_cargo_package_for_target(
+            &pkg,
+            None,
+            None,
+            TargetOpt::Debug,
+            Some(AppleTargetEnv::Simulator),
+            Path::new("."),
+            None,
+        )?;
+        assert_eq!(
+            cfg.ios.info.supported_platforms,
+            vec!["iPhoneSimulator".to_string()]
+        );
+        assert_eq!(
+            cfg.ios
+                .info
+                .custom_keys
+                .get("DTPlatformName")
+                .and_then(|v| v.as_string()),
+            Some("iphonesimulator")
+        );
+        assert_eq!(
+            cfg.ios
+                .info
+                .custom_keys
+                .get("DTSDKName")
+                .and_then(|v| v.as_string()),
+            Some("iphonesimulator16.5")
+        );
+        assert!(
+            !cfg.ios
+                .info
+                .custom_keys
+                .contains_key("UIRequiredDeviceCapabilities"),
+            "Simulator Info.plist must not hardcode arm64-only UIRequiredDeviceCapabilities"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_harmonize_ios_plist_defaults_to_catalog_sdk_version() -> Result<()> {
+        let pkg = sample_package();
+        let mut cfg = ManifestConfig::default();
+        cfg.harmonize_with_cargo_package_for_target(
+            &pkg,
+            None,
+            None,
+            TargetOpt::Debug,
+            None,
+            Path::new("."),
+            None,
+        )?;
+        assert_eq!(crate::toolchain::catalog::DEFAULT_IOS_SDK_VERSION, "16.5");
+        assert_eq!(
+            cfg.ios
+                .info
+                .custom_keys
+                .get("DTPlatformVersion")
+                .and_then(|v| v.as_string()),
+            Some("16.5")
+        );
+        assert_eq!(
+            cfg.ios
+                .info
+                .custom_keys
+                .get("DTSDKName")
+                .and_then(|v| v.as_string()),
+            Some("iphoneos16.5")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_harmonize_android_manifest_uses_resolved_sdk_levels() -> Result<()> {
+        let pkg = sample_package();
+
+        let mut cfg: ManifestConfig = toml::from_str(
+            r#"
+[android]
+min_sdk = 26
+target_sdk = 33
+compile_sdk = 36
+
+[android.manifest]
+compile_sdk_version = 35
+
+[android.manifest.sdk]
+min_sdk_version = 23
+target_sdk_version = 34
+"#,
+        )
+        .unwrap();
+        cfg.harmonize_with_cargo_package_for_target(
+            &pkg,
+            None,
+            None,
+            TargetOpt::Debug,
+            None,
+            Path::new("."),
+            None,
+        )?;
+        assert_eq!(cfg.android.manifest.sdk.min_sdk_version, Some(26));
+        assert_eq!(cfg.android.manifest.sdk.target_sdk_version, Some(33));
+        assert_eq!(cfg.android.manifest.compile_sdk_version, Some(36));
+
+        let mut defaults = ManifestConfig::default();
+        defaults.harmonize_with_cargo_package_for_target(
+            &pkg,
+            None,
+            None,
+            TargetOpt::Debug,
+            None,
+            Path::new("."),
+            None,
+        )?;
+        assert_eq!(defaults.android.manifest.sdk.min_sdk_version, Some(21));
+        assert_eq!(defaults.android.manifest.sdk.target_sdk_version, Some(34));
+        assert_eq!(defaults.android.manifest.compile_sdk_version, Some(35));
+        Ok(())
+    }
+
+    #[test]
+    fn test_harmonize_android_respects_custom_lib_name() -> Result<()> {
+        let pkg = sample_package();
+        let mut cfg = ManifestConfig::default();
+        cfg.harmonize_with_cargo_package_for_target(
+            &pkg,
+            Some("custom-native-core"),
+            None,
+            TargetOpt::Debug,
+            None,
+            Path::new("."),
+            None,
+        )?;
+        let lib_meta = cfg.android.manifest.application.activities[0]
+            .meta_data
+            .iter()
+            .find(|m| m.name.as_deref() == Some("android.app.lib_name"))
+            .expect("android.app.lib_name meta-data must be populated");
+        assert_eq!(lib_meta.value.as_deref(), Some("custom_native_core"));
+        Ok(())
+    }
 }

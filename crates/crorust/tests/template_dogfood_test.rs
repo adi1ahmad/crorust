@@ -8,9 +8,13 @@ fn test_template_scaffold_and_compile() {
     let temp = tempdir().expect("Failed to create temporary directory");
     let project_dir = temp.path().join("dogfood_test_app");
 
-    // 1. Run crorust template init
-    crorust::commands::template::init(project_dir.to_str().expect("valid path"))
-        .expect("crorust template init must succeed");
+    // 1. Run crorust template init (default minimal template)
+    crorust::commands::template::init(
+        project_dir.to_str().expect("valid path"),
+        crorust::commands::template::TemplateVariant::Minimal,
+        true,
+    )
+    .expect("crorust template init must succeed");
 
     // 2. Verify Cargo.toml was customized
     let cargo_toml_path = project_dir.join("Cargo.toml");

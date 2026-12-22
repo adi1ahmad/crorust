@@ -1,4 +1,4 @@
-use crorust::download::catalog::{ArchiveKind, ToolCatalog, ToolCategory};
+use crorust::toolchain::catalog::{ArchiveKind, ToolCatalog, ToolCategory};
 use crorust::{TargetArch, TargetPlatform};
 
 #[test]

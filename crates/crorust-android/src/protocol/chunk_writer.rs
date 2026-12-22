@@ -1,24 +1,6 @@
+use crate::protocol::ChunkTag;
 use anyhow::{Context, Result};
 use std::io::{Seek, SeekFrom, Write};
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
-#[repr(u16)]
-pub enum AndroidChunkTag {
-    Null = 0x0000,
-    StringPool = 0x0001,
-    ResourceTable = 0x0002,
-    XmlDocument = 0x0003,
-    XmlStartNamespace = 0x0100,
-    XmlEndNamespace = 0x0101,
-    XmlStartElement = 0x0102,
-    XmlEndElement = 0x0103,
-    XmlCdata = 0x0104,
-    XmlResourceMap = 0x0180,
-    TablePackage = 0x0200,
-    TableType = 0x0201,
-    TableTypeSpec = 0x0202,
-    TableLibrary = 0x0203,
-}
 
 pub struct StreamingChunkWriter<W: Write + Seek> {
     sink: W,
@@ -33,7 +15,7 @@ impl<W: Write + Seek> StreamingChunkWriter<W> {
         }
     }
 
-    pub fn begin_chunk(&mut self, tag: AndroidChunkTag, header_size: u16) -> Result<()> {
+    pub fn begin_chunk(&mut self, tag: ChunkTag, header_size: u16) -> Result<()> {
         let pos = self.sink.stream_position()?;
         self.sink.write_all(&(tag as u16).to_le_bytes())?;
         self.sink.write_all(&header_size.to_le_bytes())?;
@@ -48,7 +30,11 @@ impl<W: Write + Seek> StreamingChunkWriter<W> {
             .pop()
             .context("Frame underflow in StreamingChunkWriter")?;
         let current_pos = self.sink.stream_position()?;
-        let unpadded_size = (current_pos - start_pos) as u32;
+        let unpadded_delta = current_pos
+            .checked_sub(start_pos)
+            .ok_or_else(|| anyhow::anyhow!("Chunk writer cursor moved before chunk start"))?;
+        let unpadded_size = u32::try_from(unpadded_delta)
+            .context("Android chunk payload exceeded u32::MAX bytes")?;
 
         let padding = (4 - (unpadded_size % 4)) % 4;
         if padding > 0 {
@@ -56,7 +42,11 @@ impl<W: Write + Seek> StreamingChunkWriter<W> {
         }
 
         let final_pos = self.sink.stream_position()?;
-        let total_size = (final_pos - start_pos) as u32;
+        let total_delta = final_pos.checked_sub(start_pos).ok_or_else(|| {
+            anyhow::anyhow!("Chunk writer cursor moved before chunk start after padding")
+        })?;
+        let total_size = u32::try_from(total_delta)
+            .context("Padded Android chunk size exceeded u32::MAX bytes")?;
 
         self.sink.seek(SeekFrom::Start(start_pos + 4))?;
         self.sink.write_all(&total_size.to_le_bytes())?;
@@ -83,7 +73,7 @@ mod tests {
     #[test]
     fn test_streaming_chunk_writer_patches_frame_sizes() -> Result<()> {
         let mut writer = StreamingChunkWriter::new(Cursor::new(Vec::new()));
-        writer.begin_chunk(AndroidChunkTag::XmlDocument, 8)?;
+        writer.begin_chunk(ChunkTag::Xml, 8)?;
         writer.stream_bytes(b"HELLO_STREAM")?;
         let total_len = writer.end_chunk()?;
 
@@ -95,7 +85,7 @@ mod tests {
         let header_len = u16::from_le_bytes([buf[2], buf[3]]);
         let recorded_total = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
 
-        assert_eq!(chunk_tag, AndroidChunkTag::XmlDocument as u16);
+        assert_eq!(chunk_tag, ChunkTag::Xml as u16);
         assert_eq!(header_len, 8);
         assert_eq!(recorded_total, total_len);
         Ok(())

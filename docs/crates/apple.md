@@ -1,8 +1,8 @@
-# Crate: `crorust-apple` (macOS/iOS Bundles, Codesigning & Notarization)
+# Crate: `crorust-apple` (Clean-Room macOS/iOS Bundles, Codesigning, HFSX DMG & CloudKit Stapling)
 
 ## 1. Overview & Architectural Role
 
-`crorust-apple` provides end-to-end application packaging and cryptographic signing for macOS and iOS without requiring macOS hardware, Xcode, or Apple proprietary command-line tools.
+`crorust-apple` provides 100% network-free, clean-room pure-Rust application packaging, Mach-O codesigning, streaming Read-Only HFSX + UDIF `.dmg` generation, and offline CloudKit ticket stapling for macOS and iOS without requiring macOS hardware, Xcode, or Apple proprietary command-line tools. Network Notary v2, S3 SigV4 upload, and RFC 3161 TSA transport are isolated in `crates/crorust::apple_notary`.
 
 ```mermaid
 flowchart TB
@@ -26,16 +26,16 @@ flowchart TB
         Plist & ICNS & Bin --> Bundle
     end
 
-    subgraph Cryptography["Codesigning & Notarization"]
-        Sign["codesign::mod.rs<br/><i>apple-codesign Mach-O SuperBlob</i>"]
-        Notary["codesign::submit_artifact_for_apple_notarization<br/><i>App Store Connect REST API</i>"]
+    subgraph Cryptography["Codesigning & Offline Stapling"]
+        Sign["codesign::mod.rs<br/><i>Clean-room Mach-O CS_SuperBlob (v0x20500/v0x20400)</i>"]
+        Staple["staple::mod.rs<br/><i>Offline CloudKit Ticket Stapling (0x00010002)</i>"]
         Bundle --> Sign
         Cert --> Sign
-        Sign --> Notary
+        Sign --> Staple
     end
 
     subgraph Outputs["Distribution Artifacts"]
-        Sign --> DMG["dmg::sign_disk_image (.dmg)"]
+        Sign --> DMG["dmg::create_and_sign_dmg<br/><i>Streaming HFSX + UDIF UDZO + koly signer</i>"]
         Sign --> IPA["ipa::create_ipa (.ipa)"]
     end
 
@@ -86,9 +86,9 @@ MyApp.app/
 
 ---
 
-## 3. Pure-Rust Mach-O Codesigning
+## 3. Clean-Room Pure-Rust Mach-O Codesigning
 
-Apple's kernel verifies executables by inspecting the `LC_CODE_SIGNATURE` load command at runtime. `crorust-apple` utilizes `apple-codesign` to build the required signature SuperBlob in pure Rust:
+Apple's kernel verifies thin and Universal (`arm64`/`x86_64`) executables by inspecting the `LC_CODE_SIGNATURE` load command at runtime. `crorust-apple` builds the signature SuperBlob directly in pure Rust (backed by `crorust_common::crypto::cms` for canonical RFC 5652 DER CMS envelopes):
 
 ```text
 ┌────────────────────────────────────────────────────────┐
@@ -102,13 +102,18 @@ Apple's kernel verifies executables by inspecting the `LC_CODE_SIGNATURE` load c
 ├────────────────────────────────────────────────────────┤
 │ Code Signature SuperBlob (Magic: 0xfade0cc0)          │
 │ ├── CSSLOT_CODEDIRECTORY (0x0000)                      │
-│ │   └── SHA-256 hashes of every 4096-byte code page    │
+│ │   └── v0x20500 (runtime + execSegFlags) / v0x20400   │
+│ │       SHA-256 hashes of every 4096-byte code page    │
 │ ├── CSSLOT_REQUIREMENTS (0x0002)                       │
 │ │   └── Designated Requirement bytecode                │
 │ ├── CSSLOT_ENTITLEMENTS (0x0005)                       │
-│ │   └── XML Entitlements plist                         │
-│ └── CSSLOT_SIGNATURESLOT (0x10000)                     │
-│     └── CMS / PKCS#7 Cryptographic Signature Envelope  │
+│ │   └── XML Entitlements plist (0xfade7171)            │
+│ ├── CSSLOT_DER_ENTITLEMENTS (0x0007)                   │
+│ │   └── DER Entitlements (0xfade7172)                  │
+│ ├── CSSLOT_SIGNATURESLOT (0x10000)                     │
+│ │   └── Canonical DER CMS / PKCS#7 Signature Envelope  │
+│ └── CSSLOT_TICKETSLOT (0x00010002)                     │
+│     └── Offline CloudKit Notarization Ticket           │
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -116,12 +121,9 @@ Because the signature is computed directly on the Mach-O binary bytes, **this co
 
 ---
 
-## 4. Apple Notarization REST API
+## 4. Streaming HFSX UDIF `.dmg` Builder & Offline CloudKit Stapling
 
-Apple requires all non-App Store macOS software to be notarized by Apple's automated malware scanning service before Gatekeeper will allow it to launch.
-
-`crorust-apple` communicates directly with Apple's REST API:
-1. Generates an asymmetric ES256 JSON Web Token (JWT) using the developer's App Store Connect API Key (`AuthKey_XXXXXX.p8`).
-2. Submits an HTTP `POST` request to `https://appstoreconnect.apple.com/notary/v2/submissions`.
-3. Streams the `.dmg` or `.zip` archive to Apple's Amazon S3 staging bucket.
-4. Polls the submission status endpoint until the ticket transitions to `Accepted`.
+`crorust-apple` constructs and signs macOS `.dmg` disk images without `hdiutil` or macOS:
+1. Builds a temp-file-backed streaming Read-Only HFSX (`'HX'`, `kHFSBinaryCompare`) filesystem with native POSIX permissions and symlinks, wrapped in GPT + UDIF (`UDZO` `blkx` + `koly` trailer).
+2. Signs the `koly` trailer (`v0x20200`/`v0x20300`, unpaged `pageSize = 0`, slot `-6` `koly` digest) and writes the signature offsets at `koly` `+296`/`+304`.
+3. Supports dual-artifact offline CloudKit ticket stapling (`2/2/<cdhash>`, `CSSLOT_TICKETSLOT = 0x00010002`), while single-pass Notary v2 + S3 SigV4 submission and CloudKit lookup live in `crates/crorust::apple_notary`.

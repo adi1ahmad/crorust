@@ -1,8 +1,9 @@
 //! # crorust-windows: Pure-Rust Windows MSIX Packaging & Authenticode Engine
 //!
 //! Assembles Windows MSIX application packages conforming to ECMA-376 Open Packaging
-//! Conventions (OPC), computes 64KB block maps, indexes resources via MRM PRI, and applies
-//! Authenticode PKCS#7 signatures without Windows SDK tools.
+//! Conventions (OPC), computes 64KB block maps, and applies Authenticode PKCS#7 signatures
+//! without Windows SDK tools. The experimental MRM PRI compiler is opt-in behind the
+//! `experimental-mrm` feature and is omitted from default MSIX assemblies.
 //!
 //! ```mermaid
 //! flowchart TB
@@ -10,7 +11,7 @@
 //!         Exe[Windows PE/COFF .exe] --> Cont[WindowsPackageContainer]
 //!         Man[AppxManifest.xml] --> Cont
 //!         CT["[Content_Types].xml"] --> Cont
-//!         PRI[resources.pri] --> Cont
+//!         PRI["optional experimental resources.pri"] --> Cont
 //!     end
 //!
 //!     subgraph Verification["Block Map & Hashing"]
@@ -27,7 +28,7 @@
 //! ```
 //!
 //! ## Core Modules
-//! - [`mrm`]: Modern Resource Management (MRM) PRI file compiler.
+//! - `mrm` *(feature = `experimental-mrm`)*: Experimental Modern Resource Management (MRM) PRI file compiler.
 //! - [`package`]: Open Packaging Conventions (OPC) container builder and 64KB block map engine.
 //! - [`portable`]: Portable Windows executable packaging.
 //! - [`security`]: Authenticode PKCS#7 signature construction and verification.
@@ -38,24 +39,29 @@
 pub mod manual {
     #![doc = include_str!("../docs/windows.md")]
 }
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
+#[cfg(feature = "experimental-mrm")]
 pub mod mrm;
 pub mod package;
 pub mod portable;
 pub mod security;
 
+#[cfg(feature = "experimental-mrm")]
 pub use mrm::{AssetVariantRecord, MrmPriPackage, MrmPriPackageBuilder};
-#[allow(deprecated)]
-pub use package::hash_payload_blocks_parallel;
 pub use package::{
-    assemble_windows_package, BlockRecord, ManifestApplicationCollection, ManifestApplicationEntry,
-    ManifestCapability, ManifestDependencyCollection, ManifestResourceCollection,
-    ManifestResourceLanguage, ManifestVisualElements, MsixBlockMapBuilder, MsixBlockMapDescriptor,
+    assemble_windows_package, format_windows_x500_dn, format_windows_x500_rdn_value, BlockRecord,
+    ManifestApplicationCollection, ManifestApplicationEntry, ManifestCapability,
+    ManifestDependencyCollection, ManifestResourceCollection, ManifestResourceLanguage,
+    ManifestVisualElements, MsixBlockMapBuilder, MsixBlockMapDescriptor, MsixDigestAlgorithm,
     OpcContentTypesBuilder, OpcContentTypesManifest, PackageDisplayProperties,
     PackageIdentityDescriptor, PackageOutputDescriptor, TargetPlatformFamilyConstraint,
     WindowsPackageContainer, WindowsPackageManifestDocument, WindowsPackageSpec,
-    WindowsPayloadEntry, BLOCK_SIZE, DEBUG_PEM, EMBEDDED_DEBUG_CERTIFICATE_PEM,
+    WindowsPayloadEntry, BLOCK_SIZE, DEBUG_PEM, EMBEDDED_DEBUG_CERTIFICATE_PEM, SHA256_HASH_METHOD,
+    SHA384_HASH_METHOD,
 };
 pub use security::{
-    compute_authenticode_envelope, parse_authenticode_signature, read_p7x_from_archive,
-    AuthenticodeDigests,
+    compute_authenticode_envelope, compute_authenticode_envelope_with_tsa,
+    parse_authenticode_signature, read_p7x_from_archive, AuthenticodeDigests,
 };

@@ -6,7 +6,7 @@ When cross-compiling, producing a raw executable (`ELF`, `Mach-O`, or `PE/COFF`)
 
 | Target Platform | Package Format | Native Vendor Toolchain | crorust In-Tree Crate |
 | :--- | :--- | :--- | :--- |
-| **Android** | `.apk` (v2 signed) | `aapt2`, `apksigner`, `zipalign` | `crorust-android` |
+| **Android** | `.apk` (v2/v3/v3.1 signed) | `aapt2`, `apksigner`, `zipalign` | `crorust-android` |
 | **Apple macOS** | `.app` bundle / `.dmg` | `codesign`, `altool`, `hdiutil` | `crorust-apple` |
 | **Apple iOS** | `.app` bundle / `.ipa` | Xcode, `codesign`, `security` | `crorust-apple` |
 | **Windows** | `.msix` / `.exe` | `MakeAppx.exe`, `SignTool.exe` | `crorust-windows` |
@@ -62,13 +62,13 @@ To conserve RAM on mobile devices, Android's dynamic linker does not extract sha
 $$\text{Header Length} = 30 + \text{Filename Length} + \text{Extra Field Length}$$
 It injects dynamic padding into the extra field so the file data lands precisely on the page boundary.
 
-### 3. APK Signature Scheme v2 (APK Sig Block 42)
-Instead of hashing individual files like legacy JAR signatures, Scheme v2 treats the entire APK file as three contiguous byte regions:
+### 3. APK Signature Scheme v2, v3 & v3.1 (APK Sig Block 42)
+Instead of hashing individual files like legacy JAR signatures, Schemes v2, v3 (`0xf05368c0`), and v3.1 (`0x1b93ad61`, `POR_ATTR_VERSION = 1`) treat the entire APK file as three contiguous byte regions:
 1. Local File Headers and file payloads.
 2. ZIP Central Directory.
 3. ZIP End of Central Directory (EOCD).
 
-`crorust-android` divides these regions into 1MB chunks, computes SHA-256 Merkle tree leaves using parallel Rayon workers, hashes the roots together, and signs the digest with an RSA private key. The signature block is injected directly between the file payloads and the Central Directory.
+`crorust-android` guards against ZIP64 EOCD locators (`0x07064b50`), divides these regions into 1MB chunks, computes SHA-256 Merkle tree leaves using parallel Rayon workers, hashes the roots together, and signs the digest using RSA-PKCS#1 v1.5, RSA-PSS, or ECDSA (P-256/P-384, including SEC1 PEM auto-wrapping). Multi-signer key rotation (`lineage_path`, `legacy_v2_key_path`, and `rotation_min_sdk` for Android 13+) is supported directly in the APK Signing Block injected between the file payloads and the Central Directory.
 
 ---
 
@@ -88,12 +88,13 @@ MyApp.app/
 │   └── Info.plist                       # Property list metadata
 ```
 
-### Pure-Rust Mach-O Codesigning
+### Clean-Room Pure-Rust Mach-O Codesigning & HFSX UDIF `.dmg`
 Apple's kernel validates Mach-O binaries using code signature blobs embedded in the executable's `LC_CODE_SIGNATURE` load command. `crorust-apple`:
-1. Parses the Mach-O headers.
-2. Computes SHA-256 hashes of every 4096-byte executable code page (`CodeDirectory`).
-3. Embeds the application's XML entitlements.
-4. Generates a Cryptographic Message Syntax (CMS) signature envelope using `apple-codesign`.
+1. Parses thin and Universal (`arm64`/`x86_64`) Mach-O headers.
+2. Computes SHA-256 hashes of every 4096-byte executable code page (`CS_CodeDirectory` `v0x20500` with hardened runtime + entitlement-derived `execSegFlags`, `v0x20400`, and `v0x20600`-compatible parser).
+3. Embeds both XML (`0xfade7171`) and DER (`0xfade7172`) entitlements blobs.
+4. Generates a canonical DER-encoded RFC 5652 Cryptographic Message Syntax (CMS) signature envelope via `crorust_common::crypto::cms` (with optional RFC 3161 timestamping and offline CloudKit ticket stapling via `CSSLOT_TICKETSLOT = 0x00010002`).
+5. Builds streaming Read-Only HFSX (`'HX'`, `kHFSBinaryCompare`) + GPT + UDIF (`UDZO` `blkx` + `koly`) `.dmg` images and signs the `koly` trailer (`v0x20200`/`v0x20300`, unpaged `pageSize = 0`, slot `-6` `koly` digest) without macOS or `hdiutil`.
 
 ---
 
@@ -111,7 +112,7 @@ flowchart LR
         CT["[Content_Types].xml<br/><i>MIME type mappings</i>"]
         Man["AppxManifest.xml<br/><i>Capabilities & Identity</i>"]
         BM["AppxBlockMap.xml<br/><i>64KB chunk SHA-256 hashes</i>"]
-        PRI["resources.pri<br/><i>Modern Resource Index</i>"]
+        PRI["resources.pri<br/><i>Optional experimental MRM PRI</i>"]
         Exe["my_app.exe<br/><i>PE/COFF Executable</i>"]
         Sig["AppxSignature.p7x<br/><i>Authenticode PKCS#7 Signature</i>"]
     end
@@ -127,7 +128,8 @@ flowchart LR
 ```
 
 - **64KB Block Map (`AppxBlockMap.xml`)**: Windows downloads updates by fetching only altered 64KB chunks. `crorust-windows` computes SHA-256 hashes for every 64KB segment of every file.
-- **Authenticode PKCS#7 (`AppxSignature.p7x`)**: The manifest, block map, and content types are signed with an X.509 certificate and stored uncompressed as `AppxSignature.p7x`.
+- **Optional experimental MRM PRI (`resources.pri`)**: The pure-Rust MRM PRI v2 compiler is opt-in behind the `experimental-mrm` Cargo feature. Default MSIX builds omit `resources.pri`; callers that need one pass prebuilt bytes to `WindowsPackageSpec::resource_index`, and production indexes should be validated with `MakePri dump`.
+- **Authenticode PKCS#7 (`AppxSignature.p7x`)**: The manifest, block map, and content types are signed with an X.509 certificate (including full intermediate CA chain embedding and optional RFC 3161 timestamping via `szOID_RFC3161_counterSign` `1.3.6.1.4.1.311.3.3.1`) and stored uncompressed as `AppxSignature.p7x`.
 
 ---
 
@@ -149,4 +151,4 @@ A Type 2 AppImage is an ELF executable that contains its own compressed filesyst
 └────────────────────────────────────────────────────────┘
 ```
 
-When run, the runtime stub mounts the SquashFS partition via FUSE to `/tmp/.mount_XXXXXX` and executes `AppRun`. `crorust-linux` builds this entire composite binary using the pure-Rust `backhand` library without requiring `mksquashfs` or root privileges.
+When run, the FUSE-free user-space `crorust-runtime-stub` inspects its own ELF64 section headers to locate the embedded Gzip SquashFS payload, extracts it directly to a temporary directory in user space without `libfuse.so.2` (with `0o0777` permission masking and symlink-vs-directory containment defense), and executes `AppRun`. `crorust-linux` builds this composite binary using pure-Rust `backhand` (or multi-core host `mksquashfs -comp gzip`) and supports spec-compliant 16 KiB ELF `.sha256_sig`/`.sig_key` OpenPGP v4 detached signing without requiring root privileges.

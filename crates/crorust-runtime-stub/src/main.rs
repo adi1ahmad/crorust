@@ -1,6 +1,7 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
@@ -9,10 +10,20 @@ pub const SQUASHFS_MAGIC: [u8; 4] = *b"hsqs";
 
 #[cfg(unix)]
 mod signals {
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicI32, Ordering};
 
     static CHILD_PID: AtomicI32 = AtomicI32::new(0);
-    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+    static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        libc::__errno_location()
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        libc::__error()
+    }
 
     pub fn set_child_pid(pid: u32) {
         CHILD_PID.store(pid as i32, Ordering::SeqCst);
@@ -23,25 +34,31 @@ mod signals {
     }
 
     pub fn is_interrupted() -> bool {
-        INTERRUPTED.load(Ordering::SeqCst)
+        RECEIVED_SIGNAL.load(Ordering::SeqCst) != 0
     }
 
-    pub fn forward_term_to_child() {
+    pub fn forward_received_signal_to_child() {
         let pid = CHILD_PID.load(Ordering::SeqCst);
         if pid > 0 {
+            let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+            let sig = if sig > 0 { sig } else { libc::SIGTERM };
             unsafe {
-                libc::kill(pid, libc::SIGTERM);
+                libc::kill(pid, sig);
             }
         }
     }
 
     extern "C" fn forward_signal(sig: libc::c_int) {
-        INTERRUPTED.store(true, Ordering::SeqCst);
+        let saved_errno = unsafe { *errno_ptr() };
+        RECEIVED_SIGNAL.store(sig, Ordering::SeqCst);
         let pid = CHILD_PID.load(Ordering::SeqCst);
         if pid > 0 {
             unsafe {
                 libc::kill(pid, sig);
             }
+        }
+        unsafe {
+            *errno_ptr() = saved_errno;
         }
     }
 
@@ -53,6 +70,7 @@ mod signals {
             sa.sa_flags = 0;
             libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
             libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
         }
     }
 }
@@ -104,12 +122,17 @@ fn main() {
 }
 
 fn run() -> Result<ExitStatus, Box<dyn std::error::Error>> {
+    // Install signal handlers up front so both `--appimage-extract` and normal
+    // execution unwind cleanly through their Drop guards on SIGINT/SIGTERM/SIGHUP.
+    #[cfg(unix)]
+    signals::install_handlers();
+
     let self_exe = env::current_exe()?;
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<OsString> = env::args_os().collect();
 
     // Per AppImage Type 2 spec, only inspect argv[1] for runtime flags so
     // application arguments like `myapp --print --appimage-version` pass through.
-    match args.get(1).map(|s| s.as_str()) {
+    match args.get(1).and_then(|s| s.to_str()) {
         Some("--appimage-version") => {
             println!(
                 "CroRust Clean-Room AppImage Runtime v{}",
@@ -122,10 +145,15 @@ fn run() -> Result<ExitStatus, Box<dyn std::error::Error>> {
             println!("{offset}");
             return Ok(ExitStatus::default());
         }
+        Some("--appimage-signature") => {
+            let sig = read_elf64_section_trimmed(&self_exe, ".sha256_sig")?;
+            io::stdout().write_all(&sig)?;
+            return Ok(ExitStatus::default());
+        }
         Some("--appimage-extract") => {
             let offset = locate_squashfs_offset(&self_exe)?;
             let dest = PathBuf::from("squashfs-root");
-            let existed_before = dest.exists();
+            let existed_before = fs::symlink_metadata(&dest).is_ok();
             println!("Extracting embedded SquashFS archive to {}", dest.display());
             let mut guard = CleanupOnDrop {
                 path: dest.clone(),
@@ -139,11 +167,6 @@ fn run() -> Result<ExitStatus, Box<dyn std::error::Error>> {
     }
 
     let squashfs_offset = locate_squashfs_offset(&self_exe)?;
-
-    // Install signal handlers before creating/populating the mount directory so
-    // SIGINT/SIGTERM during extraction unwinds cleanly through TempMountGuard.
-    #[cfg(unix)]
-    signals::install_handlers();
 
     let temp_dir = create_exclusive_mount_dir()?;
     let _mount_guard = TempMountGuard(temp_dir.clone());
@@ -174,11 +197,24 @@ fn run() -> Result<ExitStatus, Box<dyn std::error::Error>> {
         return Err("Interrupted before launching AppRun".into());
     }
 
-    let app_args: Vec<String> = env::args().skip(1).collect();
+    // Standard AppImage flag `--appimage-extract-and-run` is handled implicitly by
+    // this FUSE-free runtime, so strip it instead of forwarding it to AppRun.
+    let skip_count = if args
+        .get(1)
+        .is_some_and(|a| a == "--appimage-extract-and-run")
+    {
+        2
+    } else {
+        1
+    };
+    let app_args = args.get(skip_count..).unwrap_or(&[]);
     let mut cmd = Command::new(&apprun_path);
-    cmd.args(&app_args)
+    cmd.args(app_args)
         .env("APPDIR", &temp_dir)
         .env("APPIMAGE", &self_exe);
+    if let Some(a0) = args.first() {
+        cmd.env("ARGV0", a0);
+    }
     if let Ok(cwd) = env::current_dir() {
         cmd.env("OWD", cwd);
     }
@@ -187,9 +223,9 @@ fn run() -> Result<ExitStatus, Box<dyn std::error::Error>> {
     #[cfg(unix)]
     {
         signals::set_child_pid(child.id());
-        // Close the race window if SIGINT/SIGTERM arrived between spawn() and set_child_pid().
+        // Close the race window if a signal arrived between spawn() and set_child_pid().
         if signals::is_interrupted() {
-            signals::forward_term_to_child();
+            signals::forward_received_signal_to_child();
         }
     }
 
@@ -201,15 +237,26 @@ fn run() -> Result<ExitStatus, Box<dyn std::error::Error>> {
     Ok(status)
 }
 
+fn random_mount_nonce() -> u64 {
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        if f.read_exact(&mut buf).is_ok() {
+            return u64::from_ne_bytes(buf);
+        }
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+
 fn create_exclusive_mount_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let base = env::temp_dir();
     let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
+    let nonce = random_mount_nonce();
 
     for attempt in 0u32..64 {
-        let candidate = base.join(format!(".mount_{pid}_{nanos}_{attempt}"));
+        let candidate = base.join(format!(".mount_{pid}_{nonce:016x}_{attempt}"));
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -250,12 +297,47 @@ fn elf64_image_size(file: &mut File) -> Result<u64, Box<dyn std::error::Error>> 
     let mut max_end: u64 = 64;
 
     if e_shoff > 0 && e_shnum > 0 {
-        let sh_table_end = e_shoff.saturating_add(e_shentsize.saturating_mul(e_shnum));
+        if e_shentsize < 64 {
+            return Err("ELF64 section header entry size is smaller than 64 bytes".into());
+        }
+        let sh_table_bytes = e_shentsize
+            .checked_mul(e_shnum)
+            .ok_or("ELF64 section header table size overflow")?;
+        let sh_table_end = e_shoff
+            .checked_add(sh_table_bytes)
+            .ok_or("ELF64 section header table end overflow")?;
         max_end = max_end.max(sh_table_end);
+
+        for i in 0..e_shnum {
+            let sh_off = e_shoff
+                .checked_add(
+                    i.checked_mul(e_shentsize)
+                        .ok_or("ELF64 shdr offset overflow")?,
+                )
+                .ok_or("ELF64 shdr offset overflow")?;
+            file.seek(SeekFrom::Start(sh_off))?;
+            let mut shdr = [0u8; 64];
+            file.read_exact(&mut shdr)?;
+            let sh_type = u32::from_le_bytes(shdr[4..8].try_into()?);
+            if sh_type != 8 {
+                // Non-SHT_NOBITS sections occupy file space (including non-ALLOC .sha256_sig / .sig_key)
+                let sh_offset = u64::from_le_bytes(shdr[24..32].try_into()?);
+                let sh_size = u64::from_le_bytes(shdr[32..40].try_into()?);
+                let sec_end = sh_offset
+                    .checked_add(sh_size)
+                    .ok_or("ELF64 section end offset overflow")?;
+                max_end = max_end.max(sec_end);
+            }
+        }
     }
 
     if e_phoff > 0 && e_phnum > 0 && e_phentsize >= 56 {
-        let ph_table_end = e_phoff.saturating_add(e_phentsize.saturating_mul(e_phnum));
+        let ph_table_bytes = e_phentsize
+            .checked_mul(e_phnum)
+            .ok_or("ELF64 program header table size overflow")?;
+        let ph_table_end = e_phoff
+            .checked_add(ph_table_bytes)
+            .ok_or("ELF64 program header table end overflow")?;
         max_end = max_end.max(ph_table_end);
 
         for i in 0..e_phnum {
@@ -270,11 +352,121 @@ fn elf64_image_size(file: &mut File) -> Result<u64, Box<dyn std::error::Error>> 
             file.read_exact(&mut phdr)?;
             let p_offset = u64::from_le_bytes(phdr[8..16].try_into()?);
             let p_filesz = u64::from_le_bytes(phdr[32..40].try_into()?);
-            max_end = max_end.max(p_offset.saturating_add(p_filesz));
+            let seg_end = p_offset
+                .checked_add(p_filesz)
+                .ok_or("ELF64 program segment end offset overflow")?;
+            max_end = max_end.max(seg_end);
         }
     }
 
     Ok(max_end)
+}
+
+fn read_elf64_section_trimmed(
+    exe_path: &Path,
+    target_name: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut file = File::open(exe_path)?;
+    let mut ehdr = [0u8; 64];
+    file.read_exact(&mut ehdr)?;
+    if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+        return Err("Runtime binary is not a valid little-endian ELF64 executable".into());
+    }
+    let e_shoff = u64::from_le_bytes(ehdr[40..48].try_into()?);
+    let e_shentsize = u16::from_le_bytes(ehdr[58..60].try_into()?) as u64;
+    let e_shnum = u16::from_le_bytes(ehdr[60..62].try_into()?) as u64;
+    let e_shstrndx = u16::from_le_bytes(ehdr[62..64].try_into()?) as u64;
+
+    if e_shoff == 0 || e_shnum == 0 || e_shentsize < 64 || e_shstrndx >= e_shnum {
+        return Ok(Vec::new());
+    }
+
+    let strtab_sh_off = e_shoff
+        .checked_add(
+            e_shstrndx
+                .checked_mul(e_shentsize)
+                .ok_or("ELF64 shstrtab offset overflow")?,
+        )
+        .ok_or("ELF64 shstrtab offset overflow")?;
+    file.seek(SeekFrom::Start(strtab_sh_off))?;
+    let mut strtab_shdr = [0u8; 64];
+    file.read_exact(&mut strtab_shdr)?;
+    let strtab_offset = u64::from_le_bytes(strtab_shdr[24..32].try_into()?);
+    let strtab_size = u64::from_le_bytes(strtab_shdr[32..40].try_into()?);
+    if strtab_size > 1024 * 1024 {
+        return Err("ELF64 .shstrtab exceeds 1 MiB safety limit".into());
+    }
+    file.seek(SeekFrom::Start(strtab_offset))?;
+    let mut strtab = vec![0u8; strtab_size as usize];
+    file.read_exact(&mut strtab)?;
+
+    for i in 0..e_shnum {
+        let sh_off = e_shoff
+            .checked_add(
+                i.checked_mul(e_shentsize)
+                    .ok_or("ELF64 shdr offset overflow")?,
+            )
+            .ok_or("ELF64 shdr offset overflow")?;
+        file.seek(SeekFrom::Start(sh_off))?;
+        let mut shdr = [0u8; 64];
+        file.read_exact(&mut shdr)?;
+        let sh_name = u32::from_le_bytes(shdr[0..4].try_into()?) as usize;
+        let sh_type = u32::from_le_bytes(shdr[4..8].try_into()?);
+        if sh_type == 8 || sh_name >= strtab.len() {
+            continue;
+        }
+        let end = strtab[sh_name..]
+            .iter()
+            .position(|&b| b == 0)
+            .map(|p| sh_name + p)
+            .unwrap_or(strtab.len());
+        if let Ok(sec_name) = std::str::from_utf8(&strtab[sh_name..end]) {
+            if sec_name == target_name {
+                let sh_offset = u64::from_le_bytes(shdr[24..32].try_into()?);
+                let sh_size = u64::from_le_bytes(shdr[32..40].try_into()?);
+                if sh_size > 1024 * 1024 {
+                    return Err("ELF64 signature section exceeds 1 MiB safety limit".into());
+                }
+                file.seek(SeekFrom::Start(sh_offset))?;
+                let mut data = vec![0u8; sh_size as usize];
+                file.read_exact(&mut data)?;
+                while data.last() == Some(&0) {
+                    data.pop();
+                }
+                return Ok(data);
+            }
+        }
+    }
+
+    Ok(Vec::new())
+}
+
+const SQUASHFS_SUPERBLOCK_SIZE: u64 = 96;
+
+fn is_valid_squashfs_superblock(
+    file: &mut File,
+    offset: u64,
+    file_len: u64,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    if offset
+        .checked_add(SQUASHFS_SUPERBLOCK_SIZE)
+        .is_none_or(|end| end > file_len)
+    {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut sb = [0u8; 96];
+    file.read_exact(&mut sb)?;
+    if sb[0..4] != SQUASHFS_MAGIC {
+        return Ok(false);
+    }
+    let block_size = u32::from_le_bytes(sb[12..16].try_into()?);
+    let version_major = u16::from_le_bytes(sb[28..30].try_into()?);
+    let version_minor = u16::from_le_bytes(sb[30..32].try_into()?);
+    Ok(version_major == 4
+        && version_minor == 0
+        && block_size.is_power_of_two()
+        && (4096..=1_048_576).contains(&block_size))
 }
 
 fn locate_squashfs_offset(exe_path: &Path) -> Result<u64, Box<dyn std::error::Error>> {
@@ -282,22 +474,25 @@ fn locate_squashfs_offset(exe_path: &Path) -> Result<u64, Box<dyn std::error::Er
     let file_len = file.metadata()?.len();
     let elf_end = elf64_image_size(&mut file)?;
 
-    if elf_end.checked_add(4).is_none_or(|end| end > file_len) {
+    if elf_end
+        .checked_add(SQUASHFS_SUPERBLOCK_SIZE)
+        .is_none_or(|end| end > file_len)
+    {
         return Err("SquashFS filesystem superblock not found in container".into());
     }
 
     // Fast path: SquashFS is immediately concatenated at `elf_end`.
-    file.seek(SeekFrom::Start(elf_end))?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic)?;
-    if magic == SQUASHFS_MAGIC {
+    if is_valid_squashfs_superblock(&mut file, elf_end, file_len)? {
         return Ok(elf_end);
     }
 
     // Fallback: scan strictly AFTER `elf_end` in case padding/signature precedes SquashFS.
     let mut buffer = [0u8; 4096];
     let mut current_offset = elf_end;
-    while current_offset + 4 <= file_len {
+    while current_offset
+        .checked_add(SQUASHFS_SUPERBLOCK_SIZE)
+        .is_some_and(|end| end <= file_len)
+    {
         file.seek(SeekFrom::Start(current_offset))?;
         let bytes_read = file.read(&mut buffer)?;
         if bytes_read < 4 {
@@ -305,7 +500,10 @@ fn locate_squashfs_offset(exe_path: &Path) -> Result<u64, Box<dyn std::error::Er
         }
         for i in 0..=bytes_read - 4 {
             if buffer[i..i + 4] == SQUASHFS_MAGIC {
-                return Ok(current_offset + i as u64);
+                let candidate = current_offset + i as u64;
+                if is_valid_squashfs_superblock(&mut file, candidate, file_len)? {
+                    return Ok(candidate);
+                }
             }
         }
         current_offset += (bytes_read - 3) as u64;
@@ -355,7 +553,9 @@ fn write_extracted_file<R: Read>(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(full_path, fs::Permissions::from_mode(permissions));
+        // Strip SUID/SGID/sticky bits (0o7000) via fchmod on the open FD to prevent
+        // privilege escalation and path-based TOCTOU races in /tmp/.mount_*.
+        let _ = out_file.set_permissions(fs::Permissions::from_mode(permissions & 0o0777));
     }
     Ok(())
 }
@@ -365,7 +565,24 @@ fn extract_squashfs(
     offset: u64,
     out_dir: &Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if let Ok(meta) = fs::symlink_metadata(out_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "Security violation: refusing to extract into symlinked directory `{}`",
+                out_dir.display()
+            )
+            .into());
+        }
+    }
     fs::create_dir_all(out_dir)?;
+    let post_meta = fs::symlink_metadata(out_dir)?;
+    if post_meta.file_type().is_symlink() || !post_meta.is_dir() {
+        return Err(format!(
+            "Security violation: `{}` is not a real directory",
+            out_dir.display()
+        )
+        .into());
+    }
     let canonical_out = fs::canonicalize(out_dir)?;
 
     let file = File::open(exe_path)?;
@@ -470,7 +687,14 @@ fn materialize_and_validate_symlinks(
         {
             if let Ok(meta) = fs::symlink_metadata(link_path) {
                 if meta.is_dir() && !meta.file_type().is_symlink() {
-                    let _ = fs::remove_dir_all(link_path);
+                    for created in &created_symlinks {
+                        let _ = fs::remove_file(created);
+                    }
+                    return Err(format!(
+                        "Security violation: SquashFS symlink `{}` collides with existing directory",
+                        link_path.display()
+                    )
+                    .into());
                 } else {
                     let _ = fs::remove_file(link_path);
                 }
@@ -782,5 +1006,57 @@ mod tests {
             fs::symlink_metadata(&pivot_link).is_err(),
             "pivot symlink must be unlinked on pass-2 failure"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_extract_squashfs_rejects_symlinked_out_dir() {
+        let dir = create_exclusive_mount_dir().expect("temp dir");
+        let _guard = TempMountGuard(dir.clone());
+
+        let target_dir = dir.join("real_target");
+        fs::create_dir_all(&target_dir).expect("create real target");
+
+        let symlink_out = dir.join("squashfs-root");
+        std::os::unix::fs::symlink(&target_dir, &symlink_out).expect("create symlink");
+
+        let dummy_exe = dir.join("dummy.appimage");
+        fs::write(&dummy_exe, b"not-even-read").expect("write dummy");
+
+        let err = extract_squashfs(&dummy_exe, 0, &symlink_out)
+            .expect_err("extract_squashfs must refuse symlinked output directory");
+        assert!(
+            err.to_string().contains("Security violation"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_locate_squashfs_offset_skips_false_magic_without_v4_superblock() {
+        let dir = create_exclusive_mount_dir().expect("temp dir");
+        let _guard = TempMountGuard(dir.clone());
+
+        // Build minimal ELF64 header ending at byte 64, followed by stray "hsqs" with
+        // invalid version/block_size, followed by a valid 96-byte SquashFS v4 superblock.
+        let mut buf = vec![0u8; 64 + 128 + 96];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+
+        // False positive at offset 64: magic matches, version is 0.0 and block_size is 0.
+        buf[64..68].copy_from_slice(&SQUASHFS_MAGIC);
+
+        // Valid SquashFS v4.0 superblock at offset 192 (block_size = 131072).
+        let sb_off = 64 + 128;
+        buf[sb_off..sb_off + 4].copy_from_slice(&SQUASHFS_MAGIC);
+        buf[sb_off + 12..sb_off + 16].copy_from_slice(&131072u32.to_le_bytes());
+        buf[sb_off + 28..sb_off + 30].copy_from_slice(&4u16.to_le_bytes());
+        buf[sb_off + 30..sb_off + 32].copy_from_slice(&0u16.to_le_bytes());
+
+        let path = dir.join("fake.appimage");
+        fs::write(&path, &buf).expect("write fake appimage");
+
+        let found = locate_squashfs_offset(&path).expect("locate valid superblock");
+        assert_eq!(found, sb_off as u64);
     }
 }

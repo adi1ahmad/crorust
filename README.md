@@ -4,7 +4,7 @@
   <p><strong>Build, cross-compile, sign and ship Rust apps to Android, iOS, macOS, Windows and Linux, from any of them.</strong></p>
   <p>
     <a href="https://crates.io/crates/crorust"><img src="https://img.shields.io/crates/v/crorust.svg?style=flat-square&color=orange" alt="crates.io" /></a>
-    <a href="https://docs.rs/crorust/0.0.2/crorust/"><img src="https://img.shields.io/docsrs/crorust/0.0.2?style=flat-square&label=docs.rs" alt="docs.rs" /></a>
+    <a href="https://docs.rs/crorust/latest/crorust/"><img src="https://img.shields.io/docsrs/crorust/latest?style=flat-square&label=docs.rs" alt="docs.rs" /></a>
     <a href="https://crorust.com"><img src="https://img.shields.io/badge/website-crorust.com-blue?style=flat-square" alt="Website" /></a>
     <a href="https://github.com/adi1ahmad/crorust/actions"><img src="https://img.shields.io/github/actions/workflow/status/adi1ahmad/crorust/ci.yml?branch=main&label=CI&style=flat-square" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Platforms-Android%20%7C%20iOS%20%7C%20Linux%20%7C%20macOS%20%7C%20Windows-blue?style=flat-square" alt="Platforms" />
@@ -13,7 +13,7 @@
   <p>
     <a href="https://crorust.com">Website</a> ·
     <a href="https://crates.io/crates/crorust">Crates.io</a> ·
-    <a href="https://docs.rs/crorust/0.0.2/crorust/">API Docs (docs.rs)</a> ·
+    <a href="https://docs.rs/crorust/latest/crorust/">API Docs (docs.rs)</a> ·
     <a href="#installation">Install</a> ·
     <a href="#quickstart">Quickstart</a> ·
     <a href="#what-can-build-what">Compatibility</a> ·
@@ -32,7 +32,7 @@
 - **Multi-host development.** Linux, macOS and Windows engineers use the same codebase and the same commands, with no host-specific wrapper scripts and no IDE lock-in.
 - **Cross-target deployment.** Any host can compile, package and sign production artifacts (`.apk`, `.app`, `.msix`, `.AppImage`) for every supported platform.
 
-**Website:** [crorust.com](https://crorust.com) · **Crates.io:** [crates.io/crates/crorust](https://crates.io/crates/crorust) · **Docs.rs:** [docs.rs/crorust/0.0.2/crorust](https://docs.rs/crorust/0.0.2/crorust/) · **Repository:** [github.com/adi1ahmad/crorust](https://github.com/adi1ahmad/crorust) · **Author:** Adil Ahmad &lt;adilahmad@tuta.io&gt;
+**Website:** [crorust.com](https://crorust.com) · **Crates.io:** [crates.io/crates/crorust](https://crates.io/crates/crorust) · **Docs.rs:** [docs.rs/crorust/latest/crorust](https://docs.rs/crorust/latest/crorust/) · **Repository:** [github.com/adi1ahmad/crorust](https://github.com/adi1ahmad/crorust) · **Author:** Adil Ahmad &lt;adilahmad@tuta.io&gt;
 
 ---
 
@@ -47,10 +47,11 @@ Shipping a Rust app to five platforms usually means five toolchains, and three o
 | **macOS** | a Mac, notarization tools, `create-dmg` | `crorust build -p macos --format dmg` |
 | **Windows** | Visual Studio, Windows SDK, `MakeAppx`, `signtool` | `crorust build -p windows` |
 | **Linux** | `linuxdeploy`, `mksquashfs`, an AppImage runtime | `crorust build -p linux` |
+| **Web (WASM)** | `trunk`, `wasm-bindgen`, custom static bundler | `crorust build -p web` |
 
 - **Same commands on every host.** Linux, macOS and Windows behave identically.
 - **Hermetic toolchains.** Missing SDKs (NDK, JDK 17, Kotlin, D8, Windows SDK, Apple SDKs) are downloaded once, SHA-256 verified, and kept in your project's `.cache/crorust/`. Delete the project, reclaim the space. Opt into a shared cache with `cache_scope = "global"`.
-- **Pure-Rust packaging and signing.** APK (v2), `.app`/DMG/IPA, MSIX and AppImage are built in Rust, so output is the same whichever machine built it. Debug certificates are built in.
+- **Pure-Rust packaging and signing.** APK (v2/v3/v3.1 with key rotation, ECDSA/RSA-PSS, full AAR `values.xml` and `.9.png` `npTc` compilation), `.app`/HFSX UDIF `.dmg`/IPA (clean-room Mach-O `CS_SuperBlob` signing, CloudKit ticket stapling, and Notary v2), MSIX (OPC, CA chain, RFC 3161 timestamping), and Linux Type-2 AppImage (FUSE-free Gzip SquashFS + OpenPGP v4 `.sha256_sig`/`.sig_key` signing) are all built in Rust, so output is the same whichever machine built it. Debug certificates are built in.
 - **No Gradle by default.** Android compiles with `kotlinc`/`javac`, D8 and a PubGrub Maven resolver. Gradle remains an opt-in fallback (`--gradle`).
 - **Drives plain LLVM.** `clang`, `lld`, `llvm-ar` and Cargo run through synthesized `RUSTFLAGS`/`CFLAGS`, with no IDE wrappers.
 
@@ -117,9 +118,11 @@ flowchart LR
     A["template init"] --> B["i --fix"] --> C["run"]
 ```
 
-**1. Scaffold an app** from the embedded template (`templates/crorust.ruxt`: egui, wgpu, Android GameActivity JNI, manifests for every platform), then let `crorust` install whatever toolchains are missing:
+**1. Scaffold an app** from the embedded `minimal` stable-Rust template (`templates/minimal`, works out of the box on stable Rust with the canonical `manifest.toml`), or pass `--template showcase` for the full `egui`/`wgpu`/`GameActivity` reference app (`templates/crorust.ruxt`), then let `crorust` install whatever toolchains are missing:
 ```sh
 crorust template init my_app
+# Or scaffold the full egui + wgpu showcase:
+# crorust template init my_app --template showcase
 cd my_app
 crorust i --fix
 ```
@@ -163,13 +166,13 @@ sim:D9A01B2E-3184-4C2E-8A55-9B04D12FE3A1          iPhone 15 Pro       ios arm64 
 
 Pick the host you work on (row) and the platform you ship to (column).
 
-|  | Linux | Android | iOS device | iOS Simulator | macOS | Windows |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Linux host** | 🟢 | 🟢 | 🟢 | 🔨 | 🔨 | 🔨 |
-| **macOS host** | 🔨 | 🟢 | 🟢 | 🟢 | 🟢 | 🔨 |
-| **Windows host** | 🔨 | 🟢 | 🟢 | 🔨 | 🔨 | 🟢 |
+|  | Linux | Android | iOS device | iOS Simulator | macOS | Windows | Web (WASM) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Linux host** | 🟢 | 🟢 | 🟢 | 🔨 | 🔨 | 🔨 | 🟢 |
+| **macOS host** | 🔨 | 🟢 | 🟢 | 🟢 | 🟢 | 🔨 | 🟢 |
+| **Windows host** | 🔨 | 🟢 | 🟢 | 🔨 | 🔨 | 🟢 | 🟢 |
 
-🟢 **Full**: build, package, sign, deploy, run and debug with LLDB. 🔨 **Build and sign only**: you get a valid, signed artifact; running it needs a machine of that OS.
+🟢 **Full**: build, package, sign, deploy, and run. 🔨 **Build and sign only**: you get a valid, signed artifact; running it needs a machine of that OS. Interactive LLDB support varies by target as noted below.
 
 Why the 🔨 cells are what they are:
 - **iOS Simulator** needs the macOS Darwin kernel. Simulators run Mach-O binaries natively, they are not emulators.
@@ -179,12 +182,13 @@ Why the 🔨 cells are what they are:
 
 | Target | Architectures | Toolchain | Packaging and signing | Deploy and debug |
 | :--- | :--- | :--- | :--- | :--- |
-| **Linux** | `x86_64`, `aarch64` (glibc or static musl) | `clang` + `lld`, Linux sysroot | AppDir plus Type 2 AppImage via `backhand` (or host `mksquashfs`) | Local run, LLDB |
-| **Android** | `aarch64`, `x86_64` | NDK sysroot, `kotlinc`, D8, JDK 17 | AXML/ARSC + APK v2 in pure Rust. Built-in debug cert | ADB over USB or Wi-Fi, `lldb-server` |
-| **iOS device** | `aarch64` | iPhoneOS SDK | `apple-codesign` (no Xcode needed) | `libimobiledevice` + `usbmuxd`, `debugserver` |
-| **iOS Simulator** | `aarch64`, `x86_64` | iPhoneSimulator SDK | Simulator `.app` bundle | macOS only: `xcrun simctl`, LLDB |
-| **macOS** | `aarch64`, `x86_64` | MacOSX SDK + `lld` | `.app`, codesign, Notarization API, `.dmg` | Local run on macOS only |
-| **Windows** | `x86_64`, `aarch64` | Windows SDK + `lld-link` | MSIX (OPC, PKCS#7). Built-in debug cert | Local run on Windows only |
+| **Linux** | `x86_64`, `aarch64` (glibc or static musl) | `clang` + `lld`, Linux sysroot | AppDir plus FUSE-free Type 2 AppImage (Gzip SquashFS via `backhand` or host `mksquashfs -comp gzip`, OpenPGP v4 `.sha256_sig`/`.sig_key` signing) | Local run, LLDB |
+| **Android** | `aarch64`, `x86_64` | NDK sysroot, `kotlinc`, D8, JDK 17 | AXML/ARSC (AAR `values.xml`, `.9.png` `npTc`, qualifiers) + APK v2/v3/v3.1 (key rotation, ECDSA/RSA-PSS) in pure Rust. Built-in debug cert | ADB over USB or Wi-Fi, `lldb-server` |
+| **iOS device** | `aarch64` | iPhoneOS SDK | Clean-room pure-Rust Mach-O `CS_SuperBlob` codesigner (no Xcode needed) | `libimobiledevice` + `usbmuxd`, `debugserver` |
+| **iOS Simulator** | `aarch64`, `x86_64` | iPhoneSimulator SDK | Simulator `.app` bundle | macOS only: `xcrun simctl` (run only; LLDB not yet supported) |
+| **macOS** | `aarch64`, `x86_64` | MacOSX SDK + `lld` | `.app`, clean-room `v0x20500` hardened-runtime codesign, streaming HFSX UDIF `.dmg`, CloudKit stapling, Notary v2 | Local run on macOS only |
+| **Windows** | `x86_64`, `aarch64` | Windows SDK + `lld-link` | MSIX (OPC, PKCS#7 v1.5 w/ CA chain & RFC 3161 timestamping). Built-in debug cert | Local run on Windows only |
+| **Web (WASM)** | `wasm32` | `wasm32-unknown-unknown` + `trunk` | Static `dist/` bundle (`index.html`, `.wasm`, JS glue) | Local dev server (`crorust run -p web`) |
 
 <details>
 <summary>Why physical iPhones work from Linux and Windows</summary>
@@ -203,6 +207,7 @@ Apple devices expose a multiplexed USB protocol (`usbmuxd`). With `libimobiledev
 | **Linux (glibc)** | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | `AppDir`, `AppImage` |
 | **Linux (musl, static)** | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | `AppDir`, `AppImage` |
 | **Windows** | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` | `exe`, `msix` |
+| **Web (WASM)** | `wasm32-unknown-unknown` | `dist/` (`index.html`, `.wasm`, JS) |
 
 ---
 
@@ -259,7 +264,7 @@ crorust completions <shell>    # bash, zsh, fish, powershell
 
 # Cache
 --project-cache           <project>/.cache/crorust/ (default)
---global-cache            ~/.cache/crorust/ (or %LOCALAPPDATA%\crorust\cache\)
+--global-cache            ~/.cache/crorust/ (or %LOCALAPPDATA%\crorust\)
 --cache-dir <path>        explicit location
 --skip-artifact-verification
 
@@ -281,14 +286,14 @@ crorust completions <shell>    # bash, zsh, fish, powershell
 Config lives in `manifest.toml` next to `Cargo.toml`, or under `[package.metadata.crorust]`. Unknown keys are a hard error (`deny_unknown_fields`), so typos fail fast.
 
 > [!TIP]
-> [`templates/crorust.ruxt/manifest.toml`](templates/crorust.ruxt/manifest.toml) is the full reference. Working defaults are active, every alternative (intent filters, custom Maven repos, MSIX capabilities, Gradle fallback) is a commented block that lists its allowed values. Field-by-field docs: [configuration guide](docs/configuration-guide.md).
+> [`templates/minimal/manifest.toml`](templates/minimal/manifest.toml) is the canonical full reference. Working defaults are active, and every alternative (intent filters, key rotation, custom Maven repos, MSIX capabilities, RFC 3161 timestamping, Gradle fallback) is a commented block that lists its allowed values. Field-by-field docs: [configuration guide](docs/configuration-guide.md).
 
 ```toml
 package = "my_app"                   # optional, defaults come from Cargo.toml
 name = "My Application"
 version = "1.0.0"
 version_code = 1
-icon = "assets/icon.png"             # PNG/SVG, 512x512 or larger
+icon = "assets/icon.png"             # PNG or WebP, square, at least 512x512
 
 [toolchain]
 cache_scope = "project"              # "project" (default) | "global"
@@ -324,7 +329,7 @@ bundle_identifier = "com.example.myapp"
 [linux]
 libc = "gnu"                         # "gnu" | "musl"
 # squashfs_backend = "auto"          # "auto" | "system" | "pure-rust"
-# compression = "gzip"               # "gzip" | "xz"
+# compression = "gzip"               # "gzip" (used by both pure-rust backhand and system mksquashfs -comp gzip)
 
 [windows]
 sdk_version = "10.0.22621.0"
@@ -341,9 +346,10 @@ address = "127.0.0.1"
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `CRORUST_LOG` | Tracing filter: `error`, `warn`, `info`, `debug`, `trace` | `error` |
-| `CRORUST_PEM` | Raw PEM string for signing APKs and MSIX packages | none |
-| `CRORUST_PROVISIONING_PROFILE` | Apple provisioning profile path | none |
+| `CRORUST_LOG` | Tracing filter (e.g. `error`, `warn`, `info`, `debug`, `trace`) | `crorust=warn,error` |
+| `CRORUST_CACHE_DIR` | Explicit toolchain/sysroot cache directory (overrides `cache_scope`) | none |
+| `CRORUST_PEM` | Raw PEM signing identity (certificate and private key) for any target platform | none |
+| `CRORUST_PROVISIONING_PROFILE` | Base64-encoded contents of an Apple `.mobileprovision` file (whitespace ignored) | none |
 | `CRORUST_BOOTSTRAP` | `1` during bootstrap builds when templates are not yet available | none |
 | `ANDROID_HOME` | Android SDK root (skips download) | none |
 | `ANDROID_NDK_ROOT` | Android NDK root (skips download) | none |
@@ -368,7 +374,7 @@ sudo pacman -S gtk3 webkit2gtk-4.1                      # Arch
 sudo dnf install gtk3-devel webkit2gtk4.1-devel         # Fedora
 ```
 
-**Apple signing without Xcode**: `crorust-apple` signs through `apple-codesign` on Linux and Windows. For keys and certificates see [apple_codesign certificate management](https://github.com/indygreg/apple-platform-rs/blob/main/apple-codesign/docs/apple_codesign_certificate_management.rst).
+**Apple signing without Xcode**: `crorust-apple` implements Mach-O thin/Universal `CS_SuperBlob` (`v0x20500` hardened runtime + `v0x20400`, DER entitlements), streaming Read-Only HFSX + UDIF `.dmg` creation and `koly` trailer signing, and offline CloudKit ticket stapling (`CSSLOT_TICKETSLOT = 0x00010002`) in clean-room pure Rust, paired with single-pass Notary v2 / S3 SigV4 upload in `crates/crorust`. Pass a Developer ID / Apple Distribution certificate + private key via `--pem` and your App Store Connect API key JSON via `--api-key`.
 
 ---
 
@@ -379,10 +385,10 @@ The Cargo workspace is split into focused crates, so each packager can be used a
 | Crate | Role |
 | :--- | :--- |
 | `crorust` | CLI, Cargo/LLVM driver, toolchain downloads, Android standalone compiler, device deploy |
-| `crorust-android` | AXML and `resources.arsc` writers, native library extraction, `mmap`-friendly alignment, manifest merging, APK Signature Scheme v2 |
-| `crorust-apple` | macOS/iOS `.app`, ICNS icons, `apple-codesign` on any host, Notarization API, DMG and IPA |
-| `crorust-windows` | MSIX (OPC), 64KB block maps, PRI indexes, PKCS#7 signing |
-| `crorust-linux` | AppDir, desktop entries, Type 2 AppImage via `backhand` SquashFS |
+| `crorust-android` | AXML/ProtoXML and `resources.arsc` writers (AAR `values.xml`, `.9.png` `npTc`, qualifiers), native library extraction, `mmap`-friendly alignment, manifest merging, APK Signature Scheme v2/v3/v3.1 (key rotation, ECDSA/RSA-PSS) |
+| `crorust-apple` | macOS/iOS `.app`, ICNS icons, clean-room pure-Rust Mach-O `CS_SuperBlob` codesigner, streaming HFSX UDIF `.dmg` builder & signer, offline CloudKit ticket stapling, and IPA |
+| `crorust-windows` | MSIX (OPC), 64KB block maps, opt-in experimental MRM PRI indexes (`experimental-mrm`), PKCS#7 v1.5 Authenticode signing with CA chain & RFC 3161 timestamping |
+| `crorust-linux` | AppDir, desktop entries, FUSE-free Type 2 AppImage via Gzip SquashFS (`backhand` / `mksquashfs -comp gzip`) and 16 KiB ELF OpenPGP v4 signing |
 | `crorust-mvn` | Maven resolution (PubGrub) for `.aar` / `.jar` without Maven or Gradle |
 | `crorust-common` | Aligned ZIP sinks, secure archive extraction, ELF parsing, streaming hashes, image scaling |
 | `crorust-runtime-stub` | In-tree AppImage Type 2 runtime launcher stub |
@@ -423,6 +429,7 @@ flowchart LR
         MacT["macOS: .app .dmg"]:::target
         WinT["Windows: .msix .exe"]:::target
         LinT["Linux: AppDir .AppImage"]:::target
+        WebT["Web: dist/ .wasm"]:::target
     end
 
     T1 ==>|"same commands"| T2
@@ -493,7 +500,7 @@ Every row works on Linux, macOS and Windows hosts unless noted.
 | Android NDK r26d | sysroot | Android | `tools/<host>/ndk/` |
 | Windows SDK 10.0.22621 | sysroot | Windows | `sysroots/Windows.sdk/` |
 | `MacOSX.sdk` 14.0 | sysroot | macOS | `sysroots/MacOSX.sdk/` |
-| `iPhoneOS.sdk` 17.0 | sysroot | iOS device | `sysroots/iPhoneOS.sdk/` |
+| `iPhoneOS.sdk` 16.5 | sysroot | iOS device | `sysroots/iPhoneOS.sdk/` |
 | `iPhoneSimulator.sdk` | sysroot | iOS Simulator | `sysroots/` |
 | Linux sysroots 2.35 | sysroot | Linux cross | x86_64 and AArch64 glibc |
 
@@ -518,7 +525,7 @@ Host packages, installed by your own package manager with `crorust i --fix --sys
 | | [crorust-windows](docs/crates/windows.md) · [crorust-linux](docs/crates/linux.md) | MSIX and block maps · AppDir and AppImage |
 | | [crorust-mvn](docs/crates/mvn.md) · [crorust-common](docs/crates/crorust-common.md) | Maven resolution · ZIP sinks, ELF parsing |
 | **Ecosystem** | [crorust.com](https://crorust.com) | Interactive guide, wgpu/egui showcase, and 7-layer engineering manual |
-| | [docs.rs/crorust/0.0.2/crorust/](https://docs.rs/crorust/0.0.2/crorust/) | Official published rustdoc API reference |
+| | [docs.rs/crorust/latest/crorust/](https://docs.rs/crorust/latest/crorust/) | Official published rustdoc API reference |
 | | [crates.io/crates/crorust](https://crates.io/crates/crorust) | Package metadata, release tarballs, and dependencies |
 
 ---
@@ -536,7 +543,7 @@ You can also run the full local CI dogfood matrix using:
 ./scripts/local_ci_dogfood_test.sh --doctor
 ./scripts/local_ci_dogfood_test.sh --all
 ```
-Config changes must also update `templates/crorust.ruxt/manifest.toml`.
+Config changes must also update `templates/minimal/manifest.toml`.
 
 ---
 

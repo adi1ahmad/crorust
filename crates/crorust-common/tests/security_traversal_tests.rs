@@ -32,7 +32,7 @@ fn test_extract_zip_prevents_directory_escape() -> Result<()> {
     let zip_path = temp.path().join("test.zip");
 
     {
-        let mut zip = BoundaryZipArchive::new(&zip_path, false)?;
+        let mut zip = BoundaryZipArchive::new(&zip_path)?;
         zip.create_file(
             std::path::Path::new("safe/inner.txt"),
             ArchiveEntryOptions::Unaligned,
@@ -68,7 +68,7 @@ fn test_unpack_rejects_symlink_escape_parent() -> Result<()> {
     {
         let file = std::fs::File::create(&zip_path)?;
         let mut zip = zip::ZipWriter::new(file);
-        zip.start_file("link_out/pwn.txt", zip::write::FileOptions::default())?;
+        zip.start_file("link_out/pwn.txt", zip::write::SimpleFileOptions::default())?;
         std::io::Write::write_all(&mut zip, b"payload")?;
         zip.finish()?;
     }
@@ -99,7 +99,7 @@ fn test_dangling_symlink_in_dest_dir_rejected() -> Result<()> {
     {
         let file = std::fs::File::create(&zip_path)?;
         let mut zip = zip::ZipWriter::new(file);
-        zip.start_file("payload.txt", zip::write::FileOptions::default())?;
+        zip.start_file("payload.txt", zip::write::SimpleFileOptions::default())?;
         std::io::Write::write_all(&mut zip, b"evil")?;
         zip.finish()?;
     }
@@ -150,7 +150,7 @@ fn test_zip_extract_rejects_preexisting_symlink_parent_without_creating_outside_
         let mut zip = zip::ZipWriter::new(file);
         zip.start_file(
             "link_out/created_outside/pwn.txt",
-            zip::write::FileOptions::default(),
+            zip::write::SimpleFileOptions::default(),
         )?;
         std::io::Write::write_all(&mut zip, b"evil")?;
         zip.finish()?;
@@ -213,7 +213,10 @@ fn test_zip_extract_rejects_dangling_symlink_ancestor() -> Result<()> {
     {
         let file = std::fs::File::create(&zip_path)?;
         let mut zip = zip::ZipWriter::new(file);
-        zip.start_file("dangling/sub/file.txt", zip::write::FileOptions::default())?;
+        zip.start_file(
+            "dangling/sub/file.txt",
+            zip::write::SimpleFileOptions::default(),
+        )?;
         std::io::Write::write_all(&mut zip, b"evil")?;
         zip.finish()?;
     }
@@ -247,4 +250,96 @@ fn test_copy_dir_all_preserves_non_cyclic_sibling_directory_symlinks() -> Result
     );
     assert_eq!(std::fs::read(dst.join("Headers/foo.h"))?, b"int foo();");
     Ok(())
+}
+
+#[test]
+fn test_zip_bomb_entry_and_total_limits_rejected_and_partial_deleted() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let zip_path = dir.path().join("bomb.zip");
+    {
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("huge.bin", opts).unwrap();
+        zw.write_all(&vec![0u8; 64 * 1024]).unwrap();
+        zw.finish().unwrap();
+    }
+    let out = dir.path().join("out");
+    let limits = crorust_common::ArchiveExtractionLimits {
+        max_entry_bytes: 4096,
+        max_total_bytes: 8192,
+        max_entries: 16,
+    };
+    let err =
+        crorust_common::unpack_archive_stream_with_limits(&zip_path, &out, 0, limits).unwrap_err();
+    assert!(err.to_string().contains("exceeded extraction byte limit"));
+    assert!(
+        !out.join("huge.bin").exists(),
+        "partial file must be deleted on overflow"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_zip_suid_sgid_sticky_bits_stripped_to_0777() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let zip_path = dir.path().join("suid.zip");
+    {
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default().unix_permissions(0o6755);
+        zw.start_file("tool", opts).unwrap();
+        zw.write_all(b"#!/bin/sh\n").unwrap();
+        zw.finish().unwrap();
+    }
+    let out = dir.path().join("out");
+    crorust_common::unpack_archive_stream_with_limits(
+        &zip_path,
+        &out,
+        0,
+        crorust_common::ArchiveExtractionLimits::DEFAULT,
+    )
+    .unwrap();
+    let mode = std::fs::metadata(out.join("tool"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(mode & 0o7000, 0, "SUID/SGID/sticky bits must be stripped");
+}
+
+#[test]
+fn test_zip_deferred_symlink_over_existing_directory_rejected() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let zip_path = dir.path().join("sym_over_dir.zip");
+    {
+        let mut zw = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("real_dir/important.txt", opts).unwrap();
+        zw.write_all(b"keep me").unwrap();
+        zw.start_file("other.txt", opts).unwrap();
+        zw.write_all(b"other").unwrap();
+        zw.add_symlink("real_dir", "other.txt", opts).unwrap();
+        zw.finish().unwrap();
+    }
+    let out = dir.path().join("out");
+    let err = crorust_common::unpack_archive_stream_with_limits(
+        &zip_path,
+        &out,
+        0,
+        crorust_common::ArchiveExtractionLimits::DEFAULT,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("conflicts with an already-extracted directory"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        out.join("real_dir/important.txt").is_file(),
+        "extracted directory contents must not be wiped"
+    );
 }

@@ -40,7 +40,7 @@ int styleable RecyclerView_layoutManager 0
 
     let mut generator = RClassGenerator::parse(&r_txt_files)?;
 
-    let id_map = generator.assign_resource_ids();
+    let id_map = generator.assign_resource_ids()?;
     assert!(id_map.contains_key(&("anim".to_string(), "abc_fade_in".to_string())));
     assert!(id_map.contains_key(&("attr".to_string(), "colorPrimary".to_string())));
     assert!(id_map.contains_key(&("attr".to_string(), "layoutManager".to_string())));
@@ -57,7 +57,7 @@ int styleable RecyclerView_layoutManager 0
         );
     }
 
-    let symbols = generator.export_resource_symbols();
+    let symbols = generator.export_resource_symbols()?;
     assert!(symbols.types.contains(&"anim".to_string()));
     assert!(symbols.types.contains(&"attr".to_string()));
     assert!(symbols.types.contains(&"drawable".to_string()));
@@ -159,7 +159,7 @@ int styleable CoordinatorLayout_Layout_layout_behavior 1
     ];
 
     let mut generator = RClassGenerator::parse(&r_txt_files)?;
-    let id_map = generator.assign_resource_ids();
+    let id_map = generator.assign_resource_ids()?;
     generator.resolve_styleables(&id_map);
 
     // 1. Verify strict package isolation
@@ -297,7 +297,7 @@ int styleable CoordinatorLayout_Layout_layout_anchor 2
 
     let r_txt_files = vec![("androidx.coordinator".to_string(), r_txt)];
     let mut generator = RClassGenerator::parse(&r_txt_files)?;
-    let id_map = generator.assign_resource_ids();
+    let id_map = generator.assign_resource_ids()?;
     generator.resolve_styleables(&id_map);
 
     let pkg_indices = generator

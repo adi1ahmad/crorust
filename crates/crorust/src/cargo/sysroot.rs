@@ -113,9 +113,10 @@ impl CargoCompilationEnvironment {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let overlay_yaml = canonical_root.join(".crorust_clang_vfs.yaml");
             let include_tree = vec![include_crt, include_um, include_ucrt, include_shared];
-            if crorust_common::generate_clang_vfs_overlay(&overlay_yaml, &include_tree).is_ok() {
+            if let Some(overlay_yaml) =
+                self.write_clang_vfs_overlay("windows", &canonical_root, &include_tree)
+            {
                 let overlay_arg = crorust_common::sanitize_path(&overlay_yaml);
                 // Note: c_compiler_flags is automatically prepended to CXXFLAGS in execute_compilation_task,
                 // so appending here applies the overlay cleanly to both C and C++ without duplicate flags.
@@ -155,6 +156,9 @@ impl CargoCompilationEnvironment {
         self.append_linker_arg(&format!("-mmacosx-version-min={min_os_release}"));
         self.append_linker_arg("-rpath");
         self.append_linker_arg("@executable_path/../Frameworks");
+        // Reserve 4 KiB of Mach-O load-command padding for LC_CODE_SIGNATURE insertion
+        // and install-name rewrites across both Apple ld64 and lld-macho.
+        self.append_linker_arg("-Wl,-headerpad,0x1000");
 
         let resolve_path = |subpath: &str| -> PathBuf {
             crorust_common::case_fold_lookup(&canonical_sdk, Path::new(subpath))
@@ -173,9 +177,10 @@ impl CargoCompilationEnvironment {
 
         #[cfg(not(target_os = "macos"))]
         {
-            let overlay_yaml = canonical_sdk.join(".crorust_clang_vfs.yaml");
             let inc_dirs = vec![resolve_path("usr/include"), sys_frameworks];
-            if crorust_common::generate_clang_vfs_overlay(&overlay_yaml, &inc_dirs).is_ok() {
+            if let Some(overlay_yaml) =
+                self.write_clang_vfs_overlay("macos", &canonical_sdk, &inc_dirs)
+            {
                 let vfs_clean = crorust_common::sanitize_path(&overlay_yaml);
                 self.append_c_compiler_flag("-ivfsoverlay");
                 self.append_c_compiler_flag(&vfs_clean);
@@ -217,6 +222,9 @@ impl CargoCompilationEnvironment {
         self.append_linker_arg(&version_flag);
         self.append_linker_arg("-rpath");
         self.append_linker_arg("@executable_path/Frameworks");
+        // Reserve 4 KiB of Mach-O load-command padding for LC_CODE_SIGNATURE insertion
+        // and install-name rewrites across both Apple ld64 and lld-macho.
+        self.append_linker_arg("-Wl,-headerpad,0x1000");
 
         let resolve_path = |subpath: &str| -> PathBuf {
             crorust_common::case_fold_lookup(&canonical_sdk, Path::new(subpath))
@@ -229,9 +237,10 @@ impl CargoCompilationEnvironment {
 
         #[cfg(not(target_os = "macos"))]
         {
-            let overlay_yaml = canonical_sdk.join(".crorust_clang_vfs.yaml");
             let inc_dirs = vec![resolve_path("usr/include"), sys_frameworks];
-            if crorust_common::generate_clang_vfs_overlay(&overlay_yaml, &inc_dirs).is_ok() {
+            if let Some(overlay_yaml) =
+                self.write_clang_vfs_overlay("ios", &canonical_sdk, &inc_dirs)
+            {
                 let vfs_clean = crorust_common::sanitize_path(&overlay_yaml);
                 self.append_c_compiler_flag("-ivfsoverlay");
                 self.append_c_compiler_flag(&vfs_clean);
@@ -239,6 +248,56 @@ impl CargoCompilationEnvironment {
         }
 
         Ok(())
+    }
+
+    /// Generates a case-insensitive Clang VFS overlay inside the build's own writable
+    /// `output_dir/vfs_overlays/` rather than inside the SDK root (which may be read-only
+    /// or shared across concurrent global-cache builds).
+    fn write_clang_vfs_overlay(
+        &self,
+        platform_tag: &str,
+        canonical_sdk: &Path,
+        include_dirs: &[PathBuf],
+    ) -> Option<PathBuf> {
+        use sha2::{Digest, Sha256};
+
+        let overlay_dir = self.output_dir.join("vfs_overlays");
+        if let Err(err) = std::fs::create_dir_all(&overlay_dir) {
+            tracing::warn!(
+                "Failed to create VFS overlay directory `{}`: {err}",
+                overlay_dir.display()
+            );
+            return None;
+        }
+
+        let sdk_hash = hex::encode(Sha256::digest(canonical_sdk.to_string_lossy().as_bytes()));
+        let overlay_yaml = overlay_dir.join(format!("{platform_tag}-{}.vfs.yaml", &sdk_hash[..16]));
+        let tmp_yaml = crorust_common::unique_temp_path(
+            &overlay_dir,
+            &format!("{platform_tag}-{}", &sdk_hash[..16]),
+        );
+        let mut tmp_guard = crorust_common::TempPathGuard::new(&tmp_yaml);
+
+        match crorust_common::generate_clang_vfs_overlay(&tmp_yaml, include_dirs) {
+            Ok(()) => {
+                if let Err(err) = crorust_common::atomic_replace_file(&tmp_yaml, &overlay_yaml) {
+                    tracing::warn!(
+                        "Failed to finalize Clang VFS overlay `{}`: {err}",
+                        overlay_yaml.display()
+                    );
+                    return None;
+                }
+                tmp_guard.disarm();
+                Some(overlay_yaml)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to generate Clang VFS overlay for `{}`: {err}",
+                    canonical_sdk.display()
+                );
+                None
+            }
+        }
     }
 
     pub fn attach_linux_sysroot(
@@ -432,8 +491,16 @@ mod tests {
                 "CXXFLAGS should not duplicate -ivfsoverlay since execute_compilation_task prepends CFLAGS"
             );
             assert!(
-                sdk_root.join(".crorust_clang_vfs.yaml").exists(),
-                "Expected .crorust_clang_vfs.yaml to be generated in SDK root"
+                !sdk_root.join(".crorust_clang_vfs.yaml").exists(),
+                "VFS overlay must not be written into the SDK root"
+            );
+            let overlay_dir = temp.path().join("target").join("vfs_overlays");
+            assert!(
+                std::fs::read_dir(&overlay_dir)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().ends_with(".vfs.yaml")),
+                "Expected VFS overlay to be generated in target/vfs_overlays/"
             );
         }
     }
@@ -477,8 +544,16 @@ mod tests {
                 "CXXFLAGS should not duplicate -ivfsoverlay since execute_compilation_task prepends CFLAGS"
             );
             assert!(
-                sdk_root.join(".crorust_clang_vfs.yaml").exists(),
-                "Expected .crorust_clang_vfs.yaml to be generated in SDK root"
+                !sdk_root.join(".crorust_clang_vfs.yaml").exists(),
+                "VFS overlay must not be written into the SDK root"
+            );
+            let overlay_dir = temp.path().join("target").join("vfs_overlays");
+            assert!(
+                std::fs::read_dir(&overlay_dir)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().ends_with(".vfs.yaml")),
+                "Expected VFS overlay to be generated in target/vfs_overlays/"
             );
         }
     }

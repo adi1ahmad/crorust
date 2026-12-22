@@ -3,14 +3,17 @@ pub mod authenticity;
 pub mod boundary_align;
 pub mod container;
 pub mod jar_sign;
+pub mod lineage;
 
 pub use apk_container::{
     build_axml_tree, find_entry_point, AndroidPackageContainer, AppEntryPoint, AxmlAttribute,
     AxmlElement,
 };
 pub use authenticity::{
-    compute_apk_digest_parallel, inspect_signing_block_envelope, sign_apk_file, sign_apk_v2_only,
-    verify_apk_signature, verify_apk_v1_and_v2, AuxiliarySigningRecord, SigningEnvelopeMetadata,
+    compute_apk_digest_parallel, compute_apk_digests_parallel, inspect_signing_block_envelope,
+    seal_apk_signing_block_with_options, sign_apk_file, sign_apk_v2_only, sign_apk_with_options,
+    verify_apk_signature, verify_apk_v1_and_v2, AndroidSigningScheme, ApkContentDigests,
+    ApkSigningOptions, AuxiliarySigningRecord, SigningEnvelopeMetadata,
 };
 pub use boundary_align::{
     verify_apk_boundary_alignments, ANDROID_ARSC_ALIGNMENT, ANDROID_DEX_ALIGNMENT,
@@ -18,4 +21,8 @@ pub use boundary_align::{
 };
 pub use container::{
     assemble_android_package, AndroidPackageSpec, NativeLibraryArtifact, PackageOutputDescriptor,
+};
+pub use lineage::{
+    SigningCertificateLineage, SigningCertificateNode, DEFAULT_CAPABILITIES, LINEAGE_MAGIC,
+    POR_ATTR_VERSION,
 };

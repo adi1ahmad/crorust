@@ -1,13 +1,16 @@
-use crorust::download::catalog::{ArchiveKind, ExtractionPolicy, ToolArtifact, ToolCategory};
+use crorust::toolchain::catalog::{ArchiveKind, ExtractionPolicy, ToolArtifact, ToolCategory};
+use std::borrow::Cow;
 
 #[test]
 fn test_tool_artifact_resolved_url_without_mirror() {
     let artifact = ToolArtifact {
         category: ToolCategory::PlatformTools,
-        name: "platform-tools",
-        version: "35.0.1",
-        url: "https://dl.google.com/android/repository/platform-tools_r35.0.1-linux.zip",
-        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        name: Cow::Borrowed("platform-tools"),
+        version: Cow::Borrowed("35.0.1"),
+        url: Cow::Borrowed(
+            "https://dl.google.com/android/repository/platform-tools_r35.0.1-linux.zip",
+        ),
+        sha256: Cow::Borrowed("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
         archive_kind: ArchiveKind::Zip,
         strip_components: 1,
         binary_rel_paths: &["adb"],
@@ -25,10 +28,10 @@ fn test_tool_artifact_resolved_url_without_mirror() {
 fn test_tool_artifact_resolved_url_with_mirror_handles_trailing_slash() {
     let artifact = ToolArtifact {
         category: ToolCategory::Gradle,
-        name: "gradle",
-        version: "8.7",
-        url: "https://services.gradle.org/distributions/gradle-8.7-bin.zip",
-        sha256: "544c35d6bd849ae8a5ed0bced3134f37803e1cbcae4348a27bc52b2f689725f1",
+        name: Cow::Borrowed("gradle"),
+        version: Cow::Borrowed("8.7"),
+        url: Cow::Borrowed("https://services.gradle.org/distributions/gradle-8.7-bin.zip"),
+        sha256: Cow::Borrowed("544c35d6bd849ae8a5ed0bced3134f37803e1cbcae4348a27bc52b2f689725f1"),
         archive_kind: ArchiveKind::Zip,
         strip_components: 1,
         binary_rel_paths: &["bin/gradle"],
@@ -53,14 +56,14 @@ fn test_tool_artifact_resolved_url_with_mirror_handles_trailing_slash() {
 #[test]
 fn test_offline_mode_error_message_is_actionable() {
     let dir = tempfile::tempdir().unwrap();
-    let tm = crorust::download::manager::ToolManager::with_cache_dir(
+    let tm = crorust::toolchain::manager::ToolManager::with_cache_dir(
         dir.path().to_path_buf(),
         "x86_64-unknown-linux-gnu",
         Some("https://mirror.corp.internal/toolchains".to_string()),
         true,
     )
     .unwrap();
-    let artifact = crorust::download::catalog::ToolCatalog::get_gradle("8.8").unwrap();
+    let artifact = crorust::toolchain::catalog::ToolCatalog::get_gradle("8.8").unwrap();
 
     let err = tm
         .ensure_tool(&artifact)
@@ -86,31 +89,31 @@ Pkg.ReleaseName = r29
 "#;
     std::fs::write(ndk_root.join("source.properties"), props).unwrap();
 
-    let info = crorust::download::catalog::read_ndk_version(&ndk_root).unwrap();
+    let info = crorust::toolchain::catalog::read_ndk_version(&ndk_root).unwrap();
     assert_eq!(info.revision.as_deref(), Some("29.0.14206865"));
     assert_eq!(info.release_name.as_deref(), Some("r29"));
 
-    assert!(crorust::download::catalog::is_ndk_version_compatible(
+    assert!(crorust::toolchain::catalog::is_ndk_version_compatible(
         &ndk_root,
         Some("29")
     ));
-    assert!(crorust::download::catalog::is_ndk_version_compatible(
+    assert!(crorust::toolchain::catalog::is_ndk_version_compatible(
         &ndk_root,
         Some("r29")
     ));
-    assert!(crorust::download::catalog::is_ndk_version_compatible(
+    assert!(crorust::toolchain::catalog::is_ndk_version_compatible(
         &ndk_root,
         Some("29.0.14206865")
     ));
-    assert!(crorust::download::catalog::is_ndk_version_compatible(
+    assert!(crorust::toolchain::catalog::is_ndk_version_compatible(
         &ndk_root, None
     ));
 
-    assert!(!crorust::download::catalog::is_ndk_version_compatible(
+    assert!(!crorust::toolchain::catalog::is_ndk_version_compatible(
         &ndk_root,
         Some("26.3.11579264")
     ));
-    assert!(!crorust::download::catalog::is_ndk_version_compatible(
+    assert!(!crorust::toolchain::catalog::is_ndk_version_compatible(
         &ndk_root,
         Some("r26")
     ));
@@ -160,7 +163,7 @@ OS_ARCH="x86_64"
 "#;
     std::fs::write(jdk_root.join("release"), jdk_release).unwrap();
     assert_eq!(
-        crorust::download::catalog::read_jdk_version(&jdk_root).as_deref(),
+        crorust::toolchain::catalog::read_jdk_version(&jdk_root).as_deref(),
         Some("17.0.10")
     );
 
@@ -171,7 +174,7 @@ Pkg.Revision=35.0.1
 "#;
     std::fs::write(pt_root.join("source.properties"), pt_props).unwrap();
     assert_eq!(
-        crorust::download::catalog::read_platform_tools_version(&pt_root).as_deref(),
+        crorust::toolchain::catalog::read_platform_tools_version(&pt_root).as_deref(),
         Some("35.0.1")
     );
 }

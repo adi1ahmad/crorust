@@ -18,12 +18,7 @@ pub struct DarwinPackageSpec<'a> {
     pub signing_identity: Option<&'a IdentityKeypair>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackageOutputDescriptor {
-    pub path: PathBuf,
-    pub sha256: String,
-    pub file_size_bytes: u64,
-}
+pub use crorust_common::PackageOutputDescriptor;
 
 pub fn assemble_darwin_package(spec: &DarwinPackageSpec) -> Result<PackageOutputDescriptor> {
     let mut metadata = spec.metadata.clone();

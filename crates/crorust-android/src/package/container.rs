@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use crorust_common::boundary_archive::{AlignedArchiveSink, EntryCompressionStrategy};
 use crorust_common::identity_keypair::IdentityKeypair;
 use std::io::Cursor;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeLibraryArtifact {
@@ -29,12 +29,7 @@ pub struct AndroidPackageSpec<'a> {
     pub output_path: &'a Path,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackageOutputDescriptor {
-    pub path: PathBuf,
-    pub sha256: String,
-    pub file_size_bytes: u64,
-}
+pub use crorust_common::PackageOutputDescriptor;
 
 pub fn assemble_android_package(spec: &AndroidPackageSpec) -> Result<PackageOutputDescriptor> {
     let mut table = crate::resources::ResourceCatalogTable::default();
@@ -61,7 +56,8 @@ pub fn assemble_android_package(spec: &AndroidPackageSpec) -> Result<PackageOutp
     let mut manifest_bytes = Vec::new();
     manifest_chunk.write(&mut manifest_bytes)?;
 
-    let intermediate_path = spec.output_path.with_extension("unsealed.tmp");
+    let parent_dir = spec.output_path.parent().unwrap_or_else(|| Path::new("."));
+    let intermediate_path = crorust_common::unique_temp_path(parent_dir, ".apk-unsealed");
     {
         let mut sink =
             AlignedArchiveSink::create_target(&intermediate_path).with_context(|| {
@@ -111,12 +107,12 @@ pub fn assemble_android_package(spec: &AndroidPackageSpec) -> Result<PackageOutp
         sink.finalize()?;
     }
 
+    sign_apk_file(&intermediate_path, Some(spec.signing_identity))
+        .context("failed to sign APK with APK Signature Scheme v2")?;
+
     let sealed_path = spec.output_path;
     crorust_common::atomic_replace_file(&intermediate_path, sealed_path)
-        .context("failed to move unsealed archive to output destination")?;
-
-    sign_apk_file(sealed_path, Some(spec.signing_identity))
-        .context("failed to sign APK with APK Signature Scheme v2")?;
+        .context("failed to move signed archive to output destination")?;
 
     let (sha256_hex, file_size_bytes) = crorust_common::hash_file_streaming(sealed_path)
         .with_context(|| {

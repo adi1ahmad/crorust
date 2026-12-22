@@ -100,40 +100,99 @@ impl Default for OpcContentTypesBuilder {
     }
 }
 
+/// Percent-encodes an OPC `PartName` URI path per ECMA-376 Part 2 §A.3 / RFC 3986.
+///
+/// Normalizes backslashes to forward slashes, ensures a leading `/`, and percent-encodes
+/// any byte outside `/` and RFC 3986 `pchar` (such as spaces, `#`, `%`, `?`, `[`, `]`,
+/// and non-ASCII UTF-8 bytes) using uppercase hex escapes.
+pub fn encode_opc_part_name(part_name: &str) -> String {
+    let slash_norm = part_name.replace('\\', "/");
+    let mut out = String::with_capacity(slash_norm.len() + 1);
+    if !slash_norm.starts_with('/') {
+        out.push('/');
+    }
+    for &b in slash_norm.as_bytes() {
+        let is_unencoded = matches!(
+            b,
+            b'/' | b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'.'
+                | b'_'
+                | b'~'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@'
+        );
+        if is_unencoded {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 impl OpcContentTypesBuilder {
     pub fn new() -> Self {
         Self::default()
     }
 
     pub fn register_extension(&mut self, extension: &str, content_type: &str) {
+        let trimmed = extension.trim_start_matches('.');
+        if trimmed.is_empty() {
+            return;
+        }
         self.extensions
-            .insert(extension.to_lowercase(), content_type.to_string());
+            .insert(trimmed.to_lowercase(), content_type.to_string());
     }
 
     pub fn register_override(&mut self, part_name: &str, content_type: &str) {
-        let normalized = if part_name.starts_with('/') {
-            part_name.to_string()
-        } else {
-            format!("/{}", part_name)
-        };
-        self.overrides.insert(normalized, content_type.to_string());
+        let encoded = encode_opc_part_name(part_name);
+        self.overrides.insert(encoded, content_type.to_string());
     }
 
     pub fn register_path(&mut self, path: &Path) {
-        if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        let raw_norm = path.to_string_lossy().replace('\\', "/");
+        let mut clean = raw_norm.as_str();
+        loop {
+            if let Some(rest) = clean.strip_prefix("./") {
+                clean = rest;
+            } else if let Some(rest) = clean.strip_prefix('/') {
+                clean = rest;
+            } else {
+                break;
+            }
+        }
+        if clean.is_empty() {
+            return;
+        }
+
+        let file_name = clean.rsplit('/').next().unwrap_or(clean);
+        let ext = Path::new(file_name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty());
+
+        if let Some(ext) = ext {
             let ext_lower = ext.to_lowercase();
             self.extensions
                 .entry(ext_lower.clone())
                 .or_insert_with(|| guess_opc_content_type(&ext_lower).to_string());
         } else {
-            let normalized = path
-                .to_string_lossy()
-                .replace('\\', "/")
-                .trim_start_matches("./")
-                .to_string();
-            if !normalized.is_empty() {
-                self.register_override(&normalized, "application/octet-stream");
-            }
+            self.register_override(clean, "application/octet-stream");
         }
     }
 

@@ -1,6 +1,6 @@
 use super::{SystemIEngine, ToolStatus};
 use crate::core::target::{TargetArch, TargetPlatform};
-use crate::download::catalog::{ToolArtifact, ToolCatalog, ToolCategory};
+use crate::toolchain::catalog::{ToolArtifact, ToolCatalog, ToolCategory, DEFAULT_IOS_SDK_VERSION};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -51,16 +51,17 @@ impl SystemIEngine {
             .or_else(|| has_complete(Path::new("MacOSX.sdk")));
         let ios_sdk_ver = ToolCatalog::get_sysroot("iPhoneOS.sdk")
             .map(|a| a.version)
-            .unwrap_or("16.5");
+            .unwrap_or(std::borrow::Cow::Borrowed(DEFAULT_IOS_SDK_VERSION));
         let sim_sdk_ver = ToolCatalog::get_sysroot("iPhoneSimulator.sdk")
             .map(|a| a.version)
-            .unwrap_or("16.5");
-        let ios_sdk_loc = has_complete(&Path::new("iPhoneOS.sdk").join(ios_sdk_ver))
+            .unwrap_or(std::borrow::Cow::Borrowed(DEFAULT_IOS_SDK_VERSION));
+        let ios_sdk_loc = has_complete(&Path::new("iPhoneOS.sdk").join(ios_sdk_ver.as_ref()))
             .or_else(|| has_complete(&Path::new("iPhoneOS.sdk").join("17.0")))
             .or_else(|| has_complete(Path::new("iPhoneOS.sdk")));
-        let sim_sdk_loc = has_complete(&Path::new("iPhoneSimulator.sdk").join(sim_sdk_ver))
-            .or_else(|| has_complete(&Path::new("iPhoneSimulator.sdk").join("17.0")))
-            .or_else(|| has_complete(Path::new("iPhoneSimulator.sdk")));
+        let sim_sdk_loc =
+            has_complete(&Path::new("iPhoneSimulator.sdk").join(sim_sdk_ver.as_ref()))
+                .or_else(|| has_complete(&Path::new("iPhoneSimulator.sdk").join("17.0")))
+                .or_else(|| has_complete(Path::new("iPhoneSimulator.sdk")));
         let lin_x64_loc = has_complete(&Path::new("Linux.sysroot-x86_64").join("2.31"))
             .or_else(|| has_complete(&Path::new("Linux.sysroot-x86_64").join("2.35")))
             .or_else(|| has_complete(Path::new("Linux.sysroot-x86_64")));
@@ -210,7 +211,7 @@ impl SystemIEngine {
             &mut missing_items,
         );
 
-        let min_sdk_val = min_sdk.unwrap_or(23);
+        let min_sdk_val = min_sdk.unwrap_or(crate::config::DEFAULT_ANDROID_MIN_SDK);
         if min_sdk_val < 26 {
             self.check_offline_artifact(
                 cache_roots,
@@ -313,12 +314,12 @@ impl SystemIEngine {
         let tool_dir_name = if art.category == ToolCategory::Ndk {
             "ndk"
         } else {
-            art.name
+            art.name.as_ref()
         };
 
         let mut is_installed = false;
         for root in cache_roots {
-            let canonical = crate::download::manager::ToolManager::canonical_install_dir_for_root(
+            let canonical = crate::toolchain::manager::ToolManager::canonical_install_dir_for_root(
                 root,
                 host_triple,
                 &art,
@@ -327,7 +328,7 @@ impl SystemIEngine {
             if canonical.join(".complete").exists()
                 || root
                     .join(tool_dir_name)
-                    .join(art.version)
+                    .join(art.version.as_ref())
                     .join(".complete")
                     .exists()
             {
@@ -338,7 +339,7 @@ impl SystemIEngine {
             let tools_dir = root.join("tools");
             if tools_dir
                 .join(tool_dir_name)
-                .join(art.version)
+                .join(art.version.as_ref())
                 .join(".complete")
                 .exists()
             {
@@ -350,7 +351,7 @@ impl SystemIEngine {
                     let p = entry.path();
                     if p.is_dir()
                         && p.join(tool_dir_name)
-                            .join(art.version)
+                            .join(art.version.as_ref())
                             .join(".complete")
                             .exists()
                     {
@@ -371,7 +372,7 @@ impl SystemIEngine {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| PathBuf::from(".cache/crorust"));
-            let target_dir = crate::download::manager::ToolManager::canonical_install_dir_for_root(
+            let target_dir = crate::toolchain::manager::ToolManager::canonical_install_dir_for_root(
                 &primary_root,
                 host_triple,
                 &art,
@@ -389,9 +390,9 @@ impl SystemIEngine {
 }
 
 pub struct SideloadItem {
-    pub name: &'static str,
-    pub version: &'static str,
-    pub url: &'static str,
-    pub sha256: &'static str,
+    pub name: std::borrow::Cow<'static, str>,
+    pub version: std::borrow::Cow<'static, str>,
+    pub url: std::borrow::Cow<'static, str>,
+    pub sha256: std::borrow::Cow<'static, str>,
     pub target_cache_dir: PathBuf,
 }

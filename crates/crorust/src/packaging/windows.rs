@@ -5,8 +5,50 @@ use crate::core::target::{PackageFormat, TargetOpt, TargetPlatform};
 use crate::packaging_cache::{IncrementalDecision, PackagingStamp};
 use anyhow::{Context, Result};
 use crorust_common::ArchiveEntryOptions;
-use crorust_windows::WindowsPackageContainer;
+use crorust_windows::{MsixDigestAlgorithm, WindowsPackageContainer};
 use std::path::Path;
+use std::time::Duration;
+
+type BoxedTsaTransport = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>>>;
+
+fn build_tsa_transport(url: &str, offline: bool) -> Result<BoxedTsaTransport> {
+    anyhow::ensure!(
+        !offline,
+        "Offline mode enabled: cannot contact RFC 3161 timestamp authority `{url}`"
+    );
+    let url = url.to_string();
+    let client = crate::toolchain::create_http_client_with_timeout(Duration::from_secs(30))?;
+    Ok(Box::new(move |req_der: &[u8]| -> Result<Vec<u8>> {
+        let mut last_err = None;
+        for attempt in 1..=3 {
+            match client
+                .post(&url)
+                .header("Content-Type", "application/timestamp-query")
+                .body(req_der.to_vec())
+                .send()
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let bytes = resp
+                        .bytes()
+                        .with_context(|| format!("Failed reading TSA response from `{url}`"))?;
+                    return Ok(bytes.to_vec());
+                }
+                Ok(resp) => {
+                    last_err = Some(anyhow::anyhow!(
+                        "TSA `{url}` returned HTTP {} on attempt {attempt}",
+                        resp.status()
+                    ));
+                }
+                Err(err) => {
+                    last_err = Some(anyhow::Error::from(err).context(format!(
+                        "HTTP POST to TSA `{url}` failed on attempt {attempt}"
+                    )));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("TSA request to `{url}` failed")))
+    }))
+}
 
 #[derive(Default)]
 pub struct WindowsPackager;
@@ -31,7 +73,11 @@ impl PlatformPackager for WindowsPackager {
         env: &SessionExecutionContext,
         ctx: &PackagingContext,
     ) -> Result<(IncrementalDecision, PackagingStamp)> {
-        let target = env.build_target().iter_compile_targets().next().unwrap();
+        let target = env
+            .build_target()
+            .iter_compile_targets()
+            .next()
+            .context("No active Windows compile target")?;
         let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
         let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
             env.build_target().package_format(),
@@ -78,7 +124,11 @@ impl PlatformPackager for WindowsPackager {
         decision: IncrementalDecision,
         stamp: PackagingStamp,
     ) -> Result<PackagingOutput> {
-        let target = env.build_target().iter_compile_targets().next().unwrap();
+        let target = env
+            .build_target()
+            .iter_compile_targets()
+            .next()
+            .context("No active Windows compile target")?;
         let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
         std::fs::create_dir_all(&arch_dir)?;
         let out = arch_dir.join(format!(
@@ -130,13 +180,20 @@ impl PlatformPackager for WindowsPackager {
                         .iter()
                         .map(|(p, s)| (p.as_path(), s.clone()))
                         .collect();
-                    WindowsPackageContainer::repackage_binaries(
+                    let mut tsa_cb = match env.build_target().windows_timestamp_url() {
+                        Some(url) => Some(build_tsa_transport(url, env.is_offline())?),
+                        None => None,
+                    };
+                    WindowsPackageContainer::repackage_binaries_with_tsa(
                         &out,
                         &binaries_slice,
                         env.build_target().target_signer().cloned(),
                         target.optimization_profile() != TargetOpt::Debug,
+                        tsa_cb
+                            .as_mut()
+                            .map(|b| &mut **b as &mut dyn FnMut(&[u8]) -> Result<Vec<u8>>),
                     )?;
-                    let _ = stamp.save(&stamp_path);
+                    stamp.save(&stamp_path)?;
                 }
                 IncrementalDecision::FullRebuild => {
                     let mut manifest = env
@@ -157,10 +214,16 @@ impl PlatformPackager for WindowsPackager {
                         app_entry.executable.get_or_insert_with(|| exe_name.clone());
                     }
 
-                    let mut msix = WindowsPackageContainer::new(
+                    let digest_alg = env
+                        .build_target()
+                        .target_signer()
+                        .map(MsixDigestAlgorithm::from_signer)
+                        .unwrap_or(MsixDigestAlgorithm::Sha256);
+                    let mut msix = WindowsPackageContainer::new_with_algorithm(
                         out.clone(),
                         manifest,
                         target.optimization_profile() != TargetOpt::Debug,
+                        digest_alg,
                     )?;
                     msix.set_icon_cache_dir(env.icon_cache_dir());
                     if let Some(icon) = env.app_icon_path() {
@@ -193,8 +256,17 @@ impl PlatformPackager for WindowsPackager {
                         )?;
                     }
 
-                    msix.finalize_package(env.build_target().target_signer().cloned())?;
-                    let _ = stamp.save(&stamp_path);
+                    let mut tsa_cb = match env.build_target().windows_timestamp_url() {
+                        Some(url) => Some(build_tsa_transport(url, env.is_offline())?),
+                        None => None,
+                    };
+                    msix.finalize_package_with_tsa(
+                        env.build_target().target_signer().cloned(),
+                        tsa_cb
+                            .as_mut()
+                            .map(|b| &mut **b as &mut dyn FnMut(&[u8]) -> Result<Vec<u8>>),
+                    )?;
+                    stamp.save(&stamp_path)?;
                 }
             },
             _ => {
@@ -214,6 +286,39 @@ impl PlatformPackager for WindowsPackager {
             "Windows artifact was not created: {}",
             artifact.display()
         );
+        if artifact
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("msix"))
+        {
+            // read_p7x_from_archive parses the CMS blob and cross-checks the
+            // embedded digests against the actual ZIP contents.
+            crorust_windows::read_p7x_from_archive(artifact).with_context(|| {
+                format!(
+                    "MSIX package `{}` has a missing or invalid AppxSignature.p7x",
+                    artifact.display()
+                )
+            })?;
+        }
         Ok(())
+    }
+
+    fn verify_cached_outputs(
+        &self,
+        env: &SessionExecutionContext,
+        ctx: &PackagingContext,
+    ) -> Result<()> {
+        let target = env
+            .build_target()
+            .iter_compile_targets()
+            .next()
+            .context("No active Windows compile target")?;
+        let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
+        let out = arch_dir.join(format!(
+            "{}.{}",
+            env.app_name(),
+            env.build_target().package_format()
+        ));
+        self.verify(&out)
     }
 }

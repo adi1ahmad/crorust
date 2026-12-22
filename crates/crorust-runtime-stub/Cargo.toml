@@ -4,6 +4,7 @@ description = "In-tree clean-room AppImage Type 2 ELF runtime launcher stub for 
 publish = false
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -14,7 +15,10 @@ readme = "README.md"
 backhand = { workspace = true, default-features = false, features = ["gzip"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2"
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [[bin]]
 name = "crorust-runtime-stub"

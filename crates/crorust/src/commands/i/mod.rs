@@ -12,7 +12,10 @@ use crate::core::target::{TargetArch, TargetCompilationUnit, TargetOpt, TargetPl
 use anyhow::Result;
 use clap::Parser;
 use probe::DiagnosticCategory;
-use provision::{ensure_rustup_components, ensure_rustup_targets, provision_managed_tools};
+use provision::{
+    ensure_rustup_components, ensure_rustup_targets, provision_managed_tools,
+    resolve_windows_sdk_version,
+};
 use std::path::{Path, PathBuf};
 use system_install::{execute_system_package_installation, print_system_remediation_hints};
 
@@ -184,7 +187,14 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
             .as_ref()
             .and_then(|c| c.toolchain().mirror_url.clone());
 
-        provision_managed_tools(&target_cache, host_triple, mirror, args.allow_partial)?;
+        let windows_sdk_version = resolve_windows_sdk_version(parsed_manifest.as_ref());
+        provision_managed_tools(
+            &target_cache,
+            host_triple,
+            mirror,
+            &windows_sdk_version,
+            args.allow_partial,
+        )?;
         println!();
     }
 
@@ -262,7 +272,7 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
         let host_arch = TargetArch::detect_host()?;
         let min_sdk = parsed_manifest
             .as_ref()
-            .and_then(|c| c.android_platform_config().min_sdk);
+            .map(|c| c.android_platform_config().resolved_sdk_levels().min_sdk);
         let ready = inspector.audit_offline_readiness(
             &cache_roots,
             host_platform,
@@ -282,7 +292,7 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::download::catalog::ToolCatalog;
+    use crate::toolchain::catalog::ToolCatalog;
     use crate::ToolManager;
     use provision::{evaluate_report, provision_artifact_with_verification, ProvisioningReport};
     use tempfile::TempDir;

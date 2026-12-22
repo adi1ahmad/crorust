@@ -93,12 +93,12 @@ impl SessionExecutionContext {
                 return dunce::simplified(&sdk).to_path_buf();
             }
         }
-        if let Some(artifact) = crate::download::catalog::ToolCatalog::get_sysroot("Windows.sdk") {
+        if let Some(artifact) = crate::toolchain::catalog::ToolCatalog::get_sysroot("Windows.sdk") {
             let catalog_path = self
                 .cache_directory()
                 .join("sysroots")
-                .join(artifact.name)
-                .join(artifact.version);
+                .join(artifact.name.as_ref())
+                .join(artifact.version.as_ref());
             if catalog_path.exists() {
                 return dunce::simplified(&catalog_path).to_path_buf();
             }
@@ -198,7 +198,7 @@ impl SessionExecutionContext {
 
         if let Some(ndk) = self.resolve_configured_path(android_cfg.ndk.as_deref()) {
             if ndk.exists()
-                && crate::download::catalog::is_ndk_version_compatible(&ndk, expected_version)
+                && crate::toolchain::catalog::is_ndk_version_compatible(&ndk, expected_version)
             {
                 return resolve_ndk_sysroot(&ndk);
             }
@@ -226,19 +226,19 @@ impl SessionExecutionContext {
             .map(PathBuf::from)
         {
             if ndk.exists()
-                && crate::download::catalog::is_ndk_version_compatible(&ndk, expected_version)
+                && crate::toolchain::catalog::is_ndk_version_compatible(&ndk, expected_version)
             {
                 return resolve_ndk_sysroot(&ndk);
             }
         }
 
-        let catalog_ndk = crate::download::catalog::ToolCatalog::get_ndk();
+        let catalog_ndk = crate::toolchain::catalog::ToolCatalog::get_ndk();
         let catalog_namespaced = self
             .cache_directory()
             .join("tools")
             .join(host_triple)
             .join("ndk")
-            .join(catalog_ndk.version);
+            .join(catalog_ndk.version.as_ref());
         if catalog_namespaced.exists() {
             return resolve_ndk_sysroot(&catalog_namespaced);
         }
@@ -275,7 +275,7 @@ impl SessionExecutionContext {
         }
 
         if let Ok(java_bin) = which::which("java") {
-            if let Ok(real_java) = std::fs::canonicalize(&java_bin) {
+            if let Ok(real_java) = dunce::canonicalize(&java_bin) {
                 if let Some(parent) = real_java.parent() {
                     if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
                         if let Some(jdk_root) = parent.parent() {
@@ -420,20 +420,32 @@ impl SessionExecutionContext {
                 return dunce::simplified(&sdk).to_path_buf();
             }
         }
-        if let Some(host_sdk) =
-            crate::download::apple_discovery::AppleSdkDiscovery::locate_ios_device_sdk()
-        {
-            return dunce::simplified(&host_sdk).to_path_buf();
-        }
         let requested_ver = self
             .manifest_config()
             .ios_platform_config()
             .sdk_version
             .as_deref();
-        let default_ver = crate::download::catalog::ToolCatalog::get_sysroot("iPhoneOS.sdk")
+        let default_ver = crate::toolchain::catalog::ToolCatalog::get_sysroot("iPhoneOS.sdk")
             .map(|a| a.version)
-            .unwrap_or("16.5");
-        self.resolve_cached_apple_sysroot("iPhoneOS.sdk", requested_ver, default_ver)
+            .unwrap_or(std::borrow::Cow::Borrowed("16.5"));
+        let cached =
+            self.resolve_cached_apple_sysroot("iPhoneOS.sdk", requested_ver, default_ver.as_ref());
+        if cached.join(".complete").is_file() || cached.join("SDKSettings.json").is_file() {
+            return cached;
+        }
+        let has_custom_override = self
+            .manifest_config()
+            .toolchain()
+            .get_ios_sdk_override()
+            .is_some();
+        if !has_custom_override && self.host_sdk_discovery_enabled() {
+            if let Some(host_sdk) =
+                crate::toolchain::apple_discovery::AppleSdkDiscovery::locate_ios_device_sdk()
+            {
+                return dunce::simplified(&host_sdk).to_path_buf();
+            }
+        }
+        cached
     }
 
     pub fn resolve_ios_simulator_sdk(&self) -> PathBuf {
@@ -444,20 +456,36 @@ impl SessionExecutionContext {
                 return dunce::simplified(&sdk).to_path_buf();
             }
         }
-        if let Some(host_sdk) =
-            crate::download::apple_discovery::AppleSdkDiscovery::locate_ios_simulator_sdk()
-        {
-            return dunce::simplified(&host_sdk).to_path_buf();
-        }
         let requested_ver = self
             .manifest_config()
             .ios_platform_config()
             .sdk_version
             .as_deref();
-        let default_ver = crate::download::catalog::ToolCatalog::get_sysroot("iPhoneSimulator.sdk")
-            .map(|a| a.version)
-            .unwrap_or("16.5");
-        self.resolve_cached_apple_sysroot("iPhoneSimulator.sdk", requested_ver, default_ver)
+        let default_ver =
+            crate::toolchain::catalog::ToolCatalog::get_sysroot("iPhoneSimulator.sdk")
+                .map(|a| a.version)
+                .unwrap_or(std::borrow::Cow::Borrowed("16.5"));
+        let cached = self.resolve_cached_apple_sysroot(
+            "iPhoneSimulator.sdk",
+            requested_ver,
+            default_ver.as_ref(),
+        );
+        if cached.join(".complete").is_file() || cached.join("SDKSettings.json").is_file() {
+            return cached;
+        }
+        let has_custom_override = self
+            .manifest_config()
+            .toolchain()
+            .get_ios_simulator_sdk_override()
+            .is_some();
+        if !has_custom_override && self.host_sdk_discovery_enabled() {
+            if let Some(host_sdk) =
+                crate::toolchain::apple_discovery::AppleSdkDiscovery::locate_ios_simulator_sdk()
+            {
+                return dunce::simplified(&host_sdk).to_path_buf();
+            }
+        }
+        cached
     }
 
     pub fn resolve_developer_disk_image(&self, major: u32, minor: u32) -> PathBuf {
@@ -502,12 +530,12 @@ impl SessionExecutionContext {
             TargetArch::X64 => "Linux.sysroot-x86_64",
             TargetArch::Arm64 => "Linux.sysroot-aarch64",
         };
-        if let Some(artifact) = crate::download::catalog::ToolCatalog::get_sysroot(arch_name) {
+        if let Some(artifact) = crate::toolchain::catalog::ToolCatalog::get_sysroot(arch_name) {
             let catalog_path = self
                 .cache_directory()
                 .join("sysroots")
-                .join(artifact.name)
-                .join(artifact.version);
+                .join(artifact.name.as_ref())
+                .join(artifact.version.as_ref());
             if catalog_path.exists() {
                 return catalog_path;
             }
@@ -519,11 +547,11 @@ impl SessionExecutionContext {
         if structured.exists() {
             return structured;
         }
-        if let Some(artifact) = crate::download::catalog::ToolCatalog::get_sysroot(arch_name) {
+        if let Some(artifact) = crate::toolchain::catalog::ToolCatalog::get_sysroot(arch_name) {
             self.cache_directory()
                 .join("sysroots")
-                .join(artifact.name)
-                .join(artifact.version)
+                .join(artifact.name.as_ref())
+                .join(artifact.version.as_ref())
         } else {
             structured
         }
@@ -544,11 +572,11 @@ fn resolve_cached_apple_sysroot_in(
     {
         return dunce::simplified(&default_versioned).to_path_buf();
     }
-    if let Some(artifact) = crate::download::catalog::ToolCatalog::get_sysroot(sdk_name) {
+    if let Some(artifact) = crate::toolchain::catalog::ToolCatalog::get_sysroot(sdk_name) {
         let catalog_path = cache_dir
             .join("sysroots")
-            .join(artifact.name)
-            .join(artifact.version);
+            .join(artifact.name.as_ref())
+            .join(artifact.version.as_ref());
         if catalog_path.join(".complete").exists() || catalog_path.join("SDKSettings.json").exists()
         {
             return dunce::simplified(&catalog_path).to_path_buf();

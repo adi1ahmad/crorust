@@ -179,7 +179,7 @@ pub struct PlatformTargetArguments {
     #[clap(long, short = 'p', help_heading = "Target Platform & Architecture")]
     pub platform: Option<TargetPlatform>,
 
-    /// Target architecture: arm64, x64, arm, x86
+    /// Target architecture: arm64, x64
     #[clap(
         long,
         short = 'a',
@@ -196,7 +196,7 @@ pub struct PlatformTargetArguments {
     #[clap(long, help_heading = "Target Platform & Architecture")]
     pub musl: bool,
 
-    /// Compression backend for Linux AppImage SquashFS generation (auto, backhand, system)
+    /// Compression backend for Linux AppImage SquashFS generation (auto, system, pure-rust)
     #[clap(
         long,
         value_name = "BACKEND",
@@ -221,7 +221,7 @@ pub struct PlatformTargetArguments {
     )]
     pub device: Option<String>,
 
-    /// Package format override (apk, aab, app, dmg, ipa, appimage, msix, zip, tar)
+    /// Package format override (apk, aab, appbundle, appdir, appimage, dmg, exe, ipa, msix, web)
     #[clap(
         long,
         conflicts_with = "store",
@@ -250,6 +250,34 @@ pub struct PlatformTargetArguments {
     #[clap(long, help_heading = "Packaging & Code Signing")]
     pub api_key: Option<PathBuf>,
 
+    /// RFC 3161 Time-Stamp Authority (TSA) URL for Windows Authenticode countersigning
+    #[clap(long, value_name = "URL", help_heading = "Packaging & Code Signing")]
+    pub timestamp_url: Option<String>,
+
+    /// Path to an apksigner-compatible Proof-of-Rotation lineage file for Android APK Sig v3/v3.1 key rotation
+    #[clap(long, value_name = "PATH", help_heading = "Packaging & Code Signing")]
+    pub lineage: Option<PathBuf>,
+
+    /// Path to original pre-rotation PEM signer for Android v2/v3.0 blocks during key rotation
+    #[clap(long, value_name = "PATH", help_heading = "Packaging & Code Signing")]
+    pub legacy_v2_signer: Option<PathBuf>,
+
+    /// Android APK Signature Scheme selection (auto, v2-v3, v1-v2-v3, v3-only, v2-only)
+    #[clap(long, value_name = "SCHEME", help_heading = "Packaging & Code Signing")]
+    pub signing_scheme: Option<crate::config::AndroidSigningSchemeConfig>,
+
+    /// Minimum Android API level for applying rotated signer via v3.1 (28 or >= 33; default: 33)
+    #[clap(long, value_name = "API", help_heading = "Packaging & Code Signing")]
+    pub rotation_min_sdk: Option<u32>,
+
+    /// Prefer RSA-PSS (0x0101 / 0x0102) over RSA-PKCS#1 v1.5 (0x0103) for Android APK v2/v3 blocks
+    #[clap(
+        long,
+        default_value = "false",
+        help_heading = "Packaging & Code Signing"
+    )]
+    pub rsa_pss: bool,
+
     /// Opt-in to legacy Gradle project generation for Android builds (default: standalone)
     #[clap(
         long,
@@ -257,6 +285,14 @@ pub struct PlatformTargetArguments {
         help_heading = "Packaging & Code Signing"
     )]
     pub gradle: bool,
+
+    /// Allow packaging `--release` artifacts without a production signing identity (CLI-only; uses debug/ad-hoc signing)
+    #[clap(
+        long,
+        default_value = "false",
+        help_heading = "Packaging & Code Signing"
+    )]
+    pub allow_debug_signing: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,7 +436,11 @@ impl PlatformTargetArguments {
         }
         if let Some(target_store) = store {
             return match target_store {
-                AppStore::Apple => Ok(vec![TargetArch::X64, TargetArch::Arm64]),
+                AppStore::Apple => match platform {
+                    TargetPlatform::Ios => Ok(vec![TargetArch::Arm64]),
+                    TargetPlatform::Macos => Ok(vec![TargetArch::X64, TargetArch::Arm64]),
+                    _ => Ok(vec![TargetArch::Arm64]),
+                },
                 AppStore::Microsoft => Ok(vec![TargetArch::X64]),
                 AppStore::Play => Ok(vec![TargetArch::Arm64]),
                 AppStore::Sideload => anyhow::bail!(
@@ -420,12 +460,22 @@ impl PlatformTargetArguments {
         platform: TargetPlatform,
         opt: TargetOpt,
         store: Option<AppStore>,
+        apple_env: Option<AppleTargetEnv>,
     ) -> PackageFormat {
         if let Some(explicit_format) = self.format {
             return explicit_format;
         }
-        if store == Some(AppStore::Play) {
-            return PackageFormat::Aab;
+        if let Some(target_store) = store {
+            match target_store {
+                AppStore::Play => return PackageFormat::Aab,
+                AppStore::Microsoft => return PackageFormat::Msix,
+                _ => {}
+            }
+        }
+        // `xcrun simctl install` installs `.app` bundles, never `.ipa` archives,
+        // even when running `crorust deploy` in release mode.
+        if platform == TargetPlatform::Ios && apple_env == Some(AppleTargetEnv::Simulator) {
+            return PackageFormat::Appbundle;
         }
         let user_wants_gradle = self.gradle || config.android_platform_config().use_gradle();
         PackageFormat::default_for_platform(platform, opt, user_wants_gradle)
@@ -441,8 +491,9 @@ impl PlatformTargetArguments {
             return Ok(Some(std::fs::read(profile_path)?));
         }
         if let Ok(mut encoded) = std::env::var("CRORUST_PROVISIONING_PROFILE") {
+            use base64::prelude::*;
             encoded.retain(|ch| !ch.is_whitespace());
-            return Ok(Some(base64::decode(&encoded)?));
+            return Ok(Some(BASE64_STANDARD.decode(&encoded)?));
         }
         Ok(None)
     }
@@ -501,15 +552,35 @@ impl PlatformTargetArguments {
         let device = self.resolve_target_device(mode, store)?;
         let platform = self.resolve_deployment_platform(store, device.as_ref())?;
         let archs = self.resolve_target_architectures(platform, store, device.as_ref())?;
-        let format = self.resolve_packaging_container(config, platform, opt, store);
+        let apple_env = self.resolve_apple_environment(platform, device.as_ref(), config);
+        let format = self.resolve_packaging_container(config, platform, opt, store, apple_env);
+        validate_target_plan(platform, format, store, apple_env, &archs)?;
         let android_gradle = self.gradle || config.android_platform_config().use_gradle();
         let provisioning_profile = self.resolve_apple_profile()?;
-        let apple_env = self.resolve_apple_environment(platform, device.as_ref(), config);
         let linux_libc = self.resolve_linux_standard_library(platform, config);
         let squashfs_backend = self
             .squashfs_backend
             .or(config.linux_platform_config().squashfs_backend);
         let api_key = self.api_key;
+        let timestamp_url = self
+            .timestamp_url
+            .or_else(|| config.windows_platform_config().timestamp_url.clone());
+        let android_signing_cfg = config.android_platform_config().signing.as_ref();
+        let android_lineage_path = self
+            .lineage
+            .or_else(|| android_signing_cfg.and_then(|s| s.lineage_path.clone()));
+        let android_legacy_v2_signer_path = self
+            .legacy_v2_signer
+            .or_else(|| android_signing_cfg.and_then(|s| s.legacy_v2_key_path.clone()));
+        let android_signing_scheme = self
+            .signing_scheme
+            .or_else(|| android_signing_cfg.and_then(|s| s.signing_scheme));
+        let android_rsa_pss =
+            self.rsa_pss || android_signing_cfg.and_then(|s| s.rsa_pss).unwrap_or(false);
+        let android_rotation_min_sdk = self
+            .rotation_min_sdk
+            .or_else(|| android_signing_cfg.and_then(|s| s.rotation_min_sdk));
+        let allow_debug_signing = self.allow_debug_signing;
 
         Ok(SessionBuildTarget {
             opt,
@@ -524,9 +595,74 @@ impl PlatformTargetArguments {
             signer,
             provisioning_profile,
             api_key,
+            timestamp_url,
             android_gradle,
+            android_lineage_path,
+            android_legacy_v2_signer_path,
+            android_signing_scheme,
+            android_rsa_pss,
+            android_rotation_min_sdk,
+            allow_debug_signing,
         })
     }
+}
+
+fn validate_target_plan(
+    platform: TargetPlatform,
+    format: PackageFormat,
+    store: Option<AppStore>,
+    apple_env: Option<AppleTargetEnv>,
+    archs: &[TargetArch],
+) -> Result<()> {
+    // 1. Validate store <-> platform compatibility. `Sideload` is a direct
+    // distribution mode rather than a store, so it is valid on every platform.
+    if let Some(s) = store {
+        let valid_store = match s {
+            AppStore::Play => platform == TargetPlatform::Android,
+            AppStore::Apple => matches!(platform, TargetPlatform::Ios | TargetPlatform::Macos),
+            AppStore::Microsoft => platform == TargetPlatform::Windows,
+            AppStore::Sideload => true,
+        };
+        anyhow::ensure!(
+            valid_store,
+            "Store `{s}` is not compatible with target platform `{platform}`"
+        );
+    }
+
+    // 2. Validate format <-> platform (+ iOS simulator) compatibility.
+    let valid_format = match platform {
+        TargetPlatform::Android => matches!(format, PackageFormat::Apk | PackageFormat::Aab),
+        TargetPlatform::Ios => {
+            if apple_env == Some(AppleTargetEnv::Simulator) {
+                format == PackageFormat::Appbundle
+            } else {
+                matches!(format, PackageFormat::Appbundle | PackageFormat::Ipa)
+            }
+        }
+        TargetPlatform::Macos => matches!(format, PackageFormat::Appbundle | PackageFormat::Dmg),
+        TargetPlatform::Windows => matches!(format, PackageFormat::Exe | PackageFormat::Msix),
+        TargetPlatform::Linux => matches!(format, PackageFormat::Appdir | PackageFormat::Appimage),
+        TargetPlatform::Web => format == PackageFormat::Web,
+    };
+    anyhow::ensure!(
+        valid_format,
+        "Package format `{format}` is not supported for target platform `{platform}`{}",
+        if apple_env == Some(AppleTargetEnv::Simulator) {
+            " (iOS Simulator only supports `appbundle`)"
+        } else {
+            ""
+        }
+    );
+
+    // 3. Reject multi-arch Apple builds until universal fat Mach-O assembly lands in v0.0.4 (CR-34).
+    if matches!(platform, TargetPlatform::Macos | TargetPlatform::Ios) && archs.len() > 1 {
+        anyhow::bail!(
+            "Multiple {platform} architectures ({archs:?}) were requested, but universal fat Mach-O assembly is not yet implemented. \
+             Pass `-a arm64` or `-a x64` to select a single architecture explicitly."
+        );
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]
@@ -591,5 +727,209 @@ mod tests {
             Some(AppleTargetEnv::Simulator)
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_store_microsoft_maps_to_msix_and_apple_ios_store_arm64_only() -> Result<()> {
+        let config = ManifestConfig::default();
+
+        let ms_args = PlatformTargetArguments {
+            store: Some(AppStore::Microsoft),
+            ..Default::default()
+        };
+        let ms_target = ms_args.build_target_with_mode(&config, BuildMode::Build)?;
+        assert_eq!(ms_target.target_platform(), TargetPlatform::Windows);
+        assert_eq!(ms_target.package_format(), PackageFormat::Msix);
+
+        let ios_store_args = PlatformTargetArguments {
+            platform: Some(TargetPlatform::Ios),
+            store: Some(AppStore::Apple),
+            ..Default::default()
+        };
+        let ios_target = ios_store_args.build_target_with_mode(&config, BuildMode::Build)?;
+        assert_eq!(ios_target.target_architectures(), &[TargetArch::Arm64]);
+        assert_eq!(ios_target.package_format(), PackageFormat::Ipa);
+
+        let macos_multiach_store_args = PlatformTargetArguments {
+            platform: Some(TargetPlatform::Macos),
+            store: Some(AppStore::Apple),
+            ..Default::default()
+        };
+        let macos_multiach_err = macos_multiach_store_args
+            .build_target_with_mode(&config, BuildMode::Build)
+            .expect_err(
+                "macOS Apple store builds must reject multi-arch requests until fat Mach-O support lands",
+            );
+        let msg = macos_multiach_err.to_string();
+        assert!(
+            msg.contains("universal fat Mach-O assembly is not yet implemented"),
+            "unexpected error message: {msg}"
+        );
+        assert!(
+            msg.contains("Pass `-a arm64` or `-a x64`"),
+            "error must tell the user how to select a single arch: {msg}"
+        );
+
+        let macos_store_args = PlatformTargetArguments {
+            platform: Some(TargetPlatform::Macos),
+            store: Some(AppStore::Apple),
+            arch: Some(TargetArch::Arm64),
+            ..Default::default()
+        };
+        let macos_target = macos_store_args.build_target_with_mode(&config, BuildMode::Build)?;
+        assert_eq!(macos_target.target_architectures(), &[TargetArch::Arm64]);
+        assert_eq!(macos_target.package_format(), PackageFormat::Dmg);
+        Ok(())
+    }
+
+    #[test]
+    fn test_ios_simulator_deploy_resolves_appbundle_not_ipa() {
+        let config = ManifestConfig::default();
+        let args = PlatformTargetArguments::default();
+
+        assert_eq!(
+            args.resolve_packaging_container(
+                &config,
+                TargetPlatform::Ios,
+                TargetOpt::Release,
+                None,
+                Some(AppleTargetEnv::Simulator),
+            ),
+            PackageFormat::Appbundle
+        );
+        assert_eq!(
+            args.resolve_packaging_container(
+                &config,
+                TargetPlatform::Ios,
+                TargetOpt::Release,
+                None,
+                Some(AppleTargetEnv::Device),
+            ),
+            PackageFormat::Ipa
+        );
+    }
+
+    #[test]
+    fn test_validate_target_plan_accepts_supported_platform_format_pairs() {
+        let valid_cases = [
+            (TargetPlatform::Android, PackageFormat::Apk, None, None),
+            (TargetPlatform::Android, PackageFormat::Aab, None, None),
+            (
+                TargetPlatform::Ios,
+                PackageFormat::Ipa,
+                None,
+                Some(AppleTargetEnv::Device),
+            ),
+            (
+                TargetPlatform::Ios,
+                PackageFormat::Appbundle,
+                None,
+                Some(AppleTargetEnv::Simulator),
+            ),
+            (TargetPlatform::Macos, PackageFormat::Dmg, None, None),
+            (TargetPlatform::Windows, PackageFormat::Exe, None, None),
+            (TargetPlatform::Windows, PackageFormat::Msix, None, None),
+            (TargetPlatform::Linux, PackageFormat::Appdir, None, None),
+            (TargetPlatform::Linux, PackageFormat::Appimage, None, None),
+            (TargetPlatform::Web, PackageFormat::Web, None, None),
+            (
+                TargetPlatform::Android,
+                PackageFormat::Apk,
+                Some(AppStore::Play),
+                None,
+            ),
+            (
+                TargetPlatform::Ios,
+                PackageFormat::Ipa,
+                Some(AppStore::Apple),
+                Some(AppleTargetEnv::Device),
+            ),
+            (
+                TargetPlatform::Windows,
+                PackageFormat::Msix,
+                Some(AppStore::Microsoft),
+                None,
+            ),
+            // Sideload is a direct distribution mode, not a platform-specific store.
+            (
+                TargetPlatform::Macos,
+                PackageFormat::Dmg,
+                Some(AppStore::Sideload),
+                None,
+            ),
+        ];
+
+        for (platform, format, store, apple_env) in valid_cases {
+            validate_target_plan(platform, format, store, apple_env, &[TargetArch::X64])
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "expected {platform}/{format}/store={store:?}/apple_env={apple_env:?} to be valid, got: {err}"
+                    )
+                });
+        }
+    }
+
+    #[test]
+    fn test_validate_target_plan_rejects_unsupported_combinations() {
+        let invalid_cases = [
+            (
+                TargetPlatform::Android,
+                PackageFormat::Msix,
+                None,
+                None,
+                vec![TargetArch::Arm64],
+                "not supported for target platform",
+            ),
+            (
+                TargetPlatform::Linux,
+                PackageFormat::Aab,
+                None,
+                None,
+                vec![TargetArch::X64],
+                "not supported for target platform",
+            ),
+            (
+                TargetPlatform::Ios,
+                PackageFormat::Ipa,
+                None,
+                Some(AppleTargetEnv::Simulator),
+                vec![TargetArch::Arm64],
+                "iOS Simulator only supports `appbundle`",
+            ),
+            (
+                TargetPlatform::Windows,
+                PackageFormat::Dmg,
+                None,
+                None,
+                vec![TargetArch::X64],
+                "not supported for target platform",
+            ),
+            (
+                TargetPlatform::Linux,
+                PackageFormat::Appimage,
+                Some(AppStore::Play),
+                None,
+                vec![TargetArch::X64],
+                "is not compatible with target platform",
+            ),
+            (
+                TargetPlatform::Macos,
+                PackageFormat::Dmg,
+                None,
+                None,
+                vec![TargetArch::Arm64, TargetArch::X64],
+                "universal fat Mach-O assembly is not yet implemented",
+            ),
+        ];
+
+        for (platform, format, store, apple_env, archs, expected_fragment) in invalid_cases {
+            let err = validate_target_plan(platform, format, store, apple_env, &archs)
+                .expect_err("expected combination to be rejected");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_fragment),
+                "error for {platform}/{format}/store={store:?} should mention `{expected_fragment}`: {msg}"
+            );
+        }
     }
 }

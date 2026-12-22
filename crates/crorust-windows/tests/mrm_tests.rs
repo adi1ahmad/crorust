@@ -78,7 +78,7 @@ fn test_msix_container_with_mrm_and_authenticode() -> Result<()> {
     let mut manifest = WindowsPackageManifestDocument {
         identity: PackageIdentityDescriptor {
             name: Some("CleanRoom.WindowsApp".into()),
-            publisher: Some("CN=CroRust Authenticode, O=CroRust, C=US".into()),
+            publisher: None,
             version: Some("2.0.0.0".into()),
             processor_architecture: Some("x64".into()),
         },
@@ -125,6 +125,131 @@ fn test_msix_container_with_mrm_and_authenticode() -> Result<()> {
     assert_ne!(digests.axbm, [0u8; 32]);
     assert_ne!(digests.axct, [0u8; 32]);
     assert_ne!(digests.axcd, [0u8; 32]);
+
+    Ok(())
+}
+
+#[test]
+fn test_mrm_pri_read_rejects_oversized_input() {
+    use std::io::{self, Seek, SeekFrom};
+
+    struct SyntheticZeroStream {
+        pos: u64,
+        len: u64,
+    }
+
+    impl Read for SyntheticZeroStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = self.len.saturating_sub(self.pos);
+            let n = (buf.len() as u64).min(remaining) as usize;
+            buf[..n].fill(0);
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl Seek for SyntheticZeroStream {
+        fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+            let next = match style {
+                SeekFrom::Start(p) => p as i64,
+                SeekFrom::End(d) => self.len as i64 + d,
+                SeekFrom::Current(d) => self.pos as i64 + d,
+            };
+            if next < 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "negative seek position",
+                ));
+            }
+            self.pos = next as u64;
+            Ok(self.pos)
+        }
+    }
+
+    // 64 MiB + 1 KiB exceeds MrmPriPackage::read's 64 MiB cap and must fail cleanly.
+    let mut oversized = SyntheticZeroStream {
+        pos: 0,
+        len: 64 * 1024 * 1024 + 1024,
+    };
+    let err = MrmPriPackage::read(&mut oversized).expect_err("oversized PRI must be rejected");
+    assert!(
+        err.to_string().contains("maximum allowed size"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn test_mrm_pri_read_rejects_odd_utf16_and_header_mismatch() -> Result<()> {
+    let mut builder = MrmPriPackageBuilder::new("IntegrityApp");
+    builder.add_asset_scale_variants(
+        "Assets",
+        "logo.png",
+        &[(100, "Assets\\logo.scale-100.png".to_string())],
+    );
+    let pri = builder.finish()?;
+    let mut valid = Vec::new();
+    pri.write(&mut valid)?;
+
+    // 1. Odd UTF-16LE byte length in [mrm_dataitem] must be rejected.
+    {
+        let mut odd_bytes = valid.clone();
+        let tag = b"[mrm_dataitem]  ";
+        let toc_pos = odd_bytes
+            .windows(16)
+            .position(|w| w == tag)
+            .expect("TOC tag");
+        let sec_pos = odd_bytes[toc_pos + 16..]
+            .windows(16)
+            .position(|w| w == tag)
+            .map(|p| p + toc_pos + 16)
+            .expect("section header tag");
+        // Payload starts at sec_pos + 32: num_items(u32), off(u32), len(u32)
+        let len_pos = sec_pos + 32 + 8;
+        let orig_len = u32::from_le_bytes(odd_bytes[len_pos..len_pos + 4].try_into()?);
+        odd_bytes[len_pos..len_pos + 4].copy_from_slice(&(orig_len - 1).to_le_bytes());
+
+        let err = MrmPriPackage::read(&mut Cursor::new(&odd_bytes))
+            .expect_err("odd-length UTF-16LE dataitem must be rejected");
+        assert!(
+            err.to_string().contains("odd byte length"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // 2. Corrupted section header ID (mismatching TOC) must be rejected.
+    {
+        let mut bad_sec_id = valid.clone();
+        let tag = b"[mrm_dataitem]  ";
+        let toc_pos = bad_sec_id
+            .windows(16)
+            .position(|w| w == tag)
+            .expect("TOC tag");
+        let sec_pos = bad_sec_id[toc_pos + 16..]
+            .windows(16)
+            .position(|w| w == tag)
+            .map(|p| p + toc_pos + 16)
+            .expect("section header tag");
+        bad_sec_id[sec_pos] = b'X';
+
+        let err = MrmPriPackage::read(&mut Cursor::new(&bad_sec_id))
+            .expect_err("TOC vs section header ID mismatch must be rejected");
+        assert!(
+            err.to_string().contains("does not match TOC entry"),
+            "unexpected error: {err}"
+        );
+    }
+
+    // 3. Invalid toc_offset overlapping DEFFILE_HEADER must be rejected.
+    {
+        let mut bad_toc = valid.clone();
+        bad_toc[16..20].copy_from_slice(&16u32.to_le_bytes());
+        let err = MrmPriPackage::read(&mut Cursor::new(&bad_toc))
+            .expect_err("toc_offset overlapping header must be rejected");
+        assert!(
+            err.to_string().contains("overlaps DEFFILE_HEADER"),
+            "unexpected error: {err}"
+        );
+    }
 
     Ok(())
 }

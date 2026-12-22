@@ -30,7 +30,7 @@ pub struct ToolSpec {
 pub static CLANG: ToolSpec = ToolSpec {
     canonical: "clang",
     env_override: "CRORUST_CLANG",
-    versioned_names: &["clang-19", "clang-18", "clang-17"],
+    versioned_names: &["clang-21", "clang-20", "clang-19", "clang-18", "clang-17"],
     fallback_names: &[],
     shim_of: None,
 };
@@ -43,7 +43,13 @@ const LLVM_AR_FALLBACKS: &[&str] = &["ar"];
 pub static LLVM_AR: ToolSpec = ToolSpec {
     canonical: "llvm-ar",
     env_override: "CRORUST_LLVM_AR",
-    versioned_names: &["llvm-ar-19", "llvm-ar-18", "llvm-ar-17"],
+    versioned_names: &[
+        "llvm-ar-21",
+        "llvm-ar-20",
+        "llvm-ar-19",
+        "llvm-ar-18",
+        "llvm-ar-17",
+    ],
     // Xcode's `ar` and GNU `ar` both produce archives cc-rs can use.
     fallback_names: LLVM_AR_FALLBACKS,
     shim_of: None,
@@ -52,7 +58,13 @@ pub static LLVM_AR: ToolSpec = ToolSpec {
 pub static LLVM_LIB: ToolSpec = ToolSpec {
     canonical: "llvm-lib",
     env_override: "CRORUST_LLVM_LIB",
-    versioned_names: &["llvm-lib-19", "llvm-lib-18", "llvm-lib-17"],
+    versioned_names: &[
+        "llvm-lib-21",
+        "llvm-lib-20",
+        "llvm-lib-19",
+        "llvm-lib-18",
+        "llvm-lib-17",
+    ],
     fallback_names: &[],
     shim_of: Some(&LLVM_AR),
 };
@@ -60,7 +72,13 @@ pub static LLVM_LIB: ToolSpec = ToolSpec {
 pub static CLANG_CXX: ToolSpec = ToolSpec {
     canonical: "clang++",
     env_override: "CRORUST_CLANG_CXX",
-    versioned_names: &["clang++-19", "clang++-18", "clang++-17"],
+    versioned_names: &[
+        "clang++-21",
+        "clang++-20",
+        "clang++-19",
+        "clang++-18",
+        "clang++-17",
+    ],
     fallback_names: &[],
     shim_of: None,
 };
@@ -68,7 +86,13 @@ pub static CLANG_CXX: ToolSpec = ToolSpec {
 pub static CLANG_CL: ToolSpec = ToolSpec {
     canonical: "clang-cl",
     env_override: "CRORUST_CLANG_CL",
-    versioned_names: &["clang-cl-19", "clang-cl-18", "clang-cl-17"],
+    versioned_names: &[
+        "clang-cl-21",
+        "clang-cl-20",
+        "clang-cl-19",
+        "clang-cl-18",
+        "clang-cl-17",
+    ],
     fallback_names: &[],
     shim_of: Some(&CLANG),
 };
@@ -77,11 +101,19 @@ pub static CLANG_CL: ToolSpec = ToolSpec {
 pub fn well_known_llvm_dirs() -> Vec<PathBuf> {
     [
         "/opt/homebrew/opt/llvm/bin",
+        "/opt/homebrew/opt/llvm@21/bin",
+        "/opt/homebrew/opt/llvm@20/bin",
+        "/opt/homebrew/opt/llvm@19/bin",
         "/opt/homebrew/opt/llvm@18/bin",
         "/opt/homebrew/opt/lld/bin",
         "/usr/local/opt/llvm/bin",
+        "/usr/local/opt/llvm@21/bin",
+        "/usr/local/opt/llvm@20/bin",
+        "/usr/local/opt/llvm@19/bin",
         "/usr/local/opt/llvm@18/bin",
         "/usr/local/opt/lld/bin",
+        "/usr/lib/llvm-21/bin",
+        "/usr/lib/llvm-20/bin",
         "/usr/lib/llvm-19/bin",
         "/usr/lib/llvm-18/bin",
         "/usr/lib/llvm-17/bin",
@@ -268,12 +300,25 @@ fn find_primary(
 
 #[cfg(unix)]
 fn make_shim(src: &Path, name: &str, shim_dir: &Path) -> Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
     std::fs::create_dir_all(shim_dir)?;
     let link = shim_dir.join(name);
-    if link.symlink_metadata().is_ok() {
-        std::fs::remove_file(&link)?;
+    if std::fs::read_link(&link).ok().as_deref() == Some(src) {
+        return Ok(link);
     }
-    std::os::unix::fs::symlink(src, &link)?;
+
+    // Create a unique temporary symlink in the same directory and atomically rename it into
+    // place so concurrent builds never observe a missing shim (ENOENT) or collide with EEXIST.
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_link = shim_dir.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_link);
+    std::os::unix::fs::symlink(src, &tmp_link)?;
+    if let Err(err) = std::fs::rename(&tmp_link, &link) {
+        let _ = std::fs::remove_file(&tmp_link);
+        return Err(err.into());
+    }
     Ok(link)
 }
 
@@ -491,13 +536,22 @@ mod tests {
     #[test]
     fn test_well_known_llvm_dirs_contains_homebrew_paths() {
         let dirs = well_known_llvm_dirs();
+        let idx = |p: &str| {
+            dirs.iter()
+                .position(|d| d == &PathBuf::from(p))
+                .unwrap_or_else(|| panic!("well_known_llvm_dirs missing expected path {p}"))
+        };
+
+        let unversioned = idx("/opt/homebrew/opt/llvm/bin");
+        let v21 = idx("/opt/homebrew/opt/llvm@21/bin");
+        let v20 = idx("/opt/homebrew/opt/llvm@20/bin");
+        let v19 = idx("/opt/homebrew/opt/llvm@19/bin");
+        let v18 = idx("/opt/homebrew/opt/llvm@18/bin");
+        let _lld = idx("/opt/homebrew/opt/lld/bin");
+
         assert!(
-            dirs.contains(&PathBuf::from("/opt/homebrew/opt/llvm@18/bin")),
-            "well_known_llvm_dirs must contain macOS Apple Silicon llvm@18 prefix"
-        );
-        assert!(
-            dirs.contains(&PathBuf::from("/opt/homebrew/opt/lld/bin")),
-            "well_known_llvm_dirs must contain macOS Apple Silicon lld prefix"
+            unversioned < v21 && v21 < v20 && v20 < v19 && v19 < v18,
+            "Homebrew LLVM search order must prefer unversioned llvm, then newest-to-oldest versioned formulas"
         );
     }
 
@@ -515,5 +569,28 @@ mod tests {
         std::fs::write(&expected, b"stub").unwrap();
         let found = lookup_in_dirs("clang", std::slice::from_ref(&extra));
         assert_eq!(found, Some(expected));
+    }
+
+    #[test]
+    fn test_make_shim_atomically_replaces_existing_link() {
+        let t = tempfile::tempdir().unwrap();
+        let shims = t.path().join("shims");
+        let tool_v1 = fake_tool(t.path(), "clang-17");
+        let tool_v2 = fake_tool(t.path(), "clang-18");
+
+        let link1 = make_shim(&tool_v1, "clang-cl", &shims).unwrap();
+        assert_eq!(std::fs::read_link(&link1).unwrap(), tool_v1);
+
+        let link2 = make_shim(&tool_v2, "clang-cl", &shims).unwrap();
+        assert_eq!(link1, link2);
+        assert_eq!(std::fs::read_link(&link2).unwrap(), tool_v2);
+
+        // No temporary staging symlinks should remain in shim_dir.
+        let entries: Vec<_> = std::fs::read_dir(&shims)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["clang-cl".to_string()]);
     }
 }

@@ -5,7 +5,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CATALOG="${ROOT}/crates/crorust/src/download/catalog.rs"
+CATALOG="${ROOT}/crates/crorust/src/toolchain/catalog.rs"
 
 fail=0
 checked=0
@@ -23,7 +23,9 @@ while read -r url; do
         printf 'FAIL %s (HTTP %s)\n' "${url}" "${code}"
         fail=1
     fi
-done < <(grep -oE 'https://[^"[:space:]]+' "${CATALOG}" | sort -u)
+# Strip Rust `//` line comments (whole-line and trailing, without touching `https://`)
+# before extracting URLs so commented-out or historical links don't cause false failures.
+done < <(sed -E 's|^[[:space:]]*//.*||; s|([^:])//.*|\1|' "${CATALOG}" | grep -oE 'https://[^"[:space:]]+' | sort -u)
 
 if [[ "${checked}" -eq 0 ]]; then
     echo "FAIL no download URLs found in ${CATALOG}" >&2

@@ -37,11 +37,22 @@ impl PlatformResolutionCache {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
         let content = toml::to_string_pretty(self)?;
-        fs::write(path, content)?;
+        let tmp_path = crorust_common::unique_temp_path(parent, ".platform-cache-tmp");
+        let mut guard = crorust_common::TempPathGuard::new(&tmp_path);
+        fs::write(&tmp_path, content).with_context(|| {
+            format!(
+                "Failed to write temporary platform cache file `{}`",
+                tmp_path.display()
+            )
+        })?;
+        crorust_common::atomic_replace_file(&tmp_path, path)?;
+        guard.disarm();
         Ok(())
     }
 }
@@ -83,12 +94,23 @@ impl<'a> GoogleSdkRepositoryClient<'a> {
             "\x1b[33m    Notice: Dynamic upstream manifest resolution reduces offline reproducibility and pinned supply chain guarantees.\x1b[0m"
         );
 
-        let response = self.client.get(&repo_url).send().with_context(|| {
-            format!(
-                "Failed to fetch Android SDK repository manifest from {}",
-                repo_url
-            )
-        })?;
+        let response = self
+            .client
+            .get(&repo_url)
+            .send()
+            .with_context(|| {
+                format!(
+                    "Failed to fetch Android SDK repository manifest from {}",
+                    repo_url
+                )
+            })?
+            .error_for_status()
+            .with_context(|| {
+                format!(
+                    "Android SDK repository manifest request returned an error status for {}",
+                    repo_url
+                )
+            })?;
 
         let xml_text = response.text().with_context(|| {
             format!(
@@ -129,15 +151,12 @@ pub fn parse_platform_from_xml(
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = e.name().as_ref().to_string();
                 if name == "remotePackage" {
                     let mut is_target = false;
                     for attr in e.attributes().flatten() {
-                        if attr.key.as_ref() == b"path" {
-                            let val = String::from_utf8_lossy(&attr.value);
-                            if val == target_path_exact {
-                                is_target = true;
-                            }
+                        if attr.key.as_ref() == "path" && attr.value.as_ref() == target_path_exact {
+                            is_target = true;
                         }
                     }
                     if is_target {
@@ -151,9 +170,8 @@ pub fn parse_platform_from_xml(
                     current_tag = name;
                     if current_tag == "checksum" {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"type" {
-                                found_checksum_type =
-                                    String::from_utf8_lossy(&attr.value).to_string();
+                            if attr.key.as_ref() == "type" {
+                                found_checksum_type = attr.value.to_string();
                             }
                         }
                     }
@@ -161,7 +179,7 @@ pub fn parse_platform_from_xml(
             }
             Ok(Event::Text(ref e)) => {
                 if in_target_package {
-                    let text = e.unescape()?.to_string();
+                    let text = e.xml10_content().into_owned();
                     match current_tag.as_str() {
                         "major" => {
                             if found_revision.is_none() {
@@ -181,7 +199,7 @@ pub fn parse_platform_from_xml(
                 }
             }
             Ok(Event::End(ref e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = e.name().into_inner();
                 if name == "remotePackage" && in_target_package {
                     in_target_package = false;
                     if let (Some(url_rel), Some(chk)) = (found_url.take(), found_checksum.take()) {
@@ -326,5 +344,51 @@ mod tests {
         cache.save(&cache_path).unwrap();
         let loaded = PlatformResolutionCache::load(&cache_path);
         assert_eq!(loaded, cache);
+
+        // Atomic save must not leave `.platform-cache-tmp-*` files behind.
+        for entry in fs::read_dir(temp_dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".platform-cache-tmp"),
+                "leftover temp file after atomic save: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_resolve_platform_rejects_http_error_status() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let body = b"<html>503 Service Unavailable</html>";
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let client = crate::download::create_hardened_http_client().unwrap();
+        let mirror = format!("http://{addr}");
+        let repo = GoogleSdkRepositoryClient::new(&client, temp_dir.path(), Some(&mirror));
+
+        let err = repo
+            .resolve_platform(35)
+            .expect_err("HTTP 503 must fail before XML parsing");
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("503") || chain.contains("error status"),
+            "expected HTTP status error, got: {chain}"
+        );
     }
 }

@@ -33,7 +33,7 @@ pub enum CliSubcommand {
         after_help = "EXAMPLES:
   crorust build -p android                 Build signed Android APK (debug)
   crorust build -p linux --musl --release  Build static standalone Linux AppImage
-  crorust build -p windows -a x64          Build 64-bit Windows MSIX package"
+  crorust build -p windows -a x64 --format msix  Build 64-bit Windows MSIX package"
     )]
     Build {
         #[clap(flatten)]
@@ -78,7 +78,7 @@ pub enum CliSubcommand {
         name = "debug",
         after_help = "EXAMPLES:
   crorust debug -p android                 Launch app on Android with LLDB attached
-  crorust debug -p ios                     Attach LLDB to iOS Simulator / device"
+  crorust debug -p ios                     Attach LLDB to a physical iOS device"
     )]
     Debug {
         #[clap(flatten)]
@@ -165,25 +165,42 @@ pub enum CliSubcommand {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum TemplateCommands {
-    /// Scaffold a new cross-platform application from the embedded reference template
+    /// Scaffold a new cross-platform application from a template
     #[clap(
         name = "init",
         after_help = "EXAMPLES:
-  crorust template init my_app             Create 'my_app' project directory
-  crorust template init ./games/space_inv  Scaffold project in specific directory"
+  crorust template init my_app                      Create 'my_app' from minimal starter (default)
+  crorust template init my_app --template showcase  Create 'my_app' from full crorust.ruxt showcase
+  crorust template init ./games/space_inv           Scaffold project in specific directory"
     )]
     Init {
         /// Name or directory path of the new project
         name: String,
+
+        /// Template variant to scaffold (minimal or showcase)
+        #[clap(long, value_enum, default_value_t = commands::template::TemplateVariant::Minimal)]
+        template: commands::template::TemplateVariant,
+
+        /// Run without accessing the network (requires cached showcase archive when using --template showcase)
+        #[clap(long)]
+        offline: bool,
     },
 
-    /// Display metadata, dependencies, and supported platforms of the embedded template
+    /// Display metadata, dependencies, and supported platforms of a template
     #[clap(name = "info")]
-    Info,
+    Info {
+        /// Template variant to inspect (minimal or showcase)
+        #[clap(long, value_enum, default_value_t = commands::template::TemplateVariant::Minimal)]
+        template: commands::template::TemplateVariant,
+    },
 
-    /// Run the reference template in development mode on connected device or host
+    /// Run a reference template in development mode on connected device or host
     #[clap(name = "run")]
     Run {
+        /// Template variant to run (minimal or showcase)
+        #[clap(long, value_enum, default_value_t = commands::template::TemplateVariant::Minimal)]
+        template: commands::template::TemplateVariant,
+
         #[clap(flatten)]
         args: ProjectBuildArguments,
 
@@ -191,9 +208,13 @@ pub enum TemplateCommands {
         launch_args: Vec<String>,
     },
 
-    /// Compile, package, and launch the reference template in release mode
+    /// Compile, package, and launch a reference template in release mode
     #[clap(name = "deploy")]
     Deploy {
+        /// Template variant to deploy (minimal or showcase)
+        #[clap(long, value_enum, default_value_t = commands::template::TemplateVariant::Minimal)]
+        template: commands::template::TemplateVariant,
+
         #[clap(flatten)]
         args: ProjectBuildArguments,
 
@@ -204,16 +225,28 @@ pub enum TemplateCommands {
     /// Compile and package reference template artifacts
     #[clap(name = "build")]
     Build {
+        /// Template variant to build (minimal or showcase)
+        #[clap(long, value_enum, default_value_t = commands::template::TemplateVariant::Minimal)]
+        template: commands::template::TemplateVariant,
+
         #[clap(flatten)]
         args: ProjectBuildArguments,
     },
 
-    /// Fast typecheck the reference template across host, Android, and Web targets
+    /// Fast typecheck a reference template across host, Android, and Web targets
     #[clap(name = "check")]
     Check {
+        /// Template variant to typecheck (minimal or showcase)
+        #[clap(long, value_enum, default_value_t = commands::template::TemplateVariant::Minimal)]
+        template: commands::template::TemplateVariant,
+
         /// Platform to verify (android, web, linux, macos, windows, ios)
         #[clap(long)]
         platform: Option<TargetPlatform>,
+
+        /// Run without accessing the network
+        #[clap(long)]
+        offline: bool,
     },
 }
 
@@ -286,23 +319,39 @@ impl CliSubcommand {
                 commands::run_system_i_check(&args)?;
             }
             Self::Template { action } => match action {
-                TemplateCommands::Init { name } => {
-                    commands::template::init(&name)?;
+                TemplateCommands::Init {
+                    name,
+                    template,
+                    offline,
+                } => {
+                    commands::template::init(&name, template, offline)?;
                 }
-                TemplateCommands::Info => {
-                    commands::template::info()?;
+                TemplateCommands::Info { template } => {
+                    commands::template::info(template)?;
                 }
-                TemplateCommands::Run { args, launch_args } => {
-                    commands::template::run(args, &launch_args)?;
+                TemplateCommands::Run {
+                    template,
+                    args,
+                    launch_args,
+                } => {
+                    commands::template::run(args, template, &launch_args)?;
                 }
-                TemplateCommands::Deploy { args, launch_args } => {
-                    commands::template::deploy(args, &launch_args)?;
+                TemplateCommands::Deploy {
+                    template,
+                    args,
+                    launch_args,
+                } => {
+                    commands::template::deploy(args, template, &launch_args)?;
                 }
-                TemplateCommands::Build { args } => {
-                    commands::template::build(args)?;
+                TemplateCommands::Build { template, args } => {
+                    commands::template::build(args, template)?;
                 }
-                TemplateCommands::Check { platform } => {
-                    commands::template::check(platform)?;
+                TemplateCommands::Check {
+                    template,
+                    platform,
+                    offline,
+                } => {
+                    commands::template::check(platform, template, offline)?;
                 }
             },
             Self::Cert { action } => {
@@ -330,9 +379,42 @@ mod tests {
             .expect("crorust template init must parse successfully");
         match args.selected_command {
             CliSubcommand::Template {
-                action: TemplateCommands::Init { name },
+                action:
+                    TemplateCommands::Init {
+                        name,
+                        template,
+                        offline,
+                    },
             } => {
                 assert_eq!(name, "my_app");
+                assert_eq!(template, commands::template::TemplateVariant::Minimal);
+                assert!(!offline);
+            }
+            _ => panic!("Expected Template::Init variant"),
+        }
+
+        let showcase_args = CliArguments::try_parse_from([
+            "crorust",
+            "template",
+            "init",
+            "my_app",
+            "--template",
+            "showcase",
+            "--offline",
+        ])
+        .expect("crorust template init --template showcase must parse successfully");
+        match showcase_args.selected_command {
+            CliSubcommand::Template {
+                action:
+                    TemplateCommands::Init {
+                        name,
+                        template,
+                        offline,
+                    },
+            } => {
+                assert_eq!(name, "my_app");
+                assert_eq!(template, commands::template::TemplateVariant::Showcase);
+                assert!(offline);
             }
             _ => panic!("Expected Template::Init variant"),
         }
@@ -344,8 +426,10 @@ mod tests {
             .expect("crorust template info must parse successfully");
         match args.selected_command {
             CliSubcommand::Template {
-                action: TemplateCommands::Info,
-            } => {}
+                action: TemplateCommands::Info { template },
+            } => {
+                assert_eq!(template, commands::template::TemplateVariant::Minimal);
+            }
             _ => panic!("Expected Template::Info variant"),
         }
     }
@@ -411,5 +495,33 @@ mod tests {
             }
             _ => panic!("Expected Cert::Inspect variant"),
         }
+    }
+
+    #[test]
+    fn test_allow_debug_signing_is_cli_only() {
+        let parsed = CliArguments::try_parse_from([
+            "crorust",
+            "build",
+            "-p",
+            "android",
+            "--release",
+            "--allow-debug-signing",
+        ])
+        .expect("crorust build --allow-debug-signing must parse");
+        match parsed.selected_command {
+            CliSubcommand::Build { args } => {
+                assert!(args.build_target.release);
+                assert!(args.build_target.allow_debug_signing);
+            }
+            _ => panic!("Expected Build variant"),
+        }
+
+        // Must never be accepted in manifest.toml (deny_unknown_fields).
+        let manifest_res =
+            toml::from_str::<crate::config::ManifestConfig>("allow_debug_signing = true\n");
+        assert!(
+            manifest_res.is_err(),
+            "allow_debug_signing must be CLI-only and rejected by manifest.toml"
+        );
     }
 }

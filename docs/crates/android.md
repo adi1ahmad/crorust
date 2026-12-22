@@ -1,4 +1,4 @@
-# Crate: `crorust-android` (Pure-Rust Android Packaging & Signer v2)
+# Crate: `crorust-android` (Pure-Rust Android Packaging & Signer v2/v3/v3.1)
 
 ## 1. Overview & Architectural Role
 
@@ -20,15 +20,15 @@ flowchart TB
     end
 
     subgraph Encoders["Format Encoders (Pure Rust)"]
-        AXML["axml_encoder.rs<br/><i>Generates Binary XML chunks</i>"]
-        ARSC["table_compiler.rs<br/><i>Builds resources.arsc table</i>"]
+        AXML["axml_encoder.rs<br/><i>Two-namespace AXML & ProtoXML</i>"]
+        ARSC["table_compiler.rs<br/><i>AAR values.xml, .9.png npTc & qualifiers</i>"]
         Align["boundary_align.rs<br/><i>Calculates 4KB / 16KB page offsets</i>"]
         Merge["merger.rs<br/><i>Merges library manifests</i>"]
     end
 
     subgraph Assembly["APK Assembly & Cryptography"]
-        Zip["crates/crorust-android/src/package/container.rs<br/><i>Aligned ZIP stream</i>"]
-        Sig["authenticity.rs<br/><i>APK Signature Scheme v2</i>"]
+        Zip["crates/crorust-android/src/package/container.rs<br/><i>Aligned ZIP stream (ZIP64 guard)</i>"]
+        Sig["authenticity.rs<br/><i>APK Sig v2 / v3 / v3.1 + Key Rotation</i>"]
     end
 
     XML & AAR --> Merge --> AXML
@@ -89,9 +89,9 @@ It inserts padding bytes into the ZIP local header extra field (`0xd935` Android
 
 ---
 
-## 4. APK Signature Scheme v2 (APK Sig Block 42)
+## 4. APK Signature Scheme v2, v3 & v3.1 (APK Sig Block 42)
 
-Scheme v2 protects against ZIP metadata tampering by signing the entire binary file.
+Schemes v2 (`0x7109871a`), v3 (`0xf05368c0`), and v3.1 (`0x1b93ad61`, `POR_ATTR_VERSION = 1`) protect against ZIP metadata tampering by signing the entire binary file, with an explicit ZIP64 EOCD locator guard (`0x07064b50`) and multi-signer key rotation (`lineage_path`, `legacy_v2_key_path`, `rotation_min_sdk`).
 
 ```text
 ┌────────────────────────────────────────────────────────┐
@@ -99,11 +99,12 @@ Scheme v2 protects against ZIP metadata tampering by signing the entire binary f
 ├────────────────────────────────────────────────────────┤
 │ Section 2: APK Signing Block (Magic: "APK Sig Block 42")│
 │ - Size of Block (8 bytes)                              │
-│ - ID-Value Pair (ID 0x7109871a = Signature Scheme v2)  │
+│ - ID-Value Pairs (v2 0x7109871a, v3 0xf05368c0,        │
+│                   v3.1 0x1b93ad61)                     │
 │   ├── Signer Sequence                                  │
 │   │   ├── Signed Data (Digests of Sec 1, 3, 4)         │
 │   │   ├── X.509 Certificate (DER-encoded ASN.1)        │
-│   │   └── Cryptographic Signature (RSA PKCS#1 v1.5)    │
+│   │   └── Signature (RSA PKCS#1 v1.5 / PSS / ECDSA)    │
 │ - Size of Block (8 bytes)                              │
 │ - Magic Bytes: "APK Sig Block 42"                      │
 ├────────────────────────────────────────────────────────┤

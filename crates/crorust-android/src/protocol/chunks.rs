@@ -1,5 +1,5 @@
 use super::chunk_stream::ResourceValueType;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 #[inline]
@@ -254,6 +254,12 @@ pub struct ResourceTableEntry {
     pub table_value: ResourceTableValue,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct XmlCdataRecord {
+    pub data_string_index: i32,
+    pub typed_data: TypedResourceValue,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum AndroidChunk {
     Unknown(u16, Vec<u8>),
@@ -275,31 +281,63 @@ pub enum AndroidChunk {
         Vec<XmlAttributeRecord>,
     ),
     XmlEndElement(XmlNodeHeader, XmlEndElementHeader),
+    XmlCdata(XmlNodeHeader, XmlCdataRecord),
     XmlResourceMap(Vec<u32>),
+}
+
+const MAX_CHUNK_DEPTH: usize = 32;
+const MAX_INITIAL_CAPACITY: usize = 65_536;
+
+fn bounded_capacity(count: usize, min_item_bytes: usize, remaining_bytes: u64) -> Result<usize> {
+    let max_items =
+        usize::try_from(remaining_bytes / (min_item_bytes.max(1) as u64)).unwrap_or(usize::MAX);
+    anyhow::ensure!(
+        count <= max_items,
+        "Untrusted item count {count} requires more bytes than remaining {remaining_bytes}"
+    );
+    Ok(count.min(MAX_INITIAL_CAPACITY))
 }
 
 impl AndroidChunk {
     pub fn write(&self, w: &mut impl Write) -> Result<()> {
         match self {
             Self::Unknown(chunk_type, data) => {
+                let data_len =
+                    u32::try_from(data.len()).context("Unknown chunk payload exceeded u32::MAX")?;
+                let chunk_size = 8u32
+                    .checked_add(data_len)
+                    .context("Unknown chunk size overflow")?;
                 write_u16_le(w, *chunk_type)?;
                 write_u16_le(w, 8)?;
-                write_u32_le(w, 8 + data.len() as u32)?;
+                write_u32_le(w, chunk_size)?;
                 w.write_all(data)?;
                 Ok(())
             }
-            Self::StringPool(strings, _styles) => {
-                let mut pool = super::string_pool::StringPoolBuilder::new_utf8();
-                for s in strings {
-                    pool.intern(s);
-                }
+            Self::StringPool(strings, styles_meta) => {
+                let pool = if let Some((utf8, styles)) =
+                    super::string_pool::StringPoolBuilder::decode_chunk_meta(styles_meta)
+                {
+                    super::string_pool::StringPoolBuilder::from_strings_with_options(
+                        strings, utf8, styles,
+                    )
+                } else {
+                    super::string_pool::StringPoolBuilder::from_strings_utf8(strings)
+                };
                 let bytes = pool.compile()?;
                 w.write_all(&bytes)?;
                 Ok(())
             }
             Self::XmlResourceMap(ids) => {
                 let header_size: u16 = 8;
-                let chunk_size = header_size as u32 + (ids.len() * 4) as u32;
+                let ids_bytes = u32::try_from(
+                    ids.len()
+                        .checked_mul(4)
+                        .context("XmlResourceMap size overflow")?,
+                )
+                .context("XmlResourceMap payload exceeded u32::MAX")?;
+                let chunk_size = u32::from(header_size)
+                    .checked_add(ids_bytes)
+                    .context("XmlResourceMap chunk size overflow")?;
                 write_u16_le(w, 0x0180)?;
                 write_u16_le(w, header_size)?;
                 write_u32_le(w, chunk_size)?;
@@ -310,7 +348,7 @@ impl AndroidChunk {
             }
             Self::XmlStartNamespace(node_header, ns) => {
                 let header_size: u16 = 16;
-                let chunk_size = header_size as u32 + 8;
+                let chunk_size = u32::from(header_size) + 8;
                 write_u16_le(w, 0x0100)?;
                 write_u16_le(w, header_size)?;
                 write_u32_le(w, chunk_size)?;
@@ -321,7 +359,7 @@ impl AndroidChunk {
             }
             Self::XmlEndNamespace(node_header, ns) => {
                 let header_size: u16 = 16;
-                let chunk_size = header_size as u32 + 8;
+                let chunk_size = u32::from(header_size) + 8;
                 write_u16_le(w, 0x0101)?;
                 write_u16_le(w, header_size)?;
                 write_u32_le(w, chunk_size)?;
@@ -333,8 +371,10 @@ impl AndroidChunk {
             Self::XmlStartElement(node_header, elem, attrs) => {
                 let header_size: u16 = 16;
                 let elem_size = 20u32;
-                let attrs_size = (attrs.len() * 20) as u32;
-                let chunk_size = header_size as u32 + elem_size + attrs_size;
+                let attr_count_u16 = u16::try_from(attrs.len())
+                    .context("XmlStartElement attribute count exceeded u16::MAX")?;
+                let attrs_size = u32::from(attr_count_u16) * 20;
+                let chunk_size = u32::from(header_size) + elem_size + attrs_size;
 
                 write_u16_le(w, 0x0102)?;
                 write_u16_le(w, header_size)?;
@@ -345,7 +385,7 @@ impl AndroidChunk {
                 write_i32_le(w, elem.element_name_index)?;
                 write_u16_le(w, elem.attr_byte_offset)?;
                 write_u16_le(w, elem.attr_record_size)?;
-                write_u16_le(w, attrs.len() as u16)?;
+                write_u16_le(w, attr_count_u16)?;
                 write_u16_le(w, elem.id_attribute_index)?;
                 write_u16_le(w, elem.class_attribute_index)?;
                 write_u16_le(w, elem.style_attribute_index)?;
@@ -357,7 +397,7 @@ impl AndroidChunk {
             }
             Self::XmlEndElement(node_header, elem) => {
                 let header_size: u16 = 16;
-                let chunk_size = header_size as u32 + 8;
+                let chunk_size = u32::from(header_size) + 8;
                 write_u16_le(w, 0x0103)?;
                 write_u16_le(w, header_size)?;
                 write_u32_le(w, chunk_size)?;
@@ -366,13 +406,27 @@ impl AndroidChunk {
                 write_i32_le(w, elem.element_name_index)?;
                 Ok(())
             }
+            Self::XmlCdata(node_header, cdata) => {
+                let header_size: u16 = 16;
+                let chunk_size = u32::from(header_size) + 12;
+                write_u16_le(w, 0x0104)?;
+                write_u16_le(w, header_size)?;
+                write_u32_le(w, chunk_size)?;
+                node_header.write(w)?;
+                write_i32_le(w, cdata.data_string_index)?;
+                cdata.typed_data.write(w)?;
+                Ok(())
+            }
             Self::Xml(children) => {
                 let mut body = Vec::new();
                 for child in children {
                     child.write(&mut body)?;
                 }
                 let header_size: u16 = 8;
-                let chunk_size = header_size as u32 + body.len() as u32;
+                let body_len = u32::try_from(body.len()).context("XML chunk exceeded u32::MAX")?;
+                let chunk_size = u32::from(header_size)
+                    .checked_add(body_len)
+                    .context("XML chunk size overflow")?;
                 write_u16_le(w, 0x0003)?;
                 write_u16_le(w, header_size)?;
                 write_u32_le(w, chunk_size)?;
@@ -385,7 +439,11 @@ impl AndroidChunk {
                     pkg.write(&mut body)?;
                 }
                 let header_size: u16 = 12;
-                let chunk_size = header_size as u32 + body.len() as u32;
+                let body_len =
+                    u32::try_from(body.len()).context("Table chunk exceeded u32::MAX")?;
+                let chunk_size = u32::from(header_size)
+                    .checked_add(body_len)
+                    .context("Table chunk size overflow")?;
                 write_u16_le(w, 0x0002)?;
                 write_u16_le(w, header_size)?;
                 write_u32_le(w, chunk_size)?;
@@ -399,7 +457,11 @@ impl AndroidChunk {
                     child.write(&mut body)?;
                 }
                 let header_size: u16 = 288;
-                let chunk_size = header_size as u32 + body.len() as u32;
+                let body_len =
+                    u32::try_from(body.len()).context("TablePackage chunk exceeded u32::MAX")?;
+                let chunk_size = u32::from(header_size)
+                    .checked_add(body_len)
+                    .context("TablePackage chunk size overflow")?;
                 write_u16_le(w, 0x0200)?;
                 write_u16_le(w, header_size)?;
                 write_u32_le(w, chunk_size)?;
@@ -407,6 +469,8 @@ impl AndroidChunk {
 
                 let mut name_u16: Vec<u16> = header.package_name.encode_utf16().collect();
                 name_u16.resize(128, 0);
+                // Always reserve index 127 for the trailing UTF-16 NUL terminator.
+                name_u16[127] = 0;
                 for cu in name_u16 {
                     write_u16_le(w, cu)?;
                 }
@@ -420,7 +484,8 @@ impl AndroidChunk {
                 Ok(())
             }
             Self::TableType(header, offsets, entries) => {
-                let header_size: u16 = (20 + header.config_payload.len()) as u16;
+                let header_size = u16::try_from(20usize + header.config_payload.len())
+                    .context("TableType header_size exceeded u16::MAX")?;
                 let mut entries_bytes = Vec::new();
                 for e in entries.iter().flatten() {
                     e.write(&mut entries_bytes)?;
@@ -429,21 +494,24 @@ impl AndroidChunk {
                 let is_offset16 = (header.configuration_flags & 0x02) != 0;
 
                 let (offsets_byte_len, pad_len) = if is_offset16 && !is_sparse {
-                    let raw_len = offsets.len() * 2;
-                    let pad = if raw_len % 4 != 0 {
-                        4 - (raw_len % 4)
-                    } else {
-                        0
-                    };
+                    let raw_len = offsets
+                        .len()
+                        .checked_mul(2)
+                        .context("TableType offsets overflow")?;
+                    let pad = (4 - (raw_len % 4)) % 4;
                     (raw_len, pad)
                 } else {
-                    (offsets.len() * 4, 0)
+                    let raw_len = offsets
+                        .len()
+                        .checked_mul(4)
+                        .context("TableType offsets overflow")?;
+                    (raw_len, 0)
                 };
 
-                let chunk_size = header_size as u32
-                    + offsets_byte_len as u32
-                    + pad_len as u32
-                    + entries_bytes.len() as u32;
+                let chunk_size = u32::try_from(
+                    usize::from(header_size) + offsets_byte_len + pad_len + entries_bytes.len(),
+                )
+                .context("TableType chunk_size exceeded u32::MAX")?;
 
                 write_u16_le(w, 0x0201)?;
                 write_u16_le(w, header_size)?;
@@ -457,7 +525,9 @@ impl AndroidChunk {
 
                 if is_offset16 && !is_sparse {
                     for &offset in offsets {
-                        write_u16_le(w, offset as u16)?;
+                        let off16 = u16::try_from(offset)
+                            .context("TableType FLAG_OFFSET16 entry exceeded u16::MAX")?;
+                        write_u16_le(w, off16)?;
                     }
                     for _ in 0..pad_len {
                         write_u8(w, 0)?;
@@ -473,7 +543,16 @@ impl AndroidChunk {
             }
             Self::TableTypeSpec(header, flags) => {
                 let header_size: u16 = 16;
-                let chunk_size = header_size as u32 + (flags.len() * 4) as u32;
+                let flags_bytes = u32::try_from(
+                    flags
+                        .len()
+                        .checked_mul(4)
+                        .context("TableTypeSpec flags overflow")?,
+                )
+                .context("TableTypeSpec flags exceeded u32::MAX")?;
+                let chunk_size = u32::from(header_size)
+                    .checked_add(flags_bytes)
+                    .context("TableTypeSpec chunk_size overflow")?;
                 write_u16_le(w, 0x0202)?;
                 write_u16_le(w, header_size)?;
                 write_u32_le(w, chunk_size)?;
@@ -490,28 +569,73 @@ impl AndroidChunk {
     }
 
     pub fn parse(reader: &mut (impl Read + Seek)) -> Result<Self> {
+        let start_pos = reader.stream_position()?;
+        let stream_len = reader.seek(SeekFrom::End(0))?;
+        reader.seek(SeekFrom::Start(start_pos))?;
+        Self::parse_bounded(reader, stream_len, 0)
+    }
+
+    fn parse_bounded(
+        reader: &mut (impl Read + Seek),
+        parent_end: u64,
+        depth: usize,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            depth <= MAX_CHUNK_DEPTH,
+            "ARSC/AXML chunk nesting exceeded max depth {MAX_CHUNK_DEPTH}"
+        );
         let chunk_base = reader.stream_position()?;
+        anyhow::ensure!(
+            chunk_base.checked_add(8).is_some_and(|e| e <= parent_end),
+            "Truncated Android chunk header at offset {chunk_base}"
+        );
         let chunk_type = read_u16_le(reader)?;
         let header_size = read_u16_le(reader)?;
         let chunk_size = read_u32_le(reader)?;
+        anyhow::ensure!(
+            header_size >= 8,
+            "Invalid chunk header_size {header_size} (< 8)"
+        );
+        anyhow::ensure!(
+            chunk_size >= u32::from(header_size),
+            "Invalid chunk_size {chunk_size} (< header_size {header_size})"
+        );
+        let chunk_end = chunk_base
+            .checked_add(u64::from(chunk_size))
+            .filter(|&end| end <= parent_end)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Chunk at {chunk_base} size {chunk_size} exceeds parent_end {parent_end}"
+                )
+            })?;
+        let header_end = chunk_base + u64::from(header_size);
         reader.seek(SeekFrom::Start(chunk_base))?;
 
         let result = match chunk_type {
             0x0001 => {
-                let pool = super::string_pool::StringPoolBuilder::parse(reader)?;
-                Ok(Self::StringPool(pool.strings().to_vec(), Vec::new()))
+                let pool = super::string_pool::StringPoolBuilder::parse_bounded(reader, chunk_end)?;
+                let meta = pool.encode_chunk_meta();
+                Ok(Self::StringPool(pool.strings().to_vec(), meta))
             }
             0x0002 => {
+                anyhow::ensure!(
+                    header_size >= 12,
+                    "Invalid Table chunk header_size {header_size} (< 12)"
+                );
                 reader.seek(SeekFrom::Start(chunk_base + 8))?;
                 let pkg_count = read_u32_le(reader)?;
+                reader.seek(SeekFrom::Start(header_end))?;
                 let mut packages = Vec::new();
-                let end = chunk_base + chunk_size as u64;
-                while reader.stream_position()? < end {
-                    packages.push(Self::parse(reader)?);
+                while reader.stream_position()? < chunk_end {
+                    packages.push(Self::parse_bounded(reader, chunk_end, depth + 1)?);
                 }
                 Ok(Self::Table(pkg_count, packages))
             }
             0x0200 => {
+                anyhow::ensure!(
+                    header_size >= 284,
+                    "Invalid TablePackage header_size {header_size} (< 284)"
+                );
                 reader.seek(SeekFrom::Start(chunk_base + 8))?;
                 let id = read_u32_le(reader)?;
                 let mut name_units = [0u16; 128];
@@ -524,12 +648,16 @@ impl AndroidChunk {
                 let last_public_type = read_u32_le(reader)?;
                 let key_strings = read_u32_le(reader)?;
                 let last_public_key = read_u32_le(reader)?;
-                let type_id_offset = read_u32_le(reader)?;
+                let type_id_offset = if header_size >= 288 {
+                    read_u32_le(reader)?
+                } else {
+                    0
+                };
 
-                let end = chunk_base + chunk_size as u64;
+                reader.seek(SeekFrom::Start(header_end))?;
                 let mut children = Vec::new();
-                while reader.stream_position()? < end {
-                    children.push(Self::parse(reader)?);
+                while reader.stream_position()? < chunk_end {
+                    children.push(Self::parse_bounded(reader, chunk_end, depth + 1)?);
                 }
 
                 Ok(Self::TablePackage(
@@ -546,27 +674,34 @@ impl AndroidChunk {
                 ))
             }
             0x0201 => {
+                anyhow::ensure!(
+                    header_size >= 20,
+                    "Invalid TableType header_size {header_size} (< 20)"
+                );
                 reader.seek(SeekFrom::Start(chunk_base + 8))?;
                 let id = read_u8(reader)?;
                 let flags = read_u8(reader)?;
                 let reserved = read_u16_le(reader)?;
                 let entry_count = read_u32_le(reader)?;
                 let entries_start = read_u32_le(reader)?;
-                let config_len = (header_size as usize).saturating_sub(20);
+                let config_len = usize::from(header_size) - 20;
                 let mut config = vec![0u8; config_len];
                 reader.read_exact(&mut config)?;
 
+                let remaining = chunk_end.saturating_sub(reader.stream_position()?);
+
                 let (offsets, entries) = if (flags & 0x01) != 0 {
                     // FLAG_SPARSE: entry_count pairs of ResTable_sparseTypeEntry (idx: u16, offset_word: u16)
-                    let mut raw_offsets = Vec::with_capacity(entry_count as usize);
-                    let mut sparse_items = Vec::with_capacity(entry_count as usize);
+                    let cap = bounded_capacity(entry_count as usize, 4, remaining)?;
+                    let mut raw_offsets = Vec::with_capacity(cap);
+                    let mut sparse_items = Vec::with_capacity(cap);
                     let mut max_idx = 0usize;
                     for _ in 0..entry_count {
                         let idx = read_u16_le(reader)? as usize;
                         let off_word = read_u16_le(reader)?;
-                        let raw_val = ((off_word as u32) << 16) | (idx as u32);
+                        let raw_val = (u32::from(off_word) << 16) | (idx as u32);
                         raw_offsets.push(raw_val);
-                        let byte_offset = (off_word as u32) * 4;
+                        let byte_offset = u64::from(off_word) * 4;
                         sparse_items.push((idx, byte_offset));
                         if idx > max_idx {
                             max_idx = idx;
@@ -575,55 +710,75 @@ impl AndroidChunk {
 
                     let mut entries = vec![None; if entry_count > 0 { max_idx + 1 } else { 0 }];
                     for (idx, byte_offset) in sparse_items {
-                        if (entries_start as u64 + byte_offset as u64) < chunk_size as u64 {
-                            reader.seek(SeekFrom::Start(
-                                chunk_base + entries_start as u64 + byte_offset as u64,
-                            ))?;
-                            entries[idx] = Some(ResourceTableEntry::read(reader)?);
+                        if let Some(abs_pos) = chunk_base
+                            .checked_add(u64::from(entries_start))
+                            .and_then(|p| p.checked_add(byte_offset))
+                        {
+                            if abs_pos < chunk_end {
+                                reader.seek(SeekFrom::Start(abs_pos))?;
+                                entries[idx] =
+                                    Some(ResourceTableEntry::read_bounded(reader, chunk_end)?);
+                            }
                         }
                     }
                     (raw_offsets, entries)
                 } else if (flags & 0x02) != 0 {
                     // FLAG_OFFSET16: entry_count 16-bit offsets scaled by 4, 0xffff is NO_ENTRY
-                    let mut raw_offsets16 = Vec::with_capacity(entry_count as usize);
+                    let cap = bounded_capacity(entry_count as usize, 2, remaining)?;
+                    let mut raw_offsets16 = Vec::with_capacity(cap);
                     for _ in 0..entry_count {
                         raw_offsets16.push(read_u16_le(reader)?);
                     }
 
-                    let mut entries = Vec::with_capacity(entry_count as usize);
+                    let mut entries = Vec::with_capacity(cap);
                     for &off16 in &raw_offsets16 {
                         if off16 == 0xffff {
                             entries.push(None);
                         } else {
-                            let byte_offset = (off16 as u32) * 4;
-                            if (entries_start as u64 + byte_offset as u64) < chunk_size as u64 {
-                                reader.seek(SeekFrom::Start(
-                                    chunk_base + entries_start as u64 + byte_offset as u64,
-                                ))?;
-                                entries.push(Some(ResourceTableEntry::read(reader)?));
+                            let byte_offset = u64::from(off16) * 4;
+                            if let Some(abs_pos) = chunk_base
+                                .checked_add(u64::from(entries_start))
+                                .and_then(|p| p.checked_add(byte_offset))
+                            {
+                                if abs_pos < chunk_end {
+                                    reader.seek(SeekFrom::Start(abs_pos))?;
+                                    entries.push(Some(ResourceTableEntry::read_bounded(
+                                        reader, chunk_end,
+                                    )?));
+                                } else {
+                                    entries.push(None);
+                                }
                             } else {
                                 entries.push(None);
                             }
                         }
                     }
-                    let raw_offsets = raw_offsets16.into_iter().map(|o| o as u32).collect();
+                    let raw_offsets = raw_offsets16.into_iter().map(u32::from).collect();
                     (raw_offsets, entries)
                 } else {
                     // Standard dense 32-bit offsets
-                    let mut raw_offsets = Vec::with_capacity(entry_count as usize);
+                    let cap = bounded_capacity(entry_count as usize, 4, remaining)?;
+                    let mut raw_offsets = Vec::with_capacity(cap);
                     for _ in 0..entry_count {
                         raw_offsets.push(read_u32_le(reader)?);
                     }
 
-                    let mut entries = Vec::with_capacity(entry_count as usize);
+                    let mut entries = Vec::with_capacity(cap);
                     for &offset in &raw_offsets {
                         if offset == 0xffff_ffff {
                             entries.push(None);
-                        } else if (entries_start as u64 + offset as u64) < chunk_size as u64 {
-                            reader.seek(SeekFrom::Start(
-                                chunk_base + entries_start as u64 + offset as u64,
-                            ))?;
-                            entries.push(Some(ResourceTableEntry::read(reader)?));
+                        } else if let Some(abs_pos) = chunk_base
+                            .checked_add(u64::from(entries_start))
+                            .and_then(|p| p.checked_add(u64::from(offset)))
+                        {
+                            if abs_pos < chunk_end {
+                                reader.seek(SeekFrom::Start(abs_pos))?;
+                                entries.push(Some(ResourceTableEntry::read_bounded(
+                                    reader, chunk_end,
+                                )?));
+                            } else {
+                                entries.push(None);
+                            }
                         } else {
                             entries.push(None);
                         }
@@ -645,13 +800,18 @@ impl AndroidChunk {
                 ))
             }
             0x0202 => {
+                anyhow::ensure!(
+                    header_size >= 16,
+                    "Invalid TableTypeSpec header_size {header_size} (< 16)"
+                );
                 reader.seek(SeekFrom::Start(chunk_base + 8))?;
                 let id = read_u8(reader)?;
                 let res0 = read_u8(reader)?;
                 let res1 = read_u16_le(reader)?;
                 let entry_count = read_u32_le(reader)?;
-                let max_possible = (chunk_size.saturating_sub(header_size as u32) / 4) as usize;
-                let cap = (entry_count as usize).min(max_possible);
+                reader.seek(SeekFrom::Start(header_end))?;
+                let remaining = chunk_end.saturating_sub(header_end);
+                let cap = bounded_capacity(entry_count as usize, 4, remaining)?;
                 let mut flags = Vec::with_capacity(cap);
                 for _ in 0..entry_count {
                     flags.push(read_u32_le(reader)?);
@@ -667,17 +827,25 @@ impl AndroidChunk {
                 ))
             }
             0x0003 => {
-                reader.seek(SeekFrom::Start(chunk_base + 8))?;
-                let end = chunk_base + chunk_size as u64;
+                reader.seek(SeekFrom::Start(header_end))?;
                 let mut children = Vec::new();
-                while reader.stream_position()? < end {
-                    children.push(Self::parse(reader)?);
+                while reader.stream_position()? < chunk_end {
+                    children.push(Self::parse_bounded(reader, chunk_end, depth + 1)?);
                 }
                 Ok(Self::Xml(children))
             }
             0x0100 => {
+                anyhow::ensure!(
+                    header_size >= 16,
+                    "Invalid XmlStartNamespace header_size {header_size} (< 16)"
+                );
+                anyhow::ensure!(
+                    header_end.checked_add(8).is_some_and(|e| e <= chunk_end),
+                    "Truncated XmlStartNamespace payload at offset {chunk_base}"
+                );
                 reader.seek(SeekFrom::Start(chunk_base + 8))?;
                 let node_header = XmlNodeHeader::read(reader)?;
+                reader.seek(SeekFrom::Start(header_end))?;
                 let prefix = read_i32_le(reader)?;
                 let uri = read_i32_le(reader)?;
                 Ok(Self::XmlStartNamespace(
@@ -689,8 +857,17 @@ impl AndroidChunk {
                 ))
             }
             0x0101 => {
+                anyhow::ensure!(
+                    header_size >= 16,
+                    "Invalid XmlEndNamespace header_size {header_size} (< 16)"
+                );
+                anyhow::ensure!(
+                    header_end.checked_add(8).is_some_and(|e| e <= chunk_end),
+                    "Truncated XmlEndNamespace payload at offset {chunk_base}"
+                );
                 reader.seek(SeekFrom::Start(chunk_base + 8))?;
                 let node_header = XmlNodeHeader::read(reader)?;
+                reader.seek(SeekFrom::Start(header_end))?;
                 let prefix = read_i32_le(reader)?;
                 let uri = read_i32_le(reader)?;
                 Ok(Self::XmlEndNamespace(
@@ -702,8 +879,17 @@ impl AndroidChunk {
                 ))
             }
             0x0102 => {
+                anyhow::ensure!(
+                    header_size >= 16,
+                    "Invalid XmlStartElement header_size {header_size} (< 16)"
+                );
+                anyhow::ensure!(
+                    header_end.checked_add(20).is_some_and(|e| e <= chunk_end),
+                    "Truncated XmlStartElement payload at offset {chunk_base}"
+                );
                 reader.seek(SeekFrom::Start(chunk_base + 8))?;
                 let node_header = XmlNodeHeader::read(reader)?;
+                reader.seek(SeekFrom::Start(header_end))?;
                 let ns = read_i32_le(reader)?;
                 let name = read_i32_le(reader)?;
                 let attribute_start = read_u16_le(reader)?;
@@ -712,9 +898,33 @@ impl AndroidChunk {
                 let id_index = read_u16_le(reader)?;
                 let class_index = read_u16_le(reader)?;
                 let style_index = read_u16_le(reader)?;
-                let mut attrs = Vec::with_capacity(attribute_count as usize);
-                for _ in 0..attribute_count {
-                    attrs.push(XmlAttributeRecord::read(reader)?);
+
+                let mut attrs =
+                    Vec::with_capacity(usize::from(attribute_count).min(MAX_INITIAL_CAPACITY));
+                if attribute_count > 0 {
+                    anyhow::ensure!(
+                        attribute_size >= 20,
+                        "Invalid XmlStartElement attribute_size {attribute_size} (< 20)"
+                    );
+                    let attrs_base = header_end
+                        .checked_add(u64::from(attribute_start))
+                        .context("XmlStartElement attribute_start overflow")?;
+                    let attrs_total = u64::from(attribute_count)
+                        .checked_mul(u64::from(attribute_size))
+                        .context("XmlStartElement attributes total size overflow")?;
+                    let attrs_end = attrs_base
+                        .checked_add(attrs_total)
+                        .context("XmlStartElement attributes end overflow")?;
+                    anyhow::ensure!(
+                        attrs_end <= chunk_end,
+                        "XmlStartElement attributes ({attrs_base}..{attrs_end}) exceed chunk_end {chunk_end}"
+                    );
+                    for idx in 0..u64::from(attribute_count) {
+                        reader.seek(SeekFrom::Start(
+                            attrs_base + idx * u64::from(attribute_size),
+                        ))?;
+                        attrs.push(XmlAttributeRecord::read(reader)?);
+                    }
                 }
                 Ok(Self::XmlStartElement(
                     node_header,
@@ -732,8 +942,17 @@ impl AndroidChunk {
                 ))
             }
             0x0103 => {
+                anyhow::ensure!(
+                    header_size >= 16,
+                    "Invalid XmlEndElement header_size {header_size} (< 16)"
+                );
+                anyhow::ensure!(
+                    header_end.checked_add(8).is_some_and(|e| e <= chunk_end),
+                    "Truncated XmlEndElement payload at offset {chunk_base}"
+                );
                 reader.seek(SeekFrom::Start(chunk_base + 8))?;
                 let node_header = XmlNodeHeader::read(reader)?;
+                reader.seek(SeekFrom::Start(header_end))?;
                 let ns = read_i32_le(reader)?;
                 let name = read_i32_le(reader)?;
                 Ok(Self::XmlEndElement(
@@ -744,25 +963,50 @@ impl AndroidChunk {
                     },
                 ))
             }
-            0x0180 => {
+            0x0104 => {
+                anyhow::ensure!(
+                    header_size >= 16,
+                    "Invalid XmlCdata header_size {header_size} (< 16)"
+                );
+                anyhow::ensure!(
+                    header_end.checked_add(12).is_some_and(|e| e <= chunk_end),
+                    "Truncated XmlCdata chunk at offset {chunk_base}"
+                );
                 reader.seek(SeekFrom::Start(chunk_base + 8))?;
-                let count = (chunk_size.saturating_sub(8)) / 4;
-                let mut ids = Vec::with_capacity(count as usize);
+                let node_header = XmlNodeHeader::read(reader)?;
+                reader.seek(SeekFrom::Start(header_end))?;
+                let data_string_index = read_i32_le(reader)?;
+                let typed_data = TypedResourceValue::read(reader)?;
+                Ok(Self::XmlCdata(
+                    node_header,
+                    XmlCdataRecord {
+                        data_string_index,
+                        typed_data,
+                    },
+                ))
+            }
+            0x0180 => {
+                reader.seek(SeekFrom::Start(header_end))?;
+                let payload_bytes = chunk_end.saturating_sub(header_end);
+                let count = usize::try_from(payload_bytes / 4).unwrap_or(0);
+                let cap = bounded_capacity(count, 4, payload_bytes)?;
+                let mut ids = Vec::with_capacity(cap);
                 for _ in 0..count {
                     ids.push(read_u32_le(reader)?);
                 }
                 Ok(Self::XmlResourceMap(ids))
             }
             _ => {
-                let payload_len = (chunk_size as usize).saturating_sub(8);
+                let payload_len = usize::try_from(chunk_end.saturating_sub(header_end))
+                    .context("Unknown chunk payload length overflow")?;
                 let mut data = vec![0u8; payload_len];
-                reader.seek(SeekFrom::Start(chunk_base + 8))?;
+                reader.seek(SeekFrom::Start(header_end))?;
                 reader.read_exact(&mut data)?;
                 Ok(Self::Unknown(chunk_type, data))
             }
         };
 
-        reader.seek(SeekFrom::Start(chunk_base + chunk_size as u64))?;
+        reader.seek(SeekFrom::Start(chunk_end))?;
         result
     }
 }
@@ -772,6 +1016,104 @@ impl ResourceTableEntry {
     pub const FLAG_PUBLIC: u16 = 0x0002;
     pub const FLAG_WEAK: u16 = 0x0004;
     pub const FLAG_COMPACT: u16 = 0x0008;
+
+    /// Reads a resource table entry while strictly enforcing that no field or complex map
+    /// array crosses `chunk_end`.
+    pub fn read_bounded(r: &mut (impl Read + Seek), chunk_end: u64) -> Result<Self> {
+        let pos = r.stream_position()?;
+        let avail = chunk_end.checked_sub(pos).ok_or_else(|| {
+            anyhow::anyhow!("ResourceTableEntry starts past chunk boundary ({pos} > {chunk_end})")
+        })?;
+        // Both compact (2+2+4) and standard (2+2+4 header) entries require at least 8 bytes.
+        anyhow::ensure!(
+            avail >= 8,
+            "ResourceTableEntry truncated: need at least 8 bytes, have {avail}"
+        );
+
+        let first_word = read_u16_le(r)?;
+        let entry_flags = read_u16_le(r)?;
+
+        if (entry_flags & Self::FLAG_COMPACT) != 0 {
+            let key_string_index = first_word as u32;
+            let data_type_tag = (entry_flags >> 8) as u8;
+            let data_payload = read_u32_le(r)?;
+            let typed_value = TypedResourceValue {
+                struct_byte_size: 8,
+                padding_zero: 0,
+                data_type_tag,
+                data_payload,
+            };
+            return Ok(Self {
+                entry_byte_size: 8,
+                entry_flags,
+                key_string_index,
+                table_value: ResourceTableValue::Simple(typed_value),
+            });
+        }
+
+        let entry_byte_size = first_word;
+        let key_string_index = read_u32_le(r)?;
+        let table_value = if (entry_flags & Self::FLAG_COMPLEX) != 0 {
+            let pos = r.stream_position()?;
+            let avail = chunk_end.checked_sub(pos).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Complex ResourceTableEntry exceeds chunk boundary ({pos} > {chunk_end})"
+                )
+            })?;
+            anyhow::ensure!(
+                avail >= 8,
+                "Complex ResourceTableEntry truncated before parent/count: need 8 bytes, have {avail}"
+            );
+            let parent = read_u32_le(r)?;
+            let count = read_u32_le(r)?;
+            anyhow::ensure!(
+                count <= 0x10000,
+                "Resource table map entry count ({count}) exceeds maximum allowed 65536"
+            );
+            let maps_bytes = u64::from(count)
+                .checked_mul(12)
+                .ok_or_else(|| anyhow::anyhow!("Complex ResourceTableEntry map size overflow"))?;
+            let pos = r.stream_position()?;
+            let avail = chunk_end.checked_sub(pos).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Complex ResourceTableEntry exceeds chunk boundary ({pos} > {chunk_end})"
+                )
+            })?;
+            anyhow::ensure!(
+                avail >= maps_bytes,
+                "Complex ResourceTableEntry map entries ({count} * 12 = {maps_bytes} bytes) exceed chunk boundary ({avail} bytes remaining)"
+            );
+            let mut maps = Vec::with_capacity(count.min(1024) as usize);
+            for _ in 0..count {
+                let map_key_id = read_u32_le(r)?;
+                let entry_value = TypedResourceValue::read(r)?;
+                maps.push(ResourceTableMapEntry {
+                    map_key_id,
+                    entry_value,
+                });
+            }
+            ResourceTableValue::Complex(parent, maps)
+        } else {
+            let pos = r.stream_position()?;
+            let avail = chunk_end.checked_sub(pos).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Simple ResourceTableEntry exceeds chunk boundary ({pos} > {chunk_end})"
+                )
+            })?;
+            anyhow::ensure!(
+                avail >= 8,
+                "Simple ResourceTableEntry value truncated: need 8 bytes, have {avail}"
+            );
+            let entry_value = TypedResourceValue::read(r)?;
+            ResourceTableValue::Simple(entry_value)
+        };
+        Ok(Self {
+            entry_byte_size,
+            entry_flags,
+            key_string_index,
+            table_value,
+        })
+    }
 
     pub fn read(r: &mut impl Read) -> Result<Self> {
         let first_word = read_u16_le(r)?;
@@ -826,6 +1168,19 @@ impl ResourceTableEntry {
         })
     }
 
+    /// Returns the exact serialized byte length of this entry without allocating or writing.
+    pub fn encoded_byte_len(&self) -> usize {
+        if (self.entry_flags & Self::FLAG_COMPACT) != 0 {
+            return 8;
+        }
+        match &self.table_value {
+            // 8-byte ResTable_entry header + 8-byte Res_value.
+            ResourceTableValue::Simple(_) => 16,
+            // 8-byte ResTable_entry header + 4-byte parent + 4-byte count + 12 bytes per map entry.
+            ResourceTableValue::Complex(_, maps) => 16 + maps.len() * 12,
+        }
+    }
+
     pub fn write(&self, w: &mut impl Write) -> Result<()> {
         if (self.entry_flags & Self::FLAG_COMPACT) != 0 {
             write_u16_le(w, self.key_string_index as u16)?;
@@ -854,6 +1209,67 @@ impl ResourceTableEntry {
                     m.entry_value.write(w)?;
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod encoded_len_tests {
+    use super::*;
+
+    #[test]
+    fn test_resource_table_entry_encoded_byte_len_matches_write() -> Result<()> {
+        let entries = vec![
+            ResourceTableEntry {
+                entry_byte_size: 8,
+                entry_flags: ResourceTableEntry::FLAG_COMPACT
+                    | ((ResourceValueType::IntDec as u16) << 8),
+                key_string_index: 3,
+                table_value: ResourceTableValue::Simple(TypedResourceValue::new(
+                    ResourceValueType::IntDec,
+                    99,
+                )),
+            },
+            ResourceTableEntry {
+                entry_byte_size: 8,
+                entry_flags: 0,
+                key_string_index: 7,
+                table_value: ResourceTableValue::Simple(TypedResourceValue::new(
+                    ResourceValueType::String,
+                    12,
+                )),
+            },
+            ResourceTableEntry {
+                entry_byte_size: 16,
+                entry_flags: ResourceTableEntry::FLAG_COMPLEX,
+                key_string_index: 9,
+                table_value: ResourceTableValue::Complex(0x01030005, Vec::new()),
+            },
+            ResourceTableEntry {
+                entry_byte_size: 16,
+                entry_flags: ResourceTableEntry::FLAG_COMPLEX,
+                key_string_index: 10,
+                table_value: ResourceTableValue::Complex(
+                    0,
+                    vec![
+                        ResourceTableMapEntry {
+                            map_key_id: 0x01010001,
+                            entry_value: TypedResourceValue::new(ResourceValueType::IntBoolean, 1),
+                        },
+                        ResourceTableMapEntry {
+                            map_key_id: 0x01010002,
+                            entry_value: TypedResourceValue::new(ResourceValueType::IntDec, 42),
+                        },
+                    ],
+                ),
+            },
+        ];
+
+        for entry in entries {
+            let mut buf = Vec::new();
+            entry.write(&mut buf)?;
+            assert_eq!(entry.encoded_byte_len(), buf.len());
         }
         Ok(())
     }

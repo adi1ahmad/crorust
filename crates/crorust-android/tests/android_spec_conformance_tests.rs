@@ -48,7 +48,7 @@ fn test_assemble_android_package_arsc_uncompressed_and_4byte_aligned() -> Result
     let mut zip = ZipArchive::new(std::fs::File::open(&out_apk)?)?;
     let arsc = zip.by_name("resources.arsc")?;
     assert_eq!(arsc.compression(), CompressionMethod::Stored);
-    assert_eq!(arsc.data_start() % 4, 0);
+    assert_eq!(arsc.data_start().expect("arsc data_start") % 4, 0);
     Ok(())
 }
 
@@ -510,8 +510,8 @@ fn test_verify_apk_boundary_alignments_rejects_compressed_arsc() -> Result<()> {
     {
         let file = std::fs::File::create(&apk_path)?;
         let mut zip = zip::ZipWriter::new(file);
-        let opts =
-            zip::write::FileOptions::default().compression_method(CompressionMethod::Deflated);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated);
         zip.start_file("resources.arsc", opts)?;
         std::io::Write::write_all(&mut zip, b"compressed_arsc_payload_0123456789")?;
         zip.finish()?;
@@ -555,12 +555,20 @@ fn test_arsc_generic_type_reserves_id_map_before_unmapped_file_resources() -> Re
         0x7f01_0000,
     );
     symbols.file_resources.insert(
-        ("drawable".to_string(), "pinned_bg".to_string()),
+        (
+            "drawable".to_string(),
+            String::new(),
+            "pinned_bg".to_string(),
+        ),
         "res/drawable/pinned_bg.xml".to_string(),
     );
     // Unmapped file resource that would have stolen index 0 if processed before id_map
     symbols.file_resources.insert(
-        ("drawable".to_string(), "aaa_unmapped".to_string()),
+        (
+            "drawable".to_string(),
+            String::new(),
+            "aaa_unmapped".to_string(),
+        ),
         "res/drawable/aaa_unmapped.xml".to_string(),
     );
 
@@ -605,21 +613,21 @@ fn test_aab_file_reference_uses_spec_file_types() -> Result<()> {
         .id_map
         .insert(("drawable".to_string(), "logo".to_string()), 0x7f01_0000);
     symbols.file_resources.insert(
-        ("drawable".to_string(), "logo".to_string()),
+        ("drawable".to_string(), String::new(), "logo".to_string()),
         "res/drawable/logo.png".to_string(),
     );
     symbols
         .id_map
         .insert(("drawable".to_string(), "vec".to_string()), 0x7f01_0001);
     symbols.file_resources.insert(
-        ("drawable".to_string(), "vec".to_string()),
+        ("drawable".to_string(), String::new(), "vec".to_string()),
         "res/drawable/vec.xml".to_string(),
     );
     symbols
         .id_map
         .insert(("raw".to_string(), "blob".to_string()), 0x7f02_0000);
     symbols.file_resources.insert(
-        ("raw".to_string(), "blob".to_string()),
+        ("raw".to_string(), String::new(), "blob".to_string()),
         "res/raw/blob.webp".to_string(),
     );
 
@@ -935,22 +943,19 @@ fn test_aab_jar_signature_is_detached_with_rsa_encryption_oid() -> Result<()> {
         .expect("CERT.RSA")
         .1;
 
-    // Must pass strict detached + OID verification
+    // Must pass strict detached + OID verification via canonical crorust_common::crypto::cms
     crorust_android::aab::sign::verify_jar_pkcs7(cert_rsa, cert_sf)?;
+    crorust_common::crypto::cms::verify_cms_signed_data(cert_rsa, Some(cert_sf))?;
 
-    // Also inspect decoded ASN.1 directly
-    let content_info: rasn_cms::ContentInfo = rasn::der::decode(cert_rsa).unwrap();
-    let signed_data: rasn_cms::SignedData =
-        rasn::der::decode(content_info.content.as_bytes()).unwrap();
+    // Verify SignerInfo uses sha256WithRSAEncryption (1.2.840.113549.1.1.11) with NULL params
+    let sha256_rsa_alg_id: &[u8] = &[
+        0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00,
+    ];
     assert!(
-        signed_data.encap_content_info.content.is_none(),
-        "CERT.RSA must be a detached PKCS#7 signature"
-    );
-    let signer_info = signed_data.signer_infos.iter().next().unwrap();
-    assert_eq!(
-        signer_info.signature_algorithm.algorithm,
-        rasn::types::ObjectIdentifier::from(rasn::types::Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS1_RSA),
-        "CERT.RSA SignerInfo must use rsaEncryption OID (1.2.840.113549.1.1.1)"
+        cert_rsa
+            .windows(sha256_rsa_alg_id.len())
+            .any(|w| w == sha256_rsa_alg_id),
+        "CERT.RSA SignerInfo must use sha256WithRSAEncryption OID (1.2.840.113549.1.1.11) with NULL params"
     );
     Ok(())
 }
@@ -1085,7 +1090,7 @@ fn test_aab_bundle_config_version_and_primitive_empty_field_numbers() -> Result<
     syms.id_map
         .insert(("style".into(), "AppTheme".into()), 0x7f04_0000);
     syms.file_resources.insert(
-        ("raw".into(), "sample".into()),
+        ("raw".into(), String::new(), "sample".into()),
         "res/raw/sample.xml".to_string(),
     );
     syms.id_map
@@ -1381,6 +1386,207 @@ fn test_aab_manifest_proto_populates_reference_ids_for_app_and_framework_refs() 
     assert_eq!(
         refs_by_name.get("android:style/Theme.Material.NoActionBar"),
         Some(&expected_fw_theme)
+    );
+    Ok(())
+}
+
+#[test]
+fn test_aab_style_entry_uses_aosp_field_numbers_3_and_4() -> Result<()> {
+    use crorust_android::resources::config_qualifier::ResourceConfig;
+    use crorust_android::resources::values_parser::{ResourceTableIr, ResourceValueIr};
+
+    let manifest = AndroidXmlManifestDescriptor {
+        package: Some("com.example.styleproto".to_string()),
+        ..Default::default()
+    };
+
+    // Build a ResourceSymbols with an IR Style entry to exercise `write_ir_entry`,
+    // alongside the default `symbols = None` path that exercises `write_theme_style_entry`.
+    let mut ir = ResourceTableIr::default();
+    let mut style_cfgs = std::collections::BTreeMap::new();
+    style_cfgs.insert(
+        ResourceConfig::default(),
+        ResourceValueIr::Style {
+            parent: Some("android:Theme.Material.NoActionBar".to_string()),
+            items: [
+                ("android:windowNoTitle".to_string(), "true".to_string()),
+                ("android:windowActionBar".to_string(), "false".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        },
+    );
+    ir.entries
+        .entry("style".to_string())
+        .or_default()
+        .insert("CustomTheme".to_string(), style_cfgs);
+
+    let mut syms = crorust_android::ResourceSymbols::default();
+    syms.id_map.insert(
+        ("style".to_string(), "CustomTheme".to_string()),
+        0x7f04_0000,
+    );
+    syms.table_ir = Some(ir);
+
+    let tables = [
+        crorust_android::aab::proto::encode_resource_table(&manifest, false, None)?,
+        crorust_android::aab::proto::encode_resource_table(&manifest, false, Some(&syms))?,
+    ];
+
+    let mut total_style_entries_checked = 0usize;
+
+    for table_pb in &tables {
+        let mut tpos = 0usize;
+        while tpos < table_pb.len() {
+            let tag = decode_varint(table_pb, &mut tpos);
+            let len = decode_varint(table_pb, &mut tpos) as usize;
+            let pkg_slice = &table_pb[tpos..tpos + len];
+            tpos += len;
+            if (tag >> 3) != 2 {
+                continue;
+            }
+            let mut ppos = 0usize;
+            while ppos < pkg_slice.len() {
+                let ptag = decode_varint(pkg_slice, &mut ppos);
+                let pwire = ptag & 0x7;
+                if pwire != 2 {
+                    let _ = decode_varint(pkg_slice, &mut ppos);
+                    continue;
+                }
+                let plen = decode_varint(pkg_slice, &mut ppos) as usize;
+                let type_slice = &pkg_slice[ppos..ppos + plen];
+                ppos += plen;
+                if (ptag >> 3) != 3 {
+                    continue;
+                }
+                let mut ypos = 0usize;
+                while ypos < type_slice.len() {
+                    let ytag = decode_varint(type_slice, &mut ypos);
+                    let ylen = decode_varint(type_slice, &mut ypos) as usize;
+                    let entry_slice = &type_slice[ypos..ypos + ylen];
+                    ypos += ylen;
+                    if (ytag >> 3) != 3 {
+                        continue;
+                    }
+                    let mut epos = 0usize;
+                    while epos < entry_slice.len() {
+                        let etag = decode_varint(entry_slice, &mut epos);
+                        let elen = decode_varint(entry_slice, &mut epos) as usize;
+                        let cv_slice = &entry_slice[epos..epos + elen];
+                        epos += elen;
+                        if (etag >> 3) != 6 {
+                            continue;
+                        }
+                        let mut cpos = 0usize;
+                        while cpos < cv_slice.len() {
+                            let ctag = decode_varint(cv_slice, &mut cpos);
+                            let clen = decode_varint(cv_slice, &mut cpos) as usize;
+                            let v_slice = &cv_slice[cpos..cpos + clen];
+                            cpos += clen;
+                            if (ctag >> 3) != 2 {
+                                continue;
+                            }
+                            let mut vpos = 0usize;
+                            while vpos < v_slice.len() {
+                                let vtag = decode_varint(v_slice, &mut vpos);
+                                let vlen = decode_varint(v_slice, &mut vpos) as usize;
+                                let cmp_slice = &v_slice[vpos..vpos + vlen];
+                                vpos += vlen;
+                                if (vtag >> 3) != 5 {
+                                    continue;
+                                }
+                                let mut mpos = 0usize;
+                                while mpos < cmp_slice.len() {
+                                    let mtag = decode_varint(cmp_slice, &mut mpos);
+                                    let mlen = decode_varint(cmp_slice, &mut mpos) as usize;
+                                    let style_slice = &cmp_slice[mpos..mpos + mlen];
+                                    mpos += mlen;
+                                    if (mtag >> 3) != 2 {
+                                        continue;
+                                    }
+                                    let mut spos = 0usize;
+                                    while spos < style_slice.len() {
+                                        let stag = decode_varint(style_slice, &mut spos);
+                                        let slen = decode_varint(style_slice, &mut spos) as usize;
+                                        let se_slice = &style_slice[spos..spos + slen];
+                                        spos += slen;
+                                        if (stag >> 3) != 3 {
+                                            continue;
+                                        }
+                                        // Inspect aapt.pb.Style.Entry:
+                                        // 1=source, 2=string comment, 3=Reference key, 4=Item item
+                                        let mut sepos = 0usize;
+                                        let mut key_id = None;
+                                        let mut has_item = false;
+                                        while sepos < se_slice.len() {
+                                            let setag = decode_varint(se_slice, &mut sepos);
+                                            let sefield = setag >> 3;
+                                            let selen =
+                                                decode_varint(se_slice, &mut sepos) as usize;
+                                            let field_bytes = &se_slice[sepos..sepos + selen];
+                                            sepos += selen;
+                                            match sefield {
+                                                2 => {
+                                                    // Must be valid UTF-8 if present (string comment)
+                                                    std::str::from_utf8(field_bytes).expect(
+                                                        "Style.Entry field 2 (comment) must be valid UTF-8",
+                                                    );
+                                                }
+                                                3 => {
+                                                    // Reference key: field 2 = uint32 id
+                                                    let mut kpos = 0usize;
+                                                    while kpos < field_bytes.len() {
+                                                        let ktag =
+                                                            decode_varint(field_bytes, &mut kpos);
+                                                        if (ktag >> 3) == 2 && (ktag & 0x7) == 0 {
+                                                            key_id = Some(decode_varint(
+                                                                field_bytes,
+                                                                &mut kpos,
+                                                            )
+                                                                as u32);
+                                                        } else if (ktag & 0x7) == 0 {
+                                                            let _ = decode_varint(
+                                                                field_bytes,
+                                                                &mut kpos,
+                                                            );
+                                                        } else if (ktag & 0x7) == 2 {
+                                                            let klen = decode_varint(
+                                                                field_bytes,
+                                                                &mut kpos,
+                                                            )
+                                                                as usize;
+                                                            kpos += klen;
+                                                        }
+                                                    }
+                                                }
+                                                4 => {
+                                                    has_item = !field_bytes.is_empty();
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                        assert!(
+                                            key_id.is_some(),
+                                            "Style.Entry must encode Reference key on field 3"
+                                        );
+                                        assert!(
+                                            has_item,
+                                            "Style.Entry must encode Item on field 4"
+                                        );
+                                        total_style_entries_checked += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        total_style_entries_checked >= 8,
+        "Expected at least 8 Style.Entry messages checked across both paths, got {total_style_entries_checked}"
     );
     Ok(())
 }

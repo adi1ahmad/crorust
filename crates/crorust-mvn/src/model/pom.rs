@@ -16,6 +16,22 @@ pub struct ParentReference {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct RelocationSpec {
+    #[serde(rename = "groupId", default)]
+    pub group_id: Option<String>,
+    #[serde(rename = "artifactId", default)]
+    pub artifact_id: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct DistributionManagement {
+    #[serde(default)]
+    pub relocation: Option<RelocationSpec>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename = "project")]
 pub struct ProjectObjectModel {
     #[serde(rename = "groupId", default)]
@@ -32,6 +48,8 @@ pub struct ProjectObjectModel {
     pub dependencies: DependencyContainer,
     #[serde(rename = "dependencyManagement", default)]
     pub dependency_management: ManagedDependencyCatalog,
+    #[serde(rename = "distributionManagement", default)]
+    pub distribution_management: Option<DistributionManagement>,
     #[serde(skip)]
     pub properties: HashMap<String, String>,
     #[serde(skip)]
@@ -138,6 +156,7 @@ impl ProjectObjectModel {
 pub struct ManagedDependencySpec {
     pub version: Option<String>,
     pub scope: Option<String>,
+    pub classifier: Option<String>,
     pub exclusions: Vec<DependencyExclusion>,
 }
 
@@ -205,7 +224,7 @@ pub fn parse_pom_properties(xml: &str) -> HashMap<String, String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                let name = e.local_name().as_ref().to_string();
                 if path.len() == 2 && path[0] == "project" && path[1] == "properties" {
                     current_key = Some(name.clone());
                     current_value.clear();
@@ -214,14 +233,21 @@ pub fn parse_pom_properties(xml: &str) -> HashMap<String, String> {
             }
             Ok(Event::Text(t)) => {
                 if current_key.is_some() && path.len() == 3 {
-                    if let Ok(val) = t.unescape() {
-                        current_value.push_str(&val);
+                    current_value.push_str(&t.xml10_content());
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if current_key.is_some() && path.len() == 3 {
+                    if let Ok(Some(ch)) = r.resolve_char_ref() {
+                        current_value.push(ch);
+                    } else if let Some(ent) = quick_xml::escape::resolve_predefined_entity(&r) {
+                        current_value.push_str(ent);
                     }
                 }
             }
             Ok(Event::CData(c)) => {
                 if current_key.is_some() && path.len() == 3 {
-                    current_value.push_str(&String::from_utf8_lossy(c.as_ref()));
+                    current_value.push_str(c.as_ref());
                 }
             }
             Ok(Event::End(_)) => {
@@ -347,5 +373,33 @@ mod tests {
             props.get("cdata.val").map(String::as_str),
             Some("2.0.0-rc1")
         );
+    }
+
+    #[test]
+    fn test_pom_parses_distribution_management_relocation() -> Result<()> {
+        let xml = r#"
+        <project>
+            <groupId>com.old</groupId>
+            <artifactId>legacy-lib</artifactId>
+            <version>1.0.0</version>
+            <distributionManagement>
+                <relocation>
+                    <groupId>com.new</groupId>
+                    <artifactId>modern-lib</artifactId>
+                    <version>2.0.0</version>
+                </relocation>
+            </distributionManagement>
+        </project>
+        "#;
+        let pom = ProjectObjectModel::from_xml(xml)?;
+        let reloc = pom
+            .distribution_management
+            .as_ref()
+            .and_then(|dm| dm.relocation.as_ref())
+            .expect("relocation must parse");
+        assert_eq!(reloc.group_id.as_deref(), Some("com.new"));
+        assert_eq!(reloc.artifact_id.as_deref(), Some("modern-lib"));
+        assert_eq!(reloc.version.as_deref(), Some("2.0.0"));
+        Ok(())
     }
 }

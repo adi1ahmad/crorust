@@ -50,16 +50,16 @@ fn create_transparent_master_icon() -> tempfile::NamedTempFile {
 }
 
 #[test]
-fn test_scaler_downscaling_antialiasing_vs_nearest() {
+fn test_scaler_downscaling_antialiasing_vs_nearest() -> anyhow::Result<()> {
     let master = create_test_master_icon();
-    let scaler = RasterResizer::open(master.path()).expect("failed to open scaler");
+    let scaler = RasterResizer::open(master.path())?;
 
-    let lanczos_bytes = scaler.to_vec(TransformConstraint::new(32));
+    let lanczos_bytes = scaler.try_to_vec(TransformConstraint::new(32))?;
     let lanczos_img =
         image::load_from_memory(&lanczos_bytes).expect("failed to decode lanczos png");
 
     let nearest_bytes =
-        scaler.to_vec(TransformConstraint::new(32).with_filter(FilterType::Nearest));
+        scaler.try_to_vec(TransformConstraint::new(32).with_filter(FilterType::Nearest))?;
     let nearest_img =
         image::load_from_memory(&nearest_bytes).expect("failed to decode nearest png");
 
@@ -90,18 +90,19 @@ fn test_scaler_downscaling_antialiasing_vs_nearest() {
         lanczos_has_intermediate,
         "lanczos3 must produce intermediate antialiased pixel values"
     );
+    Ok(())
 }
 
 #[test]
-fn test_scaler_alpha_preservation_and_padding() {
+fn test_scaler_alpha_preservation_and_padding() -> anyhow::Result<()> {
     let master = create_transparent_master_icon();
-    let scaler = RasterResizer::open(master.path()).expect("failed to open scaler");
+    let scaler = RasterResizer::open(master.path())?;
 
     let opts = ResampleConfigurationBuilder::new(48, 48)
         .padding(0.1)
         .build();
 
-    let bytes = scaler.to_vec(opts);
+    let bytes = scaler.try_to_vec(opts)?;
     let img = image::load_from_memory(&bytes).expect("failed to load resized image");
     assert_eq!(img.dimensions(), (48, 48));
 
@@ -113,6 +114,7 @@ fn test_scaler_alpha_preservation_and_padding() {
     let center_pixel = img.get_pixel(24, 24);
     assert_eq!(center_pixel[0], 255);
     assert_eq!(center_pixel[3], 255);
+    Ok(())
 }
 
 #[test]

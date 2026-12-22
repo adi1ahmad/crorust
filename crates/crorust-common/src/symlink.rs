@@ -13,15 +13,96 @@ fn remove_existing_path(dst: &Path) {
     }
 }
 
-pub fn safe_symlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create parent directory `{}`", parent.display()))?;
+/// Publishes a fully prepared sibling entry `staged` at `dst` without deleting `dst`
+/// beforehand. If `dst` is a directory or direct rename fails, moves `dst` aside to a
+/// sibling backup first and restores it if moving `staged` into place fails.
+fn replace_path_from_staged(staged: &Path, dst: &Path) -> Result<()> {
+    let dst_meta = std::fs::symlink_metadata(dst);
+    let staged_is_dir = std::fs::symlink_metadata(staged)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false);
+
+    match dst_meta {
+        Err(_) => std::fs::rename(staged, dst).with_context(|| {
+            format!(
+                "Failed to move staged entry `{}` to `{}`",
+                staged.display(),
+                dst.display()
+            )
+        }),
+        Ok(meta) if !meta.file_type().is_dir() && !staged_is_dir => {
+            if std::fs::rename(staged, dst).is_ok() {
+                return Ok(());
+            }
+            swap_with_backup(staged, dst)
+        }
+        Ok(_) => swap_with_backup(staged, dst),
+    }
+}
+
+fn swap_with_backup(staged: &Path, dst: &Path) -> Result<()> {
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let backup = crate::fs::unique_temp_path(parent, ".symlink-bak");
+
+    std::fs::rename(dst, &backup).with_context(|| {
+        format!(
+            "Failed to move existing `{}` aside before replacement",
+            dst.display()
+        )
+    })?;
+
+    if let Err(err) = std::fs::rename(staged, dst) {
+        // Best-effort rollback so a failed swap never destroys the prior destination.
+        let _ = std::fs::rename(&backup, dst);
+        return Err(err).with_context(|| {
+            format!(
+                "Failed to move staged entry `{}` into `{}`",
+                staged.display(),
+                dst.display()
+            )
+        });
     }
 
-    remove_existing_path(dst);
+    remove_existing_path(&backup);
+    Ok(())
+}
 
-    if let Ok(()) = symlink(src, dst) {
+pub fn safe_symlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
+    let resolved_src = if src.is_relative() {
+        dst.parent()
+            .map(|p| p.join(src))
+            .unwrap_or_else(|| src.to_path_buf())
+    } else {
+        src.to_path_buf()
+    };
+    let source_present = resolved_src.exists()
+        || std::fs::symlink_metadata(&resolved_src).is_ok()
+        || (src.is_relative() && (src.exists() || std::fs::symlink_metadata(src).is_ok()));
+    anyhow::ensure!(
+        source_present,
+        "Refusing to symlink/copy missing source `{}` to `{}`",
+        src.display(),
+        dst.display()
+    );
+
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create parent directory `{}`", parent.display()))?;
+
+    // Stage in the same parent directory so relative symlink targets resolve identically
+    // and an existing `dst` is untouched if both symlink creation and copy fallback fail.
+    let staged = crate::fs::unique_temp_path(parent, ".symlink-stage");
+    let mut staged_guard = crate::temp::TempPathGuard::new(&staged);
+
+    if symlink(src, &staged).is_ok() {
+        replace_path_from_staged(&staged, dst)?;
+        staged_guard.disarm();
         return Ok(());
     }
 
@@ -41,9 +122,9 @@ pub fn safe_symlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
     };
 
     if copy_src.is_dir() {
-        copy_dir_all(&copy_src, dst)?;
+        copy_dir_all(&copy_src, &staged)?;
     } else {
-        std::fs::copy(&copy_src, dst).with_context(|| {
+        std::fs::copy(&copy_src, &staged).with_context(|| {
             format!(
                 "Failed to copy `{}` to `{}`",
                 copy_src.display(),
@@ -55,13 +136,15 @@ pub fn safe_symlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
             use std::os::unix::fs::PermissionsExt;
             if let Ok(meta) = copy_src.metadata() {
                 let _ = std::fs::set_permissions(
-                    dst,
-                    std::fs::Permissions::from_mode(meta.permissions().mode()),
+                    &staged,
+                    std::fs::Permissions::from_mode(meta.permissions().mode() & 0o0777),
                 );
             }
         }
     }
 
+    replace_path_from_staged(&staged, dst)?;
+    staged_guard.disarm();
     Ok(())
 }
 
@@ -69,7 +152,7 @@ pub fn copy_dir_all(source: &Path, dest: &Path) -> Result<()> {
     let mut active_sources = HashSet::new();
     let mut blocked_dests = HashSet::new();
     if let Ok(canon_dest) = dunce::canonicalize(dest) {
-        blocked_dests.insert(canon_dest);
+        blocked_dests.insert(crate::path::normalize_for_containment(&canon_dest).into_owned());
     }
     copy_dir_all_guarded(source, dest, &mut active_sources, &mut blocked_dests)
 }
@@ -81,7 +164,8 @@ fn copy_dir_all_guarded(
     blocked_dests: &mut HashSet<PathBuf>,
 ) -> Result<()> {
     let inserted_source = if let Ok(canon_source) = dunce::canonicalize(source) {
-        if blocked_dests.contains(&canon_source) {
+        let norm_source = crate::path::normalize_for_containment(&canon_source).into_owned();
+        if blocked_dests.contains(&norm_source) {
             tracing::debug!(
                 "Destination-reentry cycle prevented in copy_dir_all at `{}`",
                 source.display()
@@ -89,7 +173,7 @@ fn copy_dir_all_guarded(
             return Ok(());
         }
         if let Ok(canon_dest) = dunce::canonicalize(dest) {
-            if canon_dest.starts_with(&canon_source) {
+            if crate::path::is_path_contained(&canon_dest, &canon_source) {
                 tracing::debug!(
                     "Ancestor-to-descendant directory copy cycle prevented: `{}` -> `{}`",
                     source.display(),
@@ -98,14 +182,14 @@ fn copy_dir_all_guarded(
                 return Ok(());
             }
         }
-        if !active_sources.insert(canon_source.clone()) {
+        if !active_sources.insert(norm_source.clone()) {
             tracing::debug!(
                 "Cyclic directory traversal prevented in copy_dir_all at `{}`",
                 source.display()
             );
             return Ok(());
         }
-        Some(canon_source)
+        Some(norm_source)
     } else {
         None
     };
@@ -118,7 +202,7 @@ fn copy_dir_all_guarded(
 
         std::fs::create_dir_all(dest)?;
         if let Ok(canon_dest) = dunce::canonicalize(dest) {
-            blocked_dests.insert(canon_dest);
+            blocked_dests.insert(crate::path::normalize_for_containment(&canon_dest).into_owned());
         }
 
         for entry in entries {
@@ -137,7 +221,7 @@ fn copy_dir_all_guarded(
                     if let Ok(meta) = entry.metadata() {
                         let _ = std::fs::set_permissions(
                             &dst_child,
-                            std::fs::Permissions::from_mode(meta.permissions().mode()),
+                            std::fs::Permissions::from_mode(meta.permissions().mode() & 0o0777),
                         );
                     }
                 }
@@ -192,30 +276,40 @@ fn copy_symlink_entry_guarded(
     active_sources: &mut HashSet<PathBuf>,
     blocked_dests: &mut HashSet<PathBuf>,
 ) -> Result<()> {
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create parent directory `{}`", parent.display()))?;
-    }
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create parent directory `{}`", parent.display()))?;
 
-    remove_existing_path(dst);
+    let staged = crate::fs::unique_temp_path(parent, ".symlink-stage");
+    let mut staged_guard = crate::temp::TempPathGuard::new(&staged);
 
-    let symlink_result = {
+    let symlink_result = if raw_target.as_os_str().is_empty() {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "symlink target cannot be empty",
+        ))
+    } else {
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(raw_target, dst)
+            std::os::unix::fs::symlink(raw_target, &staged)
         }
         #[cfg(windows)]
         {
             let win_target = PathBuf::from(raw_target.to_string_lossy().replace('/', "\\"));
             if resolved_src.is_dir() {
-                std::os::windows::fs::symlink_dir(&win_target, dst)
+                std::os::windows::fs::symlink_dir(&win_target, &staged)
             } else {
-                std::os::windows::fs::symlink_file(&win_target, dst)
+                std::os::windows::fs::symlink_file(&win_target, &staged)
             }
         }
     };
 
     if symlink_result.is_ok() {
+        replace_path_from_staged(&staged, dst)?;
+        staged_guard.disarm();
         return Ok(());
     }
 
@@ -236,9 +330,9 @@ fn copy_symlink_entry_guarded(
     }
 
     if resolved_src.is_dir() {
-        copy_dir_all_guarded(resolved_src, dst, active_sources, blocked_dests)?;
+        copy_dir_all_guarded(resolved_src, &staged, active_sources, blocked_dests)?;
     } else {
-        std::fs::copy(resolved_src, dst).with_context(|| {
+        std::fs::copy(resolved_src, &staged).with_context(|| {
             format!(
                 "Failed to copy resolved symlink target `{}` to `{}`",
                 resolved_src.display(),
@@ -250,17 +344,25 @@ fn copy_symlink_entry_guarded(
             use std::os::unix::fs::PermissionsExt;
             if let Ok(meta) = resolved_src.metadata() {
                 let _ = std::fs::set_permissions(
-                    dst,
-                    std::fs::Permissions::from_mode(meta.permissions().mode()),
+                    &staged,
+                    std::fs::Permissions::from_mode(meta.permissions().mode() & 0o0777),
                 );
             }
         }
     }
 
+    replace_path_from_staged(&staged, dst)?;
+    staged_guard.disarm();
     Ok(())
 }
 
 pub fn symlink(target: &Path, dest: &Path) -> Result<()> {
+    if target.as_os_str().is_empty() {
+        anyhow::bail!(
+            "Cannot create symlink `{}` with empty target",
+            dest.display()
+        );
+    }
     #[cfg(unix)]
     std::os::unix::fs::symlink(target, dest)?;
     #[cfg(windows)]
@@ -280,4 +382,122 @@ pub fn symlink(target: &Path, dest: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_copy_dir_all_contained_dest_terminates_cleanly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("nested"))?;
+        std::fs::write(src.join("root.txt"), b"root")?;
+        std::fs::write(src.join("nested").join("child.txt"), b"child")?;
+
+        // Copying into a pre-existing descendant inside `src` must short-circuit without
+        // infinite recursion.
+        let existing_descendant = src.join("nested").join("dest_existing");
+        std::fs::create_dir_all(&existing_descendant)?;
+        copy_dir_all(&src, &existing_descendant)?;
+
+        // Copying into a non-existent descendant inside `src` snapshots entries first and
+        // never re-enters the newly created destination.
+        let fresh_descendant = src.join("dest_fresh");
+        copy_dir_all(&src, &fresh_descendant)?;
+        assert_eq!(std::fs::read(fresh_descendant.join("root.txt"))?, b"root");
+        assert_eq!(
+            std::fs::read(fresh_descendant.join("nested").join("child.txt"))?,
+            b"child"
+        );
+        assert!(
+            !fresh_descendant.join("dest_fresh").exists(),
+            "copy_dir_all must not recursively copy dest into itself"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_copy_symlink_entry_preserves_existing_dst_on_failure() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let existing_dst = dir.path().join("important.bin");
+        std::fs::write(&existing_dst, b"precious-existing-data")?;
+
+        // Empty symlink targets are rejected upfront across all OSes (macOS APFS otherwise
+        // allows creating a broken 0-byte symlink); with a missing `resolved_src`, the
+        // fallback copy also fails and existing `dst` must remain intact.
+        let missing_resolved = dir.path().join("does-not-exist");
+        let err = copy_symlink_entry(Path::new(""), &missing_resolved, &existing_dst)
+            .expect_err("dangling symlink with failed symlink creation must error");
+        assert!(
+            err.to_string().contains("Cannot copy dangling symlink"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&existing_dst)?,
+            b"precious-existing-data",
+            "existing destination must not be deleted when copy_symlink_entry fails"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_empty_symlink_target_is_rejected_and_falls_back_cleanly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let link_dst = dir.path().join("empty-link");
+
+        // Direct `symlink` must reject an empty target on every OS (including macOS APFS).
+        let err = symlink(Path::new(""), &link_dst)
+            .expect_err("empty symlink target must be rejected across all platforms");
+        assert!(
+            err.to_string().contains("empty target"),
+            "unexpected error: {err}"
+        );
+        assert!(!link_dst.exists() && !link_dst.is_symlink());
+
+        // `copy_symlink_entry` with an empty raw target but an existing `resolved_src`
+        // must fall back to copying `resolved_src` instead of creating a 0-byte symlink.
+        let src = dir.path().join("real.txt");
+        std::fs::write(&src, b"fallback-payload")?;
+        copy_symlink_entry(Path::new(""), &src, &link_dst)?;
+        assert!(
+            !link_dst.is_symlink(),
+            "must fall back to a regular file copy"
+        );
+        assert_eq!(std::fs::read(&link_dst)?, b"fallback-payload");
+        Ok(())
+    }
+
+    #[test]
+    fn test_safe_symlink_or_copy_preserves_dst_on_missing_src_and_replaces_dir_cleanly(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        // 1. Missing source must leave an existing destination untouched.
+        let existing_file = dir.path().join("existing.txt");
+        std::fs::write(&existing_file, b"keep-me")?;
+        assert!(safe_symlink_or_copy(&dir.path().join("missing.txt"), &existing_file).is_err());
+        assert_eq!(std::fs::read(&existing_file)?, b"keep-me");
+
+        // 2. Replacing an existing directory with a symlink/copy to a file must succeed
+        //    without leaving `.symlink-stage-*` or `.symlink-bak-*` leftovers.
+        let src_file = dir.path().join("source.txt");
+        std::fs::write(&src_file, b"new-content")?;
+        let dst_dir = dir.path().join("target_slot");
+        std::fs::create_dir_all(&dst_dir)?;
+        std::fs::write(dst_dir.join("old.txt"), b"old")?;
+
+        safe_symlink_or_copy(&src_file, &dst_dir)?;
+        assert_eq!(std::fs::read(&dst_dir)?, b"new-content");
+
+        for entry in std::fs::read_dir(dir.path())? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".symlink-stage") && !name.starts_with(".symlink-bak"),
+                "leftover temp entry found: {name}"
+            );
+        }
+        Ok(())
+    }
 }

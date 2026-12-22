@@ -42,7 +42,7 @@ impl MrmPriPackage {
 
     /// Internal/experimental MRM PRI container serializer.
     ///
-    /// Note: Windows `MrmCoreR.dll` expects a 30-byte `DEFFILE_HEADER` and full
+    /// Note: Windows `MrmCoreR.dll` expects a 48-byte (0x30) `DEFFILE_HEADER` and full
     /// hierarchical scope/qualifier/decision-tree schemas. Until full MakePri binary
     /// parity is implemented, this format is kept opt-in and is not bundled by default
     /// into `.msix` packages.
@@ -106,8 +106,12 @@ impl MrmPriPackage {
         let pkg_utf16: Vec<u16> = self.package_identity.encode_utf16().collect();
         hschema.write_u16::<LittleEndian>(1)?; // hschema major
         hschema.write_u16::<LittleEndian>(0)?; // hschema minor
-        hschema.write_u32::<LittleEndian>(pkg_utf16.len() as u32)?;
-        hschema.write_u32::<LittleEndian>(self.resources.len() as u32)?;
+        let pkg_len = u32::try_from(pkg_utf16.len())
+            .context("MRM PRI package identity length exceeds u32")?;
+        let res_count =
+            u32::try_from(self.resources.len()).context("MRM PRI resource count exceeds u32")?;
+        hschema.write_u32::<LittleEndian>(pkg_len)?;
+        hschema.write_u32::<LittleEndian>(res_count)?;
         for cu in &pkg_utf16 {
             hschema.write_u16::<LittleEndian>(*cu)?;
         }
@@ -141,7 +145,9 @@ impl MrmPriPackage {
         let mut resmap = Vec::new();
         resmap.write_u16::<LittleEndian>(1)?; // schema_section_index
         resmap.write_u16::<LittleEndian>(2)?; // decision_info_section_index
-        resmap.write_u32::<LittleEndian>(resource_map_entries.len() as u32)?;
+        let resmap_count = u32::try_from(resource_map_entries.len())
+            .context("MRM PRI resource map count exceeds u32")?;
+        resmap.write_u32::<LittleEndian>(resmap_count)?;
         for (item_idx, candidates) in &resource_map_entries {
             resmap.write_u16::<LittleEndian>(*item_idx)?;
             let candidates_count =
@@ -155,12 +161,18 @@ impl MrmPriPackage {
 
         // Section 4: [mrm_dataitem]   (UTF-16LE relative asset file paths)
         let mut dataitem = Vec::new();
-        dataitem.write_u32::<LittleEndian>(data_items.len() as u32)?;
+        let dataitem_count =
+            u32::try_from(data_items.len()).context("MRM PRI dataitem count exceeds u32")?;
+        dataitem.write_u32::<LittleEndian>(dataitem_count)?;
         let mut blob_offset = 0u32;
         for blob in &data_items {
+            let blob_len =
+                u32::try_from(blob.len()).context("MRM PRI dataitem length exceeds u32")?;
             dataitem.write_u32::<LittleEndian>(blob_offset)?;
-            dataitem.write_u32::<LittleEndian>(blob.len() as u32)?;
-            blob_offset += blob.len() as u32;
+            dataitem.write_u32::<LittleEndian>(blob_len)?;
+            blob_offset = blob_offset
+                .checked_add(blob_len)
+                .context("MRM PRI dataitem offset overflow")?;
         }
         for blob in &data_items {
             dataitem.extend_from_slice(blob);
@@ -179,7 +191,12 @@ impl MrmPriPackage {
             let mut block = Vec::with_capacity(SECTION_HEADER_SIZE as usize + payload.len() + 16);
             let mut padded_payload = payload;
             pad_to_boundary(&mut padded_payload, 8);
-            let total_sec_len = SECTION_HEADER_SIZE + padded_payload.len() as u32 + 8;
+            let padded_len = u32::try_from(padded_payload.len())
+                .context("MRM PRI section payload length exceeds u32")?;
+            let total_sec_len = SECTION_HEADER_SIZE
+                .checked_add(padded_len)
+                .and_then(|v| v.checked_add(8))
+                .context("MRM PRI section length overflow")?;
 
             block.write_all(sec_id)?;
             block.write_u32::<LittleEndian>(0)?; // qualifier
@@ -194,11 +211,25 @@ impl MrmPriPackage {
             framed_sections.push((sec_id, block));
         }
 
-        let section_count = framed_sections.len() as u16;
+        let section_count =
+            u16::try_from(framed_sections.len()).context("MRM PRI section count exceeds u16")?;
         let toc_offset = DEFFILE_HEADER_SIZE;
-        let section_data_offset = toc_offset + (section_count as u32) * TOC_ENTRY_SIZE;
-        let total_section_bytes: u32 = framed_sections.iter().map(|(_, b)| b.len() as u32).sum();
-        let total_file_size = section_data_offset + total_section_bytes + DEFFILE_TRAILER_SIZE;
+        let toc_bytes = (section_count as u32)
+            .checked_mul(TOC_ENTRY_SIZE)
+            .context("MRM PRI TOC size overflow")?;
+        let section_data_offset = toc_offset
+            .checked_add(toc_bytes)
+            .context("MRM PRI section data offset overflow")?;
+        let total_section_bytes = framed_sections.iter().try_fold(0u32, |acc, (_, b)| {
+            let block_len =
+                u32::try_from(b.len()).context("MRM PRI framed section length exceeds u32")?;
+            acc.checked_add(block_len)
+                .context("MRM PRI total section size overflow")
+        })?;
+        let total_file_size = section_data_offset
+            .checked_add(total_section_bytes)
+            .and_then(|v| v.checked_add(DEFFILE_TRAILER_SIZE))
+            .context("MRM PRI total file size overflow")?;
 
         // 1. DEFFILE_HEADER (48 bytes)
         writer.write_all(MRM_MAGIC_HEADER)?;
@@ -214,13 +245,17 @@ impl MrmPriPackage {
         // 2. Section TOC (5 * 32 bytes)
         let mut rel_offset = 0u32;
         for (sec_id, block) in &framed_sections {
+            let block_len =
+                u32::try_from(block.len()).context("MRM PRI framed section length exceeds u32")?;
             writer.write_all(*sec_id)?;
             writer.write_u16::<LittleEndian>(0)?; // flags
             writer.write_u16::<LittleEndian>(0)?; // section_flags
             writer.write_u32::<LittleEndian>(0)?; // qualifier
             writer.write_u32::<LittleEndian>(rel_offset)?;
-            writer.write_u32::<LittleEndian>(block.len() as u32)?;
-            rel_offset += block.len() as u32;
+            writer.write_u32::<LittleEndian>(block_len)?;
+            rel_offset = rel_offset
+                .checked_add(block_len)
+                .context("MRM PRI section relative offset overflow")?;
         }
 
         // 3. Framed Section Data Blocks
@@ -237,9 +272,17 @@ impl MrmPriPackage {
     }
 
     pub fn read(reader: &mut (impl Read + Seek)) -> Result<Self> {
+        const MAX_PRI_BYTES: u64 = 64 * 1024 * 1024;
         let mut raw = Vec::new();
         reader.seek(SeekFrom::Start(0))?;
-        reader.read_to_end(&mut raw)?;
+        reader
+            .by_ref()
+            .take(MAX_PRI_BYTES + 1)
+            .read_to_end(&mut raw)?;
+        ensure!(
+            raw.len() as u64 <= MAX_PRI_BYTES,
+            "MRM PRI exceeds maximum allowed size ({MAX_PRI_BYTES} bytes)"
+        );
 
         ensure!(
             raw.len() >= (DEFFILE_HEADER_SIZE + DEFFILE_TRAILER_SIZE) as usize,
@@ -283,6 +326,23 @@ impl MrmPriPackage {
             "Invalid MRM PRI DEFFILE_TRAILER"
         );
 
+        // Validate header offsets and TOC span before seeking.
+        ensure!(
+            toc_offset >= DEFFILE_HEADER_SIZE,
+            "MRM PRI toc_offset ({toc_offset}) overlaps DEFFILE_HEADER"
+        );
+        let toc_bytes = (section_count as usize)
+            .checked_mul(TOC_ENTRY_SIZE as usize)
+            .context("MRM PRI TOC size overflow")?;
+        let toc_end = (toc_offset as usize)
+            .checked_add(toc_bytes)
+            .context("MRM PRI TOC end overflow")?;
+        ensure!(
+            toc_end <= section_data_offset as usize
+                && (section_data_offset as usize) <= trailer_pos,
+            "MRM PRI TOC/section_data_offset out of bounds"
+        );
+
         // Read Section TOC
         let mut sections: BTreeMap<[u8; 16], &[u8]> = BTreeMap::new();
         cur.seek(SeekFrom::Start(toc_offset as u64))?;
@@ -309,6 +369,16 @@ impl MrmPriPackage {
             let sec_slice = raw
                 .get(start..end)
                 .context("MRM PRI section slice out of bounds")?;
+            // Verify the framed section header matches the TOC entry.
+            ensure!(
+                sec_slice[..16] == sec_id,
+                "MRM PRI section header ID does not match TOC entry"
+            );
+            let hdr_sec_len = u32::from_le_bytes(sec_slice[24..28].try_into()?);
+            ensure!(
+                hdr_sec_len == sec_len,
+                "MRM PRI section header length ({hdr_sec_len}) does not match TOC length ({sec_len})"
+            );
             let trailer_start = sec_slice
                 .len()
                 .checked_sub(4)
@@ -323,11 +393,17 @@ impl MrmPriPackage {
                 .len()
                 .checked_sub(8)
                 .context("MRM PRI section too short for payload")?;
-            sections.insert(
-                sec_id,
-                sec_slice
-                    .get(SECTION_HEADER_SIZE as usize..payload_end)
-                    .context("MRM PRI section payload out of bounds")?,
+            ensure!(
+                sections
+                    .insert(
+                        sec_id,
+                        sec_slice
+                            .get(SECTION_HEADER_SIZE as usize..payload_end)
+                            .context("MRM PRI section payload out of bounds")?,
+                    )
+                    .is_none(),
+                "Duplicate MRM PRI section {:?}",
+                std::str::from_utf8(&sec_id)
             );
         }
 
@@ -340,33 +416,45 @@ impl MrmPriPackage {
         let _hs_min = hcur.read_u16::<LittleEndian>()?;
         let pkg_len = hcur.read_u32::<LittleEndian>()? as usize;
         let res_count = hcur.read_u32::<LittleEndian>()? as usize;
+        let pkg_bytes = pkg_len
+            .checked_add(1)
+            .and_then(|v| v.checked_mul(2))
+            .context("MRM PRI package identity length overflow")?;
         ensure!(
-            pkg_len.saturating_mul(2) <= hs_bytes.len(),
+            pkg_bytes <= hs_bytes.len().saturating_sub(hcur.position() as usize),
             "MRM PRI package identity length exceeds section bounds"
         );
         let mut pkg_u16 = Vec::with_capacity(pkg_len.min(4096));
         for _ in 0..pkg_len {
             pkg_u16.push(hcur.read_u16::<LittleEndian>()?);
         }
-        let _nul = hcur.read_u16::<LittleEndian>()?;
+        let nul = hcur.read_u16::<LittleEndian>()?;
+        ensure!(nul == 0, "MRM PRI package identity missing NUL terminator");
         let package_identity = String::from_utf16(&pkg_u16)?;
 
         ensure!(
-            res_count <= hs_bytes.len() / 2,
+            res_count.checked_mul(4).is_some_and(|need| {
+                need <= hs_bytes.len().saturating_sub(hcur.position() as usize)
+            }),
             "MRM PRI resource count exceeds section bounds"
         );
         let mut res_names = Vec::with_capacity(res_count.min(4096));
         for _ in 0..res_count {
             let nlen = hcur.read_u16::<LittleEndian>()? as usize;
+            let name_bytes = nlen
+                .checked_add(1)
+                .and_then(|v| v.checked_mul(2))
+                .context("MRM PRI resource name length overflow")?;
             ensure!(
-                nlen.saturating_mul(2) <= hs_bytes.len(),
+                name_bytes <= hs_bytes.len().saturating_sub(hcur.position() as usize),
                 "MRM PRI resource name length exceeds section bounds"
             );
             let mut u16buf = Vec::with_capacity(nlen.min(1024));
             for _ in 0..nlen {
                 u16buf.push(hcur.read_u16::<LittleEndian>()?);
             }
-            let _nul = hcur.read_u16::<LittleEndian>()?;
+            let nul = hcur.read_u16::<LittleEndian>()?;
+            ensure!(nul == 0, "MRM PRI resource name missing NUL terminator");
             res_names.push(String::from_utf16(&u16buf)?);
         }
 
@@ -380,7 +468,9 @@ impl MrmPriPackage {
         let _num_decs = dcur.read_u16::<LittleEndian>()?;
         let _res = dcur.read_u16::<LittleEndian>()?;
         ensure!(
-            num_quals.saturating_mul(8) <= decn_bytes.len(),
+            num_quals.checked_mul(8).is_some_and(|need| {
+                need <= decn_bytes.len().saturating_sub(dcur.position() as usize)
+            }),
             "MRM PRI qualifier count exceeds section bounds"
         );
         let mut scales = Vec::with_capacity(num_quals.min(4096));
@@ -397,7 +487,9 @@ impl MrmPriPackage {
         let mut icur = Cursor::new(di_bytes);
         let num_items = icur.read_u32::<LittleEndian>()? as usize;
         ensure!(
-            num_items.saturating_mul(8) <= di_bytes.len(),
+            num_items.checked_mul(8).is_some_and(|need| {
+                need <= di_bytes.len().saturating_sub(icur.position() as usize)
+            }),
             "MRM PRI dataitem count exceeds section bounds"
         );
         let mut spans = Vec::with_capacity(num_items.min(4096));
@@ -409,6 +501,10 @@ impl MrmPriPackage {
         let blob_base = icur.position() as usize;
         let mut decoded_paths = Vec::with_capacity(num_items.min(4096));
         for (off, len) in spans {
+            ensure!(
+                len % 2 == 0,
+                "MRM PRI dataitem UTF-16LE slice has odd byte length ({len})"
+            );
             let start = blob_base
                 .checked_add(off)
                 .context("MRM dataitem offset overflow")?;
@@ -438,7 +534,9 @@ impl MrmPriPackage {
         let _decn_idx = rcur.read_u16::<LittleEndian>()?;
         let map_count = rcur.read_u32::<LittleEndian>()? as usize;
         ensure!(
-            map_count.saturating_mul(4) <= rm_bytes.len(),
+            map_count.checked_mul(4).is_some_and(|need| {
+                need <= rm_bytes.len().saturating_sub(rcur.position() as usize)
+            }),
             "MRM PRI resource map count exceeds section bounds"
         );
         let mut resources = BTreeMap::new();
@@ -446,7 +544,9 @@ impl MrmPriPackage {
             let item_idx = rcur.read_u16::<LittleEndian>()? as usize;
             let cand_count = rcur.read_u16::<LittleEndian>()? as usize;
             ensure!(
-                cand_count.saturating_mul(4) <= rm_bytes.len(),
+                cand_count.checked_mul(4).is_some_and(|need| {
+                    need <= rm_bytes.len().saturating_sub(rcur.position() as usize)
+                }),
                 "MRM PRI candidate count exceeds section bounds"
             );
             let mut variants = Vec::with_capacity(cand_count.min(1024));

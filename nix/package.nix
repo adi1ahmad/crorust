@@ -3,15 +3,13 @@
 , rustPlatform
 , pkg-config
 , zstd
-, bzip2
 , xz
-, darwin
 , android-tools ? null
 }:
 
 rustPlatform.buildRustPackage rec {
   pname = "crorust";
-  version = "0.0.2";
+  version = "0.0.3";
 
   src = lib.cleanSourceWith {
     src = ../.;
@@ -19,13 +17,23 @@ rustPlatform.buildRustPackage rec {
       let
         baseName = baseNameOf (toString path);
       in
-        # Exclude build targets, git directories, and local caches
+        # Exclude build targets, git directories, local caches, CI logs, and staged binaries.
+        # Retains templates/minimal/ and templates/crorust.ruxt/manifest.toml
+        # so config_tests.rs validates both manifests inside nix build.
         ! (type == "directory" && (
             baseName == "target" ||
             baseName == ".git" ||
             baseName == ".direnv" ||
             baseName == ".cache" ||
+            baseName == ".ci-logs" ||
+            baseName == "bin" ||
+            baseName == "staged_artifacts" ||
+            baseName == "downloaded_artifacts" ||
             lib.hasPrefix "result" baseName
+          ))
+        && ! (type == "regular" && (
+            lib.hasSuffix ".log" baseName ||
+            lib.hasSuffix ".part" baseName
           ));
   };
 
@@ -42,13 +50,9 @@ rustPlatform.buildRustPackage rec {
   # Setting CARGO_TARGET_DIR here overrides the file config inside the isolated Nix build sandbox.
   CARGO_TARGET_DIR = "target";
 
-  # In the Nix sandbox, apk tests require external ANDROID_HOME / android.jar which are unavailable.
-  # We test the standalone crates that pass cleanly in an isolated environment.
-  cargoTestFlags = [
-    "-p" "crorust"
-    "-p" "crorust-windows"
-    "-p" "crorust-common"
-  ];
+  # Explicitly test all 8 workspace crates (do NOT omit cargoTestFlags, because nixpkgs
+  # cargoCheckHook otherwise inherits cargoBuildFlags = [ "-p" "crorust" ]).
+  cargoTestFlags = [ "--workspace" ];
 
   nativeBuildInputs = [
     pkg-config
@@ -64,12 +68,7 @@ rustPlatform.buildRustPackage rec {
 
   buildInputs = [
     zstd
-    bzip2
     xz
-  ] ++ lib.optionals stdenv.hostPlatform.isDarwin [
-    darwin.apple_sdk.frameworks.CoreFoundation
-    darwin.apple_sdk.frameworks.Security
-    darwin.apple_sdk.frameworks.SystemConfiguration
   ];
 
   meta = with lib; {

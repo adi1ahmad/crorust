@@ -1,0 +1,240 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  verify-release-gate:
+    name: "Pre-Release Sanity Gate"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      macos_runner: ${{ steps.macos_runner.outputs.runner }}
+    steps:
+      - name: Resolve macOS runner
+        id: macos_runner
+        shell: bash
+        env:
+          VAR_RUNNER: ${{ vars.MACOS_RUNNER }}
+        run: |
+          set -euo pipefail
+          RUNNER="${VAR_RUNNER:-macos-15}"
+          case "${RUNNER}" in
+            macos-15|macos-26) ;;
+            *)
+              echo "FAIL: Unsupported macOS runner '${RUNNER}'. Allowed: macos-15, macos-26." >&2
+              exit 1
+              ;;
+          esac
+          echo "Resolved macOS runner: ${RUNNER}"
+          echo "runner=${RUNNER}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install verification tools (zstd, binutils)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zstd binutils
+
+      - name: Verify tag matches Cargo.toml workspace version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          WS_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          EXPECTED="v${WS_VER}"
+          if [[ "$TAG_NAME" != "$EXPECTED" ]]; then
+            echo "FAIL: Git tag '${TAG_NAME}' does not match Cargo.toml workspace version '${EXPECTED}'" >&2
+            exit 1
+          fi
+          echo "OK: Tag ${TAG_NAME} matches Cargo.toml (${WS_VER})"
+
+      - name: Verify AppImage runtimes & docs sync
+        run: |
+          set -euo pipefail
+          bash scripts/verify-appimage-runtimes.sh
+          bash scripts/verify-docs-sync.sh
+
+  build-cli:
+    name: "Build CLI (${{ matrix.slug }})"
+    needs: [verify-release-gate]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { slug: linux-x64,     os: ubuntu-24.04,     target: x86_64-unknown-linux-gnu,  ext: tar.gz }
+          - { slug: linux-arm64,   os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: tar.gz }
+          - { slug: macos-arm64,   os: "${{ needs.verify-release-gate.outputs.macos_runner }}", target: aarch64-apple-darwin,      ext: tar.gz }
+          - { slug: macos-x64,     os: "${{ needs.verify-release-gate.outputs.macos_runner }}", target: x86_64-apple-darwin,       ext: tar.gz }
+          - { slug: windows-x64,   os: windows-2025,     target: x86_64-pc-windows-msvc,    ext: zip }
+          - { slug: windows-arm64, os: windows-11-arm,   target: aarch64-pc-windows-msvc,   ext: zip }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Optimize Windows File I/O (Disable Defender Scanning)
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/setup-windows-defender
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ". -> .cache/target"
+          key: release-${{ matrix.slug }}-${{ matrix.os }}
+
+      - name: Install Linux linker (clang + lld)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang lld zstd
+
+      - name: Verify bundled template archive (Linux x64 leg)
+        if: matrix.slug == 'linux-x64'
+        shell: bash
+        run: bash scripts/verify-template-archive.sh
+
+      - name: Build crorust CLI in release mode
+        shell: bash
+        env:
+          # Pin deployment target so binaries built on macos-15 or macos-26
+          # still run on macOS 13+ workstations.
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: cargo build --release --locked --target ${{ matrix.target }} -p crorust
+
+      - name: Package CLI archive
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          MATRIX_EXT: ${{ matrix.ext }}
+          MATRIX_SLUG: ${{ matrix.slug }}
+          MATRIX_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          BIN_DIR=".cache/target/${MATRIX_TARGET}/release"
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            otool -l "$BIN_DIR/crorust" | grep -A3 "LC_BUILD_VERSION"
+            otool -l "$BIN_DIR/crorust" | grep -A3 "LC_BUILD_VERSION" | grep -q "minos 13.0"
+          fi
+          if [[ "${MATRIX_EXT}" == "zip" ]]; then
+            tar.exe -a -cf "dist/crorust-${TAG_NAME}-${MATRIX_SLUG}.zip" -C "$BIN_DIR" crorust.exe
+          else
+            strip "$BIN_DIR/crorust" || true
+            tar -czf "dist/crorust-${TAG_NAME}-${MATRIX_SLUG}.tar.gz" -C "$BIN_DIR" crorust
+          fi
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-${{ matrix.slug }}
+          path: dist/*
+          if-no-files-found: error
+
+  pack-showcase:
+    name: "Pack Showcase Template Archive"
+    needs: [verify-release-gate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install zstd
+        run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zstd
+
+      - name: Deterministically pack template-showcase.tar.zst
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner \
+            --exclude=.cache --exclude=.direnv --exclude=.git --exclude=target \
+            --exclude='result*' --exclude=flake.lock --exclude='*.part' \
+            --exclude='*.log' \
+            -C templates/crorust.ruxt -cf - . | zstd -19 -o dist/template-showcase.tar.zst
+
+      - name: Upload showcase archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-showcase
+          path: dist/template-showcase.tar.zst
+          if-no-files-found: error
+
+  publish-release:
+    name: "Create GitHub Release & SHA256SUMS.txt"
+    needs: [build-cli, pack-showcase]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+          gh release create "${TAG_NAME}" * --generate-notes
+
+  publish-crates:
+    name: "Publish Workspace to crates.io"
+    needs: [publish-release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: crates-io
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Install Linux linker (clang + lld)
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang lld
+
+      - name: Publish workspace crates in topological order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --workspace --locked

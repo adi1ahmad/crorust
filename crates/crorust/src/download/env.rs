@@ -65,14 +65,28 @@ impl LinuxDistro {
     }
 }
 
-pub fn detect_linux_environment() -> LinuxDistro {
-    let is_nixos = Path::new("/etc/NIXOS").exists() || Path::new("/etc/nixos").exists();
+fn nix_ld_linker_paths_for_arch(arch: &str) -> &'static [&'static str] {
+    match arch {
+        "aarch64" => &["lib/ld-linux-aarch64.so.1", "lib64/ld-linux-aarch64.so.1"],
+        "x86_64" => &["lib64/ld-linux-x86-64.so.2"],
+        _ => &[
+            "lib64/ld-linux-x86-64.so.2",
+            "lib/ld-linux-aarch64.so.1",
+            "lib64/ld-linux-aarch64.so.1",
+        ],
+    }
+}
+
+fn detect_linux_environment_in_root(root: &Path, arch: &str) -> LinuxDistro {
+    let is_nixos = root.join("etc/NIXOS").exists() || root.join("etc/nixos").exists();
     if !is_nixos {
         return LinuxDistro::StandardFhs;
     }
 
-    let has_nix_ld = Path::new("/lib64/ld-linux-x86-64.so.2").exists()
-        || Path::new("/run/current-system/sw/share/nix-ld").exists();
+    let has_nix_ld = nix_ld_linker_paths_for_arch(arch)
+        .iter()
+        .any(|rel| root.join(rel).exists())
+        || root.join("run/current-system/sw/share/nix-ld").exists();
 
     let in_nix_shell =
         std::env::var_os("IN_NIX_SHELL").is_some() || std::env::var_os("NIX_BUILD_TOP").is_some();
@@ -81,6 +95,10 @@ pub fn detect_linux_environment() -> LinuxDistro {
         has_nix_ld,
         in_nix_shell,
     }
+}
+
+pub fn detect_linux_environment() -> LinuxDistro {
+    detect_linux_environment_in_root(Path::new("/"), std::env::consts::ARCH)
 }
 
 pub fn is_nix_store_path<P: AsRef<Path>>(path: P) -> bool {
@@ -119,4 +137,45 @@ pub fn check_nixos_tool_execution_for_distro(
 
 pub fn check_nixos_tool_execution(tool_name: &str, nix_pkg: &str) -> anyhow::Result<()> {
     check_nixos_tool_execution_for_distro(detect_linux_environment(), tool_name, nix_pkg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detect_nixos_nix_ld_x86_64_and_aarch64() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+
+        // Standard FHS when neither /etc/NIXOS nor /etc/nixos exists.
+        assert_eq!(
+            detect_linux_environment_in_root(root, "x86_64"),
+            LinuxDistro::StandardFhs
+        );
+        assert_eq!(
+            detect_linux_environment_in_root(root, "aarch64"),
+            LinuxDistro::StandardFhs
+        );
+
+        // Pure NixOS without nix-ld stub.
+        std::fs::create_dir_all(root.join("etc"))?;
+        std::fs::write(root.join("etc/NIXOS"), b"")?;
+        assert!(!detect_linux_environment_in_root(root, "x86_64").can_run_precompiled_binaries());
+        assert!(!detect_linux_environment_in_root(root, "aarch64").can_run_precompiled_binaries());
+
+        // aarch64 nix-ld stub at /lib/ld-linux-aarch64.so.1 must be detected on aarch64
+        // without falsely enabling x86_64.
+        std::fs::create_dir_all(root.join("lib"))?;
+        std::fs::write(root.join("lib/ld-linux-aarch64.so.1"), b"")?;
+        assert!(detect_linux_environment_in_root(root, "aarch64").can_run_precompiled_binaries());
+        assert!(!detect_linux_environment_in_root(root, "x86_64").can_run_precompiled_binaries());
+
+        // x86_64 nix-ld stub at /lib64/ld-linux-x86-64.so.2 enables x86_64.
+        std::fs::create_dir_all(root.join("lib64"))?;
+        std::fs::write(root.join("lib64/ld-linux-x86-64.so.2"), b"")?;
+        assert!(detect_linux_environment_in_root(root, "x86_64").can_run_precompiled_binaries());
+
+        Ok(())
+    }
 }

@@ -506,6 +506,9 @@ run_tier1() {
         run_step "T1" "Workspace Unit & Integration Tests" \
             cargo test --workspace --all-features --locked --no-fail-fast
     fi
+
+    run_step "T1" "Verify committed template.tar.zst matches templates/minimal" \
+        bash "${WORKSPACE_ROOT}/scripts/verify-template-archive.sh"
 }
 
 # ------------------------------------------------------------------------------
@@ -607,7 +610,7 @@ verify_artifact() {
     case "$platform" in
         linux)
             local appdir apprun_type app_bin
-            appdir=$(find "$template_dir" -type d -name "*AppDir" 2>/dev/null | head -n 1)
+            appdir=$(find "$template_dir" -type d -name "*AppDir" -print -quit 2>/dev/null)
             test -n "$appdir" && test -d "$appdir" || { echo "AppDir directory missing"; return 1; }
             test -f "$appdir/AppRun" || { echo "AppRun missing in $appdir"; ls -la "$appdir"; return 1; }
             chmod +x "$appdir/AppRun" || true
@@ -644,7 +647,7 @@ verify_artifact() {
             ;;
         macos)
             local app_bundle
-            app_bundle=$(find "$template_dir" -type d -path "*/macos/*" -name "*.app" 2>/dev/null | head -n 1)
+            app_bundle=$(find "$template_dir" -type d -path "*/macos/*" -name "*.app" -print -quit 2>/dev/null)
             test -n "$app_bundle" && test -d "$app_bundle" || { echo "macOS .app bundle missing"; return 1; }
             local plist="$app_bundle/Contents/Info.plist"
             test -f "$plist" || { echo "Info.plist missing in $app_bundle"; return 1; }
@@ -655,7 +658,7 @@ verify_artifact() {
             ;;
         ios)
             local ios_app
-            ios_app=$(find "$template_dir" -type d -path "*/ios/*" -name "*.app" 2>/dev/null | head -n 1)
+            ios_app=$(find "$template_dir" -type d -path "*/ios/*" -name "*.app" -print -quit 2>/dev/null)
             test -n "$ios_app" && test -d "$ios_app" || { echo "iOS .app bundle missing"; return 1; }
             local plist="$ios_app/Info.plist"
             test -f "$plist" || { echo "Info.plist missing in $ios_app"; return 1; }
@@ -666,7 +669,7 @@ verify_artifact() {
             ;;
         android)
             local apk_file
-            apk_file=$(find "$template_dir" -type f -name "*.apk" 2>/dev/null | head -n 1)
+            apk_file=$(find "$template_dir" -type f -name "*.apk" -print -quit 2>/dev/null)
             test -n "$apk_file" && test -f "$apk_file" || { echo "Android APK missing"; return 1; }
             local size
             size=$(stat -c%s "$apk_file" 2>/dev/null || stat -f%z "$apk_file")
@@ -678,7 +681,7 @@ verify_artifact() {
             ;;
         windows)
             local win_exe
-            win_exe=$(find "$template_dir" -type f -path "*/windows/*" -name "*.exe" 2>/dev/null | head -n 1)
+            win_exe=$(find "$template_dir" -type f -path "*/windows/*" -name "*.exe" -print -quit 2>/dev/null)
             test -n "$win_exe" && test -f "$win_exe" || { echo "Windows executable missing"; return 1; }
             local size
             size=$(stat -c%s "$win_exe" 2>/dev/null || stat -f%z "$win_exe")
@@ -690,7 +693,7 @@ verify_artifact() {
             test -d "$dist_dir" || { echo "Web dist directory missing at $dist_dir"; return 1; }
             test -f "$dist_dir/index.html" || { echo "index.html missing in $dist_dir"; return 1; }
             local wasm_file
-            wasm_file=$(find "$dist_dir" -maxdepth 2 -type f -name "*.wasm" 2>/dev/null | head -n 1)
+            wasm_file=$(find "$dist_dir" -maxdepth 2 -type f -name "*.wasm" -print -quit 2>/dev/null)
             test -n "$wasm_file" && test -f "$wasm_file" || { echo "WASM binary missing in $dist_dir"; return 1; }
             ;;
     esac
@@ -719,14 +722,14 @@ stage_dogfood_artifact() {
             ;;
         macos|ios)
             local app_bundle
-            app_bundle=$(find "$template_dir" -type d -path "*/$platform/*" -name "*.app" 2>/dev/null | head -n 1)
+            app_bundle=$(find "$template_dir" -type d -path "*/$platform/*" -name "*.app" -print -quit 2>/dev/null)
             if [ -n "$app_bundle" ]; then
                 cp -r "$app_bundle" "${STAGE_DIR}/ruxt-${platform}-${arch}.app"
             fi
             ;;
         linux)
             local appdir
-            appdir=$(find "$template_dir" -type d -name "*AppDir" 2>/dev/null | head -n 1)
+            appdir=$(find "$template_dir" -type d -name "*AppDir" -print -quit 2>/dev/null)
             if [ -n "$appdir" ]; then
                 cp -r "$appdir" "${STAGE_DIR}/ruxt-linux-${arch}.AppDir"
             fi

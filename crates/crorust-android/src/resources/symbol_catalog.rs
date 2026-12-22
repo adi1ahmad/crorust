@@ -1,12 +1,17 @@
+use super::values_parser::ResourceTableIr;
 use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResourceSymbols {
     pub types: Vec<String>,
     pub id_map: BTreeMap<(String, String), u32>,
     pub string_values: BTreeMap<String, String>,
-    pub file_resources: BTreeMap<(String, String), String>,
+    /// Maps `(res_type, qualifier, base_name)` -> APK relative path (e.g. `res/drawable-hdpi/ic.png`).
+    /// `qualifier` is `""` for unqualified folders like `drawable/`.
+    pub file_resources: BTreeMap<(String, String, String), String>,
+    /// Full multi-config `values*.xml` and file resource IR (styles, colors, dimens, plurals, arrays, attrs).
+    pub table_ir: Option<ResourceTableIr>,
 }
 
 impl ResourceSymbols {
@@ -32,6 +37,21 @@ impl ResourceSymbols {
         self.id_map
             .get(&(res_type.to_string(), name.to_string()))
             .copied()
+    }
+
+    /// Returns the default (unqualified) file resource path for `(res_type, name)` if present,
+    /// otherwise the first qualified variant in deterministic key order.
+    pub fn get_file_resource(&self, res_type: &str, name: &str) -> Option<&str> {
+        if let Some(p) =
+            self.file_resources
+                .get(&(res_type.to_string(), String::new(), name.to_string()))
+        {
+            return Some(p.as_str());
+        }
+        self.file_resources
+            .iter()
+            .find(|((t, _q, n), _)| t == res_type && n == name)
+            .map(|(_, p)| p.as_str())
     }
 }
 

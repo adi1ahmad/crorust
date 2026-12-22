@@ -1,19 +1,24 @@
 use super::super::protocol::chunk_stream::ResourceValueType;
 use super::super::protocol::chunks::{
-    AndroidChunk, TypedResourceValue, XmlAttributeRecord, XmlEndElementHeader, XmlNamespaceRecord,
-    XmlNodeHeader, XmlStartElementHeader,
+    AndroidChunk, TypedResourceValue, XmlAttributeRecord, XmlCdataRecord, XmlEndElementHeader,
+    XmlNamespaceRecord, XmlNodeHeader, XmlStartElementHeader,
 };
 use super::super::protocol::string_pool::StringPoolBuilder;
-use super::super::resources::attribute_index::{
-    framework_attribute_format, lookup_framework_resource, AttributeValueFormat,
-};
 use super::super::resources::symbol_catalog::{ResourceIdentifierReference, ResourceSymbols};
-use super::super::resources::table_compiler::ResourceCatalogTable;
-use anyhow::Result;
-use std::collections::HashSet;
+use super::super::resources::table_compiler::{compile_resources, ResourceCatalogTable};
+use super::typed_values::{compile_attr_value, Strictness};
+use anyhow::{bail, Result};
+use std::collections::{BTreeMap, HashMap};
 
 pub const ANDROID_RES_NAMESPACE: &str = "http://schemas.android.com/apk/res/android";
 pub const AUTO_RES_NAMESPACE: &str = "http://schemas.android.com/apk/res-auto";
+pub const LEGACY_RES_NAMESPACE_PREFIX: &str = "http://schemas.android.com/apk/res/";
+
+/// Returns `true` for app/library custom attribute namespaces: `res-auto` or legacy `apk/res/<pkg>`.
+pub fn is_app_res_namespace(uri: &str) -> bool {
+    uri == AUTO_RES_NAMESPACE
+        || (uri != ANDROID_RES_NAMESPACE && uri.starts_with(LEGACY_RES_NAMESPACE_PREFIX))
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct TagName {
@@ -64,12 +69,18 @@ impl XmlAttribute {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum XmlChild {
+    Element(XmlElement),
+    Text(String),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct XmlElement {
     pub tag_name: TagName,
     pub namespaces: Vec<XmlNamespace>,
     pub attributes: Vec<XmlAttribute>,
-    pub children: Vec<XmlElement>,
+    pub children: Vec<XmlChild>,
 }
 
 impl XmlElement {
@@ -82,7 +93,7 @@ impl XmlElement {
     pub fn attributes(&self) -> &[XmlAttribute] {
         &self.attributes
     }
-    pub fn children(&self) -> &[XmlElement] {
+    pub fn children(&self) -> &[XmlChild] {
         &self.children
     }
 
@@ -119,16 +130,52 @@ impl XmlElement {
                 Event::Empty(ref e) => {
                     let (elem, _) = Self::parse_start_event(e, &ns_stack, &resolve_ns)?;
                     if let Some(parent) = stack.last_mut() {
-                        parent.children.push(elem);
+                        parent.children.push(XmlChild::Element(elem));
                     } else {
                         root = Some(elem);
+                    }
+                }
+                Event::Text(ref t) => {
+                    let text = t.xml10_content().into_owned();
+                    if !text.is_empty() {
+                        if let Some(parent) = stack.last_mut() {
+                            if let Some(XmlChild::Text(prev)) = parent.children.last_mut() {
+                                prev.push_str(&text);
+                            } else {
+                                parent.children.push(XmlChild::Text(text));
+                            }
+                        }
+                    }
+                }
+                Event::GeneralRef(ref r) => {
+                    let resolved = if let Some(ch) = r.resolve_char_ref()? {
+                        Some(ch.to_string())
+                    } else {
+                        quick_xml::escape::resolve_predefined_entity(r).map(str::to_string)
+                    };
+                    if let Some(text) = resolved {
+                        if let Some(parent) = stack.last_mut() {
+                            if let Some(XmlChild::Text(prev)) = parent.children.last_mut() {
+                                prev.push_str(&text);
+                            } else {
+                                parent.children.push(XmlChild::Text(text));
+                            }
+                        }
+                    }
+                }
+                Event::CData(ref c) => {
+                    let text = c.as_ref().to_string();
+                    if !text.is_empty() {
+                        if let Some(parent) = stack.last_mut() {
+                            parent.children.push(XmlChild::Text(text));
+                        }
                     }
                 }
                 Event::End(_) => {
                     ns_stack.pop();
                     if let Some(elem) = stack.pop() {
                         if let Some(parent) = stack.last_mut() {
-                            parent.children.push(elem);
+                            parent.children.push(XmlChild::Element(elem));
                         } else {
                             root = Some(elem);
                         }
@@ -156,8 +203,10 @@ impl XmlElement {
 
         for attr in e.attributes() {
             let attr = attr?;
-            let key = std::str::from_utf8(attr.key.into_inner())?;
-            let val = attr.unescape_value()?.to_string();
+            let key = attr.key.into_inner();
+            let val = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+                .into_owned();
 
             if let Some(prefix) = key.strip_prefix("xmlns:") {
                 namespaces.push(XmlNamespace {
@@ -181,7 +230,7 @@ impl XmlElement {
         let mut active_ns = ns_stack.to_vec();
         active_ns.push(namespaces.clone());
 
-        let raw_tag = std::str::from_utf8(e.name().into_inner())?;
+        let raw_tag = e.name().into_inner();
         let (tag_prefix, tag_local) = match raw_tag.split_once(':') {
             Some((p, l)) => (Some(p), l),
             None => (None, raw_tag),
@@ -219,15 +268,30 @@ pub fn compile_manifest(
     manifest: &super::manifest_dom::AndroidXmlManifestDescriptor,
 ) -> Result<Vec<u8>> {
     let xml = quick_xml::se::to_string(manifest)?;
-    let table = ResourceCatalogTable::default();
-    let chunk = compile_xml(&xml, &table)?;
+    let mut table = ResourceCatalogTable::default();
+    let pkg = manifest.package.as_deref().unwrap_or("app");
+    let icon_name = manifest
+        .application
+        .icon
+        .as_deref()
+        .and_then(|s| s.strip_prefix("@mipmap/"));
+    let theme_name = manifest
+        .application
+        .theme
+        .as_deref()
+        .and_then(|s| s.strip_prefix("@style/"));
+    if icon_name.is_some() || theme_name.is_some() {
+        let arsc = compile_resources(pkg, icon_name, theme_name, None)?;
+        table.import_chunk(&arsc);
+    }
+    let chunk = compile_xml_with_options(&xml, &table, None, Strictness::Permissive)?;
     let mut out = Vec::new();
     chunk.write(&mut out)?;
     Ok(out)
 }
 
 pub fn compile_xml(xml: &str, table: &ResourceCatalogTable) -> Result<AndroidChunk> {
-    compile_xml_with_symbols(xml, table, None)
+    compile_xml_with_options(xml, table, None, Strictness::Permissive)
 }
 
 pub fn compile_xml_with_symbols(
@@ -235,64 +299,56 @@ pub fn compile_xml_with_symbols(
     table: &ResourceCatalogTable,
     symbols: Option<&ResourceSymbols>,
 ) -> Result<AndroidChunk> {
+    compile_xml_with_options(xml, table, symbols, Strictness::Strict)
+}
+
+pub fn compile_xml_with_options(
+    xml: &str,
+    table: &ResourceCatalogTable,
+    symbols: Option<&ResourceSymbols>,
+    strictness: Strictness,
+) -> Result<AndroidChunk> {
     let root = XmlElement::parse(xml)?;
 
-    // Pass 1: Collect unique attribute names that have an associated resource ID.
-    // In Android Binary XML (AXML), Android's ResXMLTree runtime binds mResMap such that
-    // mResMap[name_string_index] gives the 32-bit resource ID of the attribute.
-    // Therefore, all resource-mapped attribute names MUST reside at indices 0..N-1
-    // of the string pool, matching attr_res_map 1-to-1.
-    let mut res_attr_names = HashSet::new();
-    let mut res_attrs = Vec::new();
-    collect_resource_attributes(&root, table, symbols, &mut res_attr_names, &mut res_attrs)?;
-    res_attrs.sort_by_key(|&(_, id)| id);
+    // Pass 1: Collect unique (namespace_uri, local_name) -> res_id for all resource-backed
+    // attributes in ascending `res_id` order.
+    // In AXML, Android's ResXMLTree indexes `mResMap[name_string_index]`, so resource-backed
+    // attributes MUST live at indices `0..N-1` (via `intern_resource_attr`), keeping a 1-to-1
+    // binding even when two distinct resource IDs share the same local name (`android:name`
+    // and `app:name`).
+    let mut resolved_attr_ids: HashMap<(String, String), u32> = HashMap::new();
+    let mut by_res_id: BTreeMap<u32, String> = BTreeMap::new();
+    collect_resource_attributes(
+        &root,
+        table,
+        symbols,
+        strictness,
+        &mut resolved_attr_ids,
+        &mut by_res_id,
+    )?;
 
     let mut pool = StringPoolBuilder::new_utf8();
-    let mut attr_res_map = Vec::with_capacity(res_attrs.len());
-    for (name, res_id) in &res_attrs {
-        pool.intern(name);
-        attr_res_map.push(*res_id);
+    let mut attr_res_map = Vec::with_capacity(by_res_id.len());
+    for (&res_id, local_name) in &by_res_id {
+        let idx = pool.intern_resource_attr(res_id, local_name);
+        debug_assert_eq!(idx as usize, attr_res_map.len());
+        attr_res_map.push(res_id);
     }
 
-    // Pass 2: Intern all remaining non-resource strings into the pool.
-    // Since these receive indices >= attr_res_map.len(), Android's getAttributeNameResID
-    // bounds check (nameRes < mNumResMap) safely evaluates to false and returns 0.
-    index_non_resource_strings(&root, &mut pool);
+    // Pass 2: Intern all non-resource strings into indices >= N via `intern_general`.
+    index_non_resource_strings(&root, &resolved_attr_ids, &mut pool);
 
     let mut body_chunks = Vec::new();
-
-    for ns in root.namespaces() {
-        let prefix_id = ns.name().map(|p| pool.intern(p) as i32).unwrap_or(-1);
-        let uri_id = pool.intern(ns.uri()) as i32;
-        body_chunks.push(AndroidChunk::XmlStartNamespace(
-            XmlNodeHeader::default(),
-            XmlNamespaceRecord {
-                prefix_string_index: prefix_id,
-                uri_string_index: uri_id,
-            },
-        ));
-    }
-
     compile_node(
         &root,
         &mut pool,
         &attr_res_map,
+        &resolved_attr_ids,
         &mut body_chunks,
         table,
         symbols,
+        strictness,
     )?;
-
-    for ns in root.namespaces() {
-        let prefix_id = ns.name().map(|p| pool.intern(p) as i32).unwrap_or(-1);
-        let uri_id = pool.intern(ns.uri()) as i32;
-        body_chunks.push(AndroidChunk::XmlEndNamespace(
-            XmlNodeHeader::default(),
-            XmlNamespaceRecord {
-                prefix_string_index: prefix_id,
-                uri_string_index: uri_id,
-            },
-        ));
-    }
 
     let mut chunks = Vec::with_capacity(2 + body_chunks.len());
     chunks.push(AndroidChunk::StringPool(
@@ -309,102 +365,167 @@ fn collect_resource_attributes(
     node: &XmlElement,
     table: &ResourceCatalogTable,
     symbols: Option<&ResourceSymbols>,
-    seen: &mut HashSet<String>,
-    res_attrs: &mut Vec<(String, u32)>,
+    strictness: Strictness,
+    resolved: &mut HashMap<(String, String), u32>,
+    by_res_id: &mut BTreeMap<u32, String>,
 ) -> Result<()> {
     for attr in node.attributes() {
-        let ns = attr.namespace();
+        let Some(ns_uri) = attr.namespace() else {
+            continue;
+        };
         let name = attr.name();
+        let is_android = ns_uri == ANDROID_RES_NAMESPACE;
+        let is_auto = is_app_res_namespace(ns_uri);
+        if !is_android && !is_auto {
+            continue;
+        }
 
-        let is_android = ns == Some(ANDROID_RES_NAMESPACE);
-        let is_auto = ns == Some(AUTO_RES_NAMESPACE);
+        let key = (ns_uri.to_string(), name.to_string());
+        if resolved.contains_key(&key) {
+            continue;
+        }
 
-        if (is_android || is_auto) && !seen.contains(name) {
-            seen.insert(name.to_string());
-            let res_id = if is_android {
-                if let Ok(id) = table.lookup_attribute_id(name) {
-                    id
-                } else {
-                    anyhow::bail!(
-                        "Unknown Android framework attribute `android:{name}`; \
-                         regenerate framework_ids_gen.rs from a newer android.jar or provide android.jar"
+        let res_id = if is_android {
+            if let Ok(id) = table.lookup_attribute_id(name) {
+                Some(id)
+            } else {
+                bail!(
+                    "Unknown Android framework attribute `android:{name}`; \
+                     regenerate framework_ids_gen.rs from a newer android.jar or provide android.jar"
+                );
+            }
+        } else {
+            let found = symbols.and_then(|s| s.get_attribute_id(name)).or_else(|| {
+                table
+                    .entry_by_ref(ResourceIdentifierReference {
+                        package: None,
+                        ty: "attr",
+                        name,
+                    })
+                    .ok()
+                    .map(|e| u32::from(e.id()))
+            });
+            match (found, strictness) {
+                (Some(id), _) => Some(id),
+                (None, Strictness::Strict) => {
+                    bail!(
+                        "Unresolved custom attribute `app:{name}` in `{AUTO_RES_NAMESPACE}`: \
+                         attribute ID was not found in ResourceSymbols or ResourceCatalogTable"
                     );
                 }
-            } else {
-                symbols
-                    .and_then(|s| s.get_attribute_id(name))
-                    .or_else(|| {
-                        table
-                            .entry_by_ref(ResourceIdentifierReference {
-                                package: None,
-                                ty: "attr",
-                                name,
-                            })
-                            .ok()
-                            .map(|e| u32::from(e.id()))
-                    })
-                    .unwrap_or_else(|| {
-                        let hash = name
-                            .bytes()
-                            .fold(0u16, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u16));
-                        0x7f04_0000 | (hash as u32)
-                    })
-            };
-            res_attrs.push((name.to_string(), res_id));
+                (None, Strictness::Permissive) => None,
+            }
+        };
+
+        if let Some(id) = res_id {
+            resolved.insert(key, id);
+            by_res_id.entry(id).or_insert_with(|| name.to_string());
         }
     }
 
     for child in node.children() {
-        collect_resource_attributes(child, table, symbols, seen, res_attrs)?;
+        if let XmlChild::Element(elem) = child {
+            collect_resource_attributes(elem, table, symbols, strictness, resolved, by_res_id)?;
+        }
     }
     Ok(())
 }
 
-fn index_non_resource_strings(node: &XmlElement, pool: &mut StringPoolBuilder) {
-    pool.intern(node.tag_name().name());
+fn index_non_resource_strings(
+    node: &XmlElement,
+    resolved_attr_ids: &HashMap<(String, String), u32>,
+    pool: &mut StringPoolBuilder,
+) {
+    if let Some(ns) = node.tag_name().namespace() {
+        pool.intern_general(ns);
+    }
+    pool.intern_general(node.tag_name().name());
 
     for ns in node.namespaces() {
         if let Some(prefix) = ns.name() {
-            pool.intern(prefix);
+            pool.intern_general(prefix);
         }
-        pool.intern(ns.uri());
+        pool.intern_general(ns.uri());
     }
 
     for attr in node.attributes() {
-        pool.intern(attr.name());
-        pool.intern(attr.value());
+        if let Some(ns) = attr.namespace() {
+            pool.intern_general(ns);
+        }
+        let is_resource_attr = attr.namespace().is_some_and(|ns| {
+            resolved_attr_ids.contains_key(&(ns.to_string(), attr.name().to_string()))
+        });
+        if !is_resource_attr {
+            pool.intern_general(attr.name());
+        }
+        // Do not pre-intern `attr.value()` here: typed non-string attributes emit
+        // `raw_string_index = -1` (Invariant 16), while string-typed attributes intern
+        // their value on demand in `CompiledAttrValue::to_typed_resource_value`.
     }
 
     for child in node.children() {
-        index_non_resource_strings(child, pool);
+        match child {
+            XmlChild::Element(elem) => index_non_resource_strings(elem, resolved_attr_ids, pool),
+            XmlChild::Text(text) => {
+                pool.intern_general(text);
+            }
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_node(
     node: &XmlElement,
     pool: &mut StringPoolBuilder,
     res_map: &[u32],
+    resolved_attr_ids: &HashMap<(String, String), u32>,
     chunks: &mut Vec<AndroidChunk>,
     table: &ResourceCatalogTable,
     symbols: Option<&ResourceSymbols>,
+    strictness: Strictness,
 ) -> Result<()> {
+    for ns in node.namespaces() {
+        let prefix_id = ns
+            .name()
+            .map(|p| pool.intern_general(p) as i32)
+            .unwrap_or(-1);
+        let uri_id = pool.intern_general(ns.uri()) as i32;
+        chunks.push(AndroidChunk::XmlStartNamespace(
+            XmlNodeHeader::default(),
+            XmlNamespaceRecord {
+                prefix_string_index: prefix_id,
+                uri_string_index: uri_id,
+            },
+        ));
+    }
+
     let ns_id = node
         .tag_name()
         .namespace()
-        .map(|ns| pool.intern(ns) as i32)
+        .map(|ns| pool.intern_general(ns) as i32)
         .unwrap_or(-1);
-    let name_id = pool.intern(node.tag_name().name()) as i32;
+    let name_id = pool.intern_general(node.tag_name().name()) as i32;
 
     let mut compiled_attrs = Vec::with_capacity(node.attributes().len());
     for attr in node.attributes() {
         let attr_ns = attr
             .namespace()
-            .map(|ns| pool.intern(ns) as i32)
+            .map(|ns| pool.intern_general(ns) as i32)
             .unwrap_or(-1);
-        let attr_name = pool.intern(attr.name()) as i32;
 
-        let typed_val =
-            compile_attribute_typed_value(attr.name(), attr.value(), table, symbols, pool);
+        let attr_name = if let Some(res_id) = attr.namespace().and_then(|ns| {
+            resolved_attr_ids
+                .get(&(ns.to_string(), attr.name().to_string()))
+                .copied()
+        }) {
+            pool.intern_resource_attr(res_id, attr.name()) as i32
+        } else {
+            pool.intern_general(attr.name()) as i32
+        };
+
+        let compiled_val =
+            compile_attr_value(attr.name(), attr.value(), table, symbols, strictness)?;
+        let typed_val = compiled_val.to_typed_resource_value(pool);
 
         let raw_val = if typed_val.data_type_tag == ResourceValueType::String as u8 {
             typed_val.data_payload as i32
@@ -467,7 +588,28 @@ fn compile_node(
     ));
 
     for child in node.children() {
-        compile_node(child, pool, res_map, chunks, table, symbols)?;
+        match child {
+            XmlChild::Element(elem) => compile_node(
+                elem,
+                pool,
+                res_map,
+                resolved_attr_ids,
+                chunks,
+                table,
+                symbols,
+                strictness,
+            )?,
+            XmlChild::Text(text) => {
+                let data_idx = pool.intern_general(text) as i32;
+                chunks.push(AndroidChunk::XmlCdata(
+                    XmlNodeHeader::default(),
+                    XmlCdataRecord {
+                        data_string_index: data_idx,
+                        typed_data: TypedResourceValue::new(ResourceValueType::Null, 0),
+                    },
+                ));
+            }
+        }
     }
 
     let end_elem = XmlEndElementHeader {
@@ -479,401 +621,70 @@ fn compile_node(
         XmlNodeHeader::default(),
         end_elem,
     ));
+
+    // Close namespace scopes in strict LIFO reverse order.
+    for ns in node.namespaces().iter().rev() {
+        let prefix_id = ns
+            .name()
+            .map(|p| pool.intern_general(p) as i32)
+            .unwrap_or(-1);
+        let uri_id = pool.intern_general(ns.uri()) as i32;
+        chunks.push(AndroidChunk::XmlEndNamespace(
+            XmlNodeHeader::default(),
+            XmlNamespaceRecord {
+                prefix_string_index: prefix_id,
+                uri_string_index: uri_id,
+            },
+        ));
+    }
+
     Ok(())
 }
 
-fn compile_attribute_typed_value(
-    name: &str,
-    value: &str,
-    table: &ResourceCatalogTable,
-    symbols: Option<&ResourceSymbols>,
-    pool: &mut StringPoolBuilder,
-) -> TypedResourceValue {
-    let format = framework_attribute_format(name);
-    if format == AttributeValueFormat::StringOnly {
-        let str_idx = pool.intern(value);
-        return TypedResourceValue::new(ResourceValueType::String, str_idx);
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    // 1. Explicit null / empty references
-    if value == "@null" || value == "@empty" {
-        return TypedResourceValue::new(ResourceValueType::Reference, 0);
-    }
+    #[test]
+    fn test_typed_non_string_attributes_not_interned_in_string_pool() -> Result<()> {
+        let xml = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+            package="com.example.l11"
+            android:versionCode="42"
+            android:versionName="1.0.0">
+            <application android:label="UniqueLabelL11" android:debuggable="true" />
+        </manifest>"#;
 
-    // 2. Resource references (@...) and attribute references (?...)
-    let is_attr_ref = value.starts_with('?');
-    if value.starts_with('@') || is_attr_ref {
-        if let Ok(parsed_ref) = ResourceIdentifierReference::parse(value) {
-            let id = if parsed_ref.package == Some("android") {
-                table
-                    .entry_by_ref(parsed_ref)
-                    .ok()
-                    .map(|e| u32::from(e.id()))
-                    .or_else(|| lookup_framework_resource(parsed_ref.ty, parsed_ref.name))
-                    .unwrap_or_else(|| {
-                        let ty_id: u32 = match parsed_ref.ty {
-                            "attr" => 0x01,
-                            "id" => 0x02,
-                            "style" => 0x03,
-                            "string" => 0x04,
-                            "dimen" => 0x05,
-                            "color" => 0x06,
-                            "array" => 0x07,
-                            "drawable" => 0x08,
-                            "layout" => 0x09,
-                            "anim" => 0x0a,
-                            "animator" => 0x0b,
-                            "interpolator" => 0x0c,
-                            "mipmap" => 0x0d,
-                            "integer" => 0x0e,
-                            "bool" => 0x11,
-                            _ => 0x01,
-                        };
-                        let hash = value
-                            .bytes()
-                            .fold(0u16, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u16));
-                        (0x01 << 24) | (ty_id << 16) | (hash as u32)
-                    })
-            } else if let Some(sym) = symbols {
-                if let Some(id) = sym.get_resource_id(parsed_ref.ty, parsed_ref.name) {
-                    id
-                } else if let Ok(entry) = table.entry_by_ref(parsed_ref) {
-                    u32::from(entry.id())
-                } else {
-                    let hash = value
-                        .bytes()
-                        .fold(0u16, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u16));
-                    0x7f08_0000 | (hash as u32)
-                }
-            } else if let Ok(entry) = table.entry_by_ref(parsed_ref) {
-                u32::from(entry.id())
-            } else {
-                let hash = value
-                    .bytes()
-                    .fold(0u16, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u16));
-                0x7f08_0000 | (hash as u32)
-            };
+        let table = ResourceCatalogTable::default();
+        let chunk = compile_xml(xml, &table)?;
+        let AndroidChunk::Xml(chunks) = chunk else {
+            anyhow::bail!("expected Xml root chunk");
+        };
+        let AndroidChunk::StringPool(strings, _) = &chunks[0] else {
+            anyhow::bail!("expected StringPool as first Xml child");
+        };
 
-            return TypedResourceValue::new(
-                if is_attr_ref {
-                    ResourceValueType::Attribute
-                } else {
-                    ResourceValueType::Reference
-                },
-                id,
-            );
-        }
-    }
+        assert!(strings.iter().any(|s| s == "UniqueLabelL11"));
+        assert!(strings.iter().any(|s| s == "1.0.0"));
+        assert!(
+            !strings.iter().any(|s| s == "42"),
+            "typed integer attribute value '42' must not be interned in AXML string pool"
+        );
+        assert!(
+            !strings.iter().any(|s| s == "true"),
+            "typed boolean attribute value 'true' must not be interned in AXML string pool"
+        );
 
-    // 3. String-or-reference attributes (e.g. android:label="2026") must stay String when not @/?
-    if format == AttributeValueFormat::StringOrReference {
-        let str_idx = pool.intern(value);
-        return TypedResourceValue::new(ResourceValueType::String, str_idx);
-    }
-
-    // 4. Hex color literals
-    if value.starts_with('#') {
-        if let Some(color) = parse_color(value) {
-            return TypedResourceValue::new(ResourceValueType::IntColorArgb8, color);
-        }
-    }
-
-    // 5. Layout dimension constants
-    if value == "match_parent" || value == "fill_parent" {
-        return TypedResourceValue::new(ResourceValueType::IntDec, 0xffff_ffff);
-    }
-    if value == "wrap_content" {
-        return TypedResourceValue::new(ResourceValueType::IntDec, 0xffff_fffe);
-    }
-
-    // 6. Dimension units (dp, sp, px, pt, in, mm)
-    if let Some(dimen) = parse_dimension(value) {
-        return TypedResourceValue::new(ResourceValueType::Dimension, dimen);
-    }
-
-    // 7. Booleans
-    if value == "true" {
-        return TypedResourceValue::new(ResourceValueType::IntBoolean, 0xffff_ffff);
-    }
-    if value == "false" {
-        return TypedResourceValue::new(ResourceValueType::IntBoolean, 0);
-    }
-
-    // 8. Hex and decimal numbers
-    if let Some(hex) = value
-        .strip_prefix("0x")
-        .and_then(|h| u32::from_str_radix(h, 16).ok())
-    {
-        return TypedResourceValue::new(ResourceValueType::IntHex, hex);
-    }
-    if let Ok(num) = value.parse::<i32>() {
-        return TypedResourceValue::new(ResourceValueType::IntDec, num as u32);
-    }
-
-    // 9. Floating point numbers
-    if value.contains('.') {
-        if let Ok(f) = value.parse::<f32>() {
-            return TypedResourceValue::new(ResourceValueType::Float, f.to_bits());
-        }
-    }
-
-    // 10. Pipe-delimited flags or enum values
-    if value.contains('|') {
-        let mut flag_data = 0u32;
-        let mut matched = false;
-        for part in value.split('|') {
-            let flag = part.trim();
-            if let Ok(entry) = table.entry_by_ref(ResourceIdentifierReference::id(flag)) {
-                if let Ok(attr_entry) = table.entry_by_ref(ResourceIdentifierReference::attr(name))
-                {
-                    if let Some(val) = attr_entry.lookup_value(entry.id()) {
-                        flag_data |= val.data_payload;
-                        matched = true;
-                        continue;
+        for c in &chunks {
+            if let AndroidChunk::XmlStartElement(_, _, attrs) = c {
+                for attr in attrs {
+                    if attr.typed_value_entry.data_type_tag == ResourceValueType::String as u8 {
+                        assert!(attr.raw_string_index >= 0);
+                    } else {
+                        assert_eq!(attr.raw_string_index, -1);
                     }
                 }
             }
-            if let Some(val) = lookup_manifest_flag(name, flag) {
-                flag_data |= val;
-                matched = true;
-            }
         }
-        if matched {
-            return TypedResourceValue::new(ResourceValueType::IntHex, flag_data);
-        }
-    } else {
-        if let Ok(entry) = table.entry_by_ref(ResourceIdentifierReference::id(value)) {
-            if let Ok(attr_entry) = table.entry_by_ref(ResourceIdentifierReference::attr(name)) {
-                if let Some(val) = attr_entry.lookup_value(entry.id()) {
-                    return val;
-                }
-            }
-        }
-        if let Some(val) = lookup_manifest_enum(name, value) {
-            return TypedResourceValue::new(ResourceValueType::IntDec, val);
-        }
-        if let Some(val) = lookup_manifest_flag(name, value) {
-            return TypedResourceValue::new(ResourceValueType::IntHex, val);
-        }
-    }
-
-    // 11. Fallback to interned string
-    let str_idx = pool.intern(value);
-    TypedResourceValue::new(ResourceValueType::String, str_idx)
-}
-
-fn parse_color(val: &str) -> Option<u32> {
-    let hex = val.strip_prefix('#')?;
-    if !hex.is_ascii() {
-        return None;
-    }
-    match hex.len() {
-        3 => {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()?;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()?;
-            Some(
-                0xff00_0000
-                    | ((r as u32 * 0x11) << 16)
-                    | ((g as u32 * 0x11) << 8)
-                    | (b as u32 * 0x11),
-            )
-        }
-        4 => {
-            let a = u8::from_str_radix(&hex[0..1], 16).ok()?;
-            let r = u8::from_str_radix(&hex[1..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..3], 16).ok()?;
-            let b = u8::from_str_radix(&hex[3..4], 16).ok()?;
-            Some(
-                ((a as u32 * 0x11) << 24)
-                    | ((r as u32 * 0x11) << 16)
-                    | ((g as u32 * 0x11) << 8)
-                    | (b as u32 * 0x11),
-            )
-        }
-        6 => {
-            let rgb = u32::from_str_radix(hex, 16).ok()?;
-            Some(0xff00_0000 | rgb)
-        }
-        8 => u32::from_str_radix(hex, 16).ok(),
-        _ => None,
-    }
-}
-
-fn parse_dimension(val: &str) -> Option<u32> {
-    const UNITS: &[(&str, u32)] = &[
-        ("dip", 1),
-        ("dp", 1),
-        ("sp", 2),
-        ("pt", 3),
-        ("in", 4),
-        ("mm", 5),
-        ("px", 0),
-    ];
-
-    let val = val.trim();
-    for &(suffix, unit_code) in UNITS {
-        if let Some(num_str) = val.strip_suffix(suffix) {
-            if let Ok(num) = num_str.trim().parse::<f32>() {
-                let (mantissa, radix) = if (num - num.trunc()).abs() < 1e-5 || num.abs() >= 32768.0
-                {
-                    (num.round() as i32, 0u32) // COMPLEX_RADIX_23p0
-                } else if num.abs() < 128.0 {
-                    ((num * 32768.0).round() as i32, 2u32) // COMPLEX_RADIX_8p15
-                } else {
-                    ((num * 128.0).round() as i32, 1u32) // COMPLEX_RADIX_16p7
-                };
-                let packed = (((mantissa as u32) & 0x00ff_ffff) << 8) | (radix << 4) | unit_code;
-                return Some(packed);
-            }
-        }
-    }
-    None
-}
-
-fn lookup_manifest_flag(attr_name: &str, flag_name: &str) -> Option<u32> {
-    if attr_name == "protectionLevel" {
-        match flag_name {
-            "normal" => Some(0x0),
-            "dangerous" => Some(0x1),
-            "signature" => Some(0x2),
-            "signatureOrSystem" => Some(0x3),
-            "privileged" | "system" => Some(0x10),
-            "development" => Some(0x20),
-            "appop" => Some(0x40),
-            "pre23" => Some(0x80),
-            "installer" => Some(0x100),
-            "verifier" => Some(0x200),
-            "preinstalled" => Some(0x400),
-            "setup" => Some(0x800),
-            "instant" => Some(0x1000),
-            "runtime" => Some(0x2000),
-            "oem" => Some(0x4000),
-            "custom" => Some(0x8000),
-            "vendorPrivileged" => Some(0x10000),
-            "companion" => Some(0x80000),
-            "retailDemo" => Some(0x1000000),
-            "recents" => Some(0x2000000),
-            "role" => Some(0x4000000),
-            "knownSigner" => Some(0x8000000),
-            _ => None,
-        }
-    } else if attr_name == "configChanges" {
-        match flag_name {
-            "mcc" => Some(0x0001),
-            "mnc" => Some(0x0002),
-            "locale" => Some(0x0004),
-            "touchscreen" => Some(0x0008),
-            "keyboard" => Some(0x0010),
-            "keyboardHidden" => Some(0x0020),
-            "navigation" => Some(0x0040),
-            "orientation" => Some(0x0080),
-            "screenLayout" => Some(0x0100),
-            "uiMode" => Some(0x0200),
-            "screenSize" => Some(0x0400),
-            "smallestScreenSize" => Some(0x0800),
-            "density" => Some(0x1000),
-            "layoutDirection" => Some(0x2000),
-            "colorMode" => Some(0x4000),
-            "fontScale" => Some(0x4000_0000),
-            _ => None,
-        }
-    } else if attr_name == "windowSoftInputMode" {
-        match flag_name {
-            "stateUnspecified" => Some(0),
-            "stateUnchanged" => Some(1),
-            "stateHidden" => Some(2),
-            "stateAlwaysHidden" => Some(3),
-            "stateVisible" => Some(4),
-            "stateAlwaysVisible" => Some(5),
-            "adjustUnspecified" => Some(0x00),
-            "adjustResize" => Some(0x10),
-            "adjustPan" => Some(0x20),
-            "adjustNothing" => Some(0x30),
-            _ => None,
-        }
-    } else {
-        None
-    }
-}
-
-fn lookup_manifest_enum(attr_name: &str, enum_name: &str) -> Option<u32> {
-    if attr_name == "protectionLevel" {
-        match enum_name {
-            "normal" => Some(0),
-            "dangerous" => Some(1),
-            "signature" => Some(2),
-            "signatureOrSystem" => Some(3),
-            _ => None,
-        }
-    } else if attr_name == "launchMode" {
-        match enum_name {
-            "standard" => Some(0),
-            "singleTop" => Some(1),
-            "singleTask" => Some(2),
-            "singleInstance" => Some(3),
-            "singleInstancePerTask" => Some(4),
-            _ => None,
-        }
-    } else if attr_name == "screenOrientation" {
-        match enum_name {
-            "unspecified" => Some(0xffff_ffff),
-            "landscape" => Some(0),
-            "portrait" => Some(1),
-            "user" => Some(2),
-            "behind" => Some(3),
-            "sensor" => Some(4),
-            "nosensor" => Some(5),
-            "sensorLandscape" => Some(6),
-            "sensorPortrait" => Some(7),
-            "reverseLandscape" => Some(8),
-            "reversePortrait" => Some(9),
-            "fullSensor" => Some(10),
-            "userLandscape" => Some(11),
-            "userPortrait" => Some(12),
-            "fullUser" => Some(13),
-            "locked" => Some(14),
-            _ => None,
-        }
-    } else if attr_name == "windowSoftInputMode" {
-        match enum_name {
-            "stateUnspecified" => Some(0),
-            "stateUnchanged" => Some(1),
-            "stateHidden" => Some(2),
-            "stateAlwaysHidden" => Some(3),
-            "stateVisible" => Some(4),
-            "stateAlwaysVisible" => Some(5),
-            "adjustUnspecified" => Some(0x00),
-            "adjustResize" => Some(0x10),
-            "adjustPan" => Some(0x20),
-            "adjustNothing" => Some(0x30),
-            _ => None,
-        }
-    } else {
-        None
-    }
-}
-
-/// Resolves a manifest flag or enum attribute string (including pipe-delimited bitmasks)
-/// into `(is_hex_flag, value)` for shared use by AXML and AAB protobuf encoders.
-pub(crate) fn resolve_manifest_flag_or_enum(attr_name: &str, value: &str) -> Option<(bool, u32)> {
-    if value.contains('|') {
-        let mut flag_data = 0u32;
-        let mut matched = false;
-        for part in value.split('|') {
-            if let Some(val) = lookup_manifest_flag(attr_name, part.trim()) {
-                flag_data |= val;
-                matched = true;
-            }
-        }
-        if matched {
-            Some((true, flag_data))
-        } else {
-            None
-        }
-    } else if let Some(val) = lookup_manifest_enum(attr_name, value) {
-        Some((false, val))
-    } else {
-        lookup_manifest_flag(attr_name, value).map(|val| (true, val))
+        Ok(())
     }
 }

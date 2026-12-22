@@ -25,7 +25,7 @@ impl AabAudit {
 
         for i in 0..zip.len() {
             let entry = zip.by_index(i)?;
-            let name = entry.name().to_string();
+            let name = entry.name()?.into_owned();
             let compression = entry.compression();
 
             if compression == zip::CompressionMethod::Stored {

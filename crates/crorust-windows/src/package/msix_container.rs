@@ -1,16 +1,19 @@
-use super::block_map::{deflate_blocks_sync_flush, MsixBlockMapBuilder};
+use super::block_map::{
+    deflate_blocks_sync_flush_with_algorithm, MsixBlockMapBuilder, MsixDigestAlgorithm,
+};
 use super::manifest::WindowsPackageManifestDocument;
 use super::msix_zip::{MsixZipWriter, ZIP_METHOD_DEFLATED, ZIP_METHOD_STORED};
 use super::opc::OpcContentTypesBuilder;
+#[cfg(feature = "experimental-mrm")]
 use crate::mrm::MrmPriPackageBuilder;
-use crate::security::{compute_authenticode_envelope, AuthenticodeDigests};
-use anyhow::{Context, Result};
+use crate::security::{compute_authenticode_envelope_with_tsa, AuthenticodeDigests};
+use anyhow::{bail, ensure, Context, Result};
+use crorust_common::crypto::cms::{strip_der_tlv_header, TsaTransportCallback};
 use crorust_common::identity_keypair::DEFAULT_DEBUG_PEM;
 use crorust_common::{
-    atomic_replace_file, normalize_zip_entry_path, ArchiveEntryOptions, BoundaryZipArchive,
+    atomic_replace_file, normalize_zip_entry_path, unique_temp_path, ArchiveEntryOptions,
     IdentityKeypair, TempPathGuard,
 };
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
@@ -89,11 +92,17 @@ type IconVariantGroup = (String, String, Vec<ScaledIconEntry>);
 pub struct WindowsPackageContainer {
     manifest: WindowsPackageManifestDocument,
     path: PathBuf,
+    staging_path: PathBuf,
+    // `zip` must be declared before `staging_guard` so the file handle is closed
+    // before `TempPathGuard::drop` deletes the staging file (required on Windows).
     zip: Option<MsixZipWriter>,
+    staging_guard: TempPathGuard,
     content_types: OpcContentTypesBuilder,
     block_map: MsixBlockMapBuilder,
+    digest_algorithm: MsixDigestAlgorithm,
     icon_variants: Vec<IconVariantGroup>,
     has_pri: bool,
+    #[cfg(feature = "experimental-mrm")]
     emit_experimental_pri: bool,
     compress: bool,
     icon_cache_dir: Option<PathBuf>,
@@ -105,18 +114,35 @@ impl WindowsPackageContainer {
         manifest: WindowsPackageManifestDocument,
         compress: bool,
     ) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let zip = MsixZipWriter::create(&path)?;
+        Self::new_with_algorithm(path, manifest, compress, MsixDigestAlgorithm::Sha256)
+    }
+
+    pub fn new_with_algorithm(
+        path: PathBuf,
+        manifest: WindowsPackageManifestDocument,
+        compress: bool,
+        digest_algorithm: MsixDigestAlgorithm,
+    ) -> Result<Self> {
+        let parent_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent_dir)?;
+        let staging_path = unique_temp_path(parent_dir, ".msix-stage");
+        let staging_guard = TempPathGuard::new(staging_path.clone());
+        let zip = MsixZipWriter::create(&staging_path)?;
 
         Ok(Self {
             manifest,
+            staging_path,
             zip: Some(zip),
+            staging_guard,
             content_types: OpcContentTypesBuilder::default(),
-            block_map: MsixBlockMapBuilder::new(),
+            block_map: MsixBlockMapBuilder::new_with_algorithm(digest_algorithm),
+            digest_algorithm,
             icon_variants: Vec::new(),
             has_pri: false,
+            #[cfg(feature = "experimental-mrm")]
             emit_experimental_pri: false,
             path,
             compress,
@@ -128,6 +154,7 @@ impl WindowsPackageContainer {
     /// finalization. Disabled by default so Windows `AppXDeployment-Server` resolves
     /// single-scale assets via relative paths in `AppxManifest.xml` instead of rejecting
     /// a non-MakePri PRI table.
+    #[cfg(feature = "experimental-mrm")]
     pub fn set_emit_experimental_pri(&mut self, emit: bool) {
         self.emit_experimental_pri = emit;
     }
@@ -225,6 +252,7 @@ impl WindowsPackageContainer {
         Ok(())
     }
 
+    #[cfg(feature = "experimental-mrm")]
     pub fn generate_pri(&mut self) -> Result<()> {
         let mut builder = MrmPriPackageBuilder::new("App");
         for (scope, file_name, candidates) in &self.icon_variants {
@@ -242,9 +270,26 @@ impl WindowsPackageContainer {
         dest: &Path,
         opts: ArchiveEntryOptions,
     ) -> Result<()> {
-        let data = std::fs::read(source)
-            .with_context(|| format!("Failed reading MSIX payload file `{}`", source.display()))?;
-        self.add_data(dest, &data, opts)
+        let zip_name = normalize_zip_entry_path(dest)?;
+        let norm_path = Path::new(&zip_name);
+        if norm_path == Path::new("resources.pri") {
+            self.has_pri = true;
+        }
+        self.content_types.register_path(norm_path);
+        let mut src = File::open(source)
+            .with_context(|| format!("Failed opening MSIX payload file `{}`", source.display()))?;
+        let zip = self.zip.as_mut().context("MSIX archive sink is closed")?;
+        let compress = self.compress && opts == ArchiveEntryOptions::Compressed;
+        let (uncompressed_size, lfh_size, blocks) =
+            zip.write_streamed_entry(&zip_name, &mut src, compress, self.digest_algorithm, true)?;
+        if compress && uncompressed_size > 0 {
+            self.block_map
+                .add_compressed_entry(norm_path, uncompressed_size, lfh_size, blocks);
+        } else {
+            self.block_map
+                .add_stored_entry_blocks(norm_path, uncompressed_size, lfh_size, blocks);
+        }
+        Ok(())
     }
 
     pub fn add_data(&mut self, dest: &Path, data: &[u8], opts: ArchiveEntryOptions) -> Result<()> {
@@ -261,6 +306,7 @@ impl WindowsPackageContainer {
             &zip_name,
             data,
             compress,
+            self.digest_algorithm,
             Some((&mut self.block_map, norm_path)),
         )
     }
@@ -280,10 +326,14 @@ impl WindowsPackageContainer {
         current_dir: &Path,
         opts: ArchiveEntryOptions,
     ) -> Result<()> {
-        for entry in std::fs::read_dir(current_dir)
+        let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(current_dir)
             .with_context(|| format!("Reading MSIX directory tree `{}`", current_dir.display()))?
-        {
-            let item = entry?;
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| {
+                format!("Iterating MSIX directory tree `{}`", current_dir.display())
+            })?;
+        entries.sort_by_key(|e| e.file_name());
+        for item in entries {
             let sub_name = item.file_name();
             let source_child = item.path();
             let dest_child = dest_prefix.join(&sub_name);
@@ -311,10 +361,12 @@ impl WindowsPackageContainer {
             return Ok(());
         }
 
-        for entry in std::fs::read_dir(current_dir)
+        let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(current_dir)
             .with_context(|| format!("Scanning Windows asset tree `{}`", current_dir.display()))?
-        {
-            let item = entry?;
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("Iterating Windows asset tree `{}`", current_dir.display()))?;
+        entries.sort_by_key(|e| e.file_name());
+        for item in entries {
             let disk_path = item.path();
             let ftype = item.file_type()?;
 
@@ -344,7 +396,16 @@ impl WindowsPackageContainer {
         Ok(())
     }
 
-    pub fn finalize_package(mut self, signer: Option<IdentityKeypair>) -> Result<()> {
+    pub fn finalize_package(self, signer: Option<IdentityKeypair>) -> Result<()> {
+        self.finalize_package_with_tsa(signer, None)
+    }
+
+    pub fn finalize_package_with_tsa(
+        mut self,
+        signer: Option<IdentityKeypair>,
+        tsa_client: Option<TsaTransportCallback<'_>>,
+    ) -> Result<()> {
+        #[cfg(feature = "experimental-mrm")]
         if self.emit_experimental_pri && !self.has_pri && !self.icon_variants.is_empty() {
             self.generate_pri()?;
         }
@@ -375,14 +436,36 @@ impl WindowsPackageContainer {
 
         let signing_key = match signer {
             Some(s) => s,
-            None => IdentityKeypair::new(DEBUG_PEM)
-                .context("Failed initializing embedded debug signer")?,
+            None => {
+                tracing::warn!(
+                    "No Windows signing identity configured; falling back to built-in debug certificate"
+                );
+                IdentityKeypair::new(DEBUG_PEM)
+                    .context("Failed initializing embedded debug signer")?
+            }
         };
 
-        let cert_dn = signing_key.subject_dn().to_string();
-        self.manifest.identity.publisher.get_or_insert(cert_dn);
+        // Fail fast if the signer's required HashMethod disagrees with how the block map was built.
+        let _ = self.digest_algorithm.cms_signing_algorithm(&signing_key)?;
+
+        let cert_dn =
+            format_windows_x500_dn(&signing_key.x509_certificate().tbs_certificate.subject);
+        match self.manifest.identity.publisher {
+            Some(ref declared_publisher) => {
+                ensure!(
+                    declared_publisher == &cert_dn,
+                    "MSIX Publisher mismatch (would fail Windows install with 0x80073CF0): \
+                     manifest Identity Publisher is `{declared_publisher}`, \
+                     but signing certificate Subject DN is `{cert_dn}`"
+                );
+            }
+            None => {
+                self.manifest.identity.publisher = Some(cert_dn);
+            }
+        }
 
         let mut archive = self.zip.take().context("MSIX archive sink is closed")?;
+        let alg = self.digest_algorithm;
 
         let manifest_xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>{}",
@@ -395,38 +478,46 @@ impl WindowsPackageContainer {
             PACKAGE_MANIFEST_PART,
             manifest_xml.as_bytes(),
             self.compress,
+            alg,
             Some((&mut self.block_map, manifest_path)),
         )?;
 
         // Per Microsoft's APPX/MSIX spec, [Content_Types].xml is authenticated via AXCT
         // and MUST NOT be listed in AppxBlockMap.xml.
         let bm_bytes = self.block_map.finish().to_xml_string()?;
-        let bm_digest = Sha256::digest(bm_bytes.as_bytes());
+        let bm_digest = alg.hash_bytes(bm_bytes.as_bytes());
         write_msix_entry(
             &mut archive,
             PACKAGE_BLOCK_MAP_PART,
             bm_bytes.as_bytes(),
             self.compress,
+            alg,
             None,
         )?;
 
         let ct_bytes = self.content_types.finish().to_xml_string()?;
-        let ct_digest = Sha256::digest(ct_bytes.as_bytes());
+        let ct_digest = alg.hash_bytes(ct_bytes.as_bytes());
         write_msix_entry(
             &mut archive,
             OPC_CONTENT_TYPES_PART,
             ct_bytes.as_bytes(),
             self.compress,
+            alg,
             None,
         )?;
 
         sign_and_finish_writer(
             archive,
             &signing_key,
-            bm_digest.into(),
-            ct_digest.into(),
+            alg,
+            bm_digest,
+            ct_digest,
             self.compress,
-        )
+            tsa_client,
+        )?;
+        atomic_replace_file(&self.staging_path, &self.path)?;
+        self.staging_guard.disarm();
+        Ok(())
     }
 
     pub fn repackage_binaries(
@@ -435,51 +526,180 @@ impl WindowsPackageContainer {
         signer: Option<IdentityKeypair>,
         compress: bool,
     ) -> Result<()> {
-        let staging_path = msix_path.with_extension(format!("msix.repack.{}", std::process::id()));
+        Self::repackage_binaries_with_tsa(msix_path, updated_binaries, signer, compress, None)
+    }
+
+    /// Single-pass streaming binary update: streams unchanged entries directly from `msix_path`
+    /// and replacement files from disk into `MsixZipWriter`, recomputing `AppxBlockMap.xml`,
+    /// `[Content_Types].xml`, and `AppxSignature.p7x` without an intermediate ZIP or full-file RAM buffering.
+    pub fn repackage_binaries_with_tsa(
+        msix_path: &Path,
+        updated_binaries: &[(&Path, String)],
+        signer: Option<IdentityKeypair>,
+        compress: bool,
+        tsa_client: Option<TsaTransportCallback<'_>>,
+    ) -> Result<()> {
+        let signing_key = match signer {
+            Some(s) => s,
+            None => {
+                tracing::warn!(
+                    "No Windows signing identity configured; falling back to built-in debug certificate"
+                );
+                IdentityKeypair::new(DEBUG_PEM)
+                    .context("Failed initializing embedded debug signer")?
+            }
+        };
+        let alg = MsixDigestAlgorithm::from_signer(&signing_key);
+        let cert_dn =
+            format_windows_x500_dn(&signing_key.x509_certificate().tbs_certificate.subject);
+
+        let parent_dir = msix_path.parent().unwrap_or_else(|| Path::new("."));
+        let staging_path = unique_temp_path(parent_dir, ".msix-repack");
         let mut staging_guard = TempPathGuard::new(staging_path.clone());
         {
             let src_file = File::open(msix_path).with_context(|| {
                 format!("Failed to open existing MSIX `{}`", msix_path.display())
             })?;
             let mut archive = ZipArchive::new(src_file)?;
-            let mut new_zip = BoundaryZipArchive::new(&staging_path, compress)?;
+            let mut new_zip = MsixZipWriter::create(&staging_path)?;
+            let mut content_types = OpcContentTypesBuilder::default();
+            let mut block_map = MsixBlockMapBuilder::new_with_algorithm(alg);
+            let mut saw_appx_manifest = false;
 
-            let mut updated_names =
+            let mut updated_names_lower =
                 std::collections::HashSet::with_capacity(updated_binaries.len());
-            for (_, name) in updated_binaries {
+            let mut normalized_updates = Vec::with_capacity(updated_binaries.len());
+            for (src_path, name) in updated_binaries {
                 let slash_name = name.replace('\\', "/");
                 let norm = normalize_zip_entry_path(Path::new(&slash_name))?;
-                updated_names.insert(norm);
+                ensure!(
+                    !norm.eq_ignore_ascii_case(PACKAGE_BLOCK_MAP_PART)
+                        && !norm.eq_ignore_ascii_case(OPC_CONTENT_TYPES_PART)
+                        && !norm.eq_ignore_ascii_case(PACKAGE_SIGNATURE_PART),
+                    "Cannot replace synthesized MSIX metadata part `{norm}` via repackage_binaries"
+                );
+                let norm_lower = norm.to_ascii_lowercase();
+                ensure!(
+                    updated_names_lower.insert(norm_lower),
+                    "Duplicate replacement target path in MSIX repackage: `{norm}`"
+                );
+                normalized_updates.push((*src_path, norm));
             }
 
+            let mut written_names_lower = std::collections::HashSet::new();
             for i in 0..archive.len() {
-                let name = {
+                let (raw_name, is_file) = {
                     let entry = archive.by_index_raw(i)?;
-                    entry.name().to_string()
+                    (entry.name()?.into_owned(), entry.is_file())
                 };
-
-                if updated_names.contains(&name)
-                    || name == PACKAGE_BLOCK_MAP_PART
-                    || name == OPC_CONTENT_TYPES_PART
-                    || name == PACKAGE_SIGNATURE_PART
-                {
+                if !is_file {
                     continue;
                 }
 
-                let entry = archive.by_index_raw(i)?;
-                new_zip.add_zip_file(entry)?;
+                let src_slash = raw_name.replace('\\', "/");
+                let name = normalize_zip_entry_path(Path::new(&src_slash))?;
+                let name_lower = name.to_ascii_lowercase();
+
+                if updated_names_lower.contains(&name_lower)
+                    || name.eq_ignore_ascii_case(PACKAGE_BLOCK_MAP_PART)
+                    || name.eq_ignore_ascii_case(OPC_CONTENT_TYPES_PART)
+                    || name.eq_ignore_ascii_case(PACKAGE_SIGNATURE_PART)
+                {
+                    continue;
+                }
+                ensure!(
+                    written_names_lower.insert(name_lower),
+                    "Duplicate normalized entry `{name}` in input MSIX archive"
+                );
+
+                let mut entry = archive.by_index(i)?;
+                let entry_path = Path::new(&name);
+                content_types.register_path(entry_path);
+                let (uncompressed_size, lfh_size, blocks) =
+                    if name.eq_ignore_ascii_case(PACKAGE_MANIFEST_PART) {
+                        let manifest_bytes = read_bounded_appx_manifest(&mut entry)?;
+                        validate_appx_manifest_publisher(&manifest_bytes, &cert_dn)?;
+                        saw_appx_manifest = true;
+                        let mut cursor = std::io::Cursor::new(&manifest_bytes);
+                        new_zip.write_streamed_entry(&name, &mut cursor, compress, alg, true)?
+                    } else {
+                        new_zip.write_streamed_entry(&name, &mut entry, compress, alg, true)?
+                    };
+                if compress && uncompressed_size > 0 {
+                    block_map.add_compressed_entry(entry_path, uncompressed_size, lfh_size, blocks);
+                } else {
+                    block_map.add_stored_entry_blocks(
+                        entry_path,
+                        uncompressed_size,
+                        lfh_size,
+                        blocks,
+                    );
+                }
             }
 
-            for (src_path, dest_name) in updated_binaries {
-                let slash_name = dest_name.replace('\\', "/");
-                let norm = normalize_zip_entry_path(Path::new(&slash_name))?;
-                new_zip.add_file(src_path, Path::new(&norm), ArchiveEntryOptions::Compressed)?;
+            for (src_path, norm) in normalized_updates {
+                let entry_path = Path::new(&norm);
+                content_types.register_path(entry_path);
+                let mut src = File::open(src_path).with_context(|| {
+                    format!("Failed opening replacement binary `{}`", src_path.display())
+                })?;
+                let (uncompressed_size, lfh_size, blocks) =
+                    if norm.eq_ignore_ascii_case(PACKAGE_MANIFEST_PART) {
+                        let manifest_bytes = read_bounded_appx_manifest(&mut src)?;
+                        validate_appx_manifest_publisher(&manifest_bytes, &cert_dn)?;
+                        saw_appx_manifest = true;
+                        let mut cursor = std::io::Cursor::new(&manifest_bytes);
+                        new_zip.write_streamed_entry(&norm, &mut cursor, compress, alg, true)?
+                    } else {
+                        new_zip.write_streamed_entry(&norm, &mut src, compress, alg, true)?
+                    };
+                if compress && uncompressed_size > 0 {
+                    block_map.add_compressed_entry(entry_path, uncompressed_size, lfh_size, blocks);
+                } else {
+                    block_map.add_stored_entry_blocks(
+                        entry_path,
+                        uncompressed_size,
+                        lfh_size,
+                        blocks,
+                    );
+                }
             }
 
-            new_zip.finish()?;
+            ensure!(saw_appx_manifest, "Input MSIX is missing AppxManifest.xml");
+
+            let bm_xml = block_map.finish().to_xml_string()?;
+            let bm_digest = alg.hash_bytes(bm_xml.as_bytes());
+            write_msix_entry(
+                &mut new_zip,
+                PACKAGE_BLOCK_MAP_PART,
+                bm_xml.as_bytes(),
+                compress,
+                alg,
+                None,
+            )?;
+
+            let ct_xml = content_types.finish().to_xml_string()?;
+            let ct_digest = alg.hash_bytes(ct_xml.as_bytes());
+            write_msix_entry(
+                &mut new_zip,
+                OPC_CONTENT_TYPES_PART,
+                ct_xml.as_bytes(),
+                compress,
+                alg,
+                None,
+            )?;
+
+            sign_and_finish_writer(
+                new_zip,
+                &signing_key,
+                alg,
+                bm_digest,
+                ct_digest,
+                compress,
+                tsa_client,
+            )?;
         }
 
-        Self::sign_package_file(&staging_path, signer, compress)?;
         atomic_replace_file(&staging_path, msix_path)?;
         staging_guard.disarm();
         Ok(())
@@ -490,84 +710,135 @@ impl WindowsPackageContainer {
         signer: Option<IdentityKeypair>,
         compress: bool,
     ) -> Result<()> {
-        let signing_key = match signer {
-            Some(s) => s,
-            None => IdentityKeypair::new(DEBUG_PEM)
-                .context("Failed initializing embedded debug signer")?,
-        };
+        Self::sign_package_file_with_tsa(path, signer, compress, None)
+    }
 
-        let staging_path = path.with_extension(format!("msix.resign.{}", std::process::id()));
-        let mut staging_guard = TempPathGuard::new(staging_path.clone());
+    pub fn sign_package_file_with_tsa(
+        path: &Path,
+        signer: Option<IdentityKeypair>,
+        compress: bool,
+        tsa_client: Option<TsaTransportCallback<'_>>,
+    ) -> Result<()> {
+        Self::repackage_binaries_with_tsa(path, &[], signer, compress, tsa_client)
+    }
+}
+
+const MAX_APPX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_bounded_appx_manifest<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
+    let mut manifest_bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_APPX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut manifest_bytes)?;
+    ensure!(
+        manifest_bytes.len() as u64 <= MAX_APPX_MANIFEST_BYTES,
+        "AppxManifest.xml exceeds maximum allowed size ({MAX_APPX_MANIFEST_BYTES} bytes)"
+    );
+    Ok(manifest_bytes)
+}
+
+fn validate_appx_manifest_publisher(manifest_bytes: &[u8], expected_publisher: &str) -> Result<()> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_reader(manifest_bytes);
+    let mut buf = Vec::new();
+    loop {
+        match reader
+            .read_event_into(&mut buf)
+            .context("Failed parsing AppxManifest.xml")?
         {
-            let src_file = File::open(path)?;
-            let mut archive = ZipArchive::new(src_file)?;
-            let mut new_zip = MsixZipWriter::create(&staging_path)?;
-            let mut content_types = OpcContentTypesBuilder::default();
-            let mut block_map = MsixBlockMapBuilder::new();
-
-            for i in 0..archive.len() {
-                let (name, is_file) = {
-                    let entry = archive.by_index_raw(i)?;
-                    (entry.name().to_string(), entry.is_file())
-                };
-
-                if name == PACKAGE_BLOCK_MAP_PART
-                    || name == OPC_CONTENT_TYPES_PART
-                    || name == PACKAGE_SIGNATURE_PART
-                {
-                    continue;
-                }
-
-                if is_file {
-                    let mut data = Vec::new();
-                    {
-                        let mut entry = archive.by_index(i)?;
-                        entry.read_to_end(&mut data)?;
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "Identity" => {
+                for attr in e.attributes() {
+                    let attr = attr.context("Malformed attribute in AppxManifest.xml Identity")?;
+                    if attr.key.local_name().as_ref() == "Publisher" {
+                        let declared_publisher = attr
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            .context("Failed decoding Identity/@Publisher in AppxManifest.xml")?;
+                        ensure!(
+                            declared_publisher.as_ref() == expected_publisher,
+                            "MSIX Publisher mismatch (would fail Windows install with 0x80073CF0): \
+                             manifest Identity Publisher is `{declared_publisher}`, \
+                             but signing certificate Subject DN is `{expected_publisher}`"
+                        );
+                        return Ok(());
                     }
-                    let entry_path = Path::new(&name);
-                    content_types.register_path(entry_path);
-                    write_msix_entry(
-                        &mut new_zip,
-                        &name,
-                        &data,
-                        compress,
-                        Some((&mut block_map, entry_path)),
-                    )?;
                 }
+                bail!("AppxManifest.xml Identity element is missing required Publisher attribute");
             }
-
-            let bm_xml = block_map.finish().to_xml_string()?;
-            let bm_digest = Sha256::digest(bm_xml.as_bytes());
-            write_msix_entry(
-                &mut new_zip,
-                PACKAGE_BLOCK_MAP_PART,
-                bm_xml.as_bytes(),
-                compress,
-                None,
-            )?;
-
-            let ct_xml = content_types.finish().to_xml_string()?;
-            let ct_digest = Sha256::digest(ct_xml.as_bytes());
-            write_msix_entry(
-                &mut new_zip,
-                OPC_CONTENT_TYPES_PART,
-                ct_xml.as_bytes(),
-                compress,
-                None,
-            )?;
-
-            sign_and_finish_writer(
-                new_zip,
-                &signing_key,
-                bm_digest.into(),
-                ct_digest.into(),
-                compress,
-            )?;
+            Event::Eof => break,
+            _ => {}
         }
+        buf.clear();
+    }
+    bail!("AppxManifest.xml is missing required Identity element")
+}
 
-        atomic_replace_file(&staging_path, path)?;
-        staging_guard.disarm();
-        Ok(())
+/// Formats an X.509 RDN value using Windows `CertNameToStrW(CERT_X500_NAME_STR)` rules:
+/// quotes values containing `,`, `;`, `"`, `=`, `<`, `>`, `+`, `\r`, `\n`, leading `#`,
+/// or leading/trailing whitespace, doubling internal `"` characters.
+pub fn format_windows_x500_rdn_value(raw: &str) -> String {
+    let needs_quotes = raw.starts_with('#')
+        || raw.starts_with(char::is_whitespace)
+        || raw.ends_with(char::is_whitespace)
+        || raw.contains([',', ';', '"', '=', '<', '>', '+', '\r', '\n']);
+    if needs_quotes {
+        format!("\"{}\"", raw.replace('"', "\"\""))
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Formats an X.509 `Name` into the canonical Windows `CertNameToStrW(CERT_X500_NAME_STR)`
+/// string expected by `AppxManifest.xml`'s `Identity/@Publisher` attribute.
+pub fn format_windows_x500_dn(name: &rasn_pkix::Name) -> String {
+    let rasn_pkix::Name::RdnSequence(rdns) = name;
+    let mut parts = Vec::new();
+    for rdn in rdns.iter().rev() {
+        let mut rdn_attrs = Vec::new();
+        for atv in rdn.to_vec() {
+            let oid_arcs: &[u32] = atv.r#type.as_ref();
+            let attr_key = match oid_arcs {
+                [2, 5, 4, 3] => "CN".to_string(),
+                [2, 5, 4, 10] => "O".to_string(),
+                [2, 5, 4, 11] => "OU".to_string(),
+                [2, 5, 4, 7] => "L".to_string(),
+                [2, 5, 4, 8] => "S".to_string(),
+                [2, 5, 4, 6] => "C".to_string(),
+                [2, 5, 4, 9] => "STREET".to_string(),
+                [1, 2, 840, 113549, 1, 9, 1] => "E".to_string(),
+                [0, 9, 2342, 19200300, 100, 1, 25] => "DC".to_string(),
+                other => other
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("."),
+            };
+            let raw_val = decode_directory_string(atv.value.as_bytes());
+            let quoted = format_windows_x500_rdn_value(&raw_val);
+            rdn_attrs.push(format!("{attr_key}={quoted}"));
+        }
+        if !rdn_attrs.is_empty() {
+            parts.push(rdn_attrs.join("+"));
+        }
+    }
+    parts.join(", ")
+}
+
+fn decode_directory_string(der: &[u8]) -> String {
+    if let Ok(body) = strip_der_tlv_header(der) {
+        if der.first() == Some(&0x1E) && body.len() % 2 == 0 {
+            let u16s: Vec<u16> = body
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
+                .collect();
+            return String::from_utf16_lossy(&u16s);
+        }
+        String::from_utf8_lossy(body).into_owned()
+    } else {
+        String::from_utf8_lossy(der).into_owned()
     }
 }
 
@@ -576,11 +847,14 @@ fn write_msix_entry(
     zip_name: &str,
     data: &[u8],
     compress: bool,
+    algorithm: MsixDigestAlgorithm,
     block_map: Option<(&mut MsixBlockMapBuilder, &Path)>,
 ) -> Result<()> {
     let uncompressed_len = u32::try_from(data.len()).context("MSIX entry exceeds ZIP32 limits")?;
-    if compress {
-        let (deflated, crc32, blocks) = deflate_blocks_sync_flush(data)?;
+    // Per Microsoft MakeAppx/MSIX rules, 0-byte files have zero <Block> entries in
+    // AppxBlockMap.xml and must be stored uncompressed (comp=0) rather than deflated (comp=2).
+    if compress && !data.is_empty() {
+        let (deflated, crc32, blocks) = deflate_blocks_sync_flush_with_algorithm(data, algorithm)?;
         let lfh_size = archive.write_raw_entry(
             zip_name,
             ZIP_METHOD_DEFLATED,
@@ -607,13 +881,16 @@ fn write_msix_entry(
 fn sign_and_finish_writer(
     mut writer: MsixZipWriter,
     signer: &IdentityKeypair,
-    block_map_hash: [u8; 32],
-    content_types_hash: [u8; 32],
+    algorithm: MsixDigestAlgorithm,
+    block_map_hash: Vec<u8>,
+    content_types_hash: Vec<u8>,
     compress: bool,
+    tsa_client: Option<TsaTransportCallback<'_>>,
 ) -> Result<()> {
-    let (axpc, axcd) = writer.compute_axpc_axcd()?;
+    let (axpc, axcd) = writer.compute_axpc_axcd_with_algorithm(algorithm)?;
 
     let digest_spec = AuthenticodeDigests {
+        algorithm,
         axpc,
         axcd,
         axct: content_types_hash,
@@ -621,14 +898,18 @@ fn sign_and_finish_writer(
         axci: None,
     };
 
-    let p7x_envelope = compute_authenticode_envelope(signer, &digest_spec)
+    let p7x_envelope = compute_authenticode_envelope_with_tsa(signer, &digest_spec, tsa_client)
         .context("failed to generate MSIX AppxSignature.p7x block")?;
 
+    // Store AppxSignature.p7x uncompressed (matching jsign) to avoid Z_SYNC_FLUSH deflate
+    // artifacts in AppxSip.dll's signature reader.
+    let _ = compress;
     write_msix_entry(
         &mut writer,
         PACKAGE_SIGNATURE_PART,
         &p7x_envelope,
-        compress,
+        false,
+        algorithm,
         None,
     )?;
     writer.finish_into_file()?;
@@ -638,10 +919,7 @@ fn sign_and_finish_writer(
 fn synthesize_transparent_png(width: u32, height: u32) -> Result<Vec<u8>> {
     let img = image::RgbaImage::new(width, height);
     let mut buf = Vec::new();
-    img.write_to(
-        &mut std::io::Cursor::new(&mut buf),
-        image::ImageOutputFormat::Png,
-    )
-    .context("Failed encoding fallback transparent PNG for MSIX logo")?;
+    img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+        .context("Failed encoding fallback transparent PNG for MSIX logo")?;
     Ok(buf)
 }

@@ -46,3 +46,19 @@ crates/crorust-linux/assets/runtime-* -text -eol binary
 *.class -text -eol binary
 *.p7x -text -eol binary
 *.mobileprovision -text -eol binary
+
+# Certificates, keystores, and native static/object archives
+*.der -text -eol binary
+*.cer -text -eol binary
+*.crt -text -eol binary
+*.p7b -text -eol binary
+*.p7s -text -eol binary
+*.p12 -text -eol binary
+*.pfx -text -eol binary
+*.jks -text -eol binary
+*.keystore -text -eol binary
+*.a -text -eol binary
+*.lib -text -eol binary
+*.o -text -eol binary
+*.obj -text -eol binary
+*.rlib -text -eol binary

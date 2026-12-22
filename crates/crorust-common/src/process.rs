@@ -1,25 +1,23 @@
 use std::path::Path;
 use std::process::Command;
 
-/// Creates a cross-platform Command that correctly handles Windows batch files
-/// (.bat and .cmd) by routing through cmd.exe /C, while executing binary
-/// executables directly across all platforms without shell overhead.
+/// Creates a cross-platform `Command` that resolves extensionless Windows batch wrappers
+/// (`.cmd` / `.bat`) and passes `.bat`/`.cmd` paths directly to `Command::new` so Rust std's
+/// built-in CVE-2024-24576 ("BatBadBut") escaping applies safely.
 pub fn create_platform_command<P: AsRef<Path>>(binary_path: P) -> Command {
     let path = binary_path.as_ref();
-    let is_batch = cfg!(target_os = "windows")
-        && path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
-            .unwrap_or(false);
-
-    if is_batch {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(path);
-        cmd
-    } else {
-        Command::new(path)
+    #[cfg(windows)]
+    {
+        if path.extension().is_none() {
+            for ext in ["cmd", "bat"] {
+                let candidate = path.with_extension(ext);
+                if candidate.is_file() {
+                    return Command::new(candidate);
+                }
+            }
+        }
     }
+    Command::new(path)
 }
 
 #[cfg(test)]
@@ -29,11 +27,27 @@ mod tests {
     #[test]
     fn test_create_platform_command_batch_detection() {
         let cmd = create_platform_command(Path::new("test.bat"));
-        if cfg!(target_os = "windows") {
-            assert_eq!(cmd.get_program(), "cmd");
+        // Always delegate `.bat` directly to `Command::new` so Rust std's CVE-2024-24576
+        // escaping runs on Windows rather than bypassing it via manual `cmd /C`.
+        assert_eq!(cmd.get_program(), "test.bat");
+    }
+
+    #[test]
+    fn test_create_platform_command_bat_resolution_and_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let bat = dir.path().join("tool.cmd");
+        std::fs::write(&bat, "@echo off\r\necho %*\r\n").unwrap();
+
+        let mut cmd = create_platform_command(dir.path().join("tool"));
+        cmd.arg("hello & world | \"quoted\"");
+
+        if cfg!(windows) {
+            assert_eq!(cmd.get_program(), bat.as_os_str());
         } else {
-            assert_eq!(cmd.get_program(), "test.bat");
+            assert_eq!(cmd.get_program(), dir.path().join("tool").as_os_str());
         }
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args, vec!["hello & world | \"quoted\""]);
     }
 
     #[test]

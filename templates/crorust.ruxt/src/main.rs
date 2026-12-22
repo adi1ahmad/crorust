@@ -17,6 +17,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() {
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
+            "--smoke" | "--version" => {
+                println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+                return;
+            }
             "--profile" => {
                 #[cfg(feature = "puffin")]
                 start_puffin_server();

@@ -1,20 +1,174 @@
-#[cfg(feature = "platform-android")]
 pub mod android;
-#[cfg(feature = "platform-apple")]
 pub mod apple;
-#[cfg(feature = "platform-linux")]
 pub mod linux;
-#[cfg(feature = "platform-web")]
 pub mod web;
-#[cfg(feature = "platform-windows")]
 pub mod windows;
 
 use crate::core::env::SessionExecutionContext;
-use crate::core::target::{TargetOpt, TargetPlatform};
+use crate::core::target::{PackageFormat, SessionBuildTarget, TargetOpt, TargetPlatform};
 use crate::packaging_cache::{IncrementalDecision, PackagingStamp};
 use anyhow::Result;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+/// Enforces `AGENTS.md` Invariant 14: `--release` distribution artifacts that require
+/// cryptographic signing (`Apk`, `Aab`, `Msix`, `Ipa`, `Dmg`) must not silently fall back
+/// to the publicly committed `debug.pem`, unsigned DMGs, or ad-hoc IPAs unless the user
+/// explicitly opts in via the CLI-only `--allow-debug-signing` flag.
+pub fn enforce_release_signing_policy(target: &SessionBuildTarget) -> Result<()> {
+    if target.optimization_profile() != TargetOpt::Release || target.allow_debug_signing() {
+        return Ok(());
+    }
+
+    let format = target.package_format();
+    let has_signer = target.target_signer().is_some();
+
+    match format {
+        PackageFormat::Apk | PackageFormat::Aab => {
+            anyhow::ensure!(
+                has_signer,
+                "Refusing to sign a `--release` Android {format} with the publicly committed built-in debug key.\n\
+                 Provide a production signing key via `--pem <PATH>` or `CRORUST_PEM`.\n\
+                 For local testing or unsigned CI smoke builds, pass `--allow-debug-signing`."
+            );
+        }
+        PackageFormat::Msix => {
+            anyhow::ensure!(
+                has_signer,
+                "Refusing to sign a `--release` Windows MSIX with the publicly committed built-in debug certificate.\n\
+                 Provide a production Authenticode certificate/key via `--pem <PATH>` or `CRORUST_PEM`.\n\
+                 For local testing or unsigned CI smoke builds, pass `--allow-debug-signing`."
+            );
+        }
+        PackageFormat::Dmg => {
+            anyhow::ensure!(
+                has_signer,
+                "Refusing to package an unsigned `--release` macOS DMG.\n\
+                 Provide a Developer ID signing certificate/key via `--pem <PATH>` or `CRORUST_PEM`.\n\
+                 For local testing or unsigned CI smoke builds, pass `--allow-debug-signing`."
+            );
+        }
+        PackageFormat::Ipa => {
+            anyhow::ensure!(
+                has_signer,
+                "Refusing to package an ad-hoc `--release` iOS IPA.\n\
+                 Provide an Apple Distribution certificate/key via `--pem <PATH>` or `CRORUST_PEM` \
+                 and a provisioning profile via `--provisioning-profile <PATH>` or `CRORUST_PROVISIONING_PROFILE`.\n\
+                 For local testing or unsigned CI smoke builds, pass `--allow-debug-signing`."
+            );
+            anyhow::ensure!(
+                target.apple_provisioning_profile().is_some(),
+                "Refusing to package a `--release` iOS IPA without a mobileprovision profile.\n\
+                 Provide `--provisioning-profile <PATH>` or `CRORUST_PROVISIONING_PROFILE`.\n\
+                 For local testing or unsigned CI smoke builds, pass `--allow-debug-signing`."
+            );
+        }
+        PackageFormat::Appbundle
+        | PackageFormat::Appdir
+        | PackageFormat::Appimage
+        | PackageFormat::Exe
+        | PackageFormat::Web => {}
+    }
+
+    Ok(())
+}
+
+/// Builds a canonical byte payload covering the merged `ManifestConfig` plus all
+/// packaging-relevant CLI target options so `PackagingStamp` invalidates whenever
+/// workspace-level config or CLI flags change.
+pub(crate) fn compute_packaging_config_bytes(
+    config: &crate::config::ManifestConfig,
+    target: &SessionBuildTarget,
+) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+
+    let manifest_bytes =
+        serde_json::to_vec(config).unwrap_or_else(|_| format!("{config:?}").into_bytes());
+    hasher.update((manifest_bytes.len() as u64).to_le_bytes());
+    hasher.update(&manifest_bytes);
+
+    let mut feed_str = |label: &str, val: &str| {
+        hasher.update(label.as_bytes());
+        hasher.update([0u8]);
+        hasher.update((val.len() as u64).to_le_bytes());
+        hasher.update(val.as_bytes());
+    };
+
+    feed_str("opt", &target.optimization_profile().to_string());
+    feed_str("platform", &target.target_platform().to_string());
+    feed_str("format", &target.package_format().to_string());
+    for arch in target.target_architectures() {
+        feed_str("arch", &arch.to_string());
+    }
+    if let Some(apple_env) = target.target_apple_env() {
+        feed_str("apple_env", &apple_env.to_string());
+    }
+    if let Some(libc) = target.target_linux_libc() {
+        feed_str("linux_libc", &libc.to_string());
+    }
+    if let Some(sq) = target.target_squashfs_backend() {
+        feed_str("squashfs_backend", &format!("{sq:?}"));
+    }
+    if let Some(store) = target.target_store() {
+        feed_str("store", &store.to_string());
+    }
+    feed_str(
+        "allow_debug_signing",
+        if target.allow_debug_signing() {
+            "1"
+        } else {
+            "0"
+        },
+    );
+
+    if let Some(signer) = target.target_signer() {
+        let cert_digest = hex::encode(Sha256::digest(signer.leaf_certificate_der()));
+        feed_str("signer_cert_sha256", &cert_digest);
+    }
+    if let Some(profile) = target.apple_provisioning_profile() {
+        let profile_digest = hex::encode(Sha256::digest(profile));
+        feed_str("provisioning_profile_sha256", &profile_digest);
+    }
+    if let Some(api_key) = target.apple_api_key() {
+        feed_str("api_key", &api_key.to_string_lossy());
+    }
+    if let Some(tsa) = target.windows_timestamp_url() {
+        feed_str("timestamp_url", tsa);
+    }
+    feed_str(
+        "android_gradle",
+        if target.is_android_gradle_enabled() {
+            "1"
+        } else {
+            "0"
+        },
+    );
+    if let Some(lineage) = target.android_lineage_path() {
+        let digest = std::fs::read(lineage)
+            .map(|b| hex::encode(Sha256::digest(&b)))
+            .unwrap_or_else(|_| lineage.to_string_lossy().into_owned());
+        feed_str("android_lineage", &digest);
+    }
+    if let Some(legacy) = target.android_legacy_v2_signer_path() {
+        let digest = std::fs::read(legacy)
+            .map(|b| hex::encode(Sha256::digest(&b)))
+            .unwrap_or_else(|_| legacy.to_string_lossy().into_owned());
+        feed_str("android_legacy_v2_signer", &digest);
+    }
+    if let Some(scheme) = target.android_signing_scheme() {
+        feed_str("android_signing_scheme", &format!("{scheme:?}"));
+    }
+    feed_str(
+        "android_rsa_pss",
+        if target.android_rsa_pss() { "1" } else { "0" },
+    );
+    if let Some(min_sdk) = target.android_rotation_min_sdk() {
+        feed_str("android_rotation_min_sdk", &min_sdk.to_string());
+    }
+
+    hasher.finalize().to_vec()
+}
 
 #[derive(Debug, Clone)]
 pub struct PackagingContext {
@@ -42,15 +196,8 @@ impl PackagingContext {
         let has_lib = env.project_root_dir().join("src").join("lib.rs").exists();
         let has_cdylib = env.cargo_session().package_manifest_data().has_cdylib();
 
-        let config_bytes = {
-            let manifest_path = env.project_root_dir().join("manifest.toml");
-            if manifest_path.is_file() {
-                std::fs::read(&manifest_path).unwrap_or_default()
-            } else {
-                let cargo_path = env.project_root_dir().join("Cargo.toml");
-                std::fs::read(&cargo_path).unwrap_or_default()
-            }
-        };
+        let config_bytes =
+            compute_packaging_config_bytes(env.manifest_config(), env.build_target());
 
         Self {
             project_name: env.app_name().to_string(),
@@ -118,6 +265,28 @@ pub trait PlatformPackager: Send + Sync {
         stamp: PackagingStamp,
     ) -> Result<PackagingOutput>;
 
+    /// Verifies every deliverable produced by [`PlatformPackager::package`]: the primary
+    /// artifact and each auxiliary artifact (for example a `.dmg`/`.ipa` accompanying an
+    /// `.app`). Packagers may override this when auxiliary verification needs more context,
+    /// but the default checks all of them.
+    fn verify_output(&self, output: &PackagingOutput) -> Result<()> {
+        self.verify(&output.primary_artifact)?;
+        for aux in &output.auxiliary_artifacts {
+            self.verify(aux)?;
+        }
+        Ok(())
+    }
+
+    /// Re-verifies the previously packaged deliverable(s) when an incremental build decides to
+    /// skip packaging (`IncrementalDecision::SkipAll`). Each packager derives its own primary
+    /// (and auxiliary) artifact paths from `env`/`ctx` and runs the same structural verification
+    /// as a fresh build so corrupted or truncated cached artifacts cannot silently pass.
+    fn verify_cached_outputs(
+        &self,
+        env: &SessionExecutionContext,
+        ctx: &PackagingContext,
+    ) -> Result<()>;
+
     fn verify(&self, artifact: &Path) -> Result<()>;
 }
 
@@ -156,21 +325,309 @@ impl PackagerRegistry {
     }
 
     pub fn standard() -> Self {
-        #[allow(unused_mut)]
         let mut registry = Self::new();
-        #[cfg(feature = "platform-linux")]
         registry.register(linux::LinuxPackager::new());
-        #[cfg(feature = "platform-android")]
         registry.register(android::AndroidPackager::new());
-        #[cfg(feature = "platform-apple")]
-        {
-            registry.register(apple::MacosPackager::new());
-            registry.register(apple::IosPackager::new());
-        }
-        #[cfg(feature = "platform-windows")]
+        registry.register(apple::MacosPackager::new());
+        registry.register(apple::IosPackager::new());
         registry.register(windows::WindowsPackager::new());
-        #[cfg(feature = "platform-web")]
         registry.register(web::WebPackager::new());
         registry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::target::{AppleTargetEnv, TargetArch};
+
+    /// Builds a minimal [`SessionExecutionContext`] backed by a disposable Cargo project so
+    /// packager-level verification tests do not depend on the host workspace.
+    pub(crate) fn test_session_env(
+        project_root: &Path,
+        platform: TargetPlatform,
+        format: PackageFormat,
+        app_name: &str,
+        skip_artifact_verification: bool,
+    ) -> SessionExecutionContext {
+        let cargo_toml = project_root.join("Cargo.toml");
+        if !cargo_toml.is_file() {
+            std::fs::write(
+                &cargo_toml,
+                format!(
+                    "[package]\nname = \"{app_name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                ),
+            )
+            .expect("write test Cargo.toml");
+            std::fs::create_dir_all(project_root.join("src")).expect("create test src dir");
+            std::fs::write(project_root.join("src").join("main.rs"), "fn main() {}\n")
+                .expect("write test main.rs");
+        }
+        let cargo = crate::cargo::CargoWorkspaceSession::new(
+            None,
+            None,
+            Vec::new(),
+            false,
+            Some(cargo_toml),
+            Some(project_root.join("target")),
+            true,
+        )
+        .expect("construct test Cargo workspace session");
+        let build_target = SessionBuildTarget {
+            opt: TargetOpt::Debug,
+            platform,
+            archs: vec![TargetArch::Arm64],
+            format,
+            apple_env: None,
+            linux_libc: None,
+            squashfs_backend: None,
+            device: None,
+            store: None,
+            signer: None,
+            provisioning_profile: None,
+            api_key: None,
+            timestamp_url: None,
+            android_gradle: false,
+            android_lineage_path: None,
+            android_legacy_v2_signer_path: None,
+            android_signing_scheme: None,
+            android_rsa_pss: false,
+            android_rotation_min_sdk: None,
+            allow_debug_signing: false,
+        };
+        SessionExecutionContext {
+            build_target,
+            build_dir: project_root.join("target").join("crorust"),
+            cache_dir: project_root.join(".cache").join("crorust"),
+            cargo,
+            config: crate::config::ManifestConfig::default(),
+            name: app_name.to_string(),
+            icon: None,
+            verbose: false,
+            offline: true,
+            skip_artifact_verification,
+            #[cfg(test)]
+            disable_host_sdk_discovery: true,
+        }
+    }
+
+    struct VerificationRecordingPackager {
+        verified: std::sync::Mutex<Vec<PathBuf>>,
+        fail_on: Option<PathBuf>,
+    }
+
+    impl PlatformPackager for VerificationRecordingPackager {
+        fn name(&self) -> &'static str {
+            "verification-recording-test-packager"
+        }
+
+        fn target_platform(&self) -> TargetPlatform {
+            TargetPlatform::Linux
+        }
+
+        fn check_incremental(
+            &self,
+            _env: &SessionExecutionContext,
+            _ctx: &PackagingContext,
+        ) -> Result<(IncrementalDecision, PackagingStamp)> {
+            Ok((IncrementalDecision::FullRebuild, PackagingStamp::default()))
+        }
+
+        fn package(
+            &self,
+            _env: &SessionExecutionContext,
+            _ctx: &PackagingContext,
+            _decision: IncrementalDecision,
+            _stamp: PackagingStamp,
+        ) -> Result<PackagingOutput> {
+            unreachable!("verify_output tests never package")
+        }
+
+        fn verify(&self, artifact: &Path) -> Result<()> {
+            self.verified
+                .lock()
+                .expect("verification recorder lock")
+                .push(artifact.to_path_buf());
+            if self.fail_on.as_deref() == Some(artifact) {
+                anyhow::bail!("simulated verification failure for {}", artifact.display());
+            }
+            Ok(())
+        }
+
+        fn verify_cached_outputs(
+            &self,
+            _env: &SessionExecutionContext,
+            _ctx: &PackagingContext,
+        ) -> Result<()> {
+            unreachable!("verify_output tests never verify cached outputs")
+        }
+    }
+
+    fn make_test_target(
+        platform: TargetPlatform,
+        format: PackageFormat,
+        opt: TargetOpt,
+    ) -> SessionBuildTarget {
+        SessionBuildTarget {
+            opt,
+            platform,
+            archs: vec![TargetArch::Arm64],
+            format,
+            apple_env: None,
+            linux_libc: None,
+            squashfs_backend: None,
+            device: None,
+            store: None,
+            signer: None,
+            provisioning_profile: None,
+            api_key: None,
+            timestamp_url: None,
+            android_gradle: false,
+            android_lineage_path: None,
+            android_legacy_v2_signer_path: None,
+            android_signing_scheme: None,
+            android_rsa_pss: false,
+            android_rotation_min_sdk: None,
+            allow_debug_signing: false,
+        }
+    }
+
+    #[test]
+    fn test_release_signing_guard_blocks_unsigned_signed_formats() {
+        for (platform, format) in [
+            (TargetPlatform::Android, PackageFormat::Apk),
+            (TargetPlatform::Android, PackageFormat::Aab),
+            (TargetPlatform::Windows, PackageFormat::Msix),
+            (TargetPlatform::Macos, PackageFormat::Dmg),
+            (TargetPlatform::Ios, PackageFormat::Ipa),
+        ] {
+            let mut target = make_test_target(platform, format, TargetOpt::Release);
+            assert!(
+                enforce_release_signing_policy(&target).is_err(),
+                "expected unsigned --release {format} to be rejected"
+            );
+
+            // Debug builds are always allowed without external signing keys.
+            target.opt = TargetOpt::Debug;
+            assert!(
+                enforce_release_signing_policy(&target).is_ok(),
+                "expected --debug {format} to be allowed"
+            );
+
+            // Explicit CLI-only --allow-debug-signing bypasses the guard.
+            target.opt = TargetOpt::Release;
+            target.allow_debug_signing = true;
+            assert!(
+                enforce_release_signing_policy(&target).is_ok(),
+                "expected --release --allow-debug-signing {format} to be allowed"
+            );
+        }
+
+        // IPA also requires a provisioning profile even when a signer is provided.
+        let mut ipa_target =
+            make_test_target(TargetPlatform::Ios, PackageFormat::Ipa, TargetOpt::Release);
+        ipa_target.signer = Some(crorust_common::IdentityKeypair::debug_identity().clone());
+        assert!(
+            enforce_release_signing_policy(&ipa_target).is_err(),
+            "release IPA without provisioning profile must fail"
+        );
+        ipa_target.provisioning_profile = Some(b"dummy-profile".to_vec());
+        assert!(enforce_release_signing_policy(&ipa_target).is_ok());
+
+        // Unsigned formats on Release (AppImage, Exe, Appbundle, Web) remain allowed.
+        for (platform, format) in [
+            (TargetPlatform::Linux, PackageFormat::Appimage),
+            (TargetPlatform::Windows, PackageFormat::Exe),
+            (TargetPlatform::Macos, PackageFormat::Appbundle),
+            (TargetPlatform::Web, PackageFormat::Web),
+        ] {
+            let target = make_test_target(platform, format, TargetOpt::Release);
+            assert!(
+                enforce_release_signing_policy(&target).is_ok(),
+                "expected --release {format} to be allowed without signer"
+            );
+        }
+    }
+
+    #[test]
+    fn test_verify_output_verifies_primary_and_every_auxiliary_artifact() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let primary = temp.path().join("demo.apk");
+        let aux_one = temp.path().join("demo.aab");
+        let aux_two = temp.path().join("demo.dmg");
+        let output = PackagingOutput::single(primary.clone())
+            .with_auxiliary(aux_one.clone())
+            .with_auxiliary(aux_two.clone());
+
+        let packager = VerificationRecordingPackager {
+            verified: Default::default(),
+            fail_on: None,
+        };
+        packager.verify_output(&output)?;
+        assert_eq!(
+            *packager.verified.lock().unwrap(),
+            vec![primary.clone(), aux_one.clone(), aux_two.clone()],
+            "verify_output must verify the primary artifact and every auxiliary artifact"
+        );
+
+        let failing = VerificationRecordingPackager {
+            verified: Default::default(),
+            fail_on: Some(aux_one.clone()),
+        };
+        let err = failing
+            .verify_output(&output)
+            .expect_err("an auxiliary verification failure must fail verify_output");
+        assert!(
+            err.to_string().contains("simulated verification failure"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            *failing.verified.lock().unwrap(),
+            vec![primary, aux_one],
+            "verification must stop at the failing auxiliary artifact"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_compute_packaging_config_bytes_invalidates_on_manifest_and_cli_changes() {
+        let mut cfg1 = crate::config::ManifestConfig::default();
+        let mut target1 = make_test_target(
+            TargetPlatform::Ios,
+            PackageFormat::Appbundle,
+            TargetOpt::Debug,
+        );
+        target1.apple_env = Some(AppleTargetEnv::Device);
+
+        let base = compute_packaging_config_bytes(&cfg1, &target1);
+
+        // Changing merged ManifestConfig invalidates stamp.
+        cfg1.name = Some("RenamedApp".to_string());
+        let after_manifest = compute_packaging_config_bytes(&cfg1, &target1);
+        assert_ne!(base, after_manifest);
+
+        // Changing AppleTargetEnv (Device -> Simulator) invalidates stamp.
+        let mut target_sim = target1.clone();
+        target_sim.apple_env = Some(AppleTargetEnv::Simulator);
+        assert_ne!(
+            after_manifest,
+            compute_packaging_config_bytes(&cfg1, &target_sim)
+        );
+
+        // Adding a signer invalidates stamp.
+        let mut target_signed = target1.clone();
+        target_signed.signer = Some(crorust_common::IdentityKeypair::debug_identity().clone());
+        assert_ne!(
+            after_manifest,
+            compute_packaging_config_bytes(&cfg1, &target_signed)
+        );
+
+        // Changing optimization profile invalidates stamp.
+        let mut target_rel = target1.clone();
+        target_rel.opt = TargetOpt::Release;
+        assert_ne!(
+            after_manifest,
+            compute_packaging_config_bytes(&cfg1, &target_rel)
+        );
     }
 }

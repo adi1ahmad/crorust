@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 pub struct ParallelAarUnpacker;
@@ -17,35 +16,19 @@ impl ParallelAarUnpacker {
     }
 
     pub fn unpack_single_aar(source_aar: &Path, dest_dir: &Path) -> Result<()> {
-        let file = File::open(source_aar)?;
-        let mut archive = zip::ZipArchive::new(file)?;
-        std::fs::create_dir_all(dest_dir)?;
-
-        for i in 0..archive.len() {
-            let mut file_entry = archive.by_index(i)?;
-            let relative_name = file_entry
-                .enclosed_name()
-                .context("Invalid zip entry path in AAR")?
-                .to_owned();
-            let output_path = dest_dir.join(&relative_name);
-
-            if file_entry.name().ends_with('/') {
-                std::fs::create_dir_all(&output_path)?;
-            } else {
-                if let Some(parent) = output_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let mut out_file = File::create(&output_path)?;
-                std::io::copy(&mut file_entry, &mut out_file)?;
-            }
-        }
-        Ok(())
+        crorust_common::boundary_archive::unpack_archive_stream_with_limits(
+            source_aar,
+            dest_dir,
+            0,
+            crorust_common::boundary_archive::ArchiveExtractionLimits::DEFAULT,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
     use tempfile::tempdir;
 
@@ -60,7 +43,7 @@ mod tests {
 
             let file = File::create(&aar_path)?;
             let mut zip = zip::ZipWriter::new(file);
-            let options = zip::write::FileOptions::default();
+            let options = zip::write::SimpleFileOptions::default();
             zip.start_file("classes.jar", options)?;
             zip.write_all(b"fake jar bytecode")?;
             zip.start_file("res/values/strings.xml", options)?;

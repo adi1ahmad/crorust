@@ -22,7 +22,7 @@ flowchart TB
     subgraph Assembly["MSIX Container (ECMA-376 OPC)"]
         CT["[Content_Types].xml<br/><i>MIME type mappings</i>"]
         Manifest["AppxManifest.xml<br/><i>Package identity & capabilities</i>"]
-        PRI["resources.pri<br/><i>Modern Resource Indexer</i>"]
+        PRI["resources.pri<br/><i>Optional experimental MRM PRI</i>"]
         Block["AppxBlockMap.xml<br/><i>64KB SHA-256 block hashing</i>"]
         CT & Manifest & PRI & Exe --> Block
     end
@@ -59,7 +59,7 @@ MyApp.msix/
 ├── [Content_Types].xml               # Declares MIME types for all extensions
 ├── AppxManifest.xml                  # Identity, capabilities, and visual elements
 ├── AppxBlockMap.xml                  # 64KB block cryptographic digests
-├── resources.pri                     # Binary index for localized assets
+├── resources.pri                     # Optional experimental MRM PRI (opt-in)
 ├── AppxSignature.p7x                 # Uncompressed Authenticode PKCS#7 signature
 └── my_app.exe                        # Windows PE/COFF executable
 ```
@@ -69,6 +69,12 @@ Windows AppX Deployment Service does not re-download entire multi-gigabyte packa
 - Every file in the package is partitioned into contiguous 64KB (`65536` byte) blocks.
 - Each block is hashed using SHA-256.
 - During updates or streaming installs, the client requests only the modified 64KB blocks over HTTP range requests.
+
+### Experimental MRM PRI (`resources.pri`)
+
+The Modern Resource Management (MRM) PRI compiler in `crorust-windows` is **experimental and opt-in**. It is gated behind the `experimental-mrm` Cargo feature (`crorust-windows = { version = "0.0.3", features = ["experimental-mrm"] }`) and the `MrmPriPackage` / `MrmPriPackageBuilder` APIs.
+
+MSIX packages assembled by default omit `resources.pri`. Callers can explicitly opt in by passing PRI bytes to `WindowsPackageSpec::resource_index` (or `WindowsPackageContainer::add_pri`). The compiler serializes the in-tree MRM PRI v2 structure; validate generated indexes with `MakePri dump` before shipping them in production.
 
 ---
 
@@ -81,7 +87,7 @@ Windows validates MSIX packages at install time. If `AppxSignature.p7x` is missi
 2. Computes the SHA-256 digest of `AppxManifest.xml`.
 3. Computes the SHA-256 digest of `[Content_Types].xml`.
 4. Wraps these digests inside an ASN.1 `SpcIndirectDataContent` structure.
-5. Signs the structure using an RSA private key with PKCS#7 / CMS padding.
+5. Signs the structure using RSA or ECDSA (`IdentityKeypair`) with canonical DER PKCS#7 v1.5 / CMS encoding, embedding the full intermediate CA certificate chain and optional RFC 3161 counter-signature timestamp (`szOID_RFC3161_counterSign` `1.3.6.1.4.1.311.3.3.1`, configured via `windows.timestamp_url`).
 6. Writes the signature as an uncompressed (`CompressionMethod::Stored`) ZIP entry named `AppxSignature.p7x`.
 
 ---
@@ -91,10 +97,10 @@ Windows validates MSIX packages at install time. If `AppxSignature.p7x` is missi
 For local testing on Windows machines:
 1. Export the built-in development certificate:
    ```sh
-   crorust cert export-debug --platform windows -o crorust-debug.cer
+   crorust cert export-debug --platform windows --out crorust-debug.cer
    ```
 2. Import the certificate into the Windows **Trusted People** certificate store (requires admin):
    ```powershell
    Import-Certificate -FilePath crorust-debug.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople
    ```
-3. Packages built with `crorust build --platform windows` can now be double-clicked and installed without warnings.
+3. MSIX packages built with `crorust build --platform windows --format msix` (or `--store microsoft`) can now be double-clicked and installed without warnings.

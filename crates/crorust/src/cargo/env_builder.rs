@@ -12,6 +12,7 @@ pub struct CargoCompilationEnvironment {
     pub(super) cxx_compiler_flags: String,
     pub(super) rust_compiler_flags: Vec<String>,
     pub(super) shim_dir: PathBuf,
+    pub(super) output_dir: PathBuf,
 }
 
 impl CargoCompilationEnvironment {
@@ -77,6 +78,7 @@ impl CargoCompilationEnvironment {
             cxx_compiler_flags: String::new(),
             rust_compiler_flags: Vec::new(),
             shim_dir: tool_resolver::default_shim_dir(),
+            output_dir: output_dir.to_path_buf(),
         })
     }
 
@@ -127,24 +129,27 @@ impl CargoCompilationEnvironment {
         tool: CompilationTool,
         binary_path: P,
     ) {
-        let path_str = binary_path
-            .as_ref()
-            .to_str()
-            .expect("Valid UTF-8 tool path");
+        let path_str = binary_path.as_ref().to_string_lossy();
         match tool {
             CompilationTool::CCompiler
             | CompilationTool::CxxCompiler
             | CompilationTool::StaticArchiver => {
-                self.export_triple_environment(&tool.to_string(), path_str);
+                self.export_triple_environment(&tool.to_string(), &path_str);
             }
             CompilationTool::BinaryLinker => {
-                self.export_target_environment("LINKER", path_str);
+                self.export_target_environment("LINKER", &path_str);
             }
         }
     }
 
     pub fn export_target_environment(&mut self, variable_suffix: &str, value: &str) {
-        if let Some(triple) = self.target_triple {
+        // Cargo ignores bare `LINKER` and only honors `CARGO_TARGET_<TRIPLE>_LINKER`.
+        // Native host builds leave `self.target_triple` as `None` to avoid passing `--target <host>`,
+        // so we resolve the concrete triple here strictly for the env var key.
+        let triple = self
+            .target_triple
+            .or_else(|| self.target.rust_target_triple().ok());
+        if let Some(triple) = triple {
             let normalized_triple = triple.replace('-', "_");
             let key = format!(
                 "CARGO_TARGET_{}_{}",
@@ -288,6 +293,27 @@ impl CargoCompilationEnvironment {
     pub fn cxx_compiler_flags_for_test(&self) -> &str {
         &self.cxx_compiler_flags
     }
+
+    #[cfg(test)]
+    pub fn command_envs_for_test(&self) -> Vec<(String, Option<String>)> {
+        self.execution_command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn command_args_for_test(&self) -> Vec<String> {
+        self.execution_command
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -372,5 +398,51 @@ mod tests {
             quote_c_flag_if_needed("\"-I/already quoted\""),
             "\"-I/already quoted\""
         );
+    }
+
+    #[test]
+    fn test_native_host_build_exports_cargo_target_triple_linker() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let host_platform = TargetPlatform::detect_host()?;
+        let host_arch = TargetArch::detect_host()?;
+        let target = TargetCompilationUnit::new(host_platform, host_arch, TargetOpt::Debug);
+        assert!(target.targets_current_host()?);
+
+        let mut env = CargoCompilationEnvironment::new(
+            target,
+            &[],
+            false,
+            tmp.path(),
+            tmp.path(),
+            true,
+            None,
+            None,
+        )?;
+        env.configure_tool_executable(CompilationTool::BinaryLinker, "/custom/rust-lld");
+
+        let args = env.command_args_for_test();
+        assert!(
+            !args.iter().any(|a| a == "--target"),
+            "native host builds must not pass --target to cargo: {args:?}"
+        );
+
+        let expected_key = format!(
+            "CARGO_TARGET_{}_LINKER",
+            target
+                .rust_target_triple()?
+                .replace('-', "_")
+                .to_uppercase()
+        );
+        let envs = env.command_envs_for_test();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k == &expected_key && v.as_deref() == Some("/custom/rust-lld")),
+            "expected {expected_key}=/custom/rust-lld, got: {envs:?}"
+        );
+        assert!(
+            !envs.iter().any(|(k, _)| k == "LINKER"),
+            "must not export bare LINKER (Cargo ignores it): {envs:?}"
+        );
+        Ok(())
     }
 }

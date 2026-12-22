@@ -34,11 +34,11 @@ Shipping a single Rust codebase across five major operating systems traditionall
 
 | Target Platform | Traditional Requirements | With CroRust (`crorust`) |
 | :--- | :--- | :--- |
-| **Android** | Android Studio, Gradle Daemon, `aapt2`, `apksigner`, JVM | `crorust build -p android` (pure Rust AXML/ARSC & APK Sig v2) |
-| **iOS** | macOS host, Xcode GUI, CocoaPods, `codesign` | `crorust build -p ios` (buildable from Linux, Windows, or macOS) |
-| **macOS** | macOS host, Xcode, `create-dmg`, Apple notarytool | `crorust build -p macos --format dmg` (pure Rust Mach-O signing & REST notary) |
-| **Windows** | Windows host, Visual Studio, Windows SDK, `MakeAppx`, `signtool` | `crorust build -p windows` (pure Rust OPC, MRM PRI & PKCS#7 signer) |
-| **Linux** | `linuxdeploy`, `mksquashfs`, desktop runtime dependencies | `crorust build -p linux` (pure Rust AppDir builder & backhand SquashFS) |
+| **Android** | Android Studio, Gradle Daemon, `aapt2`, `apksigner`, JVM | `crorust build -p android` (pure Rust AXML/ProtoXML/ARSC, `.9.png` `npTc`, & APK Sig v2/v3/v3.1) |
+| **iOS** | macOS host, Xcode GUI, CocoaPods, `codesign` | `crorust build -p ios` (clean-room Mach-O signing from Linux, Windows, or macOS) |
+| **macOS** | macOS host, Xcode, `create-dmg`, Apple notarytool | `crorust build -p macos --format dmg` (clean-room Mach-O `v0x20500` signing, HFSX UDIF DMG, CloudKit stapling & Notary v2) |
+| **Windows** | Windows host, Visual Studio, Windows SDK, `MakeAppx`, `signtool` | `crorust build -p windows` (`.exe` by default; add `--format msix` or `--store microsoft` for MSIX, with pure Rust OPC and PKCS#7 v1.5 + CA chain & RFC 3161 timestamping; opt-in experimental MRM PRI via `experimental-mrm`) |
+| **Linux** | `linuxdeploy`, `mksquashfs`, desktop runtime dependencies | `crorust build -p linux` (debug AppDir; `--release` or `--format appimage` for FUSE-free Gzip SquashFS AppImage with OpenPGP v4 `.sha256_sig`/`.sig_key` signing) |
 
 ---
 
@@ -66,10 +66,10 @@ flowchart TD
     end
 
     subgraph Packaging["Pure-Rust Format Assemblers"]
-        Artifacts --> Android["crorust-android: AXML + ARSC + APK v2"]
-        Artifacts --> Apple["crorust-apple: Mach-O Codesign + DMG / IPA"]
-        Artifacts --> Windows["crorust-windows: OPC + MRM PRI + MSIX Sign"]
-        Artifacts --> Linux["crorust-linux: AppDir + backhand SquashFS"]
+        Artifacts --> Android["crorust-android: AXML + ARSC + APK v2/v3/v3.1"]
+        Artifacts --> Apple["crorust-apple: Clean-Room Codesign + HFSX DMG / IPA"]
+        Artifacts --> Windows["crorust-windows: OPC + opt-in MRM PRI + MSIX Sign + TSA"]
+        Artifacts --> Linux["crorust-linux: AppDir + Gzip SquashFS + OpenPGP v4"]
     end
 
     subgraph Delivery["Target Device Delivery"]
@@ -115,20 +115,28 @@ crorust build -p android
 # Build, deploy to connected Android phone/emulator, and stream logcat
 crorust run -p android
 
-# Compile and sign Windows MSIX package with built-in debug certificate
+# Compile Windows executable (default) with the built-in debug certificate
 crorust build -p windows
+
+# Produce an MSIX package instead of the default .exe
+crorust build -p windows --format msix
+# Or use the Microsoft Store pipeline, which also produces MSIX
+crorust build -p windows --store microsoft
 
 # Compile macOS application bundle and signed DMG disk image
 crorust build -p macos --format dmg
 
-# Compile standalone Linux Type-2 AppImage
+# Compile a Linux AppDir in debug mode (default)
 crorust build -p linux
+
+# Compile a standalone Linux Type-2 AppImage (release default, or forced with --format appimage)
+crorust build -p linux --release
 
 # Interactive LLDB debugging session with automatic target port-forwarding
 crorust debug -p android
 
 # Manage hermetic platform SDK cache
-crorust cache status
+crorust cache info
 crorust cache clean
 ```
 

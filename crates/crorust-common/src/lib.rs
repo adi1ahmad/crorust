@@ -35,51 +35,90 @@
 //!
 //! Official Website: [crorust.com](https://crorust.com)
 
+#[cfg(feature = "archive")]
 pub mod archive_directory;
+#[cfg(feature = "archive")]
 pub mod boundary_archive;
+#[cfg(feature = "crypto")]
+pub mod crypto;
+#[cfg(feature = "elf")]
 pub mod elf_resolver;
 pub mod fs;
-pub mod identity_keypair;
+/// Backwards-compatible module alias preserving `crorust_common::identity_keypair::*`.
+#[cfg(feature = "crypto")]
+pub use crypto::identity_keypair;
+#[cfg(feature = "crypto")]
+pub use crypto::{cms, pki, tsa};
+#[cfg(feature = "lock")]
+pub mod lock;
 pub mod manual {
     #![doc = include_str!("../docs/crorust-common.md")]
 }
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
 pub mod path;
 pub mod portable;
 pub mod process;
+#[cfg(feature = "imaging")]
 pub mod raster_transform;
 pub mod symlink;
+#[cfg(feature = "tar")]
+pub mod tar_archive;
 pub mod temp;
-pub mod zip {
-    pub use crate::boundary_archive::*;
+
+/// Canonical metadata describing a finalized distribution artifact emitted by any platform packager.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageOutputDescriptor {
+    pub path: std::path::PathBuf,
+    pub sha256: String,
+    pub file_size_bytes: u64,
 }
 
+#[cfg(feature = "archive")]
 pub use archive_directory::{locate_central_directory_anchor, CentralDirectoryLocator};
+#[cfg(feature = "archive")]
 pub use boundary_archive::{
-    normalize_zip_entry_path, unpack_archive_stream, unpack_archive_stream_with_strip,
-    unpack_single_entry_secure, AlignedArchiveSink, ArchiveEntryOffset, ArchiveEntryOptions,
-    BoundaryZipArchive, EntryCompressionStrategy, StreamArchiveWriter,
+    normalize_zip_entry_path, unpack_archive_stream, unpack_archive_stream_with_limits,
+    unpack_archive_stream_with_strip, unpack_single_entry_secure, AlignedArchiveSink,
+    ArchiveEntryOptions, ArchiveExtractionLimits, ArchiveSecurityError, BoundaryZipArchive,
+    EntryCompressionStrategy,
 };
+#[cfg(feature = "crypto")]
+pub use crypto::identity_keypair::{
+    verify_rsa_pkcs1_sha256, IdentityKeypair, RawPublicKeyComponents, SigningKeyAlgorithm,
+    DEFAULT_DEBUG_PEM,
+};
+#[cfg(feature = "elf")]
 pub use elf_resolver::{
     locate_shared_object, query_dt_needed_entries, read_elf_dt_needed_direct,
     scan_directory_for_libraries, trace_dynamic_dependencies, DynamicLibraryResolution,
 };
 pub use fs::{
     atomic_replace_file, case_fold_lookup, generate_clang_vfs_overlay, hash_file_streaming,
-    CaseFoldCache,
+    hash_file_streaming_zeroing_ranges, unique_temp_path, write_secret_file, CaseFoldCache,
 };
-pub use identity_keypair::IdentityKeypair;
+#[cfg(feature = "imaging")]
 pub use image::imageops::FilterType;
-pub use path::{host_executable_name, platform_executable_name, sanitize_path};
+#[cfg(feature = "lock")]
+pub use lock::with_file_lock;
+pub use path::{
+    host_executable_name, is_path_contained, normalize_for_containment, platform_executable_name,
+    sanitize_path,
+};
 pub use portable::assemble_portable;
 pub use process::create_platform_command;
+#[cfg(feature = "imaging")]
 pub use raster_transform::{RasterResizer, ResampleConfigurationBuilder, TransformConstraint};
 pub use symlink::{copy_dir_all, copy_symlink_entry, safe_symlink_or_copy, symlink};
 pub use temp::TempPathGuard;
 
+#[cfg(feature = "archive")]
 pub use ::zip::read::ZipFile;
+#[cfg(feature = "crypto")]
 pub use rasn_pkix::Certificate;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "crypto"))]
 mod tests {
     use super::*;
 

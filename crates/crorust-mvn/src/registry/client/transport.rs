@@ -1,0 +1,527 @@
+use super::{
+    extract_aar_classes_jar, is_not_found_error, verify_file_digest, ExpectedChecksum,
+    RemoteArtifactRepository, RepositoryClient, RepositoryHttpCredentials,
+};
+use crate::model::coordinate::{MavenCoordinates, RemoteArtifactRef};
+use crate::registry::cache::CachedMetadataEntry;
+use crate::registry::metadata::MavenMetadataDocument;
+use anyhow::{ensure, Context, Result};
+use std::error::Error;
+use std::path::{Path, PathBuf};
+
+/// Structured error categories for Maven artifact and metadata downloads.
+#[derive(Debug)]
+pub enum DownloadError {
+    NotFound {
+        url: String,
+    },
+    AuthFailed {
+        url: String,
+        status: u16,
+    },
+    ChecksumMismatch {
+        url: String,
+        expected: String,
+        actual: String,
+    },
+    OfflineMiss {
+        url: String,
+    },
+    Transport {
+        url: String,
+        detail: String,
+    },
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound { url } => write!(f, "HTTP 404 Not Found: {url}"),
+            Self::AuthFailed { url, status } => {
+                write!(f, "HTTP {status} authentication failed: {url}")
+            }
+            Self::ChecksumMismatch {
+                url,
+                expected,
+                actual,
+            } => {
+                let kind = match expected.len() {
+                    64 => "SHA-256",
+                    40 => "SHA-1",
+                    _ => "Checksum",
+                };
+                write!(
+                    f,
+                    "{kind} mismatch for {url}: expected {expected}, got {actual}"
+                )
+            }
+            Self::OfflineMiss { url } => write!(f, "Offline cache miss for {url}"),
+            Self::Transport { url, detail } => write!(f, "Transport error for {url}: {detail}"),
+        }
+    }
+}
+
+impl Error for DownloadError {}
+
+/// A single download request within a batch download operation.
+#[derive(Clone, Debug)]
+pub struct DownloadBatchItem {
+    pub url: String,
+    pub dest: PathBuf,
+    pub auth: Option<RepositoryHttpCredentials>,
+    pub expected_checksum: Option<ExpectedChecksum>,
+}
+
+impl DownloadBatchItem {
+    pub fn new(url: impl Into<String>, dest: impl Into<PathBuf>) -> Self {
+        Self {
+            url: url.into(),
+            dest: dest.into(),
+            auth: None,
+            expected_checksum: None,
+        }
+    }
+
+    pub fn with_auth(mut self, auth: Option<RepositoryHttpCredentials>) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    pub fn with_checksum(mut self, checksum: Option<ExpectedChecksum>) -> Self {
+        self.expected_checksum = checksum;
+        self
+    }
+
+    pub fn with_sha256(mut self, sha256: Option<String>) -> Self {
+        self.expected_checksum = sha256.map(ExpectedChecksum::Sha256);
+        self
+    }
+}
+
+pub trait Download: Send + Sync {
+    fn download(&self, url: &str, dest: &Path) -> Result<()>;
+
+    fn download_with_auth(
+        &self,
+        url: &str,
+        dest: &Path,
+        _auth: Option<&RepositoryHttpCredentials>,
+    ) -> Result<()> {
+        self.download(url, dest)
+    }
+
+    /// Download a file quietly without displaying individual progress bars.
+    /// Ideal for small metadata XMLs and POM descriptors.
+    fn download_quiet(
+        &self,
+        url: &str,
+        dest: &Path,
+        auth: Option<&RepositoryHttpCredentials>,
+    ) -> Result<()> {
+        self.download_with_auth(url, dest, auth)
+    }
+
+    /// Download multiple files concurrently using an aggregate progress reporter.
+    fn download_batch(&self, items: &[DownloadBatchItem]) -> Result<()> {
+        for item in items {
+            self.download_with_auth(&item.url, &item.dest, item.auth.as_ref())?;
+        }
+        Ok(())
+    }
+}
+
+impl<D: Download> RepositoryClient<D> {
+    /// Runs a batch download while holding the same per-artifact lock sidecars that
+    /// `download_to_cache_locked` uses. Locks are taken in sorted order so two processes
+    /// fetching overlapping sets can never deadlock, and anything another process finished
+    /// while we waited is dropped from the batch instead of being downloaded twice.
+    pub(super) fn download_batch_locked(&self, items: &[DownloadBatchItem]) -> Result<()> {
+        fn lock_all<R>(dests: &[PathBuf], f: &mut dyn FnMut() -> Result<R>) -> Result<R> {
+            let Some((first, rest)) = dests.split_first() else {
+                return f();
+            };
+            let dir = first
+                .parent()
+                .context("Maven cache destination has no parent directory")?;
+            let name = first
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("Maven cache destination has a non-UTF-8 file name")?;
+            crorust_common::with_file_lock(dir, name, || lock_all(rest, f))
+        }
+
+        let mut dests: Vec<PathBuf> = items.iter().map(|i| i.dest.clone()).collect();
+        dests.sort();
+        dests.dedup();
+        lock_all(&dests, &mut || {
+            let pending: Vec<DownloadBatchItem> = items
+                .iter()
+                .filter(|item| {
+                    let already_valid = item.dest.is_file()
+                        && item
+                            .expected_checksum
+                            .as_ref()
+                            .is_none_or(|exp| verify_file_digest(&item.dest, exp).is_ok());
+                    !already_valid
+                })
+                .cloned()
+                .collect();
+            if pending.is_empty() {
+                return Ok(());
+            }
+            self.fetcher.download_batch(&pending)
+        })
+    }
+
+    /// Downloads `url` into a unique sibling temp file under both an in-process per-key `Mutex`
+    /// and a cross-process `fd-lock` on `<dest>.lock`, optionally verifies `expected`, and
+    /// commits atomically via `atomic_replace_file`.
+    pub(super) fn download_to_cache_locked(
+        &self,
+        url: &str,
+        dest: &Path,
+        auth: Option<&RepositoryHttpCredentials>,
+        quiet: bool,
+        expected: Option<&ExpectedChecksum>,
+        force_refresh: bool,
+    ) -> Result<()> {
+        let parent = dest
+            .parent()
+            .context("Maven cache destination has no parent directory")?;
+        std::fs::create_dir_all(parent)?;
+
+        let lock_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("Maven cache destination has a non-UTF-8 file name")?
+            .to_string();
+        crorust_common::with_file_lock(parent, &lock_name, || {
+            self.download_to_cache_unlocked(url, dest, parent, auth, quiet, expected, force_refresh)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn download_to_cache_unlocked(
+        &self,
+        url: &str,
+        dest: &Path,
+        parent: &Path,
+        auth: Option<&RepositoryHttpCredentials>,
+        quiet: bool,
+        expected: Option<&ExpectedChecksum>,
+        force_refresh: bool,
+    ) -> Result<()> {
+        if !force_refresh && dest.is_file() {
+            if let Some(exp) = expected {
+                if verify_file_digest(dest, exp).is_ok() {
+                    return Ok(());
+                }
+            } else {
+                return Ok(());
+            }
+        }
+
+        let tmp_path = crorust_common::unique_temp_path(parent, ".mvn-part");
+        let mut guard = crorust_common::TempPathGuard::new(tmp_path.clone());
+
+        if quiet {
+            self.fetcher.download_quiet(url, &tmp_path, auth)?;
+        } else {
+            self.fetcher.download_with_auth(url, &tmp_path, auth)?;
+        }
+
+        if let Some(exp) = expected {
+            verify_file_digest(&tmp_path, exp)?;
+        }
+
+        crorust_common::atomic_replace_file(&tmp_path, dest)?;
+        guard.disarm();
+        Ok(())
+    }
+
+    pub(super) fn metadata(&self, package: &MavenCoordinates) -> Result<MavenMetadataDocument> {
+        let cache_key = package.to_string();
+        let cached_path = self.safe_cache_path(&package.file_name())?;
+        let now_utc = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let is_stale_timestamp = |fetched_ts: i64| -> bool {
+            if self.offline {
+                return false;
+            }
+            if self.refresh_dependencies {
+                return true;
+            }
+            now_utc.saturating_sub(fetched_ts) > self.metadata_ttl_secs as i64
+        };
+
+        // 1. Check PersistentMavenCache first
+        if let Ok(guard) = self.persistent_cache.read() {
+            if let Some(entry) = guard.metadata_cache.get(&cache_key) {
+                if !is_stale_timestamp(entry.fetched_timestamp_utc) {
+                    if let Ok(doc) =
+                        quick_xml::de::from_str::<MavenMetadataDocument>(&entry.xml_payload)
+                    {
+                        return Ok(doc);
+                    }
+                }
+            }
+        }
+
+        // 2. Check on-disk cached metadata file (respecting TTL when online)
+        let mut need_fetch = !cached_path.exists();
+        if !need_fetch && !self.offline {
+            if self.refresh_dependencies {
+                need_fetch = true;
+            } else if let Ok(guard) = self.persistent_cache.read() {
+                if let Some(entry) = guard.metadata_cache.get(&cache_key) {
+                    if is_stale_timestamp(entry.fetched_timestamp_utc) {
+                        need_fetch = true;
+                    }
+                }
+            }
+        }
+
+        if need_fetch {
+            ensure!(
+                !self.offline,
+                "Offline mode enabled: maven-metadata.xml for {package} is not cached"
+            );
+
+            let mut fetch_success = false;
+            let mut last_non_404_err: Option<anyhow::Error> = None;
+            let repos = self.prioritized_repositories(package.group_id());
+
+            for (idx, repo) in repos {
+                let target_url = package.url(&repo.url);
+                match self.download_to_cache_locked(
+                    &target_url,
+                    &cached_path,
+                    repo.auth.as_ref(),
+                    true,
+                    None,
+                    true,
+                ) {
+                    Ok(()) => {
+                        self.record_affinity(package.group_id(), idx);
+                        fetch_success = true;
+                        break;
+                    }
+                    Err(err) => {
+                        if !is_not_found_error(&err) {
+                            last_non_404_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if !fetch_success {
+                if let Some(err) = last_non_404_err {
+                    return Err(
+                        err.context(format!("Failed fetching maven-metadata.xml for {package}"))
+                    );
+                }
+                anyhow::bail!("404 Not Found: could not fetch maven-metadata.xml for {package}");
+            }
+        }
+
+        let xml_raw = std::fs::read_to_string(&cached_path).with_context(|| {
+            format!("Failed reading cached metadata: {}", cached_path.display())
+        })?;
+        let doc: MavenMetadataDocument = quick_xml::de::from_str(&xml_raw)
+            .with_context(|| format!("Failed parsing metadata XML for {package}"))?;
+
+        if let Ok(mut guard) = self.persistent_cache.write() {
+            guard.metadata_cache.insert(
+                cache_key,
+                CachedMetadataEntry {
+                    fetched_timestamp_utc: now_utc,
+                    xml_payload: xml_raw,
+                },
+            );
+        }
+
+        Ok(doc)
+    }
+
+    pub(super) fn artifact(
+        &self,
+        artifact: RemoteArtifactRef,
+        packaging_ext: &str,
+    ) -> Result<PathBuf> {
+        let local_path = self.safe_cache_path(&artifact.file_name(packaging_ext))?;
+        if !local_path.exists() {
+            tracing::info!("Fetching remote artifact {} ({})", artifact, packaging_ext);
+            let mut retrieved = false;
+
+            let preferred_order = if let Some(exact_idx) =
+                self.get_artifact_repository(artifact.package, artifact.version)
+            {
+                if exact_idx < self.active_repositories.len() {
+                    let mut order = vec![(exact_idx, &self.active_repositories[exact_idx])];
+                    for (i, repo) in self.active_repositories.iter().enumerate() {
+                        if i != exact_idx {
+                            order.push((i, repo));
+                        }
+                    }
+                    order
+                } else {
+                    self.prioritized_repositories(artifact.package.group_id())
+                }
+            } else {
+                self.prioritized_repositories(artifact.package.group_id())
+            };
+
+            ensure!(
+                !self.offline,
+                "Offline mode enabled: Maven artifact {artifact} ({packaging_ext}) is not cached at `{}`",
+                local_path.display()
+            );
+
+            let mut last_fatal_err: Option<anyhow::Error> = None;
+            for (idx, repo) in preferred_order {
+                let target_url = self.resolve_artifact_url(artifact, repo, packaging_ext);
+                let is_quiet = packaging_ext == "pom" || packaging_ext == "module";
+                let expected_digest = if !is_quiet {
+                    self.fetch_sidecar_checksum(&target_url, repo.auth.as_ref())
+                } else {
+                    None
+                };
+                let download_res = self.download_to_cache_locked(
+                    &target_url,
+                    &local_path,
+                    repo.auth.as_ref(),
+                    is_quiet,
+                    expected_digest.as_ref(),
+                    false,
+                );
+
+                match download_res {
+                    Ok(()) => {
+                        self.record_affinity(artifact.package.group_id(), idx);
+                        self.record_artifact_repository(artifact.package, artifact.version, idx);
+                        retrieved = true;
+                        break;
+                    }
+                    Err(err) => {
+                        if !is_not_found_error(&err) {
+                            last_fatal_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if !retrieved {
+                if let Some(fatal) = last_fatal_err {
+                    return Err(fatal.context(format!(
+                        "Failed fetching Maven artifact {artifact} ({packaging_ext})"
+                    )));
+                }
+                anyhow::bail!(
+                    "404 Not Found: artifact not found across repositories: {artifact} ({packaging_ext})"
+                );
+            }
+        }
+
+        if packaging_ext == "aar" {
+            let unpacked_jar = self.safe_cache_path(&artifact.file_name("jar"))?;
+            if !unpacked_jar.exists() {
+                extract_aar_classes_jar(&local_path, &unpacked_jar)?;
+            }
+        }
+
+        Ok(local_path)
+    }
+
+    /// Resolves the download URL for `artifact` on `repo`. For `-SNAPSHOT` versions, checks
+    /// the version-level `maven-metadata.xml` to map to the latest timestamped snapshot filename
+    /// (falling back to the literal `-SNAPSHOT` filename when unavailable or `<localCopy>true</localCopy>`).
+    pub(super) fn resolve_artifact_url(
+        &self,
+        artifact: RemoteArtifactRef,
+        repo: &RemoteArtifactRepository,
+        extension: &str,
+    ) -> String {
+        if artifact.is_snapshot() {
+            if let Some(doc) = self.snapshot_metadata(artifact, repo) {
+                if let Some(ts_ver) = doc.resolve_snapshot_version(
+                    artifact.version.as_raw(),
+                    extension,
+                    artifact.classifier,
+                ) {
+                    return artifact.url_with_file_version(&repo.url, &ts_ver, extension);
+                }
+            }
+        }
+        artifact.url(&repo.url, extension)
+    }
+
+    fn snapshot_metadata(
+        &self,
+        artifact: RemoteArtifactRef,
+        repo: &RemoteArtifactRepository,
+    ) -> Option<MavenMetadataDocument> {
+        let cache_key = format!("snapshot:{}@{}", artifact, repo.url);
+        let cached_path = self
+            .safe_cache_path(&artifact.snapshot_metadata_file_name())
+            .ok()?;
+        let now_utc = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+
+        let is_stale = |fetched_ts: i64| -> bool {
+            if self.offline {
+                return false;
+            }
+            if self.refresh_dependencies {
+                return true;
+            }
+            now_utc.saturating_sub(fetched_ts) > self.metadata_ttl_secs as i64
+        };
+
+        if let Ok(guard) = self.persistent_cache.read() {
+            if let Some(entry) = guard.metadata_cache.get(&cache_key) {
+                if !is_stale(entry.fetched_timestamp_utc) {
+                    if let Ok(doc) =
+                        quick_xml::de::from_str::<MavenMetadataDocument>(&entry.xml_payload)
+                    {
+                        return Some(doc);
+                    }
+                }
+            }
+        }
+
+        if !self.offline {
+            let meta_url = artifact.snapshot_metadata_url(&repo.url);
+            if self
+                .download_to_cache_locked(
+                    &meta_url,
+                    &cached_path,
+                    repo.auth.as_ref(),
+                    true,
+                    None,
+                    true,
+                )
+                .is_err()
+            {
+                return None;
+            }
+        } else if !cached_path.is_file() {
+            return None;
+        }
+
+        let xml_raw = std::fs::read_to_string(&cached_path).ok()?;
+        let doc: MavenMetadataDocument = quick_xml::de::from_str(&xml_raw).ok()?;
+        if let Ok(mut guard) = self.persistent_cache.write() {
+            guard.metadata_cache.insert(
+                cache_key,
+                CachedMetadataEntry {
+                    fetched_timestamp_utc: now_utc,
+                    xml_payload: xml_raw,
+                },
+            );
+        }
+        Some(doc)
+    }
+}

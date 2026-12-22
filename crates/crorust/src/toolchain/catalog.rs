@@ -1,5 +1,9 @@
 use crate::{TargetArch, TargetPlatform};
+use std::borrow::Cow;
 use std::path::Path;
+
+/// Pinned iOS SDK version shared between the tool catalog and Info.plist harmonization.
+pub const DEFAULT_IOS_SDK_VERSION: &str = "16.5";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArchiveKind {
@@ -24,20 +28,15 @@ pub enum ToolCategory {
     DesugarJdkLibsConfig,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ExtractionPolicy {
-    pub skip_symlinks_on_non_linux: bool,
-
-    pub skip_colons_on_windows: bool,
-}
+pub use crorust_common::tar_archive::ExtractionPolicy;
 
 #[derive(Clone, Debug)]
 pub struct ToolArtifact {
     pub category: ToolCategory,
-    pub name: &'static str,
-    pub version: &'static str,
-    pub url: &'static str,
-    pub sha256: &'static str,
+    pub name: Cow<'static, str>,
+    pub version: Cow<'static, str>,
+    pub url: Cow<'static, str>,
+    pub sha256: Cow<'static, str>,
     pub archive_kind: ArchiveKind,
     pub strip_components: usize,
     pub binary_rel_paths: &'static [&'static str],
@@ -58,7 +57,7 @@ impl ToolArtifact {
         }
     }
 
-    pub fn archive_filename(&self) -> &'static str {
+    pub fn archive_filename(&self) -> &str {
         if self.name.starts_with("Linux.sysroot-") {
             if self.name.contains("x86_64") {
                 return "debian_bullseye_amd64_sysroot.tar.xz";
@@ -69,21 +68,28 @@ impl ToolArtifact {
         self.url
             .rsplit_once('/')
             .map(|(_, fname)| fname)
-            .unwrap_or(self.name)
+            .unwrap_or(self.name.as_ref())
     }
 }
 
 pub struct ToolCatalog;
 
 impl ToolCatalog {
+    /// Returns the pinned SHA-256 digest for an audited iOS `DeveloperDiskImage` release archive.
+    /// Unpinned versions return `None` so callers refuse unverified downloads unless the user
+    /// explicitly opts in via `--skip-artifact-verification`.
+    pub fn get_developer_disk_image_sha256(_major: u32, _minor: u32) -> Option<&'static str> {
+        None
+    }
+
     pub fn get_jdk(host_platform: TargetPlatform, host_arch: TargetArch) -> Option<ToolArtifact> {
         match (host_platform, host_arch) {
             (TargetPlatform::Linux, TargetArch::X64) => Some(ToolArtifact {
                 category: ToolCategory::Jdk,
-                name: "jdk",
-                version: "17.0.10_7",
-                url: "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.10+7/OpenJDK17U-jdk_x64_linux_hotspot_17.0.10_7.tar.gz",
-                sha256: "a8fd07e1e97352e97e330beb20f1c6b351ba064ca7878e974c7d68b8a5c1b378",
+                name: Cow::Borrowed("jdk"),
+                version: Cow::Borrowed("17.0.10_7"),
+                url: Cow::Borrowed("https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.10+7/OpenJDK17U-jdk_x64_linux_hotspot_17.0.10_7.tar.gz"),
+                sha256: Cow::Borrowed("a8fd07e1e97352e97e330beb20f1c6b351ba064ca7878e974c7d68b8a5c1b378"),
                 archive_kind: ArchiveKind::TarGz,
                 strip_components: 1,
                 binary_rel_paths: &["bin/java", "bin/javac"],
@@ -91,10 +97,10 @@ impl ToolCatalog {
             }),
             (TargetPlatform::Linux, TargetArch::Arm64) => Some(ToolArtifact {
                 category: ToolCategory::Jdk,
-                name: "jdk",
-                version: "17.0.10_7",
-                url: "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.10+7/OpenJDK17U-jdk_aarch64_linux_hotspot_17.0.10_7.tar.gz",
-                sha256: "6e4201abfb3b020c1fb899b7ac063083c271250bf081f3aa7e63d91291a90b74",
+                name: Cow::Borrowed("jdk"),
+                version: Cow::Borrowed("17.0.10_7"),
+                url: Cow::Borrowed("https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.10+7/OpenJDK17U-jdk_aarch64_linux_hotspot_17.0.10_7.tar.gz"),
+                sha256: Cow::Borrowed("6e4201abfb3b020c1fb899b7ac063083c271250bf081f3aa7e63d91291a90b74"),
                 archive_kind: ArchiveKind::TarGz,
                 strip_components: 1,
                 binary_rel_paths: &["bin/java", "bin/javac"],
@@ -102,10 +108,10 @@ impl ToolCatalog {
             }),
             (TargetPlatform::Macos, TargetArch::Arm64) => Some(ToolArtifact {
                 category: ToolCategory::Jdk,
-                name: "jdk",
-                version: "17.0.10_7",
-                url: "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.10+7/OpenJDK17U-jdk_aarch64_mac_hotspot_17.0.10_7.tar.gz",
-                sha256: "a6ec3b94f61695e8f445ee508411c56a2ce0cabc16ea4c4296ff062d13559d92",
+                name: Cow::Borrowed("jdk"),
+                version: Cow::Borrowed("17.0.10_7"),
+                url: Cow::Borrowed("https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.10+7/OpenJDK17U-jdk_aarch64_mac_hotspot_17.0.10_7.tar.gz"),
+                sha256: Cow::Borrowed("a6ec3b94f61695e8f445ee508411c56a2ce0cabc16ea4c4296ff062d13559d92"),
                 archive_kind: ArchiveKind::TarGz,
                 strip_components: 3,
                 binary_rel_paths: &["bin/java", "bin/javac"],
@@ -113,10 +119,10 @@ impl ToolCatalog {
             }),
             (TargetPlatform::Macos, TargetArch::X64) => Some(ToolArtifact {
                 category: ToolCategory::Jdk,
-                name: "jdk",
-                version: "17.0.10_7",
-                url: "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.10+7/OpenJDK17U-jdk_x64_mac_hotspot_17.0.10_7.tar.gz",
-                sha256: "e16ee89d3304bb2ba706f9a7b0ba279725c2aea55d5468336f8de4bb859f300d",
+                name: Cow::Borrowed("jdk"),
+                version: Cow::Borrowed("17.0.10_7"),
+                url: Cow::Borrowed("https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.10+7/OpenJDK17U-jdk_x64_mac_hotspot_17.0.10_7.tar.gz"),
+                sha256: Cow::Borrowed("e16ee89d3304bb2ba706f9a7b0ba279725c2aea55d5468336f8de4bb859f300d"),
                 archive_kind: ArchiveKind::TarGz,
                 strip_components: 3,
                 binary_rel_paths: &["bin/java", "bin/javac"],
@@ -124,10 +130,10 @@ impl ToolCatalog {
             }),
             (TargetPlatform::Windows, TargetArch::X64) => Some(ToolArtifact {
                 category: ToolCategory::Jdk,
-                name: "jdk",
-                version: "17.0.10_7",
-                url: "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.10+7/OpenJDK17U-jdk_x64_windows_hotspot_17.0.10_7.zip",
-                sha256: "fa963bc6fa54c3537c663d444c7bb4aa8ae9939cba8fadaf672311f352835060",
+                name: Cow::Borrowed("jdk"),
+                version: Cow::Borrowed("17.0.10_7"),
+                url: Cow::Borrowed("https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.10+7/OpenJDK17U-jdk_x64_windows_hotspot_17.0.10_7.zip"),
+                sha256: Cow::Borrowed("fa963bc6fa54c3537c663d444c7bb4aa8ae9939cba8fadaf672311f352835060"),
                 archive_kind: ArchiveKind::Zip,
                 strip_components: 1,
                 binary_rel_paths: &["bin/java.exe", "bin/javac.exe"],
@@ -141,10 +147,12 @@ impl ToolCatalog {
         match version {
             "8.7" => Some(ToolArtifact {
                 category: ToolCategory::Gradle,
-                name: "gradle",
-                version: "8.7",
-                url: "https://services.gradle.org/distributions/gradle-8.7-bin.zip",
-                sha256: "544c35d6bd849ae8a5ed0bcea39ba677dc40f49df7d1835561582da2009b961d",
+                name: Cow::Borrowed("gradle"),
+                version: Cow::Borrowed("8.7"),
+                url: Cow::Borrowed("https://services.gradle.org/distributions/gradle-8.7-bin.zip"),
+                sha256: Cow::Borrowed(
+                    "544c35d6bd849ae8a5ed0bcea39ba677dc40f49df7d1835561582da2009b961d",
+                ),
                 archive_kind: ArchiveKind::Zip,
                 strip_components: 1,
                 binary_rel_paths: &["bin/gradle", "bin/gradle.bat"],
@@ -152,10 +160,12 @@ impl ToolCatalog {
             }),
             "8.8" => Some(ToolArtifact {
                 category: ToolCategory::Gradle,
-                name: "gradle",
-                version: "8.8",
-                url: "https://services.gradle.org/distributions/gradle-8.8-bin.zip",
-                sha256: "a4b4158601f8636cdeeab09bd76afb640030bb5b144aafe261a5e8af027dc612",
+                name: Cow::Borrowed("gradle"),
+                version: Cow::Borrowed("8.8"),
+                url: Cow::Borrowed("https://services.gradle.org/distributions/gradle-8.8-bin.zip"),
+                sha256: Cow::Borrowed(
+                    "a4b4158601f8636cdeeab09bd76afb640030bb5b144aafe261a5e8af027dc612",
+                ),
                 archive_kind: ArchiveKind::Zip,
                 strip_components: 1,
                 binary_rel_paths: &["bin/gradle", "bin/gradle.bat"],
@@ -169,10 +179,10 @@ impl ToolCatalog {
         match version {
             "9.5.26" => Some(ToolArtifact {
                 category: ToolCategory::R8,
-                name: "r8",
-                version: "9.5.26",
-                url: "https://dl.google.com/dl/android/maven2/com/android/tools/r8/9.5.26/r8-9.5.26.jar",
-                sha256: "3502f087388ce95bbf5254555927f09385dc2636873964d0bd53f3eaf4fb49ad",
+                name: Cow::Borrowed("r8"),
+                version: Cow::Borrowed("9.5.26"),
+                url: Cow::Borrowed("https://dl.google.com/dl/android/maven2/com/android/tools/r8/9.5.26/r8-9.5.26.jar"),
+                sha256: Cow::Borrowed("3502f087388ce95bbf5254555927f09385dc2636873964d0bd53f3eaf4fb49ad"),
                 archive_kind: ArchiveKind::RawBinary,
                 strip_components: 0,
                 binary_rel_paths: &["r8.jar"],
@@ -180,10 +190,10 @@ impl ToolCatalog {
             }),
             "8.5.35" => Some(ToolArtifact {
                 category: ToolCategory::R8,
-                name: "r8",
-                version: "8.5.35",
-                url: "https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.5.35/r8-8.5.35.jar",
-                sha256: "4733945987ee0a840fafc34080b135259e01678412e07212b23f706334290294",
+                name: Cow::Borrowed("r8"),
+                version: Cow::Borrowed("8.5.35"),
+                url: Cow::Borrowed("https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.5.35/r8-8.5.35.jar"),
+                sha256: Cow::Borrowed("4733945987ee0a840fafc34080b135259e01678412e07212b23f706334290294"),
                 archive_kind: ArchiveKind::RawBinary,
                 strip_components: 0,
                 binary_rel_paths: &["r8.jar"],
@@ -197,10 +207,10 @@ impl ToolCatalog {
         match version {
             "2.1.4" => Some(ToolArtifact {
                 category: ToolCategory::DesugarJdkLibs,
-                name: "desugar_jdk_libs",
-                version: "2.1.4",
-                url: "https://dl.google.com/android/maven2/com/android/tools/desugar_jdk_libs/2.1.4/desugar_jdk_libs-2.1.4.jar",
-                sha256: "d7604feeef3a771d5d616b68fcc2c42f516243311ea286cfd41e1962829a6d28",
+                name: Cow::Borrowed("desugar_jdk_libs"),
+                version: Cow::Borrowed("2.1.4"),
+                url: Cow::Borrowed("https://dl.google.com/android/maven2/com/android/tools/desugar_jdk_libs/2.1.4/desugar_jdk_libs-2.1.4.jar"),
+                sha256: Cow::Borrowed("d7604feeef3a771d5d616b68fcc2c42f516243311ea286cfd41e1962829a6d28"),
                 archive_kind: ArchiveKind::RawBinary,
                 strip_components: 0,
                 binary_rel_paths: &["desugar_jdk_libs.jar"],
@@ -214,10 +224,10 @@ impl ToolCatalog {
         match version {
             "2.1.4" => Some(ToolArtifact {
                 category: ToolCategory::DesugarJdkLibsConfig,
-                name: "desugar_jdk_libs_configuration",
-                version: "2.1.4",
-                url: "https://dl.google.com/android/maven2/com/android/tools/desugar_jdk_libs_configuration/2.1.4/desugar_jdk_libs_configuration-2.1.4.jar",
-                sha256: "5d770c1ba225c2cdf09086bf662954ae765ee481f901b02cd7b1dc3c8077c3f4",
+                name: Cow::Borrowed("desugar_jdk_libs_configuration"),
+                version: Cow::Borrowed("2.1.4"),
+                url: Cow::Borrowed("https://dl.google.com/android/maven2/com/android/tools/desugar_jdk_libs_configuration/2.1.4/desugar_jdk_libs_configuration-2.1.4.jar"),
+                sha256: Cow::Borrowed("5d770c1ba225c2cdf09086bf662954ae765ee481f901b02cd7b1dc3c8077c3f4"),
                 archive_kind: ArchiveKind::Zip,
                 strip_components: 0,
                 binary_rel_paths: &["META-INF/desugar/d8/desugar.json"],
@@ -231,10 +241,10 @@ impl ToolCatalog {
         match version {
             "2.1.0" => Some(ToolArtifact {
                 category: ToolCategory::Kotlinc,
-                name: "kotlinc",
-                version: "2.1.0",
-                url: "https://github.com/JetBrains/kotlin/releases/download/v2.1.0/kotlin-compiler-2.1.0.zip",
-                sha256: "b6698d5728ad8f9edcdd01617d638073191d8a03139cc538a391b4e3759ad297",
+                name: Cow::Borrowed("kotlinc"),
+                version: Cow::Borrowed("2.1.0"),
+                url: Cow::Borrowed("https://github.com/JetBrains/kotlin/releases/download/v2.1.0/kotlin-compiler-2.1.0.zip"),
+                sha256: Cow::Borrowed("b6698d5728ad8f9edcdd01617d638073191d8a03139cc538a391b4e3759ad297"),
                 archive_kind: ArchiveKind::Zip,
                 strip_components: 1,
                 binary_rel_paths: &["bin/kotlinc", "bin/kotlinc.bat"],
@@ -248,10 +258,14 @@ impl ToolCatalog {
         match host_platform {
             TargetPlatform::Linux => Some(ToolArtifact {
                 category: ToolCategory::PlatformTools,
-                name: "platform-tools",
-                version: "35.0.0",
-                url: "https://dl.google.com/android/repository/platform-tools_r35.0.0-linux.zip",
-                sha256: "62fc977c1b7622ef8dbd6fe1312987d9b139aa8a0b06e88573c1b60129399d49",
+                name: Cow::Borrowed("platform-tools"),
+                version: Cow::Borrowed("35.0.0"),
+                url: Cow::Borrowed(
+                    "https://dl.google.com/android/repository/platform-tools_r35.0.0-linux.zip",
+                ),
+                sha256: Cow::Borrowed(
+                    "62fc977c1b7622ef8dbd6fe1312987d9b139aa8a0b06e88573c1b60129399d49",
+                ),
                 archive_kind: ArchiveKind::Zip,
                 strip_components: 1,
                 binary_rel_paths: &["adb"],
@@ -259,10 +273,14 @@ impl ToolCatalog {
             }),
             TargetPlatform::Macos => Some(ToolArtifact {
                 category: ToolCategory::PlatformTools,
-                name: "platform-tools",
-                version: "35.0.0",
-                url: "https://dl.google.com/android/repository/platform-tools_r35.0.0-darwin.zip",
-                sha256: "85c75ac31556dc95712cf1bdec592098e6c5067dc485356591d85932178bf8cd",
+                name: Cow::Borrowed("platform-tools"),
+                version: Cow::Borrowed("35.0.0"),
+                url: Cow::Borrowed(
+                    "https://dl.google.com/android/repository/platform-tools_r35.0.0-darwin.zip",
+                ),
+                sha256: Cow::Borrowed(
+                    "85c75ac31556dc95712cf1bdec592098e6c5067dc485356591d85932178bf8cd",
+                ),
                 archive_kind: ArchiveKind::Zip,
                 strip_components: 1,
                 binary_rel_paths: &["adb"],
@@ -270,10 +288,14 @@ impl ToolCatalog {
             }),
             TargetPlatform::Windows => Some(ToolArtifact {
                 category: ToolCategory::PlatformTools,
-                name: "platform-tools",
-                version: "35.0.0",
-                url: "https://dl.google.com/android/repository/platform-tools_r35.0.0-windows.zip",
-                sha256: "7ab78a8f8b305ae4d0de647d99c43599744de61a0838d3a47bda0cdffefee87e",
+                name: Cow::Borrowed("platform-tools"),
+                version: Cow::Borrowed("35.0.0"),
+                url: Cow::Borrowed(
+                    "https://dl.google.com/android/repository/platform-tools_r35.0.0-windows.zip",
+                ),
+                sha256: Cow::Borrowed(
+                    "7ab78a8f8b305ae4d0de647d99c43599744de61a0838d3a47bda0cdffefee87e",
+                ),
                 archive_kind: ArchiveKind::Zip,
                 strip_components: 1,
                 binary_rel_paths: &["adb.exe"],
@@ -287,10 +309,14 @@ impl ToolCatalog {
         match api_level {
             34 => Some(ToolArtifact {
                 category: ToolCategory::PlatformTools,
-                name: "platforms/android-34",
-                version: "34",
-                url: "https://dl.google.com/android/repository/platform-34-ext7_r03.zip",
-                sha256: "16fdb74c55e59ae3ef52def135aec713508467bd56d7dabcd8c9be31fa8b20f3",
+                name: Cow::Borrowed("platforms/android-34"),
+                version: Cow::Borrowed("34"),
+                url: Cow::Borrowed(
+                    "https://dl.google.com/android/repository/platform-34-ext7_r03.zip",
+                ),
+                sha256: Cow::Borrowed(
+                    "16fdb74c55e59ae3ef52def135aec713508467bd56d7dabcd8c9be31fa8b20f3",
+                ),
                 archive_kind: ArchiveKind::Zip,
                 strip_components: 1,
                 binary_rel_paths: &["android.jar"],
@@ -298,10 +324,12 @@ impl ToolCatalog {
             }),
             35 => Some(ToolArtifact {
                 category: ToolCategory::PlatformTools,
-                name: "platforms/android-35",
-                version: "35",
-                url: "https://dl.google.com/android/repository/platform-35_r02.zip",
-                sha256: "0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0",
+                name: Cow::Borrowed("platforms/android-35"),
+                version: Cow::Borrowed("35"),
+                url: Cow::Borrowed("https://dl.google.com/android/repository/platform-35_r02.zip"),
+                sha256: Cow::Borrowed(
+                    "0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0",
+                ),
                 archive_kind: ArchiveKind::Zip,
                 strip_components: 1,
                 binary_rel_paths: &["android.jar"],
@@ -333,17 +361,17 @@ impl ToolCatalog {
 
         ToolArtifact {
             category: ToolCategory::Ndk,
-            name: "Android.ndk",
-            version: "26.3.11579264",
-            url: match platform_slug {
+            name: Cow::Borrowed("Android.ndk"),
+            version: Cow::Borrowed("26.3.11579264"),
+            url: Cow::Borrowed(match platform_slug {
                 "linux" => "https://dl.google.com/android/repository/android-ndk-r26d-linux.zip",
                 "darwin" => "https://dl.google.com/android/repository/android-ndk-r26d-darwin.zip",
                 "windows" => {
                     "https://dl.google.com/android/repository/android-ndk-r26d-windows.zip"
                 }
                 _ => "https://dl.google.com/android/repository/android-ndk-r26d-linux.zip",
-            },
-            sha256: checksum,
+            }),
+            sha256: Cow::Borrowed(checksum),
             archive_kind: ArchiveKind::Zip,
             strip_components: 1,
             binary_rel_paths: &[],
@@ -359,40 +387,42 @@ impl ToolCatalog {
         match name {
             "iPhoneSimulator.sdk" => Some(ToolArtifact {
                 category: ToolCategory::Sysroot,
-                name: "iPhoneSimulator.sdk",
-                version: "16.5",
-                url: "",
-                sha256: "",
+                name: Cow::Borrowed("iPhoneSimulator.sdk"),
+                version: Cow::Borrowed(DEFAULT_IOS_SDK_VERSION),
+                url: Cow::Borrowed(""),
+                sha256: Cow::Borrowed(""),
                 archive_kind: ArchiveKind::TarXz,
                 strip_components: 1,
                 binary_rel_paths: &[],
                 extraction_policy: ExtractionPolicy {
                     skip_symlinks_on_non_linux: false,
                     skip_colons_on_windows: true,
+                    ..ExtractionPolicy::default()
                 },
             }),
             "iPhoneOS.sdk" => Some(ToolArtifact {
                 category: ToolCategory::Sysroot,
-                name: "iPhoneOS.sdk",
-                version: "16.5",
-                url: "https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz",
-                sha256: "5e0fd3f01266cce4ce012d4a99b38eb56578fca40d09edc81cd83dee958202fb",
+                name: Cow::Borrowed("iPhoneOS.sdk"),
+                version: Cow::Borrowed(DEFAULT_IOS_SDK_VERSION),
+                url: Cow::Borrowed("https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz"),
+                sha256: Cow::Borrowed("5e0fd3f01266cce4ce012d4a99b38eb56578fca40d09edc81cd83dee958202fb"),
                 archive_kind: ArchiveKind::TarXz,
                 strip_components: 1,
                 binary_rel_paths: &[],
                 extraction_policy: ExtractionPolicy {
                     skip_symlinks_on_non_linux: false,
                     skip_colons_on_windows: true,
+                    ..ExtractionPolicy::default()
                 },
             }),
             "MacOSX.sdk" => None,
             "Windows.sdk" => None,
             "Linux.sysroot-x86_64" => Some(ToolArtifact {
                 category: ToolCategory::Sysroot,
-                name: "Linux.sysroot-x86_64",
-                version: "2.31",
-                url: "https://commondatastorage.googleapis.com/chrome-linux-sysroot/52d61d4446ffebfaa3dda2cd02da4ab4876ff237853f46d273e7f9b666652e1d",
-                sha256: "52d61d4446ffebfaa3dda2cd02da4ab4876ff237853f46d273e7f9b666652e1d",
+                name: Cow::Borrowed("Linux.sysroot-x86_64"),
+                version: Cow::Borrowed("2.31"),
+                url: Cow::Borrowed("https://commondatastorage.googleapis.com/chrome-linux-sysroot/52d61d4446ffebfaa3dda2cd02da4ab4876ff237853f46d273e7f9b666652e1d"),
+                sha256: Cow::Borrowed("52d61d4446ffebfaa3dda2cd02da4ab4876ff237853f46d273e7f9b666652e1d"),
                 archive_kind: ArchiveKind::TarXz,
                 strip_components: 0,
                 binary_rel_paths: &[],
@@ -400,10 +430,10 @@ impl ToolCatalog {
             }),
             "Linux.sysroot-aarch64" => Some(ToolArtifact {
                 category: ToolCategory::Sysroot,
-                name: "Linux.sysroot-aarch64",
-                version: "2.31",
-                url: "https://commondatastorage.googleapis.com/chrome-linux-sysroot/c7176a4c7aacbf46bda58a029f39f79a68008d3dee6518f154dcf5161a5486d8",
-                sha256: "c7176a4c7aacbf46bda58a029f39f79a68008d3dee6518f154dcf5161a5486d8",
+                name: Cow::Borrowed("Linux.sysroot-aarch64"),
+                version: Cow::Borrowed("2.31"),
+                url: Cow::Borrowed("https://commondatastorage.googleapis.com/chrome-linux-sysroot/c7176a4c7aacbf46bda58a029f39f79a68008d3dee6518f154dcf5161a5486d8"),
+                sha256: Cow::Borrowed("c7176a4c7aacbf46bda58a029f39f79a68008d3dee6518f154dcf5161a5486d8"),
                 archive_kind: ArchiveKind::TarXz,
                 strip_components: 0,
                 binary_rel_paths: &[],
@@ -487,7 +517,9 @@ impl ToolCatalog {
         }
         for artifact in Self::all_known_artifacts() {
             if artifact.archive_filename() == filename && !artifact.sha256.is_empty() {
-                return Some(artifact.sha256);
+                if let Cow::Borrowed(s) = artifact.sha256 {
+                    return Some(s);
+                }
             }
         }
         None
@@ -659,7 +691,7 @@ mod tests {
             assert_eq!(ndk.sha256.len(), 64);
             assert_eq!(
                 ToolCatalog::expected_sha256_for_filename(filename),
-                Some(ndk.sha256)
+                Some(ndk.sha256.as_ref())
             );
         }
     }
@@ -669,11 +701,16 @@ mod tests {
         let root = std::path::Path::new("/tmp/crorust-cache");
         let host = "x86_64-unknown-linux-gnu";
         let ndk = ToolCatalog::get_ndk_for_platform(TargetPlatform::Linux);
-        let dir =
-            crate::download::manager::ToolManager::canonical_install_dir_for_root(root, host, &ndk);
+        let dir = crate::toolchain::manager::ToolManager::canonical_install_dir_for_root(
+            root, host, &ndk,
+        );
         assert_eq!(
             dir,
-            crate::download::manager::ToolManager::canonical_ndk_dir(root, host, ndk.version)
+            crate::toolchain::manager::ToolManager::canonical_ndk_dir(
+                root,
+                host,
+                ndk.version.as_ref()
+            )
         );
         assert!(dir.ends_with("tools/x86_64-unknown-linux-gnu/ndk/26.3.11579264"));
     }

@@ -15,6 +15,7 @@
 }:
 
 let
+  hasJdk = jdk17 != null && lib.meta.availableOn stdenv.hostPlatform jdk17;
   runtimeDeps = [
     cargo
     rustc
@@ -22,13 +23,17 @@ let
     llvmPackages.lld
     llvmPackages.llvm
   ]
-  ++ lib.optional (jdk17 != null) jdk17
-  ++ lib.optional (kotlin != null) kotlin
-  ++ lib.optional (enableGradle && gradle != null) gradle
-  ++ lib.optional (android-tools != null) android-tools
+  ++ lib.optional hasJdk jdk17
+  ++ lib.optional (kotlin != null && lib.meta.availableOn stdenv.hostPlatform kotlin) kotlin
+  ++ lib.optional (enableGradle && gradle != null && lib.meta.availableOn stdenv.hostPlatform gradle) gradle
+  ++ lib.optional (android-tools != null && lib.meta.availableOn stdenv.hostPlatform android-tools) android-tools
   # squashfsTools is included on Linux as an optional multi-threaded performance accelerator,
   # but is optional because crorust-linux includes a pure-Rust fallback.
-  ++ lib.optional (!stdenv.hostPlatform.isDarwin && squashfsTools != null) squashfsTools;
+  ++ lib.optional (
+    stdenv.hostPlatform.isLinux
+    && squashfsTools != null
+    && lib.meta.availableOn stdenv.hostPlatform squashfsTools
+  ) squashfsTools;
 in
 symlinkJoin {
   name = "crorust-${crorust-unwrapped.version}";
@@ -37,7 +42,7 @@ symlinkJoin {
   postBuild = ''
     wrapProgram $out/bin/crorust \
       --suffix PATH : ${lib.makeBinPath runtimeDeps} \
-      ${lib.optionalString (jdk17 != null) "--set-default JAVA_HOME ${jdk17.home}"}
+      ${lib.optionalString hasJdk "--set-default JAVA_HOME ${jdk17.home}"}
   '';
   meta = crorust-unwrapped.meta;
 }

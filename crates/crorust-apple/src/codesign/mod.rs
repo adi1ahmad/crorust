@@ -1,34 +1,66 @@
+pub mod apple_certs;
+pub mod blobs;
+pub mod bundle;
+pub mod cms;
+pub mod macho;
+pub mod requirements;
+pub mod resources;
+pub mod staple;
+
 use anyhow::{Context, Result};
-use apple_codesign::notarization::{
-    notary_api::SubmissionResponseStatus, NotarizationUpload, Notarizer,
-};
-use apple_codesign::stapling::Stapler;
-use crorust_common::IdentityKeypair;
 use std::path::Path;
-use std::time::{Duration, Instant};
-use x509_certificate::{CapturedX509Certificate, InMemorySigningKeyPair};
 
-pub const NOTARIZE_TIMEOUT: Duration = Duration::from_secs(900);
-
-pub fn prepare_signing_key_and_cert(
-    signer: &IdentityKeypair,
-) -> Result<(InMemorySigningKeyPair, CapturedX509Certificate)> {
-    let cert = CapturedX509Certificate::from_der(signer.certificate_chain_der.as_slice())?;
-    let key = InMemorySigningKeyPair::from_pkcs8_der(signer.private_key_pkcs8_der())?;
-    Ok((key, cert))
-}
+pub use blobs::{
+    encode_blob_wrapper, encode_code_directory, encode_der_entitlements_blob,
+    encode_plist_der_entitlements_blob, encode_superblob, encode_xml_entitlements_blob,
+    ensure_sha256_deployment_floor, entitlement_exec_seg_flags, find_sha256_codedirectory,
+    hash_code_pages_sha256, parse_code_directory, parse_superblob, CodeDirectoryParams,
+    DerEntitlementValue, ParsedCodeDirectory, SpecialSlotDigests, CSMAGIC_BLOBWRAPPER,
+    CSMAGIC_CODEDIRECTORY, CSMAGIC_DER_ENTITLEMENTS, CSMAGIC_EMBEDDED_SIGNATURE,
+    CSMAGIC_ENTITLEMENTS, CSMAGIC_REQUIREMENT, CSMAGIC_REQUIREMENTS, CSSLOT_CODEDIRECTORY,
+    CSSLOT_DER_ENTITLEMENTS, CSSLOT_ENTITLEMENTS, CSSLOT_INFOSLOT, CSSLOT_REPSPECIFIC,
+    CSSLOT_REQUIREMENTS, CSSLOT_RESOURCEDIR, CSSLOT_SIGNATURESLOT, CSSLOT_TICKETSLOT, CS_ADHOC,
+    CS_EXECSEG_ALLOW_UNSIGNED, CS_EXECSEG_DEBUGGER, CS_EXECSEG_JIT, CS_EXECSEG_MAIN_BINARY,
+    CS_EXECSEG_SKIP_LV, CS_HASHTYPE_SHA256, CS_LINKER_SIGNED, CS_RUNTIME, CS_SUPPORTS_CODELIMIT64,
+    CS_SUPPORTS_EXECSEG, CS_SUPPORTS_LINKAGE, CS_SUPPORTS_RUNTIME, CS_SUPPORTS_TEAMID,
+};
+pub use bundle::{sign_bundle, BundleSignOptions};
+pub use cms::sign_code_directory_cms;
+pub use macho::{
+    is_macho_bytes, is_macho_file, sign_macho_bytes, sign_macho_file, verify_macho_signature,
+    MachFile, MachSlice, MachoSignOptions, SignedMachoInfo,
+};
+pub use requirements::{
+    build_designated_requirement, encode_empty_requirements_set, extract_team_id_from_signer,
+    parse_x509_cert_info, push_req_data, CertSigningInfo,
+};
+pub use resources::{
+    build_code_resources_xml, canonical_rules_v1, canonical_rules_v1_for_bundle,
+    canonical_rules_v2, canonical_rules_v2_for_bundle, NestedCodeSeal,
+};
+pub use staple::{
+    extract_cdhash_20_hex, staple_ticket_to_app, staple_ticket_to_dmg,
+    validate_cloudkit_cms_ticket, KOLY_SIG_OFFSET_POS, KOLY_SIG_SIZE_POS, KOLY_SIZE,
+};
 
 pub fn extract_bundle_identifier_from_package(bundle: &Path) -> Result<String> {
-    let candidate = bundle.join("Contents").join("Info.plist");
-    let plist_path = if candidate.is_file() {
-        candidate
+    let macos_candidate = bundle.join("Contents").join("Info.plist");
+    let framework_candidate = bundle
+        .join("Versions")
+        .join("Current")
+        .join("Resources")
+        .join("Info.plist");
+    let plist_path = if macos_candidate.is_file() {
+        macos_candidate
+    } else if framework_candidate.is_file() {
+        framework_candidate
     } else {
         bundle.join("Info.plist")
     };
     let bytes = std::fs::read(&plist_path)
         .with_context(|| format!("Failed to read property list at {}", plist_path.display()))?;
-    let val: plist::Value = plist::from_reader_xml(&*bytes)
-        .with_context(|| format!("Failed parsing Info.plist XML at {}", plist_path.display()))?;
+    let val: plist::Value = plist::from_bytes(&bytes)
+        .with_context(|| format!("Failed parsing Info.plist at {}", plist_path.display()))?;
     val.as_dictionary()
         .and_then(|dict| dict.get("CFBundleIdentifier"))
         .and_then(|v| v.as_string())
@@ -36,39 +68,42 @@ pub fn extract_bundle_identifier_from_package(bundle: &Path) -> Result<String> {
         .context("CFBundleIdentifier not found in Info.plist")
 }
 
-pub fn submit_artifact_for_apple_notarization(path: &Path, api_key: &Path) -> Result<()> {
-    tracing::info!(path = %path.display(), "Submitting artifact for Apple notarization");
-    let notarizer = Notarizer::from_api_key(api_key)?;
-    let submission_id = match notarizer.notarize_path(path, None)? {
-        NotarizationUpload::UploadId(id) => id,
-        NotarizationUpload::NotaryResponse(resp) => resp.data.id,
-    };
-    tracing::info!(submission_id = %submission_id, "Apple notarization upload accepted");
-    let start_time = Instant::now();
-    loop {
-        let resp = notarizer.get_submission(&submission_id)?;
-        let status = resp.data.attributes.status;
-        let elapsed = start_time.elapsed();
-        tracing::debug!(
-            elapsed_secs = elapsed.as_secs(),
-            status = ?status,
-            "Polled notarization status"
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_binary_info_plist_parses_in_bundle_id_and_property_list() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = dir.path().join("BinaryPlist.app");
+        let contents = app.join("Contents");
+        std::fs::create_dir_all(&contents)?;
+        let plist_path = contents.join("Info.plist");
+
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "CFBundleIdentifier".to_string(),
+            plist::Value::String("com.example.binaryplist".to_string()),
         );
-        if status != SubmissionResponseStatus::InProgress {
-            let log = notarizer.fetch_notarization_log(&submission_id)?;
-            tracing::info!(target: "crorust_apple::notarize::log", "Apple notarization log:\n{log}");
-            resp.into_result()?;
-            break;
-        }
-        anyhow::ensure!(
-            elapsed < NOTARIZE_TIMEOUT,
-            "Apple notarization timed out after {} seconds (submission_id: {})",
-            elapsed.as_secs(),
-            submission_id
+        dict.insert(
+            "CFBundleExecutable".to_string(),
+            plist::Value::String("BinaryPlist".to_string()),
         );
-        std::thread::sleep(Duration::from_secs(3));
+        let mut buf = Vec::new();
+        plist::to_writer_binary(&mut buf, &plist::Value::Dictionary(dict))?;
+        assert!(buf.starts_with(b"bplist00"));
+        std::fs::write(&plist_path, &buf)?;
+
+        assert_eq!(
+            extract_bundle_identifier_from_package(&app)?,
+            "com.example.binaryplist"
+        );
+        let parsed = crate::plist::DarwinPropertyList::read_from_file(&plist_path)?;
+        assert_eq!(
+            parsed.cf_bundle_identifier(),
+            Some("com.example.binaryplist")
+        );
+        assert_eq!(parsed.cf_bundle_executable(), Some("BinaryPlist"));
+        Ok(())
     }
-    let stapler = Stapler::new()?;
-    stapler.staple_path(path)?;
-    Ok(())
 }

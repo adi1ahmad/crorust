@@ -2,17 +2,199 @@ use anyhow::{bail, ensure, Context, Result};
 use crorust_common::IdentityKeypair;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::{Component, Path, PathBuf};
 
 pub static RUNTIME_X86_64: &[u8] = include_bytes!("../../assets/runtime-x86_64");
 pub static RUNTIME_AARCH64: &[u8] = include_bytes!("../../assets/runtime-aarch64");
 
+pub mod openpgp;
 pub mod pipeline;
+pub use openpgp::verify_appimage_signature;
 pub use pipeline::{assemble_linux_package, LinuxPackageSpec, PackageOutputDescriptor};
+
+/// Verifies that `path` is a structurally valid AppImage assembled by concatenating an ELF64
+/// runtime stub with a SquashFS v4 payload:
+///
+/// 1. The file starts with a little-endian ELF64 header.
+/// 2. The exact end of the ELF image is derived from the section header table (including
+///    non-ALLOC signature sections such as `.sha256_sig` / `.sig_key`) and the program header
+///    table (`p_offset + p_filesz` for every segment).
+/// 3. The SquashFS v4 superblock magic (`hsqs`) begins exactly at that ELF image end.
+///
+/// The runtime stub and the SquashFS payload are concatenated without padding, so this
+/// catches truncated/corrupted images and payloads that are not anchored to the runtime stub.
+pub fn verify_appimage_structure(path: &Path) -> Result<()> {
+    let mut file = File::open(path)
+        .with_context(|| format!("Failed opening AppImage `{}`", path.display()))?;
+    let file_len = file.metadata()?.len();
+    ensure!(
+        file_len >= 64,
+        "AppImage `{}` is truncated (fewer than 64 bytes)",
+        path.display()
+    );
+
+    file.seek(SeekFrom::Start(0))?;
+    let mut ehdr = [0u8; 64];
+    file.read_exact(&mut ehdr)
+        .with_context(|| format!("Failed reading ELF64 header from `{}`", path.display()))?;
+    ensure!(
+        &ehdr[0..4] == b"\x7fELF",
+        "AppImage `{}` does not start with ELF magic",
+        path.display()
+    );
+    ensure!(
+        ehdr[4] == 2 && ehdr[5] == 1,
+        "AppImage `{}` runtime stub must be a little-endian 64-bit ELF",
+        path.display()
+    );
+
+    let e_phoff = u64::from_le_bytes(ehdr[32..40].try_into().unwrap());
+    let e_shoff = u64::from_le_bytes(ehdr[40..48].try_into().unwrap());
+    let e_phentsize = u16::from_le_bytes(ehdr[54..56].try_into().unwrap()) as u64;
+    let e_phnum = u16::from_le_bytes(ehdr[56..58].try_into().unwrap()) as u64;
+    let e_shentsize = u16::from_le_bytes(ehdr[58..60].try_into().unwrap()) as u64;
+    let e_shnum = u16::from_le_bytes(ehdr[60..62].try_into().unwrap()) as u64;
+
+    ensure!(
+        !(e_shoff != 0 && e_shnum == 0),
+        "AppImage `{}` uses unsupported ELF extended section numbering",
+        path.display()
+    );
+    ensure!(
+        e_phnum != 0xFFFF,
+        "AppImage `{}` uses unsupported ELF extended program header numbering",
+        path.display()
+    );
+
+    let mut image_end: u64 = 64;
+
+    if e_shoff > 0 && e_shnum > 0 {
+        ensure!(
+            e_shentsize >= 64,
+            "AppImage `{}` ELF64 section header entry size ({e_shentsize}) is smaller than 64 bytes",
+            path.display()
+        );
+        let sh_table_bytes = e_shentsize
+            .checked_mul(e_shnum)
+            .context("ELF64 section header table size overflow")?;
+        let sh_table_end = e_shoff
+            .checked_add(sh_table_bytes)
+            .context("ELF64 section header table end overflow")?;
+        ensure!(
+            sh_table_end <= file_len,
+            "AppImage `{}` ELF64 section header table exceeds file bounds",
+            path.display()
+        );
+        image_end = image_end.max(sh_table_end);
+
+        for section_index in 0..e_shnum {
+            let sh_offset = e_shoff
+                .checked_add(
+                    section_index
+                        .checked_mul(e_shentsize)
+                        .context("ELF64 section header offset overflow")?,
+                )
+                .context("ELF64 section header offset overflow")?;
+            file.seek(SeekFrom::Start(sh_offset))?;
+            let mut shdr = [0u8; 64];
+            file.read_exact(&mut shdr)?;
+            let sh_type = u32::from_le_bytes(shdr[4..8].try_into().unwrap());
+            if sh_type != 8 {
+                // SHT_NOBITS occupies no file space; every other section (including the
+                // non-ALLOC `.sha256_sig` / `.sig_key` sections) must fit in the file.
+                let section_offset = u64::from_le_bytes(shdr[24..32].try_into().unwrap());
+                let section_size = u64::from_le_bytes(shdr[32..40].try_into().unwrap());
+                let section_end = section_offset
+                    .checked_add(section_size)
+                    .context("ELF64 section end offset overflow")?;
+                ensure!(
+                    section_end <= file_len,
+                    "AppImage `{}` ELF64 section {section_index} exceeds file bounds",
+                    path.display()
+                );
+                image_end = image_end.max(section_end);
+            }
+        }
+    }
+
+    if e_phoff > 0 && e_phnum > 0 {
+        ensure!(
+            e_phentsize >= 56,
+            "AppImage `{}` ELF64 program header entry size ({e_phentsize}) is smaller than 56 bytes",
+            path.display()
+        );
+        let ph_table_bytes = e_phentsize
+            .checked_mul(e_phnum)
+            .context("ELF64 program header table size overflow")?;
+        let ph_table_end = e_phoff
+            .checked_add(ph_table_bytes)
+            .context("ELF64 program header table end overflow")?;
+        ensure!(
+            ph_table_end <= file_len,
+            "AppImage `{}` ELF64 program header table exceeds file bounds",
+            path.display()
+        );
+        image_end = image_end.max(ph_table_end);
+
+        for ph_index in 0..e_phnum {
+            let ph_offset = e_phoff
+                .checked_add(
+                    ph_index
+                        .checked_mul(e_phentsize)
+                        .context("ELF64 program header offset overflow")?,
+                )
+                .context("ELF64 program header offset overflow")?;
+            file.seek(SeekFrom::Start(ph_offset))?;
+            let mut phdr = [0u8; 56];
+            file.read_exact(&mut phdr)?;
+            let segment_offset = u64::from_le_bytes(phdr[8..16].try_into().unwrap());
+            let segment_filesz = u64::from_le_bytes(phdr[32..40].try_into().unwrap());
+            let segment_end = segment_offset
+                .checked_add(segment_filesz)
+                .context("ELF64 program segment end offset overflow")?;
+            ensure!(
+                segment_end <= file_len,
+                "AppImage `{}` ELF64 program segment {ph_index} exceeds file bounds",
+                path.display()
+            );
+            image_end = image_end.max(segment_end);
+        }
+    }
+
+    ensure!(
+        image_end <= file_len,
+        "AppImage `{}` ELF image end ({image_end}) exceeds file length {file_len}",
+        path.display()
+    );
+    ensure!(
+        file_len.saturating_sub(image_end) >= 32,
+        "AppImage `{}` is missing a SquashFS v4 superblock at ELF image end offset {image_end}",
+        path.display()
+    );
+    file.seek(SeekFrom::Start(image_end))?;
+    let mut superblock = [0u8; 32];
+    file.read_exact(&mut superblock).with_context(|| {
+        format!(
+            "Failed reading SquashFS superblock from AppImage `{}` at offset {image_end}",
+            path.display()
+        )
+    })?;
+    ensure!(
+        &superblock[0..4] == b"hsqs",
+        "AppImage `{}` SquashFS payload is missing 'hsqs' magic at ELF image end offset {image_end}",
+        path.display()
+    );
+    let squashfs_major = u16::from_le_bytes(superblock[28..30].try_into().unwrap());
+    ensure!(
+        squashfs_major == 4,
+        "AppImage `{}` SquashFS payload is not version 4 (major={squashfs_major})",
+        path.display()
+    );
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -87,6 +269,67 @@ pub struct AppImageOptions {
     pub compression: SquashfsCompression,
 }
 
+/// Escapes a Freedesktop Desktop Entry `string` value (backslashes, newlines, tabs, CR).
+fn escape_desktop_string(val: &str) -> String {
+    let mut out = String::with_capacity(val.len());
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Escapes an executable path/argument for a Freedesktop `Exec=` line.
+/// Quotes the token if it contains whitespace or reserved shell/desktop characters.
+fn escape_desktop_exec_token(token: &str) -> String {
+    let needs_quote = token.is_empty()
+        || token.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | '\\'
+                        | '>'
+                        | '<'
+                        | '~'
+                        | '|'
+                        | '&'
+                        | ';'
+                        | '$'
+                        | '*'
+                        | '?'
+                        | '#'
+                        | '('
+                        | ')'
+                        | '`'
+                )
+        });
+    if !needs_quote {
+        return escape_desktop_string(token);
+    }
+    let mut out = String::with_capacity(token.len() + 2);
+    out.push('"');
+    for ch in token.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct DesktopEntrySpec {
     pub application_name: String,
@@ -101,7 +344,7 @@ impl DesktopEntrySpec {
     pub fn for_app(name: &str) -> Self {
         Self {
             application_name: name.to_string(),
-            binary_entrypoint: format!("{name} %u"),
+            binary_entrypoint: format!("{} %u", escape_desktop_exec_token(name)),
             icon_name: name.to_string(),
             spec_version: "1.0".to_string(),
             categories: "Utility;".to_string(),
@@ -119,12 +362,12 @@ impl DesktopEntrySpec {
              Exec={exec}\n\
              Icon={icon}\n\
              Categories={cat}\n",
-            ver = self.spec_version,
+            ver = escape_desktop_string(&self.spec_version),
             term = self.terminal,
-            name = self.application_name,
-            exec = self.binary_entrypoint,
-            icon = self.icon_name,
-            cat = self.categories,
+            name = escape_desktop_string(&self.application_name),
+            exec = escape_desktop_string(&self.binary_entrypoint),
+            icon = escape_desktop_string(&self.icon_name),
+            cat = escape_desktop_string(&self.categories),
         )
     }
 }
@@ -135,8 +378,82 @@ pub struct AppImageContainerBuilder {
     architecture_target: String,
 }
 
+fn validate_single_identifier(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains('\0'),
+        "Invalid AppImage binary identifier: `{name}`"
+    );
+    Ok(())
+}
+
+fn validate_relative_dest(relative_dest: &Path, require_non_empty: bool) -> Result<()> {
+    let mut normal_components = 0usize;
+    for comp in relative_dest.components() {
+        match comp {
+            Component::Normal(_) => normal_components += 1,
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
+                bail!(
+                    "Invalid AppImage destination path `{}`: must be a relative path without parent traversal",
+                    relative_dest.display()
+                );
+            }
+        }
+    }
+    if require_non_empty {
+        ensure!(
+            normal_components > 0,
+            "Invalid AppImage destination path `{}`: must name a file inside the AppDir",
+            relative_dest.display()
+        );
+    }
+    Ok(())
+}
+
+/// Deferred file reader that opens its underlying `File` on the first `read()` call
+/// and closes it immediately upon EOF. Passed to `backhand::FilesystemWriter::push_file`
+/// so AppDirs with >1,024 files never exhaust `RLIMIT_NOFILE` (`EMFILE`).
+struct LazyFile {
+    path: PathBuf,
+    file: Option<File>,
+    eof: bool,
+}
+
+impl LazyFile {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            file: None,
+            eof: false,
+        }
+    }
+}
+
+impl Read for LazyFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.eof {
+            return Ok(0);
+        }
+        if self.file.is_none() {
+            self.file = Some(File::open(&self.path)?);
+        }
+        let n = self.file.as_mut().expect("opened above").read(buf)?;
+        if n == 0 {
+            self.file = None;
+            self.eof = true;
+        }
+        Ok(n)
+    }
+}
+
 impl AppImageContainerBuilder {
     pub fn new(build_root: &Path, name: String, arch: String) -> Result<Self> {
+        validate_single_identifier(&name)?;
         let appdir = build_root.join(format!("{name}.AppDir"));
         let _ = std::fs::remove_dir_all(&appdir);
         std::fs::create_dir_all(&appdir)
@@ -149,6 +466,7 @@ impl AppImageContainerBuilder {
     }
 
     pub fn open_or_new(build_root: &Path, name: String, arch: String) -> Result<Self> {
+        validate_single_identifier(&name)?;
         let appdir = build_root.join(format!("{name}.AppDir"));
         std::fs::create_dir_all(&appdir).with_context(|| {
             format!("Failed creating or opening AppDir at {}", appdir.display())
@@ -177,46 +495,38 @@ impl AppImageContainerBuilder {
 
     pub fn configure_apprun_entrypoint(&self) -> Result<()> {
         let link_target = self.bundle_directory.join("AppRun");
-        let primary_binary = self.bundle_directory.join(&self.app_identifier);
+        let expected_target = Path::new(&self.app_identifier);
 
-        if primary_binary.exists() {
-            crorust_common::copy_symlink_entry(
-                Path::new(&self.app_identifier),
-                &primary_binary,
-                &link_target,
-            )?;
-        } else {
-            #[cfg(unix)]
-            {
-                if link_target.exists() || link_target.is_symlink() {
-                    let _ = std::fs::remove_file(&link_target);
-                }
-                std::os::unix::fs::symlink(Path::new(&self.app_identifier), &link_target)?;
+        if let Ok(existing) = std::fs::read_link(&link_target) {
+            if existing == expected_target {
+                return Ok(());
             }
-            #[cfg(windows)]
-            {
-                let _ = std::os::windows::fs::symlink_file(
-                    Path::new(&self.app_identifier),
-                    &link_target,
-                );
+        }
+        if link_target.exists() || link_target.is_symlink() {
+            let _ = std::fs::remove_file(&link_target);
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(expected_target, &link_target)?;
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(expected_target, &link_target).is_err() {
+                // Unprivileged Windows hosts reject symlink_file with ERROR_PRIVILEGE_NOT_HELD;
+                // emit a tiny POSIX AppRun wrapper script instead of duplicating the full ELF binary.
+                self.configure_apprun_wrapper()?;
             }
         }
         Ok(())
     }
 
     pub fn configure_apprun_wrapper(&self) -> Result<()> {
+        validate_single_identifier(&self.app_identifier)?;
         let apprun_path = self.bundle_directory.join("AppRun");
         if apprun_path.exists() || apprun_path.is_symlink() {
             let _ = std::fs::remove_file(&apprun_path);
         }
-        ensure!(
-            !self.app_identifier.is_empty()
-                && !self.app_identifier.contains('/')
-                && !self.app_identifier.contains('\\')
-                && !self.app_identifier.contains('\0'),
-            "Invalid AppImage binary identifier: `{}`",
-            self.app_identifier
-        );
         let escaped_bin = format!("'{}'", self.app_identifier.replace('\'', "'\\''"));
         let script = format!(
             "#!/bin/sh\n\
@@ -257,6 +567,7 @@ impl AppImageContainerBuilder {
     }
 
     pub fn install_file(&self, source: &Path, relative_dest: &Path) -> Result<()> {
+        validate_relative_dest(relative_dest, true)?;
         let destination = self.bundle_directory.join(relative_dest);
         if let Some(parent_dir) = destination.parent() {
             std::fs::create_dir_all(parent_dir)?;
@@ -279,19 +590,15 @@ impl AppImageContainerBuilder {
         }
 
         if relative_dest == Path::new(&self.app_identifier) {
-            let apprun_link = self.bundle_directory.join("AppRun");
-            if !apprun_link.exists() && !apprun_link.is_symlink() {
-                crorust_common::copy_symlink_entry(
-                    Path::new(&self.app_identifier),
-                    &destination,
-                    &apprun_link,
-                )?;
-            }
+            // Idempotent: creates the symlink once on Unix, or writes the tiny POSIX
+            // wrapper on unprivileged Windows without ever duplicating the main binary.
+            self.configure_apprun_entrypoint()?;
         }
         Ok(())
     }
 
     pub fn install_directory(&self, source_dir: &Path, relative_dest: &Path) -> Result<()> {
+        validate_relative_dest(relative_dest, false)?;
         let destination = self.bundle_directory.join(relative_dest);
         std::fs::create_dir_all(&destination)?;
         crorust_common::copy_dir_all(source_dir, &destination)?;
@@ -314,10 +621,6 @@ impl AppImageContainerBuilder {
         signing_identity: Option<IdentityKeypair>,
         options: &AppImageOptions,
     ) -> Result<()> {
-        if signing_identity.is_some() {
-            tracing::warn!("AppImage digital signatures not yet implemented; proceeding unsigned");
-        }
-
         if matches!(options.compression, SquashfsCompression::Xz) {
             bail!(
                 "SquashFS XZ compression is incompatible with the embedded CroRust Gzip runtime stub. \
@@ -337,11 +640,34 @@ impl AppImageContainerBuilder {
             SquashfsBackend::Auto => which::which("mksquashfs").is_ok(),
         };
 
+        let parent = output_appimage
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Failed creating output directory for AppImage at {}",
+                parent.display()
+            )
+        })?;
+        let staging_path = crorust_common::unique_temp_path(parent, ".appimage-staging");
+        let mut staging_guard = crorust_common::TempPathGuard::new(staging_path.clone());
+
         if execute_system_tool {
-            self.assemble_with_system_mksquashfs(output_appimage, options.compression)
+            self.assemble_with_system_mksquashfs(&staging_path, options.compression)?;
         } else {
-            self.assemble_with_purerust_backhand(output_appimage, options.compression)
+            self.assemble_with_purerust_backhand(&staging_path, options.compression)?;
         }
+
+        if let Some(ref signer) = signing_identity {
+            openpgp::sign_appimage_in_place(&staging_path, signer)
+                .context("Failed embedding OpenPGP v4 signature into AppImage ELF sections")?;
+        }
+
+        crorust_common::atomic_replace_file(&staging_path, output_appimage)?;
+        staging_guard.disarm();
+
+        Ok(())
     }
 
     pub fn build(
@@ -366,11 +692,8 @@ impl AppImageContainerBuilder {
             .parent()
             .context("AppDir has no valid parent folder")?;
 
-        let intermediate_squashfs = staging_parent.join(format!(
-            "{}.{}.squashfs",
-            self.app_identifier,
-            std::process::id()
-        ));
+        let intermediate_squashfs =
+            crorust_common::unique_temp_path(staging_parent, ".appimage-squashfs");
         let mut cleanup_guard = crorust_common::TempPathGuard::new(intermediate_squashfs);
 
         if std::env::var("CRORUST_PRESERVE_SQUASHFS").is_ok() {
@@ -387,12 +710,24 @@ impl AppImageContainerBuilder {
             }
         };
 
-        let execution = Command::new("mksquashfs")
+        let mksquashfs_exe = which::which("mksquashfs")
+            .context("Failed locating 'mksquashfs' executable on PATH")?;
+        // mksquashfs rejects `SOURCE_DATE_EPOCH` when combined with explicit timestamp flags
+        // ("SOURCE_DATE_EPOCH and command line options can't be used at the same time").
+        // Clear any ambient value from the build environment and pin every timestamp via
+        // the command-line options so `SquashfsBackend::System` deterministically matches
+        // `SquashfsBackend::PureRust`'s `mtime: 0`.
+        let execution = crorust_common::create_platform_command(&mksquashfs_exe)
+            .env_remove("SOURCE_DATE_EPOCH")
             .arg(&self.bundle_directory)
             .arg(cleanup_guard.path())
             .arg("-comp")
             .arg(comp_flag)
             .arg("-root-owned")
+            .arg("-mkfs-time")
+            .arg("0")
+            .arg("-all-time")
+            .arg("0")
             .arg("-noappend")
             .arg("-quiet")
             .status()
@@ -464,11 +799,15 @@ impl AppImageContainerBuilder {
             if kind.is_dir() {
                 squash_writer.push_dir(internal_relpath, header)?;
             } else if kind.is_symlink() {
-                let symlink_dest = std::fs::read_link(disk_node.path())?;
+                let symlink_dest = PathBuf::from(
+                    std::fs::read_link(disk_node.path())?
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
                 squash_writer.push_symlink(symlink_dest, internal_relpath, header)?;
             } else if kind.is_file() {
-                let stream_handle = File::open(disk_node.path())?;
-                squash_writer.push_file(stream_handle, internal_relpath, header)?;
+                let lazy_reader = LazyFile::new(disk_node.path().to_path_buf());
+                squash_writer.push_file(lazy_reader, internal_relpath, header)?;
             }
         }
 
@@ -535,10 +874,234 @@ fn evaluate_entry_executability(entry: &walkdir::DirEntry, main_app_name: &str) 
             return (m.permissions().mode() & 0o111) != 0;
         }
     }
-    if let Some(name) = entry.path().file_name().and_then(|n| n.to_str()) {
-        if !name.contains('.') {
-            return true;
+    sniff_executability_from_content(entry.path())
+}
+
+/// Cross-platform fallback for non-Unix hosts where Unix mode bits are unavailable:
+/// sniffs ELF magic (`\x7fELF`) or POSIX shebang (`#!`), while excluding Rust inner
+/// attributes (`#![...`) and `.rs` source files.
+pub(crate) fn sniff_executability_from_content(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+    {
+        return false;
+    }
+    if let Ok(mut f) = File::open(path) {
+        let mut magic = [0u8; 4];
+        if let Ok(n) = f.read(&mut magic) {
+            let is_elf = n >= 4 && &magic[..4] == b"\x7fELF";
+            let is_shebang = n >= 2 && &magic[..2] == b"#!" && !(n >= 3 && &magic[..3] == b"#![");
+            if is_elf || is_shebang {
+                return true;
+            }
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_evaluate_executability_ignores_rust_inner_attr() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Rust inner attribute `#![allow(dead_code)]` without `.rs` extension must NOT be executable.
+        let inner_attr_no_ext = tmp.path().join("snippet");
+        std::fs::write(&inner_attr_no_ext, b"#![allow(dead_code)]\nfn main() {}\n")
+            .expect("write snippet");
+        assert!(!sniff_executability_from_content(&inner_attr_no_ext));
+
+        // `.rs` file even with `#!` header must NOT be executable.
+        let rs_file = tmp.path().join("script.rs");
+        std::fs::write(&rs_file, b"#!/usr/bin/env rust-script\nfn main() {}\n").expect("write rs");
+        assert!(!sniff_executability_from_content(&rs_file));
+
+        // Genuine POSIX shebang script MUST be detected as executable.
+        let sh_file = tmp.path().join("launch.sh");
+        std::fs::write(&sh_file, b"#!/bin/sh\necho hi\n").expect("write sh");
+        assert!(sniff_executability_from_content(&sh_file));
+
+        // Genuine ELF binary MUST be detected as executable.
+        let elf_file = tmp.path().join("bin");
+        std::fs::write(&elf_file, b"\x7fELF\x02\x01\x01\x00").expect("write elf");
+        assert!(sniff_executability_from_content(&elf_file));
+    }
+
+    #[test]
+    fn test_purerust_backhand_packs_over_1200_files_without_emfile() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let app = AppImageContainerBuilder::new(
+            temp_dir.path(),
+            "ManyFilesApp".to_string(),
+            "x86_64".to_string(),
+        )?;
+        let dummy_bin = temp_dir.path().join("many_files_bin");
+        std::fs::write(&dummy_bin, b"#!/bin/sh\necho many\n")?;
+        app.install_file(&dummy_bin, Path::new("ManyFilesApp"))?;
+
+        let assets_dir = app.bundle_appdir().join("assets");
+        std::fs::create_dir_all(&assets_dir)?;
+        for i in 0..1250 {
+            std::fs::write(
+                assets_dir.join(format!("file_{i:04}.txt")),
+                format!("payload {i}"),
+            )?;
+        }
+
+        let out = temp_dir.path().join("ManyFilesApp.AppImage");
+        app.build_with_options(
+            &out,
+            None,
+            &AppImageOptions {
+                backend: SquashfsBackend::PureRust,
+                compression: SquashfsCompression::Gzip,
+            },
+        )?;
+
+        let bytes = std::fs::read(&out)?;
+        let runtime_len = RUNTIME_X86_64.len();
+        assert!(bytes.len() > runtime_len + 4);
+        assert_eq!(
+            &bytes[runtime_len..runtime_len + 4],
+            b"hsqs",
+            "AppImage must contain SquashFS v4 magic at the runtime offset"
+        );
+        verify_appimage_structure(&out)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_appimage_structure_accepts_valid_and_rejects_corruption_or_truncation(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let runtime_len = RUNTIME_X86_64.len();
+        let mut bytes = RUNTIME_X86_64.to_vec();
+        // Append the first 32 bytes of a valid SquashFS v4 superblock (magic + s_major = 4).
+        let mut superblock = [0u8; 32];
+        superblock[0..4].copy_from_slice(b"hsqs");
+        superblock[28..30].copy_from_slice(&4u16.to_le_bytes());
+        bytes.extend_from_slice(&superblock);
+
+        let valid = temp.path().join("valid.AppImage");
+        std::fs::write(&valid, &bytes)?;
+        verify_appimage_structure(&valid)?;
+
+        // Corrupted SquashFS magic at the ELF image end.
+        let bad_magic = temp.path().join("bad-magic.AppImage");
+        let mut corrupted = bytes.clone();
+        corrupted[runtime_len] = b'x';
+        std::fs::write(&bad_magic, &corrupted)?;
+        assert!(verify_appimage_structure(&bad_magic).is_err());
+
+        // Truncated payload: fewer than 32 bytes of superblock remain.
+        let truncated = temp.path().join("truncated.AppImage");
+        std::fs::write(&truncated, &bytes[..runtime_len + 4])?;
+        assert!(verify_appimage_structure(&truncated).is_err());
+
+        // Corrupted ELF runtime stub magic.
+        let bad_elf = temp.path().join("bad-elf.AppImage");
+        let mut not_elf = bytes.clone();
+        not_elf[0] = 0;
+        std::fs::write(&bad_elf, &not_elf)?;
+        assert!(verify_appimage_structure(&bad_elf).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_desktop_entry_escapes_newlines_and_spaces() {
+        let spec = DesktopEntrySpec::for_app("My App\nExec=evil");
+        let rendered = spec.serialize_to_string();
+
+        assert!(
+            !rendered.contains("\nExec=evil"),
+            "newline in application name must not inject a desktop entry key line: {rendered}"
+        );
+        let exec_lines: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.starts_with("Exec="))
+            .collect();
+        assert_eq!(
+            exec_lines.len(),
+            1,
+            "must emit exactly one Exec= line: {rendered}"
+        );
+        assert!(
+            exec_lines[0].starts_with("Exec=\"My App"),
+            "Exec token containing whitespace must be quoted: {}",
+            exec_lines[0]
+        );
+        assert!(
+            rendered.contains("Name=My App\\nExec=evil"),
+            "Name newline must be escaped as a literal \\n: {rendered}"
+        );
+        assert!(
+            rendered.contains("Exec=\"My App\\\\nExec=evil\" %u"),
+            "Exec newline must be escaped and the token quoted: {rendered}"
+        );
+    }
+
+    #[test]
+    fn test_mksquashfs_backend_is_reproducible() -> Result<()> {
+        if which::which("mksquashfs").is_err() {
+            eprintln!(
+                "skipping test_mksquashfs_backend_is_reproducible: mksquashfs not found on PATH"
+            );
+            return Ok(());
+        }
+
+        let temp_dir = tempfile::tempdir()?;
+        let app = AppImageContainerBuilder::new(
+            temp_dir.path(),
+            "ReproApp".to_string(),
+            "x86_64".to_string(),
+        )?;
+        let dummy_bin = temp_dir.path().join("repro_bin");
+        std::fs::write(&dummy_bin, b"#!/bin/sh\necho reproducible\n")?;
+        app.install_file(&dummy_bin, Path::new("ReproApp"))?;
+
+        let first_out = temp_dir.path().join("first.AppImage");
+        app.build_with_options(
+            &first_out,
+            None,
+            &AppImageOptions {
+                backend: SquashfsBackend::System,
+                compression: SquashfsCompression::Gzip,
+            },
+        )?;
+
+        // Change a packaged file's mtime between builds to prove timestamps are pinned.
+        let installed = temp_dir.path().join("ReproApp.AppDir").join("ReproApp");
+        let installed_file = std::fs::File::options().write(true).open(&installed)?;
+        installed_file.set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        )?;
+        drop(installed_file);
+
+        let app_again = AppImageContainerBuilder::open_or_new(
+            temp_dir.path(),
+            "ReproApp".to_string(),
+            "x86_64".to_string(),
+        )?;
+        let second_out = temp_dir.path().join("second.AppImage");
+        app_again.build_with_options(
+            &second_out,
+            None,
+            &AppImageOptions {
+                backend: SquashfsBackend::System,
+                compression: SquashfsCompression::Gzip,
+            },
+        )?;
+
+        let (first_hash, _) = crorust_common::hash_file_streaming(&first_out)?;
+        let (second_hash, _) = crorust_common::hash_file_streaming(&second_out)?;
+        assert_eq!(
+            first_hash, second_hash,
+            "System mksquashfs backend output must be reproducible across file mtimes"
+        );
+        Ok(())
+    }
 }

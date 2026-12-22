@@ -178,9 +178,9 @@ impl AppleCdnResolver {
     /// Resolves the latest macOS SDK package URL and optional digest from Apple's public catalog.
     /// Exits early upon finding candidates in the latest catalog, sorting deterministically.
     pub fn resolve_clt_sdk_package() -> Result<ResolvedApplePackage> {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .build()?;
+        let client = crate::download::http::create_http_client_with_timeout(
+            std::time::Duration::from_secs(15),
+        )?;
 
         for catalog_url in APPLE_SUCATALOG_URLS {
             let mut candidates: Vec<(u64, String, Option<u64>)> = Vec::new();

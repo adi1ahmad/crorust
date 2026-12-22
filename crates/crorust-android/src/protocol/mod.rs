@@ -3,8 +3,8 @@ pub mod chunk_writer;
 pub mod chunks;
 pub mod string_pool;
 
-pub use chunk_stream::{ChunkHeader, ChunkTag, ResourceValueType, TypedResourcePayload};
-pub use chunk_writer::{AndroidChunkTag, StreamingChunkWriter};
+pub use chunk_stream::{ChunkHeader, ChunkTag, ResourceValueType};
+pub use chunk_writer::StreamingChunkWriter;
 pub use chunks::{
     AndroidChunk, ResourceIdentifier, ResourcePackageHeader, ResourceTableEntry,
     ResourceTableMapEntry, ResourceTableValue, ResourceTypeHeader, ResourceTypeSpecHeader,

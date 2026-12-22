@@ -1,6 +1,8 @@
-use std::path::Path;
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
+#[link(name = "kernel32")]
 extern "system" {
     fn GetShortPathNameW(lpszLongPath: *const u16, lpszShortPath: *mut u16, cchBuffer: u32) -> u32;
 }
@@ -23,7 +25,7 @@ fn to_short_path_if_has_spaces(path: &Path) -> std::path::PathBuf {
         if needed > 0 {
             let mut buf = vec![0u16; needed as usize];
             let written = GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed);
-            if written > 0 && written <= needed {
+            if written > 0 && written < needed {
                 buf.truncate(written as usize);
                 return std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf));
             }
@@ -60,4 +62,30 @@ pub fn platform_executable_name(name: &str, is_windows: bool) -> String {
 
 pub fn host_executable_name(name: &str) -> String {
     platform_executable_name(name, cfg!(target_os = "windows"))
+}
+
+/// Strips Windows verbatim prefixes (`\\?\` and `\\?\UNC\`) for path
+/// containment comparisons so a long canonical path (`>= 260` chars, where
+/// `dunce::canonicalize` preserves `\\?\`) matches a short canonical root
+/// (where `dunce::canonicalize` stripped `\\?\`).
+///
+/// Only use the normalized path for prefix checks; keep the original path
+/// for filesystem I/O so long-path syscalls continue to work on Windows.
+pub fn normalize_for_containment(path: &Path) -> Cow<'_, Path> {
+    if let Some(s) = path.to_str() {
+        if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
+            return Cow::Owned(PathBuf::from(format!(r"\\{unc_rest}")));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return Cow::Borrowed(Path::new(rest));
+        }
+    }
+    Cow::Borrowed(path)
+}
+
+/// Returns `true` if `candidate` is equal to or strictly inside `root`,
+/// tolerating Windows `\\?\` / `\\?\UNC\` verbatim-prefix asymmetry between
+/// short (`< 260` chars) and long (`>= 260` chars) canonical paths.
+pub fn is_path_contained(candidate: &Path, root: &Path) -> bool {
+    normalize_for_containment(candidate).starts_with(normalize_for_containment(root))
 }

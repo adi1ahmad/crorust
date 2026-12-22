@@ -1,4 +1,4 @@
-use crorust::download::catalog::ToolCatalog;
+use crorust::toolchain::catalog::ToolCatalog;
 
 #[test]
 fn test_desugar_catalog_artifacts() {

@@ -114,34 +114,3 @@ impl ResourceValueType {
         }
     }
 }
-
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-pub struct TypedResourcePayload {
-    pub payload_byte_size: u16,
-    pub format_padding: u8,
-    pub value_data_type: u8,
-    pub raw_data_payload: u32,
-}
-
-impl TypedResourcePayload {
-    pub fn read(r: &mut impl Read) -> Result<Self> {
-        let payload_byte_size = r.read_u16::<LittleEndian>()?;
-        let format_padding = r.read_u8()?;
-        let value_data_type = r.read_u8()?;
-        let raw_data_payload = r.read_u32::<LittleEndian>()?;
-        Ok(Self {
-            payload_byte_size,
-            format_padding,
-            value_data_type,
-            raw_data_payload,
-        })
-    }
-
-    pub fn write(&self, w: &mut impl Write) -> Result<()> {
-        w.write_u16::<LittleEndian>(self.payload_byte_size)?;
-        w.write_u8(self.format_padding)?;
-        w.write_u8(self.value_data_type)?;
-        w.write_u32::<LittleEndian>(self.raw_data_payload)?;
-        Ok(())
-    }
-}

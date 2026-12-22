@@ -1,0 +1,41 @@
+[package]
+name = "crorust-minimal"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "crorust-minimal-app"
+
+[lib]
+name = "crorust_minimal"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "crorust-minimal-app"
+path = "src/main.rs"
+
+[features]
+default = ["wgpu", "wayland", "x11"]
+wgpu = ["eframe/wgpu"]
+glow = ["eframe/glow"]
+wayland = ["eframe/wayland"]
+x11 = ["eframe/x11"]
+
+[dependencies]
+eframe = { version = "0.36.2", default-features = false }
+egui = { version = "0.36.2", features = ["default_fonts"] }
+log = "0.4"
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
+env_logger = "0.11"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Document", "Element", "HtmlCanvasElement", "Window"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+winit = { version = "0.30", features = ["android-game-activity"] }
+
+[workspace]
+

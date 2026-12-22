@@ -1,7 +1,8 @@
 use super::IArgs;
+use crate::config::{ManifestConfig, WindowsPlatformConfig};
 use crate::core::target::{TargetArch, TargetPlatform};
-use crate::download::catalog::ToolCatalog;
-use crate::download::manager::ToolManager;
+use crate::toolchain::catalog::ToolCatalog;
+use crate::toolchain::manager::ToolManager;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::io::Write;
@@ -110,6 +111,14 @@ pub fn determine_info_target_cache(
     )
 }
 
+/// Resolves the Windows SDK version to provision from the active manifest, falling back
+/// to `WindowsPlatformConfig`'s default when no project manifest is present.
+pub(super) fn resolve_windows_sdk_version(manifest: Option<&ManifestConfig>) -> String {
+    manifest
+        .map(|m| m.windows_platform_config().sdk_version().to_string())
+        .unwrap_or_else(|| WindowsPlatformConfig::default().sdk_version().to_string())
+}
+
 #[derive(Debug, Default)]
 pub(super) struct ProvisioningReport {
     pub(super) succeeded: Vec<(String, PathBuf)>,
@@ -144,7 +153,7 @@ pub(super) fn evaluate_report(report: &ProvisioningReport, allow_partial: bool) 
 
 pub(super) fn provision_artifact_with_verification(
     mgr: &ToolManager,
-    artifact: &crate::download::catalog::ToolArtifact,
+    artifact: &crate::toolchain::catalog::ToolArtifact,
     display_title: &str,
     report: &mut ProvisioningReport,
 ) {
@@ -185,6 +194,7 @@ pub(super) fn provision_managed_tools(
     cache_root: &Path,
     host_triple: &str,
     mirror: Option<String>,
+    windows_sdk_version: &str,
     allow_partial: bool,
 ) -> Result<()> {
     let host_platform = TargetPlatform::detect_host()?;
@@ -253,12 +263,12 @@ pub(super) fn provision_managed_tools(
 
     for (sdk_key, sdk_title) in sysroot_names {
         if sdk_key == "Windows.sdk" {
-            let xwin_mgr = crate::download::xwin::XWinManager::with_cache_dir(
+            let xwin_mgr = crate::toolchain::xwin::XWinManager::with_cache_dir(
                 cache_root,
-                "10.0.22621.0",
+                windows_sdk_version,
                 false,
             );
-            print!("  [i --fix] Provisioning Windows SDK (v10.0.22621.0)... ");
+            print!("  [i --fix] Provisioning Windows SDK (v{windows_sdk_version})... ");
             let _ = std::io::stdout().flush();
             match xwin_mgr.ensure_sysroot() {
                 Ok(sdk_dir) => {
@@ -281,7 +291,7 @@ pub(super) fn provision_managed_tools(
             } else {
                 print!("  [i --fix] Provisioning macOS SDK (v14.0)... ");
                 let _ = std::io::stdout().flush();
-                match crate::download::SdkToolchainFetcher::provision_macos_sdk_to_cache(
+                match crate::toolchain::SdkToolchainFetcher::provision_macos_sdk_to_cache(
                     cache_root, &dest_dir,
                 ) {
                     Ok(()) => {
@@ -327,4 +337,26 @@ pub(super) fn provision_managed_tools(
     }
 
     evaluate_report(&report, allow_partial)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_windows_sdk_version_honors_manifest_and_default() {
+        assert_eq!(
+            resolve_windows_sdk_version(None),
+            WindowsPlatformConfig::default().sdk_version()
+        );
+
+        let manifest: ManifestConfig = toml::from_str(
+            r#"
+[windows]
+sdk_version = "10.0.19041.0"
+"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_windows_sdk_version(Some(&manifest)), "10.0.19041.0");
+    }
 }

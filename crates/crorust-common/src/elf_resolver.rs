@@ -85,9 +85,9 @@ pub fn read_elf_dt_needed_stream<R: Read + Seek>(mut reader: R) -> Result<HashSe
         bail!("Not an ELF binary: invalid magic signature");
     }
 
-    let is_64_bit = match e_ident[4] {
-        1 => false,
-        2 => true,
+    let class = match e_ident[4] {
+        1 => ElfClass::Elf32,
+        2 => ElfClass::Elf64,
         other => bail!("Unsupported ELF class: {}", other),
     };
 
@@ -97,266 +97,321 @@ pub fn read_elf_dt_needed_stream<R: Read + Seek>(mut reader: R) -> Result<HashSe
         other => bail!("Unsupported ELF data encoding: {}", other),
     };
 
-    if is_64_bit {
-        parse_elf64_stream(&mut reader, is_little_endian)
-    } else {
-        parse_elf32_stream(&mut reader, is_little_endian)
+    parse_elf_stream(&mut reader, class, is_little_endian)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElfClass {
+    Elf32,
+    Elf64,
+}
+
+impl ElfClass {
+    const fn min_phentsize(self) -> usize {
+        match self {
+            Self::Elf32 => 32,
+            Self::Elf64 => 56,
+        }
+    }
+
+    const fn dyn_entry_size(self) -> u64 {
+        match self {
+            Self::Elf32 => 8,
+            Self::Elf64 => 16,
+        }
+    }
+
+    const fn phoff_offset(self) -> u64 {
+        match self {
+            Self::Elf32 => 28,
+            Self::Elf64 => 32,
+        }
+    }
+
+    const fn ph_counts_offset(self) -> u64 {
+        match self {
+            Self::Elf32 => 42,
+            Self::Elf64 => 54,
+        }
     }
 }
 
-fn parse_elf64_stream<R: Read + Seek>(reader: &mut R, le: bool) -> Result<HashSet<String>> {
-    reader.seek(SeekFrom::Start(32))?;
-    let mut phoff_bytes = [0u8; 8];
-    reader.read_exact(&mut phoff_bytes)?;
-    let phoff = if le {
-        u64::from_le_bytes(phoff_bytes)
+const MAX_DYN_ENTRIES: u64 = 65_536;
+const MAX_SONAME_BYTES: usize = 1024;
+
+#[inline]
+fn decode_u16(bytes: &[u8], le: bool) -> u16 {
+    let arr: [u8; 2] = [bytes[0], bytes[1]];
+    if le {
+        u16::from_le_bytes(arr)
     } else {
-        u64::from_be_bytes(phoff_bytes)
+        u16::from_be_bytes(arr)
+    }
+}
+
+#[inline]
+fn decode_u32(bytes: &[u8], le: bool) -> u32 {
+    let arr: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if le {
+        u32::from_le_bytes(arr)
+    } else {
+        u32::from_be_bytes(arr)
+    }
+}
+
+#[inline]
+fn decode_i32(bytes: &[u8], le: bool) -> i32 {
+    let arr: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
+    if le {
+        i32::from_le_bytes(arr)
+    } else {
+        i32::from_be_bytes(arr)
+    }
+}
+
+#[inline]
+fn decode_u64(bytes: &[u8], le: bool) -> u64 {
+    let arr: [u8; 8] = [
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ];
+    if le {
+        u64::from_le_bytes(arr)
+    } else {
+        u64::from_be_bytes(arr)
+    }
+}
+
+#[inline]
+fn decode_i64(bytes: &[u8], le: bool) -> i64 {
+    let arr: [u8; 8] = [
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ];
+    if le {
+        i64::from_le_bytes(arr)
+    } else {
+        i64::from_be_bytes(arr)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LoadSegment {
+    vaddr: u64,
+    offset: u64,
+    filesz: u64,
+}
+
+fn parse_elf_stream<R: Read + Seek>(
+    reader: &mut R,
+    class: ElfClass,
+    le: bool,
+) -> Result<HashSet<String>> {
+    let file_len = reader.seek(SeekFrom::End(0))?;
+
+    reader.seek(SeekFrom::Start(class.phoff_offset()))?;
+    let phoff = match class {
+        ElfClass::Elf32 => {
+            let mut b = [0u8; 4];
+            reader.read_exact(&mut b)?;
+            u64::from(decode_u32(&b, le))
+        }
+        ElfClass::Elf64 => {
+            let mut b = [0u8; 8];
+            reader.read_exact(&mut b)?;
+            decode_u64(&b, le)
+        }
     };
 
-    reader.seek(SeekFrom::Start(54))?;
+    reader.seek(SeekFrom::Start(class.ph_counts_offset()))?;
     let mut ph_counts = [0u8; 4];
     reader.read_exact(&mut ph_counts)?;
-    let phentsize = if le {
-        u16::from_le_bytes(ph_counts[0..2].try_into().unwrap()) as usize
-    } else {
-        u16::from_be_bytes(ph_counts[0..2].try_into().unwrap()) as usize
-    };
-    let phnum = if le {
-        u16::from_le_bytes(ph_counts[2..4].try_into().unwrap()) as usize
-    } else {
-        u16::from_be_bytes(ph_counts[2..4].try_into().unwrap()) as usize
-    };
+    let phentsize = usize::from(decode_u16(&ph_counts[0..2], le));
+    let phnum = usize::from(decode_u16(&ph_counts[2..4], le));
+
+    anyhow::ensure!(
+        phentsize >= class.min_phentsize(),
+        "Invalid ELF program header entry size {} (minimum {})",
+        phentsize,
+        class.min_phentsize()
+    );
+    let ph_table_bytes = (phnum as u64)
+        .checked_mul(phentsize as u64)
+        .context("ELF program header table size overflow")?;
+    let ph_table_end = phoff
+        .checked_add(ph_table_bytes)
+        .context("ELF program header table end offset overflow")?;
+    anyhow::ensure!(
+        ph_table_end <= file_len,
+        "ELF program header table ({phoff}..{ph_table_end}) exceeds file length {file_len}"
+    );
 
     let mut dynamic_segment: Option<(u64, u64)> = None;
-    let mut load_segments: Vec<(u64, u64, u64)> = Vec::new();
+    let mut load_segments: Vec<LoadSegment> = Vec::new();
 
     for idx in 0..phnum {
+        let idx_offset = (idx as u64)
+            .checked_mul(phentsize as u64)
+            .context("ELF program header index offset overflow")?;
         let seg_start = phoff
-            .checked_add((idx * phentsize) as u64)
+            .checked_add(idx_offset)
             .context("ELF program header offset overflow")?;
         reader.seek(SeekFrom::Start(seg_start))?;
 
-        let mut ph = [0u8; 56];
-        if reader.read_exact(&mut ph).is_err() {
-            break;
-        }
-
-        let p_type = if le {
-            u32::from_le_bytes(ph[0..4].try_into().unwrap())
-        } else {
-            u32::from_be_bytes(ph[0..4].try_into().unwrap())
-        };
-        let p_offset = if le {
-            u64::from_le_bytes(ph[8..16].try_into().unwrap())
-        } else {
-            u64::from_be_bytes(ph[8..16].try_into().unwrap())
-        };
-        let p_vaddr = if le {
-            u64::from_le_bytes(ph[16..24].try_into().unwrap())
-        } else {
-            u64::from_be_bytes(ph[16..24].try_into().unwrap())
-        };
-        let p_filesz = if le {
-            u64::from_le_bytes(ph[32..40].try_into().unwrap())
-        } else {
-            u64::from_be_bytes(ph[32..40].try_into().unwrap())
+        let (p_type, p_offset, p_vaddr, p_filesz) = match class {
+            ElfClass::Elf32 => {
+                let mut ph = [0u8; 32];
+                reader.read_exact(&mut ph)?;
+                (
+                    decode_u32(&ph[0..4], le),
+                    u64::from(decode_u32(&ph[4..8], le)),
+                    u64::from(decode_u32(&ph[8..12], le)),
+                    u64::from(decode_u32(&ph[16..20], le)),
+                )
+            }
+            ElfClass::Elf64 => {
+                let mut ph = [0u8; 56];
+                reader.read_exact(&mut ph)?;
+                (
+                    decode_u32(&ph[0..4], le),
+                    decode_u64(&ph[8..16], le),
+                    decode_u64(&ph[16..24], le),
+                    decode_u64(&ph[32..40], le),
+                )
+            }
         };
 
         if p_type == 1 {
-            load_segments.push((p_vaddr, p_offset, p_filesz));
+            load_segments.push(LoadSegment {
+                vaddr: p_vaddr,
+                offset: p_offset,
+                filesz: p_filesz,
+            });
         } else if p_type == 2 {
             dynamic_segment = Some((p_offset, p_filesz));
         }
     }
 
-    let (dyn_offset, dyn_size) = dynamic_segment.context("No PT_DYNAMIC segment found in ELF")?;
+    let (dyn_offset, dyn_filesz) = dynamic_segment.context("No PT_DYNAMIC segment found in ELF")?;
+    let dyn_end = dyn_offset
+        .checked_add(dyn_filesz)
+        .context("PT_DYNAMIC offset + filesz overflow")?;
+    anyhow::ensure!(
+        dyn_end <= file_len,
+        "PT_DYNAMIC segment ({dyn_offset}..{dyn_end}) exceeds file length {file_len}"
+    );
     reader.seek(SeekFrom::Start(dyn_offset))?;
 
-    let mut strtab_vaddr = None;
-    let mut needed_offsets = Vec::new();
-    let mut bytes_read = 0u64;
+    let mut strtab_vaddr: Option<u64> = None;
+    let mut strtab_size: Option<u64> = None;
+    let mut needed_offsets: Vec<u64> = Vec::new();
+    let max_entries = (dyn_filesz / class.dyn_entry_size()).min(MAX_DYN_ENTRIES);
 
-    while bytes_read + 16 <= dyn_size {
-        let mut entry = [0u8; 16];
-        if reader.read_exact(&mut entry).is_err() {
-            break;
-        }
-        bytes_read += 16;
-
-        let d_tag = if le {
-            i64::from_le_bytes(entry[0..8].try_into().unwrap())
-        } else {
-            i64::from_be_bytes(entry[0..8].try_into().unwrap())
-        };
-        let d_val = if le {
-            u64::from_le_bytes(entry[8..16].try_into().unwrap())
-        } else {
-            u64::from_be_bytes(entry[8..16].try_into().unwrap())
+    for _ in 0..max_entries {
+        let (d_tag, d_val) = match class {
+            ElfClass::Elf32 => {
+                let mut entry = [0u8; 8];
+                reader.read_exact(&mut entry)?;
+                (
+                    i64::from(decode_i32(&entry[0..4], le)),
+                    u64::from(decode_u32(&entry[4..8], le)),
+                )
+            }
+            ElfClass::Elf64 => {
+                let mut entry = [0u8; 16];
+                reader.read_exact(&mut entry)?;
+                (decode_i64(&entry[0..8], le), decode_u64(&entry[8..16], le))
+            }
         };
 
         match d_tag {
             0 => break, // DT_NULL
             1 => needed_offsets.push(d_val),
             5 => strtab_vaddr = Some(d_val),
+            10 => strtab_size = Some(d_val),
             _ => {}
         }
     }
 
     let strtab_address = strtab_vaddr.context("Missing DT_STRTAB in ELF dynamic section")?;
-    let mut strtab_file_offset = None;
-    for (vaddr, file_off, seg_sz) in &load_segments {
-        if strtab_address >= *vaddr && strtab_address < *vaddr + *seg_sz {
-            strtab_file_offset = Some(*file_off + (strtab_address - *vaddr));
-            break;
-        }
-    }
+    let containing_seg = load_segments
+        .iter()
+        .find(|seg| {
+            seg.vaddr
+                .checked_add(seg.filesz)
+                .is_some_and(|seg_end| strtab_address >= seg.vaddr && strtab_address < seg_end)
+        })
+        .context("DT_STRTAB virtual address does not fall within any PT_LOAD p_filesz range")?;
 
-    let table_start = strtab_file_offset.unwrap_or(strtab_address);
+    let seg_vaddr_end = containing_seg
+        .vaddr
+        .checked_add(containing_seg.filesz)
+        .context("PT_LOAD vaddr + filesz overflow")?;
+    let rel_in_seg = strtab_address
+        .checked_sub(containing_seg.vaddr)
+        .context("DT_STRTAB offset underflow")?;
+    let table_start = containing_seg
+        .offset
+        .checked_add(rel_in_seg)
+        .context("DT_STRTAB file offset overflow")?;
+    let seg_file_end = containing_seg
+        .offset
+        .checked_add(containing_seg.filesz)
+        .context("PT_LOAD file offset + filesz overflow")?;
+    anyhow::ensure!(
+        seg_file_end <= file_len,
+        "PT_LOAD containing DT_STRTAB exceeds file length {file_len}"
+    );
+
+    let max_strtab_bytes = if let Some(strsz) = strtab_size {
+        let strtab_vaddr_end = strtab_address
+            .checked_add(strsz)
+            .context("DT_STRTAB + DT_STRSZ overflow")?;
+        anyhow::ensure!(
+            strtab_vaddr_end <= seg_vaddr_end,
+            "DT_STRTAB + DT_STRSZ ({strtab_vaddr_end}) exceeds PT_LOAD p_filesz end ({seg_vaddr_end})"
+        );
+        strsz
+    } else {
+        seg_vaddr_end - strtab_address
+    };
+
     let mut sonames = HashSet::new();
 
     for string_off in needed_offsets {
-        reader.seek(SeekFrom::Start(table_start + string_off))?;
+        anyhow::ensure!(
+            string_off < max_strtab_bytes,
+            "DT_NEEDED string offset {string_off} exceeds DT_STRTAB bounds ({max_strtab_bytes})"
+        );
+        let str_file_off = table_start
+            .checked_add(string_off)
+            .context("DT_NEEDED file offset overflow")?;
+        reader.seek(SeekFrom::Start(str_file_off))?;
+
+        let remaining_in_strtab = max_strtab_bytes - string_off;
+        let read_cap = usize::try_from(remaining_in_strtab)
+            .unwrap_or(usize::MAX)
+            .min(MAX_SONAME_BYTES + 1);
+
         let mut name_buf = Vec::new();
+        let mut found_nul = false;
         let mut byte = [0u8; 1];
-        while reader.read_exact(&mut byte).is_ok() && byte[0] != 0 {
-            name_buf.push(byte[0]);
-            if name_buf.len() > 1024 {
+        for _ in 0..read_cap {
+            reader.read_exact(&mut byte)?;
+            if byte[0] == 0 {
+                found_nul = true;
                 break;
             }
-        }
-        if let Ok(soname_str) = String::from_utf8(name_buf) {
-            sonames.insert(soname_str);
-        }
-    }
-
-    Ok(sonames)
-}
-
-fn parse_elf32_stream<R: Read + Seek>(reader: &mut R, le: bool) -> Result<HashSet<String>> {
-    reader.seek(SeekFrom::Start(28))?;
-    let mut phoff_bytes = [0u8; 4];
-    reader.read_exact(&mut phoff_bytes)?;
-    let phoff = if le {
-        u32::from_le_bytes(phoff_bytes) as u64
-    } else {
-        u32::from_be_bytes(phoff_bytes) as u64
-    };
-
-    reader.seek(SeekFrom::Start(42))?;
-    let mut ph_counts = [0u8; 4];
-    reader.read_exact(&mut ph_counts)?;
-    let phentsize = if le {
-        u16::from_le_bytes(ph_counts[0..2].try_into().unwrap()) as usize
-    } else {
-        u16::from_be_bytes(ph_counts[0..2].try_into().unwrap()) as usize
-    };
-    let phnum = if le {
-        u16::from_le_bytes(ph_counts[2..4].try_into().unwrap()) as usize
-    } else {
-        u16::from_be_bytes(ph_counts[2..4].try_into().unwrap()) as usize
-    };
-
-    let mut dynamic_segment: Option<(u64, u64)> = None;
-    let mut load_segments: Vec<(u64, u64, u64)> = Vec::new();
-
-    for idx in 0..phnum {
-        let seg_start = phoff
-            .checked_add((idx * phentsize) as u64)
-            .context("ELF32 program header offset overflow")?;
-        reader.seek(SeekFrom::Start(seg_start))?;
-
-        let mut ph = [0u8; 32];
-        if reader.read_exact(&mut ph).is_err() {
-            break;
-        }
-
-        let p_type = if le {
-            u32::from_le_bytes(ph[0..4].try_into().unwrap())
-        } else {
-            u32::from_be_bytes(ph[0..4].try_into().unwrap())
-        };
-        let p_offset = if le {
-            u32::from_le_bytes(ph[4..8].try_into().unwrap()) as u64
-        } else {
-            u32::from_be_bytes(ph[4..8].try_into().unwrap()) as u64
-        };
-        let p_vaddr = if le {
-            u32::from_le_bytes(ph[8..12].try_into().unwrap()) as u64
-        } else {
-            u32::from_be_bytes(ph[8..12].try_into().unwrap()) as u64
-        };
-        let p_filesz = if le {
-            u32::from_le_bytes(ph[16..20].try_into().unwrap()) as u64
-        } else {
-            u32::from_be_bytes(ph[16..20].try_into().unwrap()) as u64
-        };
-
-        if p_type == 1 {
-            load_segments.push((p_vaddr, p_offset, p_filesz));
-        } else if p_type == 2 {
-            dynamic_segment = Some((p_offset, p_filesz));
-        }
-    }
-
-    let (dyn_offset, dyn_size) = dynamic_segment.context("No PT_DYNAMIC segment found in ELF32")?;
-    reader.seek(SeekFrom::Start(dyn_offset))?;
-
-    let mut strtab_vaddr = None;
-    let mut needed_offsets = Vec::new();
-    let mut bytes_read = 0u64;
-
-    while bytes_read + 8 <= dyn_size {
-        let mut entry = [0u8; 8];
-        if reader.read_exact(&mut entry).is_err() {
-            break;
-        }
-        bytes_read += 8;
-
-        let d_tag = if le {
-            i32::from_le_bytes(entry[0..4].try_into().unwrap())
-        } else {
-            i32::from_be_bytes(entry[0..4].try_into().unwrap())
-        };
-        let d_val = if le {
-            u32::from_le_bytes(entry[4..8].try_into().unwrap()) as u64
-        } else {
-            u32::from_be_bytes(entry[4..8].try_into().unwrap()) as u64
-        };
-
-        match d_tag {
-            0 => break, // DT_NULL
-            1 => needed_offsets.push(d_val),
-            5 => strtab_vaddr = Some(d_val),
-            _ => {}
-        }
-    }
-
-    let strtab_address = strtab_vaddr.context("Missing DT_STRTAB in ELF32 dynamic section")?;
-    let mut strtab_file_offset = None;
-    for (vaddr, file_off, seg_sz) in &load_segments {
-        if strtab_address >= *vaddr && strtab_address < *vaddr + *seg_sz {
-            strtab_file_offset = Some(*file_off + (strtab_address - *vaddr));
-            break;
-        }
-    }
-
-    let table_start = strtab_file_offset.unwrap_or(strtab_address);
-    let mut sonames = HashSet::new();
-
-    for string_off in needed_offsets {
-        reader.seek(SeekFrom::Start(table_start + string_off))?;
-        let mut name_buf = Vec::new();
-        let mut byte = [0u8; 1];
-        while reader.read_exact(&mut byte).is_ok() && byte[0] != 0 {
-            name_buf.push(byte[0]);
-            if name_buf.len() > 1024 {
-                break;
+            if name_buf.len() >= MAX_SONAME_BYTES {
+                bail!("ELF DT_NEEDED library name exceeded {MAX_SONAME_BYTES} bytes without NUL terminator");
             }
+            name_buf.push(byte[0]);
         }
-        if let Ok(soname_str) = String::from_utf8(name_buf) {
-            sonames.insert(soname_str);
-        }
+        anyhow::ensure!(
+            found_nul,
+            "ELF DT_NEEDED library name at offset {string_off} is missing NUL terminator within DT_STRTAB bounds"
+        );
+        let soname_str =
+            String::from_utf8(name_buf).context("ELF DT_NEEDED library name is not valid UTF-8")?;
+        sonames.insert(soname_str);
     }
 
     Ok(sonames)
@@ -382,6 +437,15 @@ pub fn scan_directory_for_libraries(directory: &Path) -> Result<HashSet<OsString
 }
 
 pub fn locate_shared_object(directories: &[&Path], soname: &str) -> Result<Option<PathBuf>> {
+    anyhow::ensure!(
+        !soname.is_empty()
+            && !soname.contains('/')
+            && !soname.contains('\\')
+            && soname != "."
+            && soname != ".."
+            && !soname.contains('\0'),
+        "Rejected unsafe DT_NEEDED library name: '{soname}'"
+    );
     for base in directories {
         let candidate = base.join(soname);
         if candidate.exists() {
@@ -447,5 +511,30 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert!(parsed.contains("libtest.so"));
         assert!(parsed.contains("libmath.so"));
+    }
+
+    #[test]
+    fn test_elf_locate_shared_object_rejects_traversal() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(locate_shared_object(&[dir.path()], "../etc/passwd").is_err());
+        assert!(locate_shared_object(&[dir.path()], "sub/libfoo.so").is_err());
+        assert!(locate_shared_object(&[dir.path()], "..").is_err());
+    }
+
+    #[test]
+    fn test_elf_phentsize_zero_and_overflow_rejected() {
+        let mut elf = vec![0u8; 128];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // 64-bit
+        elf[5] = 1; // little endian
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&0u16.to_le_bytes()); // phentsize = 0
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes());
+        assert!(read_elf_dt_needed_stream(Cursor::new(&elf)).is_err());
+
+        // Overflowing phoff
+        elf[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        assert!(read_elf_dt_needed_stream(Cursor::new(&elf)).is_err());
     }
 }

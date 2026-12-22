@@ -1,0 +1,418 @@
+//! Pure-Rust reader for Apple Archive (`YAA1` / `AA01`) payloads found inside
+//! Xcode `.xip` archives.
+
+use super::PkgSecurityError;
+use anyhow::{bail, Result};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// Minimal pure-Rust reader for Apple Archive (`YAA1` / `AA01`) payloads found inside
+/// Xcode `.xip` archives. Parses 6-byte header (`magic[4] + header_size: u16 LE`) and
+/// field tags (`TYP1`, `PATP`, `LNKP`, `DATA`/`DATB`, `MOD1`/`MOD2`) while enforcing
+/// destination path containment.
+pub(crate) struct YaaExtractor;
+
+impl YaaExtractor {
+    pub(crate) fn extract(yaa_path: &Path, destination: &Path) -> Result<()> {
+        let limits = crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE;
+        std::fs::create_dir_all(destination)?;
+        let canonical_dest = dunce::canonicalize(destination)?;
+        let mut reader = std::io::BufReader::new(File::open(yaa_path)?);
+        let mut hdr_prefix = [0u8; 6];
+        let mut pending_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut entry_count: usize = 0;
+        let mut total_extracted: u64 = 0;
+
+        loop {
+            match reader.read_exact(&mut hdr_prefix) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+            if &hdr_prefix[0..4] != b"YAA1" && &hdr_prefix[0..4] != b"AA01" {
+                break;
+            }
+            entry_count += 1;
+            if entry_count > limits.max_entries {
+                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                    "YAA1 archive entry count exceeded limit {}",
+                    limits.max_entries
+                ))));
+            }
+            let total_hdr_len = u16::from_le_bytes([hdr_prefix[4], hdr_prefix[5]]) as usize;
+            if total_hdr_len < 6 {
+                bail!("Invalid Apple Archive header length: {total_hdr_len}");
+            }
+            let mut body = vec![0u8; total_hdr_len - 6];
+            reader.read_exact(&mut body)?;
+
+            let mut entry_type: u8 = b'F';
+            let mut rel_path: Option<String> = None;
+            let mut link_target: Option<String> = None;
+            let mut file_mode: Option<u32> = None;
+            let mut data_blobs: Vec<([u8; 3], u64)> = Vec::new();
+
+            let mut pos = 0usize;
+            while pos + 4 <= body.len() {
+                let tag = &body[pos..pos + 4];
+                pos += 4;
+                let key: [u8; 3] = [tag[0], tag[1], tag[2]];
+                let kind = tag[3];
+
+                match kind {
+                    b'Z' => {
+                        // Zero-length flag field; no value bytes follow.
+                    }
+                    b'1' => {
+                        if pos + 1 > body.len() {
+                            bail!(
+                                "Truncated YAA1 '1' field for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let v = body[pos];
+                        pos += 1;
+                        if &key == b"TYP" {
+                            entry_type = v;
+                        } else if &key == b"MOD" {
+                            file_mode = Some(v as u32);
+                        }
+                    }
+                    b'2' => {
+                        if pos + 2 > body.len() {
+                            bail!(
+                                "Truncated YAA1 '2' field for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let v = u16::from_le_bytes([body[pos], body[pos + 1]]);
+                        pos += 2;
+                        if &key == b"MOD" {
+                            file_mode = Some(v as u32);
+                        }
+                    }
+                    b'4' => {
+                        if pos + 4 > body.len() {
+                            bail!(
+                                "Truncated YAA1 '4' field for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let v = u32::from_le_bytes([
+                            body[pos],
+                            body[pos + 1],
+                            body[pos + 2],
+                            body[pos + 3],
+                        ]);
+                        pos += 4;
+                        if &key == b"MOD" {
+                            file_mode = Some(v);
+                        }
+                    }
+                    b'8' => {
+                        if pos + 8 > body.len() {
+                            bail!(
+                                "Truncated YAA1 '8' field for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        pos += 8;
+                    }
+                    b'P' => {
+                        if pos + 2 > body.len() {
+                            bail!(
+                                "Truncated YAA1 'P' length for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let slen = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
+                        pos += 2;
+                        if pos + slen > body.len() {
+                            bail!(
+                                "Truncated YAA1 'P' string for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let s = String::from_utf8_lossy(&body[pos..pos + slen]).to_string();
+                        pos += slen;
+                        if &key == b"PAT" {
+                            rel_path = Some(s);
+                        } else if &key == b"LNK" {
+                            link_target = Some(s);
+                        }
+                    }
+                    b'A' => {
+                        if pos + 2 > body.len() {
+                            bail!(
+                                "Truncated YAA1 'A' blob length for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let blen = u16::from_le_bytes([body[pos], body[pos + 1]]) as u64;
+                        pos += 2;
+                        data_blobs.push((key, blen));
+                    }
+                    b'B' => {
+                        if pos + 4 > body.len() {
+                            bail!(
+                                "Truncated YAA1 'B' blob length for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let blen = u32::from_le_bytes([
+                            body[pos],
+                            body[pos + 1],
+                            body[pos + 2],
+                            body[pos + 3],
+                        ]) as u64;
+                        pos += 4;
+                        data_blobs.push((key, blen));
+                    }
+                    b'C' => {
+                        if pos + 8 > body.len() {
+                            bail!(
+                                "Truncated YAA1 'C' blob length for key {:?}",
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        let blen = u64::from_le_bytes(body[pos..pos + 8].try_into().unwrap());
+                        pos += 8;
+                        data_blobs.push((key, blen));
+                    }
+                    b'F' | b'G' | b'H' | b'I' | b'J' => {
+                        let skip = match kind {
+                            b'F' => 4,
+                            b'G' => 8,
+                            b'H' => 16,
+                            b'I' => 32,
+                            b'J' => 64,
+                            _ => 0,
+                        };
+                        if pos + skip > body.len() {
+                            bail!(
+                                "Truncated YAA1 '{}' hash field for key {:?}",
+                                kind as char,
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        pos += skip;
+                    }
+                    b'S' | b'T' => {
+                        let skip = if kind == b'S' { 8 } else { 12 };
+                        if pos + skip > body.len() {
+                            bail!(
+                                "Truncated YAA1 '{}' timestamp field for key {:?}",
+                                kind as char,
+                                std::str::from_utf8(&key)
+                            );
+                        }
+                        pos += skip;
+                    }
+                    _ => {
+                        bail!(
+                            "Unsupported YAA1 field kind '{}' for key {:?}",
+                            kind as char,
+                            std::str::from_utf8(&key)
+                        );
+                    }
+                }
+            }
+
+            let sanitized_target = rel_path.as_deref().and_then(|raw| {
+                let clean = raw.trim_start_matches("./").trim_start_matches('/');
+                if clean.is_empty()
+                    || Path::new(clean)
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return None;
+                }
+                let full = canonical_dest.join(clean);
+                if crorust_common::boundary_archive::is_path_contained(&full, &canonical_dest) {
+                    Some(full)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(target_path) = sanitized_target {
+                match entry_type {
+                    b'D' => {
+                        crorust_common::boundary_archive::ensure_no_symlink_ancestors(
+                            &canonical_dest,
+                            &target_path,
+                        )?;
+                        if let Ok(existing) = std::fs::symlink_metadata(&target_path) {
+                            if existing.file_type().is_symlink() {
+                                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                                    "YAA1 directory destination `{}` is a symlink",
+                                    target_path.display()
+                                ))));
+                            }
+                        }
+                        std::fs::create_dir_all(&target_path)?;
+                        for (_, blen) in data_blobs {
+                            std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                        }
+                    }
+                    b'F' => {
+                        if let Some(parent) = target_path.parent() {
+                            crorust_common::boundary_archive::ensure_no_symlink_ancestors(
+                                &canonical_dest,
+                                parent,
+                            )?;
+                            std::fs::create_dir_all(parent)?;
+                            let canon_parent = dunce::canonicalize(parent)?;
+                            if !crorust_common::boundary_archive::is_path_contained(
+                                &canon_parent,
+                                &canonical_dest,
+                            ) {
+                                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                                    "YAA1 entry escapes extraction root via parent `{}`",
+                                    canon_parent.display()
+                                ))));
+                            }
+                        }
+                        if let Ok(meta) = std::fs::symlink_metadata(&target_path) {
+                            if meta.file_type().is_symlink() {
+                                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                                    "YAA1 file destination `{}` is a symlink",
+                                    target_path.display()
+                                ))));
+                            }
+                        }
+                        {
+                            let mut out = File::create(&target_path)?;
+                            let mut entry_written: u64 = 0;
+                            for (blob_key, blen) in data_blobs {
+                                if blob_key == *b"DAT" {
+                                    let remaining_total = limits
+                                        .max_total_bytes
+                                        .checked_sub(total_extracted)
+                                        .ok_or_else(|| {
+                                            anyhow::Error::new(PkgSecurityError(format!(
+                                                "YAA1 archive total extracted bytes exceeded limit {}",
+                                                limits.max_total_bytes
+                                            )))
+                                        })?;
+                                    let remaining_entry =
+                                        limits.max_entry_bytes.saturating_sub(entry_written);
+                                    let effective_cap = remaining_entry.min(remaining_total);
+                                    if blen > effective_cap {
+                                        drop(out);
+                                        let _ = std::fs::remove_file(&target_path);
+                                        return Err(anyhow::Error::new(PkgSecurityError(format!(
+                                            "YAA1 entry '{}' exceeded extraction byte limit ({} > {} bytes)",
+                                            target_path.display(),
+                                            blen,
+                                            effective_cap
+                                        ))));
+                                    }
+                                    let copied =
+                                        std::io::copy(&mut (&mut reader).take(blen), &mut out)?;
+                                    entry_written += copied;
+                                    total_extracted += copied;
+                                } else {
+                                    std::io::copy(
+                                        &mut (&mut reader).take(blen),
+                                        &mut std::io::sink(),
+                                    )?;
+                                }
+                            }
+                        }
+                        #[cfg(unix)]
+                        if let Some(mode) = file_mode {
+                            use std::os::unix::fs::PermissionsExt;
+                            let safe_mode = mode & 0o0777;
+                            if safe_mode != 0 {
+                                let _ = std::fs::set_permissions(
+                                    &target_path,
+                                    std::fs::Permissions::from_mode(safe_mode),
+                                );
+                            }
+                        }
+                        #[cfg(not(unix))]
+                        let _ = file_mode;
+                    }
+                    b'L' => {
+                        if let Some(lnk) = link_target {
+                            pending_symlinks.push((target_path, PathBuf::from(lnk)));
+                        }
+                        for (_, blen) in data_blobs {
+                            std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                        }
+                    }
+                    _ => {
+                        for (_, blen) in data_blobs {
+                            std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                        }
+                    }
+                }
+            } else {
+                for (_, blen) in data_blobs {
+                    std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                }
+            }
+        }
+
+        let mut created_links: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut remaining: Vec<(PathBuf, PathBuf)> = pending_symlinks;
+        for _pass in 0..12 {
+            if remaining.is_empty() {
+                break;
+            }
+            let mut next_remaining = Vec::new();
+            let mut made_progress = false;
+            for (link_path, lnk_target) in remaining {
+                if let Ok(existing_meta) = std::fs::symlink_metadata(&link_path) {
+                    if existing_meta.file_type().is_dir() {
+                        return Err(anyhow::Error::new(PkgSecurityError(format!(
+                            "YAA1 symlink '{}' conflicts with existing directory",
+                            link_path.display()
+                        ))));
+                    }
+                }
+                let resolved_src =
+                    crorust_common::boundary_archive::validate_contained_symlink_target(
+                        &canonical_dest,
+                        &link_path,
+                        &lnk_target,
+                    )?;
+                if let Some(parent) = link_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                match crorust_common::symlink::copy_symlink_entry(
+                    &lnk_target,
+                    &resolved_src,
+                    &link_path,
+                ) {
+                    Ok(()) => {
+                        created_links.push((lnk_target, link_path));
+                        made_progress = true;
+                    }
+                    Err(_) => {
+                        next_remaining.push((link_path, lnk_target));
+                    }
+                }
+            }
+            remaining = next_remaining;
+            if !made_progress {
+                break;
+            }
+        }
+        if !remaining.is_empty() {
+            tracing::warn!(
+                count = remaining.len(),
+                "Skipped {} unresolved/dangling YAA1 symlink(s) during extraction",
+                remaining.len()
+            );
+        }
+        crorust_common::boundary_archive::verify_extracted_symlinks_contained(
+            &canonical_dest,
+            &created_links,
+        )?;
+
+        Ok(())
+    }
+}

@@ -32,7 +32,7 @@ impl std::fmt::Display for CacheScope {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ToolchainConfig {
     pub offline: Option<bool>,
@@ -48,7 +48,7 @@ pub struct ToolchainConfig {
     pub apple: Option<ToolchainAppleConfig>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ToolchainAndroidConfig {
     #[serde(default)]
@@ -56,13 +56,13 @@ pub struct ToolchainAndroidConfig {
     pub ndk: Option<CustomPlatformArtifactConfig>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ToolchainWindowsConfig {
     pub sdk: Option<CustomPlatformArtifactConfig>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ToolchainAppleConfig {
     pub macos_sdk: Option<CustomPlatformArtifactConfig>,
@@ -70,7 +70,7 @@ pub struct ToolchainAppleConfig {
     pub ios_simulator_sdk: Option<CustomPlatformArtifactConfig>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CustomPlatformArtifactConfig {
     pub url: String,

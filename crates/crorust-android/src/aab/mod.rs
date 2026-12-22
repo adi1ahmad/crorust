@@ -2,11 +2,16 @@ pub mod proto;
 pub mod sign;
 
 use crate::manifest::AndroidXmlManifestDescriptor;
+use crate::package::apk_container::stream_file_into_zip_with_sha256;
+use crate::package::jar_sign::{
+    generate_jar_signature_from_digests, is_jar_signature_file, JarSignOptions,
+};
 use crate::resources::ResourceSymbols;
 use anyhow::{Context, Result};
 use crorust_common::{
     ArchiveEntryOptions, BoundaryZipArchive, IdentityKeypair, RasterResizer, TransformConstraint,
 };
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -64,6 +69,15 @@ impl Aab {
         symbols: Option<&ResourceSymbols>,
     ) -> Result<()> {
         let has_icon = icon.is_some();
+        if has_icon && self.manifest.application.icon.is_none() {
+            self.manifest.application.icon = Some("@mipmap/icon".to_string());
+            if self
+                .entries
+                .contains_key("base/manifest/AndroidManifest.xml")
+            {
+                self.add_manifest_with_symbols(symbols)?;
+            }
+        }
         let res_table_bytes = proto::encode_resource_table(&self.manifest, has_icon, symbols)?;
         self.entries.insert(
             "base/resources.pb".to_string(),
@@ -212,30 +226,78 @@ impl Aab {
         Ok(())
     }
 
-    pub fn finish(mut self, signer: Option<IdentityKeypair>) -> Result<()> {
-        let jar_sig_files = sign::generate_jar_signature(&self.entries, signer)?;
-        for (name, sig_data) in jar_sig_files {
-            self.entries.insert(
-                name,
-                (
-                    AabEntrySource::InMemory(sig_data),
-                    ArchiveEntryOptions::Compressed,
-                ),
-            );
-        }
+    pub fn finish(self, signer: Option<IdentityKeypair>) -> Result<()> {
+        // Build into a sibling temporary archive and atomically publish it only after the
+        // ZIP trailer (and JAR v1 signature entries) have been fully written. On failure the
+        // guard removes the temporary file and any pre-existing final `.aab` remains intact.
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp_path = crorust_common::unique_temp_path(parent, ".aab-tmp");
+        let mut tmp_guard = crorust_common::TempPathGuard::new(tmp_path.clone());
 
-        let mut zip = BoundaryZipArchive::new(&self.path, true)?;
+        let mut zip = BoundaryZipArchive::new(&tmp_path).with_context(|| {
+            format!(
+                "Failed creating temporary AAB archive `{}`",
+                tmp_path.display()
+            )
+        })?;
+        let mut entry_digests: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+
+        // Stream each payload entry into the ZIP while computing its SHA-256 digest in a single
+        // pass, then append the JAR v1 signature entries using the accumulated digests.
         for (name, (source, opts)) in self.entries {
+            let skip_digest = is_jar_signature_file(&name);
             match source {
                 AabEntrySource::InMemory(data) => {
                     zip.create_file(Path::new(&name), opts, &data)?;
+                    if !skip_digest {
+                        let mut out = [0u8; 32];
+                        out.copy_from_slice(&Sha256::digest(&data));
+                        entry_digests.insert(name, out);
+                    }
                 }
                 AabEntrySource::FilePath(path) => {
-                    zip.write_file_entry(&path, Path::new(&name), opts)?;
+                    if skip_digest {
+                        zip.write_file_entry(&path, Path::new(&name), opts)?;
+                    } else {
+                        let digest = stream_file_into_zip_with_sha256(
+                            &mut zip,
+                            &path,
+                            Path::new(&name),
+                            opts,
+                        )?;
+                        entry_digests.insert(name, digest);
+                    }
                 }
             }
         }
-        zip.finish()?;
+
+        let jar_sig_files = generate_jar_signature_from_digests(
+            &entry_digests,
+            signer.as_ref(),
+            &JarSignOptions::aab_v1_only(),
+        )?;
+        for (name, sig_data) in jar_sig_files {
+            zip.create_file(Path::new(&name), ArchiveEntryOptions::Compressed, &sig_data)?;
+        }
+        zip.finish().with_context(|| {
+            format!(
+                "Failed finalizing temporary AAB archive `{}`",
+                tmp_path.display()
+            )
+        })?;
+
+        crorust_common::atomic_replace_file(&tmp_path, &self.path).with_context(|| {
+            format!(
+                "Failed atomically publishing AAB archive `{}` to `{}`",
+                tmp_path.display(),
+                self.path.display()
+            )
+        })?;
+        tmp_guard.disarm();
 
         Ok(())
     }
@@ -328,13 +390,13 @@ mod tests {
 
         let mut entry_names = Vec::new();
         for i in 0..zip.len() {
-            entry_names.push(zip.by_index(i)?.name().to_string());
+            entry_names.push(zip.by_index(i)?.name()?.into_owned());
         }
 
         assert!(entry_names.contains(&"BundleConfig.pb".to_string()));
         assert!(entry_names.contains(&"base/manifest/AndroidManifest.xml".to_string()));
         assert!(entry_names.contains(&"base/resources.pb".to_string()));
-        assert!(entry_names.contains(&"base/res/icon/icon192.png".to_string()));
+        assert!(entry_names.contains(&"base/res/mipmap-xxxhdpi/icon.png".to_string()));
         assert!(entry_names.contains(&"base/dex/classes.dex".to_string()));
 
         let mut pb_manifest = Vec::new();
@@ -351,7 +413,7 @@ mod tests {
             .read_to_end(&mut pb_resources)?;
         let pb_resources_lossy = String::from_utf8_lossy(&pb_resources);
         assert!(pb_resources_lossy.contains("Hello AAB"));
-        assert!(pb_resources_lossy.contains("res/icon/icon192.png"));
+        assert!(pb_resources_lossy.contains("res/mipmap-xxxhdpi/icon.png"));
 
         let mut cert_sf = Vec::new();
         zip.by_name("META-INF/CERT.SF")?.read_to_end(&mut cert_sf)?;
@@ -359,7 +421,47 @@ mod tests {
         zip.by_name("META-INF/CERT.RSA")?
             .read_to_end(&mut cert_rsa)?;
         sign::verify_jar_pkcs7(&cert_rsa, &cert_sf)?;
+        crate::package::jar_sign::verify_jar_signature_archive(&aab_path)?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_aab_finish_failure_preserves_existing_archive_and_cleans_temp() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let aab_path = temp_dir.path().join("existing.aab");
+        std::fs::write(&aab_path, b"previous-final-aab-bytes")?;
+
+        let dex_file = temp_dir.path().join("vanishing.dex");
+        std::fs::write(&dex_file, b"dex\n035\0payload")?;
+
+        let mut aab = Aab::new(aab_path.clone(), AndroidXmlManifestDescriptor::default())?;
+        aab.add_bundle_config()?;
+        aab.add_dex(&dex_file, 0)?;
+        std::fs::remove_file(&dex_file)?;
+
+        let err = aab
+            .finish(None)
+            .expect_err("missing DEX payload must fail AAB finalization");
+        assert!(
+            format!("{err:#}").contains("vanishing.dex"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read(&aab_path)?,
+            b"previous-final-aab-bytes",
+            "existing final AAB must remain untouched on failure"
+        );
+
+        let leftovers: Vec<String> = std::fs::read_dir(temp_dir.path())?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".aab-tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary AAB files must be cleaned up after failure: {leftovers:?}"
+        );
         Ok(())
     }
 }

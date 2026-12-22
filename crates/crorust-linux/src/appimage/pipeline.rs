@@ -1,6 +1,6 @@
 use crate::appimage::{AppImageContainerBuilder, AppImageOptions};
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub struct LinuxPackageSpec<'a> {
@@ -12,14 +12,10 @@ pub struct LinuxPackageSpec<'a> {
     pub desktop_file_content: Option<&'a str>,
     pub output_path: &'a Path,
     pub options: Option<AppImageOptions>,
+    pub signing_identity: Option<&'a crorust_common::IdentityKeypair>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackageOutputDescriptor {
-    pub path: PathBuf,
-    pub sha256: String,
-    pub file_size_bytes: u64,
-}
+pub use crorust_common::PackageOutputDescriptor;
 
 pub fn assemble_linux_package(spec: &LinuxPackageSpec) -> Result<PackageOutputDescriptor> {
     let parent = spec.output_path.parent().unwrap_or_else(|| Path::new("."));
@@ -30,14 +26,7 @@ pub fn assemble_linux_package(spec: &LinuxPackageSpec) -> Result<PackageOutputDe
         )
     })?;
 
-    let staging_dir = parent.join(format!(
-        ".tmp-appdir-{}-{}",
-        std::process::id(),
-        spec.application_name
-    ));
-    if staging_dir.exists() {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-    }
+    let staging_dir = crorust_common::unique_temp_path(parent, ".tmp-appdir");
     std::fs::create_dir_all(&staging_dir)?;
     let _staging_guard = crorust_common::TempPathGuard::new(staging_dir.clone());
 
@@ -79,7 +68,7 @@ pub fn assemble_linux_package(spec: &LinuxPackageSpec) -> Result<PackageOutputDe
     }
 
     let options = spec.options.unwrap_or_default();
-    app.build_with_options(spec.output_path, None, &options)?;
+    app.build_with_options(spec.output_path, spec.signing_identity.cloned(), &options)?;
 
     let _ = std::fs::remove_dir_all(&staging_dir);
 

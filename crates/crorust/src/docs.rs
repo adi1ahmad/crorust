@@ -41,3 +41,8 @@ pub mod templates {
 pub mod cache_ci {
     #![doc = include_str!("../docs/cache-and-ci.md")]
 }
+
+/// Production Release Signing, Key Rotation & Notarization
+pub mod signing_and_release {
+    #![doc = include_str!("../docs/signing-and-release.md")]
+}

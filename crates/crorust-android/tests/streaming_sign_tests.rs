@@ -11,7 +11,7 @@ fn test_streaming_apk_v2_signing_and_verification() -> Result<()> {
     let apk_path = temp.path().join("streaming_test.apk");
 
     {
-        let mut zip = BoundaryZipArchive::new(&apk_path, true)?;
+        let mut zip = BoundaryZipArchive::new(&apk_path)?;
         zip.create_file(
             std::path::Path::new("AndroidManifest.xml"),
             ArchiveEntryOptions::Compressed,
@@ -64,7 +64,7 @@ fn test_sign_apk_overwrites_existing_file() -> Result<()> {
     let apk_path = tmp.path().join("test_app.apk");
 
     {
-        let mut zip = BoundaryZipArchive::new(&apk_path, false)?;
+        let mut zip = BoundaryZipArchive::new(&apk_path)?;
         zip.create_file(
             std::path::Path::new("AndroidManifest.xml"),
             ArchiveEntryOptions::Compressed,

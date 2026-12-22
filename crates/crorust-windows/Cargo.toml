@@ -3,6 +3,7 @@ name = "crorust-windows"
 description = "Pure-Rust library for creating Windows MSIX packages, MRM PRI resource tables, and portable directories for CroRust."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -16,25 +17,32 @@ categories = ["development-tools::build-utils", "os::windows-apis"]
 all-features = true
 rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 
+[features]
+default = []
+# Opt-in experimental pure-Rust MRM PRI v2 serializer (`crorust_windows::mrm`).
+# Default MSIX builds omit experimental `resources.pri` unless explicitly added via `add_pri`.
+experimental-mrm = []
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
 byteorder.workspace = true
-crorust-common.workspace = true
+crorust-common = { workspace = true, default-features = true }
 flate2.workspace = true
-hex.workspace = true
 quick-xml.workspace = true
 rasn.workspace = true
-rasn-cms.workspace = true
 rasn-pkix.workspace = true
-rayon.workspace = true
 image = { workspace = true, features = ["png"] }
-ring.workspace = true
 serde.workspace = true
 sha2.workspace = true
+tracing.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
-image = { workspace = true, features = ["png"] }
+rasn-cms.workspace = true
 tempfile.workspace = true
 toml.workspace = true
+
+[[test]]
+name = "mrm_tests"
+required-features = ["experimental-mrm"]

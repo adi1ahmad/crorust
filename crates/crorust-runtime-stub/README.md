@@ -12,7 +12,7 @@
 
 `crorust-runtime-stub` is an in-tree clean-room implementation of the AppImage Type-2 runtime launcher executable. It is prepended directly to SquashFS payloads by `crorust-linux` to form standalone executable AppImages.
 
-Upon execution, the stub inspects its own binary, locates the SquashFS superblock at the designated offset, mounts or extracts the application payload, sets up environment variables (`APPDIR`, `APPIMAGE`), and executes `AppRun`.
+Upon execution, the FUSE-free user-space stub parses its own ELF64 section headers to locate the embedded Gzip SquashFS superblock, extracts the application payload into a temporary directory (enforcing `0o0777` permission masking and symlink-vs-directory containment defense), sets up environment variables (`APPDIR`, `APPIMAGE`, `OWD`), and executes `AppRun`. It also supports `--appimage-signature` inspection over the embedded 16 KiB `.sha256_sig` / `.sig_key` ELF sections.
 
 ---
 

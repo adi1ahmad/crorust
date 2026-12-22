@@ -1,20 +1,27 @@
-# Reference Application Template (`crorust.ruxt`)
+# Application Templates (`minimal` & `showcase`)
 
 ## 1. Overview & Scaffolding
 
-`crorust` includes an embedded reference application template located at [`templates/crorust.ruxt`](../templates/crorust.ruxt). It demonstrates production-ready cross-platform graphics, event handling, and windowing across Linux, macOS, Windows, Android, iOS, and WebAssembly.
+`crorust` provides two starter templates:
+1. **`minimal` (Default, Embedded):** Located at [`templates/minimal`](https://github.com/adi1ahmad/crorust/tree/main/templates/minimal). Compiles out of the box on **stable Rust** with zero nightly flags, and ships the canonical reference `manifest.toml` documenting every supported configuration field.
+2. **`showcase` (`--template showcase`):** Located at [`templates/crorust.ruxt`](https://github.com/adi1ahmad/crorust/tree/main/templates/crorust.ruxt). A full cross-platform graphics showcase built with `egui`, `wgpu`, `winit`, Android `GameActivity` JNI, and WebAssembly canvas rendering (uses a pinned nightly toolchain via `rust-toolchain.toml`).
 
-Scaffolding a new application from the template requires a single command:
+Scaffolding a new application takes one command:
 
 ```sh
+# Default: embedded minimal stable-Rust starter
 crorust template init my_app
+
+# Full egui + wgpu + GameActivity showcase
+crorust template init my_app --template showcase
+
 cd my_app
 crorust run
 ```
 
 ---
 
-## 2. Technical Architecture
+## 2. Showcase Technical Architecture (`--template showcase`)
 
 ```mermaid
 flowchart TB
@@ -37,9 +44,9 @@ flowchart TB
     end
 
     subgraph PlatformAdapters["Platform Lifecycle Adapters"]
-        A_Desk["Desktop Main (src/main.rs)<br/><i>winit event loop</i>"]
-        A_And["Android Entry (src/android.rs)<br/><i>GameActivity JNI bindings</i>"]
-        A_Web["Web Entry (src/lib.rs)<br/><i>wasm-bindgen & WebGL2 canvas</i>"]
+        A_Desk["Desktop Main (src/main.rs)<br/><i>eframe::run_native</i>"]
+        A_And["Android Entry (src/platform/android.rs)<br/><i>android_main + JNI bridge</i>"]
+        A_Web["Web Entry (src/platform/web.rs)<br/><i>WebHandle, started from src/main.rs</i>"]
     end
 
     PlatformAdapters ==> UIState
@@ -69,24 +76,34 @@ The reference application uses immediate-mode GUI with `egui`, rendered through 
 Different operating systems require fundamentally different process entry points:
 
 ### 1. Desktop Platforms (Linux, macOS, Windows)
-`src/main.rs` initializes standard logging and launches the `winit` event loop on the main thread:
+`src/main.rs` initializes logging, configures `eframe::NativeOptions` (a 1280x1024 viewport with drag-and-drop, and `Renderer::Wgpu` when the `wgpu` feature is enabled), and starts the application on the main thread with `eframe::run_native`:
 ```rust,ignore
-fn main() {
-    let event_loop = EventLoop::new().expect("Failed to create event loop");
-    let mut app = App::new();
-    event_loop.run_app(&mut app).expect("Event loop terminated with error");
-}
+let options = eframe::NativeOptions {
+    viewport: egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 1024.0])
+        .with_drag_and_drop(true)
+        .with_title("crorust.ruxt"),
+    renderer: eframe::Renderer::Wgpu,
+    ..Default::default()
+};
+
+let result = eframe::run_native(
+    "ruxt",
+    options,
+    Box::new(|cc| Ok(Box::new(ruxt::RuxtApp::new(cc)))),
+);
 ```
 
 ### 2. Android (`GameActivity` JNI)
-Android processes are created by the zygote and driven by the Java/Kotlin runtime. Rather than using legacy `NativeActivity` (which suffers from keyboard and orientation bugs), `crorust` integrates Google's modern `GameActivity`:
-- When Android creates the activity, `android_main` is invoked from a native worker thread.
-- Native events (touch pointers, keypresses, window size adjustments) are polled via the Android `ALooper` and translated into `winit` window events.
+Android processes are created by the zygote and driven by the Java/Kotlin runtime. Rather than using legacy `NativeActivity` (which suffers from keyboard and orientation bugs), `crorust` integrates Google's modern `GameActivity`. The Android entrypoint lives in `templates/crorust.ruxt/src/platform/android.rs`:
+- When Android creates the activity, `android_main` receives the `AndroidApp` handle and stores it for JNI callbacks.
+- `android_main` initializes `android_logger` and starts the UI through `eframe::run_native` with `NativeOptions { android_app: Some(app), .. }`.
+- The same module exposes the `RustBridge` JNI helpers used for the file picker and soft-input/IME synchronization.
 
 ### 3. WebAssembly (`wasm32-unknown-unknown`)
-`src/lib.rs` exports an initialization function marked with `#[wasm_bindgen(start)]`:
-- Attaches the `wgpu` rendering surface to an HTML `<canvas id="crorust-canvas">`.
-- Binds JavaScript touch and mouse events into the Rust application loop via `web-sys`.
+The web adapter lives in `templates/crorust.ruxt/src/platform/web.rs` and exports a `#[wasm_bindgen]` `WebHandle`:
+- `WebHandle::start(canvas)` attaches the `eframe::WebRunner` application to the supplied `web_sys::HtmlCanvasElement`.
+- The wasm entrypoint in `src/main.rs` looks up the canvas by the ID `the_canvas_id`, starts `eframe::WebRunner` with `WebOptions::default()`, and removes the `loading_indicator` element on success. `index.html` supplies both elements.
 
 ---
 
@@ -97,6 +114,6 @@ After initializing the template, common customization points include:
 1. **Changing Application Name & ID**:
    Edit `manifest.toml` to set your package name, version, and unique reverse-DNS identifier (`com.yourname.app`).
 2. **Replacing Application Icons**:
-   Place a high-resolution 512x512 PNG at `assets/icon.png`. `crorust` automatically generates all multi-resolution mipmaps and icons during packaging.
+   Place a square PNG or WebP image at least 512x512 pixels at `assets/icon.png`. `crorust` automatically generates all multi-resolution mipmaps and platform icon assets during packaging.
 3. **Adding 3D Assets or Fonts**:
    Drop assets into the `assets/` folder. They are automatically packaged into the final APK, macOS bundle, or MSIX package.

@@ -253,10 +253,9 @@ impl DarwinPropertyList {
 
     pub fn is_ios(&self) -> bool {
         self.requires_ios.unwrap_or(false)
-            || self
-                .supported_platforms
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case("iphoneos"))
+            || self.supported_platforms.iter().any(|p| {
+                p.eq_ignore_ascii_case("iphoneos") || p.eq_ignore_ascii_case("iphonesimulator")
+            })
     }
 
     pub fn set_default(&mut self, key: impl Into<String>, value: impl Into<plist::Value>) {
@@ -291,7 +290,7 @@ impl DarwinPropertyList {
     pub fn read_from_file(path: &Path) -> Result<Self> {
         let file = std::fs::File::open(path)
             .with_context(|| format!("Failed to open Info.plist at {}", path.display()))?;
-        let dict: plist::Dictionary = plist::from_reader_xml(file)
+        let dict: plist::Dictionary = plist::from_reader(file)
             .with_context(|| format!("Failed to parse Info.plist at {}", path.display()))?;
         Ok(Self::from_dictionary(&dict))
     }
@@ -306,6 +305,76 @@ impl DarwinPropertyList {
 
     pub fn cf_bundle_executable(&self) -> Option<&str> {
         self.executable_name.as_deref()
+    }
+
+    /// Overlays `other` on top of `self` using exhaustive struct destructuring so any
+    /// newly added field triggers a compile-time error until its merge semantics are defined.
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            bundle_identifier,
+            bundle_name,
+            display_name,
+            executable_name,
+            package_type,
+            short_version_string,
+            bundle_version,
+            icon_file,
+            icon_files,
+            supported_platforms,
+            development_region,
+            min_macos_version,
+            min_ios_version,
+            requires_ios,
+            high_resolution_capable,
+            custom_keys,
+        } = other;
+
+        if bundle_identifier.is_some() {
+            self.bundle_identifier = bundle_identifier;
+        }
+        if bundle_name.is_some() {
+            self.bundle_name = bundle_name;
+        }
+        if display_name.is_some() {
+            self.display_name = display_name;
+        }
+        if executable_name.is_some() {
+            self.executable_name = executable_name;
+        }
+        if package_type.is_some() {
+            self.package_type = package_type;
+        }
+        if short_version_string.is_some() {
+            self.short_version_string = short_version_string;
+        }
+        if bundle_version.is_some() {
+            self.bundle_version = bundle_version;
+        }
+        if icon_file.is_some() {
+            self.icon_file = icon_file;
+        }
+        if !icon_files.is_empty() {
+            self.icon_files = icon_files;
+        }
+        if !supported_platforms.is_empty() {
+            self.supported_platforms = supported_platforms;
+        }
+        if development_region.is_some() {
+            self.development_region = development_region;
+        }
+        if min_macos_version.is_some() {
+            self.min_macos_version = min_macos_version;
+        }
+        if min_ios_version.is_some() {
+            self.min_ios_version = min_ios_version;
+        }
+        if requires_ios.is_some() {
+            self.requires_ios = requires_ios;
+        }
+        if high_resolution_capable.is_some() {
+            self.high_resolution_capable = high_resolution_capable;
+        }
+        self.custom_keys.extend(custom_keys);
     }
 }
 

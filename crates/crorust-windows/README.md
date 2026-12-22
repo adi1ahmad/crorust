@@ -29,7 +29,7 @@ flowchart LR
 
     subgraph Assembly["OPC & Resource Compiler"]
         OPC["Open Packaging Conventions<br/><i>[Content_Types].xml & Parts</i>"]
-        PRI["MRM PRI Table Compiler<br/><i>Binary Resource Index</i>"]
+        PRI["Optional MRM PRI Table Compiler<br/><i>experimental-mrm feature</i>"]
         BlockMap["64KB Block Map<br/><i>AppxBlockMap.xml SHA-256</i>"]
     end
 
@@ -49,8 +49,8 @@ flowchart LR
 - **Multi-Host Windows Packaging**: Build signed MSIX packages on Linux CI runners or macOS workstations without Windows virtual machines or Wine.
 - **Open Packaging Conventions (OPC)**: Conforms to ECMA-376 / ISO-29500 container standards with valid package relationships and content type mappings.
 - **64KB Block Map Calculation**: Computes byte-exact 64KB block digests for `AppxBlockMap.xml`, enabling zero-reallocation differential updates by the Windows OS installer.
-- **Modern Resource Index (`.pri`) Table Builder**: Compiles binary Package Resource Index files (`resources.pri`) required for Windows shell icon and tile indexing.
-- **Authenticode Digital Signing**: Signs MSIX packages according to Microsoft specifications, emitting `AppxSignature.p7x`.
+- **Opt-In Experimental MRM PRI Builder**: Compiles binary Package Resource Index files (`resources.pri`) behind the `experimental-mrm` feature. Default MSIX assemblies omit `resources.pri`; callers can pass an index explicitly through `WindowsPackageSpec::resource_index` or `WindowsPackageContainer::add_pri`.
+- **Authenticode Digital Signing & RFC 3161 Timestamping**: Signs MSIX packages using canonical DER PKCS#7 v1.5 / CMS (`AppxSignature.p7x`) with multi-algorithm RSA/ECDSA keys, full intermediate CA chain embedding, and optional RFC 3161 counter-signature timestamping (`szOID_RFC3161_counterSign` `1.3.6.1.4.1.311.3.3.1` via `windows.timestamp_url`).
 - **Zero-Config Built-in Debug Identity**: Bundles an embedded RSA2048 debug identity for immediate local installation on Windows developer machines without generating certificates.
 
 ---
@@ -61,27 +61,50 @@ Add `crorust-windows` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crorust-windows = "0.0.2"
+crorust-windows = "0.0.3"
+crorust-common = "0.0.3"
 ```
 
 ### Programmatic MSIX Creation Example
 
-```rust
-use crorust_windows::package::{assemble_msix_package, WindowsPackageSpec};
-use std::path::PathBuf;
+```rust,no_run
+use crorust_common::IdentityKeypair;
+use crorust_windows::{
+    assemble_windows_package, PackageIdentityDescriptor, WindowsPackageManifestDocument,
+    WindowsPackageSpec, WindowsPayloadEntry,
+};
+use std::path::Path;
 
 fn create_msix() -> anyhow::Result<()> {
-    let spec = WindowsPackageSpec {
-        package_name: "MyCompany.MyApp".to_string(),
-        publisher: "CN=MyCompany".to_string(),
-        version: "1.0.0.0".to_string(),
-        executable_path: PathBuf::from("target/x86_64-pc-windows-msvc/release/myapp.exe"),
-        manifest_path: PathBuf::from("AppxManifest.xml"),
-        output_msix_path: PathBuf::from("target/dist/myapp.msix"),
-        signing_cert_pem: None, // Uses built-in debug certificate
+    let manifest = WindowsPackageManifestDocument {
+        identity: PackageIdentityDescriptor {
+            name: Some("MyCompany.MyApp".to_string()),
+            version: Some("1.0.0.0".to_string()),
+            publisher: Some("CN=MyCompany".to_string()),
+            processor_architecture: Some("x64".to_string()),
+        },
+        ..Default::default()
     };
 
-    assemble_msix_package(&spec)?;
+    let payload_files = vec![WindowsPayloadEntry {
+        relative_path: "myapp.exe".to_string(),
+        data: std::fs::read("target/x86_64-pc-windows-msvc/release/myapp.exe")?,
+    }];
+
+    let spec = WindowsPackageSpec {
+        manifest: &manifest,
+        payload_files: &payload_files,
+        // Optional, opt-in experimental MRM PRI bytes (`experimental-mrm` feature).
+        resource_index: None,
+        signing_identity: IdentityKeypair::debug_identity(),
+        output_path: Path::new("target/dist/myapp.msix"),
+    };
+
+    let descriptor = assemble_windows_package(&spec)?;
+    println!(
+        "Wrote {} ({} bytes)",
+        descriptor.sha256, descriptor.file_size_bytes
+    );
     Ok(())
 }
 ```

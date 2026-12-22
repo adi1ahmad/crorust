@@ -3,6 +3,7 @@ name = "crorust-mvn"
 description = "Pure-Rust PubGrub Maven dependency solver and AAR/JAR extractor for Android dependencies without Gradle or JVM daemons."
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
@@ -18,9 +19,8 @@ rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 
 [dependencies]
 anyhow.workspace = true
-crorust-common.workspace = true
+crorust-common = { workspace = true, features = ["archive"] }
 hex.workspace = true
-log.workspace = true
 pubgrub.workspace = true
 quick-xml.workspace = true
 rayon.workspace = true
@@ -29,9 +29,11 @@ serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
 toml.workspace = true
-zip.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
 
 
 [dev-dependencies]
 base64.workspace = true
 tempfile.workspace = true
+zip.workspace = true

@@ -1,4 +1,4 @@
-use crorust::download::apple_pkg::CpioExtractor;
+use crorust::toolchain::apple_pkg::CpioExtractor;
 use std::fs;
 use tempfile::tempdir;
 
@@ -496,7 +496,7 @@ fn test_find_named_sdk_directory_prefers_exact_match() {
     fs::create_dir_all(exact_sdk.join("usr/lib")).unwrap();
 
     let found =
-        crorust::download::apple_pkg::ApplePkgExtractor::find_named_sdk_directory(root, "MacOSX")
+        crorust::toolchain::apple_pkg::ApplePkgExtractor::find_named_sdk_directory(root, "MacOSX")
             .expect("Must find SDK directory");
 
     assert_eq!(found, exact_sdk, "Exact MacOSX.sdk match must be preferred");
@@ -511,7 +511,7 @@ fn test_find_named_sdk_directory_resolves_versioned_sdk() {
     fs::create_dir_all(v_sdk.join("usr/lib")).unwrap();
 
     let found =
-        crorust::download::apple_pkg::ApplePkgExtractor::find_named_sdk_directory(root, "MacOSX")
+        crorust::toolchain::apple_pkg::ApplePkgExtractor::find_named_sdk_directory(root, "MacOSX")
             .expect("Must find versioned SDK directory");
 
     assert_eq!(found, v_sdk);
@@ -519,7 +519,7 @@ fn test_find_named_sdk_directory_resolves_versioned_sdk() {
 
 #[test]
 fn test_extract_sdk_version_parses_semantic_tuples() {
-    use crorust::download::apple_pkg::ApplePkgExtractor;
+    use crorust::toolchain::apple_pkg::ApplePkgExtractor;
 
     assert_eq!(
         ApplePkgExtractor::extract_sdk_version("MacOSX15.5.sdk", "MacOSX"),
@@ -559,7 +559,7 @@ fn test_find_named_sdk_directory_orders_versioned_sdks_semantically() {
     fs::create_dir_all(sdk15.join("usr/lib")).unwrap();
 
     let found =
-        crorust::download::apple_pkg::ApplePkgExtractor::find_named_sdk_directory(root, "MacOSX")
+        crorust::toolchain::apple_pkg::ApplePkgExtractor::find_named_sdk_directory(root, "MacOSX")
             .expect("Must find versioned SDK directory");
 
     assert_eq!(found, sdk15, "15.5 must be selected over 14.5 and 9.0");
@@ -585,7 +585,7 @@ fn test_extract_sdk_canonicalizes_symlinked_source_properly() {
     std::os::unix::fs::symlink("MacOSX15.5.sdk", &symlink_sdk).unwrap();
 
     // Run find_named_sdk_directory: should find MacOSX.sdk
-    let found = crorust::download::apple_pkg::ApplePkgExtractor::find_named_sdk_directory(
+    let found = crorust::toolchain::apple_pkg::ApplePkgExtractor::find_named_sdk_directory(
         &staging, "MacOSX",
     )
     .expect("Must find SDK directory");

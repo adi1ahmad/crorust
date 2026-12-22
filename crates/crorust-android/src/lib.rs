@@ -40,6 +40,9 @@ pub mod manifest;
 pub mod manual {
     #![doc = include_str!("../docs/android.md")]
 }
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
 pub mod package;
 pub mod protocol;
 pub mod resources;
@@ -52,23 +55,29 @@ pub use manifest::{
     AndroidApplicationDescriptor, AndroidCustomPermissionDescriptor, AndroidFeatureDescriptor,
     AndroidIntentFilterDataDescriptor, AndroidIntentFilterDescriptor, AndroidMetaDataDescriptor,
     AndroidPermissionDescriptor, AndroidProviderDescriptor, AndroidSdkDescriptor,
-    AndroidXmlManifestDescriptor,
+    AndroidUsesLibraryDescriptor, AndroidXmlManifestDescriptor,
 };
 pub use package::{
-    assemble_android_package, build_axml_tree, compute_apk_digest_parallel, find_entry_point,
-    inspect_signing_block_envelope, sign_apk_file, verify_apk_boundary_alignments,
-    verify_apk_signature, AndroidPackageContainer, AndroidPackageSpec, AppEntryPoint,
-    AxmlAttribute, AxmlElement, NativeLibraryArtifact, PackageOutputDescriptor,
+    assemble_android_package, build_axml_tree, compute_apk_digest_parallel,
+    compute_apk_digests_parallel, find_entry_point, inspect_signing_block_envelope, sign_apk_file,
+    sign_apk_with_options, verify_apk_boundary_alignments, verify_apk_signature,
+    AndroidPackageContainer, AndroidPackageSpec, AndroidSigningScheme, ApkContentDigests,
+    ApkSigningOptions, AppEntryPoint, AxmlAttribute, AxmlElement, NativeLibraryArtifact,
+    PackageOutputDescriptor, SigningCertificateLineage, SigningCertificateNode,
     ANDROID_ARSC_ALIGNMENT, ANDROID_DEX_ALIGNMENT, ANDROID_SO_ALIGNMENT,
 };
 pub use protocol::{
-    AndroidChunk, AndroidChunkTag, ChunkHeader, ChunkTag, ResourceIdentifier, ResourceValueType,
+    AndroidChunk, ChunkHeader, ChunkTag, ResourceIdentifier, ResourceValueType,
     StreamingChunkWriter, StringPoolBuilder, TypedResourceValue,
 };
 pub use resources::{
-    compile_mipmap_resources, compile_resources, lookup_framework_attribute,
-    lookup_framework_color, lookup_framework_id, lookup_framework_resource, MipmapResourceRecord,
-    ResourceCatalogEntry, ResourceCatalogTable, ResourceIdentifierReference, ResourceSymbols,
+    axml_chunk_to_proto_xml, clean_android_string, compile_mipmap_resources, compile_resources,
+    compile_xml_resource_for_aab, compile_xml_resource_for_apk, crunch_nine_patch_png,
+    effective_style_parent, expand_macros, is_binary_axml, lookup_framework_attribute,
+    lookup_framework_color, lookup_framework_id, lookup_framework_resource, res_make_array,
+    split_aapt_inline_attrs, AttrDefIr, MipmapResourceRecord, ProtoConfiguration,
+    ResourceCatalogEntry, ResourceCatalogTable, ResourceConfig, ResourceIdentifierReference,
+    ResourceSymbols, ResourceTableIr, ResourceValueIr, SplitXmlResources, AAPT_RES_NAMESPACE,
 };
 pub use utils::{AndroidAbi, AndroidVersionCode};
 

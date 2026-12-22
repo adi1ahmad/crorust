@@ -1,5 +1,6 @@
-use crorust::download::catalog::{ArchiveKind, ExtractionPolicy, ToolArtifact, ToolCategory};
-use crorust::download::manager::ToolManager;
+use crorust::toolchain::catalog::{ArchiveKind, ExtractionPolicy, ToolArtifact, ToolCategory};
+use crorust::toolchain::manager::ToolManager;
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::Write;
 use tempfile::TempDir;
@@ -13,14 +14,14 @@ fn test_verify_installed_tool_fails_if_marker_missing() {
             .unwrap();
 
     let artifact = ToolArtifact {
-        name: "test-tool",
+        name: Cow::Borrowed("test-tool"),
         category: ToolCategory::Jdk,
-        version: "1.0.0",
+        version: Cow::Borrowed("1.0.0"),
         archive_kind: ArchiveKind::Zip,
         strip_components: 0,
         extraction_policy: ExtractionPolicy::default(),
-        url: "https://example.com/test.zip",
-        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        url: Cow::Borrowed("https://example.com/test.zip"),
+        sha256: Cow::Borrowed("0000000000000000000000000000000000000000000000000000000000000000"),
         binary_rel_paths: &["bin/test"],
     };
 
@@ -48,14 +49,14 @@ fn test_verify_installed_tool_fails_if_binary_missing() {
             .unwrap();
 
     let artifact = ToolArtifact {
-        name: "test-tool",
+        name: Cow::Borrowed("test-tool"),
         category: ToolCategory::Jdk,
-        version: "1.0.0",
+        version: Cow::Borrowed("1.0.0"),
         archive_kind: ArchiveKind::Zip,
         strip_components: 0,
         extraction_policy: ExtractionPolicy::default(),
-        url: "https://example.com/test.zip",
-        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        url: Cow::Borrowed("https://example.com/test.zip"),
+        sha256: Cow::Borrowed("0000000000000000000000000000000000000000000000000000000000000000"),
         binary_rel_paths: &["bin/missing-bin"],
     };
 
@@ -81,14 +82,14 @@ fn test_verify_installed_tool_succeeds_when_complete_and_binaries_present() {
             .unwrap();
 
     let artifact = ToolArtifact {
-        name: "test-tool",
+        name: Cow::Borrowed("test-tool"),
         category: ToolCategory::Jdk,
-        version: "1.0.0",
+        version: Cow::Borrowed("1.0.0"),
         archive_kind: ArchiveKind::Zip,
         strip_components: 0,
         extraction_policy: ExtractionPolicy::default(),
-        url: "https://example.com/test.zip",
-        sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        url: Cow::Borrowed("https://example.com/test.zip"),
+        sha256: Cow::Borrowed("0000000000000000000000000000000000000000000000000000000000000000"),
         binary_rel_paths: &["bin/test"],
     };
 

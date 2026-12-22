@@ -1,0 +1,28 @@
+name: "Configure Windows Defender Exclusions"
+description: "Excludes workspace, temp, Cargo, and Rustup paths from Windows Defender scanning."
+runs:
+  using: composite
+  steps:
+    - name: Optimize Windows File I/O (Disable Defender Scanning)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $exclusions = @(
+          "$env:GITHUB_WORKSPACE",
+          "$env:RUNNER_TEMP",
+          "$env:TEMP",
+          "$env:USERPROFILE\.cargo",
+          "$env:USERPROFILE\.rustup"
+        )
+        Get-PSDrive -PSProvider FileSystem | ForEach-Object { $exclusions += $_.Root }
+        $exclusions = $exclusions | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+
+        $regPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Exclusions\Paths"
+        if (-not (Test-Path $regPath)) {
+          New-Item -Path $regPath -Force | Out-Null
+        }
+        foreach ($path in $exclusions) {
+          try { Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue } catch {}
+          try { New-ItemProperty -Path $regPath -Name $path -Value 0 -PropertyType DWORD -Force -ErrorAction SilentlyContinue | Out-Null } catch {}
+        }
+        try { Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue } catch {}
