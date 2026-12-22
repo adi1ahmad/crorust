@@ -8,13 +8,23 @@ use std::path::Path;
 const LFH_SIGNATURE: u32 = 0x0403_4b50;
 const CDH_SIGNATURE: u32 = 0x0201_4b50;
 const EOCD_SIGNATURE: u32 = 0x0605_4b50;
+const ZIP64_EOCD_SIGNATURE: u32 = 0x0606_4b50;
+const ZIP64_EOCD_LOCATOR_SIGNATURE: u32 = 0x0706_4b50;
+
+const ZIP_VERSION_NEEDED_STANDARD: u16 = 20; // ZIP 2.0
+/// ZIP 4.5 (`0x002d`), required by Windows `AppxSip.dll` on Central Directory Headers
+/// (especially `AppxSignature.p7x`) and the ZIP64 EOCD Record.
+const ZIP_VERSION_MADE_BY_ZIP64: u16 = 45;
+const ZIP64_EOCD_RECORD_SIZE: u64 = 44; // 56-byte record minus 12-byte signature+size prefix
+const ZIP64_EOCD_TAIL_LEN: usize = 98; // 56 (ZIP64 EOCD) + 20 (ZIP64 Locator) + 22 (EOCD)
 
 pub const ZIP_METHOD_STORED: u16 = 0;
 pub const ZIP_METHOD_DEFLATED: u16 = 8;
 
-/// Maximum single-entry or archive byte offset representable in standard ZIP32.
+/// Maximum single-entry or archive byte offset representable in 32-bit LFH/CDH fields
+/// (without per-entry ZIP64 extra fields, keeping `LfhSize` strictly `30 + name.len()`).
 pub const MSIX_ZIP32_MAX_BYTES: u64 = u32::MAX as u64;
-/// Maximum entry count representable in the ZIP32 End of Central Directory record.
+/// Maximum entry count enforced before emitting the archive.
 pub const MSIX_ZIP32_MAX_ENTRIES: usize = u16::MAX as usize;
 
 #[derive(Clone, Debug)]
@@ -74,9 +84,9 @@ impl MsixZipWriter {
         ensure!(
             self.records.len() < self.max_zip32_entries,
             "MSIX ZIP32 entry-count limit ({}) exceeded before adding `{name}`. \
-             Standard MSIX/ZIP32 packages cannot exceed 65,535 entries (Windows AppXPackaging.dll \
-             rejects non-standard ZIP64 headers); split large asset trees into external MSIX \
-             optional packages or resource bundles.",
+             Individual MSIX entries use 32-bit LFH/CDH headers without per-entry ZIP64 extra \
+             fields so AppxBlockMap LfhSize stays deterministic; split large asset trees into \
+             external MSIX optional packages or resource bundles.",
             self.max_zip32_entries
         );
         let pos = self.file.stream_position()?;
@@ -358,6 +368,9 @@ impl MsixZipWriter {
     }
 
     /// Serializes the current Central Directory entries (strictly excluding EOCD).
+    ///
+    /// Uses `version_made_by = 45` (`0x002d`, ZIP 4.5) uniformly across all entries to match
+    /// Microsoft `MakeAppx.exe` / `signtool.exe` and satisfy Windows `AppxSip.dll`.
     pub fn serialize_central_directory(&self) -> Result<Vec<u8>> {
         let mut buf = Vec::new();
         for rec in &self.records {
@@ -365,8 +378,8 @@ impl MsixZipWriter {
             let name_len = u16::try_from(name_bytes.len())
                 .context("MSIX entry filename exceeds ZIP32 limits")?;
             buf.write_u32::<LittleEndian>(CDH_SIGNATURE)?;
-            buf.write_u16::<LittleEndian>(20)?;
-            buf.write_u16::<LittleEndian>(20)?;
+            buf.write_u16::<LittleEndian>(ZIP_VERSION_MADE_BY_ZIP64)?;
+            buf.write_u16::<LittleEndian>(ZIP_VERSION_NEEDED_STANDARD)?;
             buf.write_u16::<LittleEndian>(0x0800)?;
             buf.write_u16::<LittleEndian>(rec.method)?;
             buf.write_u16::<LittleEndian>(0)?;
@@ -399,11 +412,12 @@ impl MsixZipWriter {
     }
 
     /// Computes (`AXPC`, `AXCD`) digests using `algorithm` (`Sha256` or `Sha384`):
-    /// - `AXPC`: digest of all Local File Headers + Payloads (`0 .. cd_start`).
+    /// - `AXPC`: digest of all Local File Headers + Payloads (`0 .. sig_lfh_offset`).
     /// - `AXCD`: digest of the pre-signature Central Directory entries concatenated with
-    ///   the 22-byte pre-signature EOCD record, matching Windows `AppxSip.dll`.
+    ///   the 98-byte pre-signature ZIP64 EOCD tail (56-byte ZIP64 EOCD Record + 20-byte
+    ///   ZIP64 EOCD Locator + 22-byte sentinel EOCD), matching Windows `AppxSip.dll`.
     ///
-    /// Restores the file cursor to `cd_start` so `AppxSignature.p7x` can be appended directly.
+    /// Restores the file cursor to `payload_end` so `AppxSignature.p7x` can be appended directly.
     pub fn compute_axpc_axcd_with_algorithm(
         &mut self,
         algorithm: super::block_map::MsixDigestAlgorithm,
@@ -418,13 +432,9 @@ impl MsixZipWriter {
         let payload_end = inner.stream_position()?;
 
         inner.seek(SeekFrom::Start(0))?;
-        let cd_start = u32::try_from(payload_end)
-            .context("MSIX central directory offset exceeds ZIP32 limits")?;
-        let cd_size = u32::try_from(cd_bytes.len())
-            .context("MSIX central directory size exceeds ZIP32 limits")?;
-        let entry_count =
-            u16::try_from(self.records.len()).context("MSIX entry count exceeds ZIP32 limits")?;
-        let pre_sig_eocd = serialize_eocd(entry_count, cd_size, cd_start)?;
+        let cd_size = cd_bytes.len() as u64;
+        let entry_count = self.records.len() as u64;
+        let pre_sig_tail = serialize_zip64_eocd_tail(entry_count, cd_size, payload_end)?;
 
         let (axpc, axcd) = match algorithm {
             super::block_map::MsixDigestAlgorithm::Sha256 => {
@@ -433,7 +443,7 @@ impl MsixZipWriter {
                 std::io::copy(&mut reader, &mut hasher)?;
                 let axpc = hasher.finalize_reset().to_vec();
                 hasher.update(&cd_bytes);
-                hasher.update(pre_sig_eocd);
+                hasher.update(pre_sig_tail);
                 let axcd = hasher.finalize().to_vec();
                 (axpc, axcd)
             }
@@ -443,7 +453,7 @@ impl MsixZipWriter {
                 std::io::copy(&mut reader, &mut hasher)?;
                 let axpc = hasher.finalize_reset().to_vec();
                 hasher.update(&cd_bytes);
-                hasher.update(pre_sig_eocd);
+                hasher.update(pre_sig_tail);
                 let axcd = hasher.finalize().to_vec();
                 (axpc, axcd)
             }
@@ -453,24 +463,21 @@ impl MsixZipWriter {
         Ok((axpc, axcd))
     }
 
-    /// Writes the Central Directory and EOCD and returns the underlying `File` handle.
+    /// Writes the Central Directory and 98-byte ZIP64 EOCD tail, returning the underlying `File`.
     pub fn finish_into_file(mut self) -> Result<File> {
-        let cd_start = u32::try_from(self.file.stream_position()?)
-            .context("MSIX central directory offset exceeds ZIP32 limits")?;
+        let cd_start = self.file.stream_position()?;
 
         let cd_bytes = self.serialize_central_directory()?;
         self.file.write_all(&cd_bytes)?;
 
-        let cd_end = u32::try_from(self.file.stream_position()?)
-            .context("MSIX central directory end exceeds ZIP32 limits")?;
+        let cd_end = self.file.stream_position()?;
         let cd_size = cd_end
             .checked_sub(cd_start)
             .context("MSIX central directory size underflow")?;
-        let entry_count =
-            u16::try_from(self.records.len()).context("MSIX entry count exceeds ZIP32 limits")?;
+        let entry_count = self.records.len() as u64;
 
-        let eocd = serialize_eocd(entry_count, cd_size, cd_start)?;
-        self.file.write_all(&eocd)?;
+        let tail = serialize_zip64_eocd_tail(entry_count, cd_size, cd_start)?;
+        self.file.write_all(&tail)?;
         self.file.flush()?;
 
         self.file
@@ -480,16 +487,48 @@ impl MsixZipWriter {
     }
 }
 
-fn serialize_eocd(entry_count: u16, cd_size: u32, cd_start: u32) -> Result<[u8; 22]> {
-    let mut buf = [0u8; 22];
+/// Serializes the 98-byte ZIP64 End of Central Directory tail required by Microsoft
+/// `MakeAppx.exe`, `signtool.exe`, and `AppxSip.dll`:
+/// - 56-byte ZIP64 EOCD Record (`PK\x06\x06`, `version_made_by = 0x002d`, `version_needed = 0x002d`)
+/// - 20-byte ZIP64 EOCD Locator (`PK\x06\x07`, `z64_eocd_offset = cd_start + cd_size`, `total_disks = 1`)
+/// - 22-byte EOCD (`PK\x05\x06`) with `0xFFFF` / `0xFFFFFFFF` ZIP64 sentinels.
+fn serialize_zip64_eocd_tail(
+    entry_count: u64,
+    cd_size: u64,
+    cd_start: u64,
+) -> Result<[u8; ZIP64_EOCD_TAIL_LEN]> {
+    let z64_eocd_offset = cd_start
+        .checked_add(cd_size)
+        .context("MSIX ZIP64 EOCD offset overflow")?;
+    let mut buf = [0u8; ZIP64_EOCD_TAIL_LEN];
     let mut cursor = std::io::Cursor::new(&mut buf[..]);
+
+    // 1. ZIP64 End of Central Directory Record (56 bytes)
+    cursor.write_u32::<LittleEndian>(ZIP64_EOCD_SIGNATURE)?;
+    cursor.write_u64::<LittleEndian>(ZIP64_EOCD_RECORD_SIZE)?;
+    cursor.write_u16::<LittleEndian>(ZIP_VERSION_MADE_BY_ZIP64)?;
+    cursor.write_u16::<LittleEndian>(ZIP_VERSION_MADE_BY_ZIP64)?;
+    cursor.write_u32::<LittleEndian>(0)?;
+    cursor.write_u32::<LittleEndian>(0)?;
+    cursor.write_u64::<LittleEndian>(entry_count)?;
+    cursor.write_u64::<LittleEndian>(entry_count)?;
+    cursor.write_u64::<LittleEndian>(cd_size)?;
+    cursor.write_u64::<LittleEndian>(cd_start)?;
+
+    // 2. ZIP64 End of Central Directory Locator (20 bytes)
+    cursor.write_u32::<LittleEndian>(ZIP64_EOCD_LOCATOR_SIGNATURE)?;
+    cursor.write_u32::<LittleEndian>(0)?;
+    cursor.write_u64::<LittleEndian>(z64_eocd_offset)?;
+    cursor.write_u32::<LittleEndian>(1)?;
+
+    // 3. End of Central Directory Record (22 bytes, ZIP64 sentinels)
     cursor.write_u32::<LittleEndian>(EOCD_SIGNATURE)?;
     cursor.write_u16::<LittleEndian>(0)?;
     cursor.write_u16::<LittleEndian>(0)?;
-    cursor.write_u16::<LittleEndian>(entry_count)?;
-    cursor.write_u16::<LittleEndian>(entry_count)?;
-    cursor.write_u32::<LittleEndian>(cd_size)?;
-    cursor.write_u32::<LittleEndian>(cd_start)?;
+    cursor.write_u16::<LittleEndian>(u16::MAX)?;
+    cursor.write_u16::<LittleEndian>(u16::MAX)?;
+    cursor.write_u32::<LittleEndian>(u32::MAX)?;
+    cursor.write_u32::<LittleEndian>(u32::MAX)?;
     cursor.write_u16::<LittleEndian>(0)?;
     Ok(buf)
 }

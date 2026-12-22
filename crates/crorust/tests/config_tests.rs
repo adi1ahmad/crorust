@@ -258,10 +258,7 @@ fn test_template_manifest_parses_successfully() {
     assert_eq!(minimal_config.bin(), Some("crorust-minimal-app"));
     assert_eq!(minimal_config.app_version(), Some("0.1.0"));
     assert_eq!(minimal_config.app_version_code(), Some(1));
-    assert_eq!(
-        minimal_config.toolchain().cache_scope(),
-        CacheScope::Project
-    );
+    assert_eq!(minimal_config.toolchain().cache_scope(), CacheScope::Global);
     assert!(!minimal_config.toolchain().offline());
     assert_eq!(minimal_config.android().target_sdk, Some(34));
     assert_eq!(minimal_config.android().compile_sdk, Some(35));
@@ -331,7 +328,7 @@ fn test_template_manifest_parses_successfully() {
     assert_eq!(config.bin(), Some("ruxt-app"));
     assert_eq!(config.app_version(), Some("0.1.0"));
     assert_eq!(config.app_version_code(), Some(1));
-    assert_eq!(config.toolchain().cache_scope(), CacheScope::Project);
+    assert_eq!(config.toolchain().cache_scope(), CacheScope::Global);
     assert!(!config.toolchain().offline());
     assert_eq!(config.android().target_sdk, Some(34));
     assert_eq!(config.android().compile_sdk, Some(35));

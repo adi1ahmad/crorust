@@ -6,15 +6,23 @@
 
 ```sh
 crorust devices
+crorust devices --json    # machine-readable JSON for IDE extensions & scripts
 ```
 
 Example output:
 ```text
-host                                              Linux               linux x64           Arch Linux 5.16.10-arch1-1
-adb:16ee50bc                                      FP4                 android arm64       Android 11 (API 30)
-imd:55abbd4b70af4353bdea2595bbddcac4a2b7891a      David’s iPhone      ios arm64           iPhone OS 15.3.1
-sim:D9A01B2E-3184-4C2E-8A55-9B04D12FE3A1          iPhone 15 Pro       ios arm64           iOS 17.4 (Simulator)
+DEVICE ID                                     NAME                 PLATFORM / ARCH        DETAILS
+---------------------------------------------------------------------------------------------------------
+host                                          Windows Host         windows (x64)          Microsoft Windows
+android:16ee50bc                              FP4                  android (arm64)        Android 15 (API 35)
+
+Device Discovery Backends:
+  ✓ Android (ADB)     ready (managed cache: ...\platform-tools\35.0.0\adb.exe) — 1 device connected
+  – iOS (USB)         optional: idevice_id not found — install libimobiledevice to deploy to physical iOS devices
+  – iOS Simulator     macOS only (requires Xcode simctl)
 ```
+
+`crorust devices` automatically resolves `adb` from system `PATH`, `crorust`'s managed global and project caches, `ANDROID_HOME`/`ANDROID_SDK_ROOT`, and standard OS Android SDK directories, and surfaces actionable warnings for `unauthorized`, `offline`, or `no permissions` phones.
 
 ### Discovery Protocols Under the Hood
 

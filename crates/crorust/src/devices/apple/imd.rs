@@ -57,6 +57,10 @@ impl AppleMobileDeviceBridge {
         Self::discover_host_tools()
     }
 
+    pub fn device_id_tool_path(&self) -> &Path {
+        &self.device_id_tool
+    }
+
     fn query_device_key(&self, udid: &str, property_key: &str) -> Result<String> {
         let tool = self
             .device_info_tool
@@ -331,11 +335,20 @@ impl AppleMobileDeviceBridge {
 
         let _proxy_guard = self.start_debug_server_proxy(udid, debug_port)?;
 
-        let status = Command::new("lldb")
+        let lldb_bin =
+            crate::cargo::tool_resolver::locate_readonly(&crate::cargo::tool_resolver::LLDB, &[])
+                .map(|t| t.path)
+                .unwrap_or_else(|| PathBuf::from("lldb"));
+        let status = Command::new(&lldb_bin)
             .current_dir(work_dir)
             .args(["-s", "crorust_lldb.cmd"])
             .status()
-            .context("Failed executing LLDB interactive debugger")?;
+            .with_context(|| {
+                format!(
+                    "Failed executing LLDB interactive debugger (`{}`)",
+                    lldb_bin.display()
+                )
+            })?;
 
         if !status.success() {
             bail!("LLDB session exited with status {:?}", status.code());

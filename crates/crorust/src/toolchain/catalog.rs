@@ -128,7 +128,7 @@ impl ToolCatalog {
                 binary_rel_paths: &["bin/java", "bin/javac"],
                 extraction_policy: ExtractionPolicy::default(),
             }),
-            (TargetPlatform::Windows, TargetArch::X64) => Some(ToolArtifact {
+            (TargetPlatform::Windows, TargetArch::X64 | TargetArch::Arm64) => Some(ToolArtifact {
                 category: ToolCategory::Jdk,
                 name: Cow::Borrowed("jdk"),
                 version: Cow::Borrowed("17.0.10_7"),

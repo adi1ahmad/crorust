@@ -1,0 +1,145 @@
+name: "Tier 4.5: Verify Windows MSIX (single host)"
+description: "Verifies Windows MSIX staged by one Tier 4 host using MakeAppx and Authenticode, plus optional RFC 3161 timestamped MSIX signing."
+
+inputs:
+  host_slug:
+    description: "Host slug suffix of staged artifacts (linux-x64, macos-arm64, windows-x64)"
+    required: true
+  run_timestamp_check:
+    description: "Whether to also build and verify an RFC 3161 timestamped MSIX using the Tier 2 Windows CLI ('true' or 'false')"
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Download staged Windows artifact (${{ inputs.host_slug }})
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        pattern: ruxt-windows-*-via-${{ inputs.host_slug }}
+        path: downloaded_artifacts
+
+    - name: Verify Windows MSIX package (via ${{ inputs.host_slug }})
+      shell: pwsh
+      run: |
+        $msixFiles = @(Get-ChildItem -Path downloaded_artifacts -Recurse -Filter "*.msix")
+        if ($msixFiles.Count -ne 1) {
+          throw "Expected 1 Windows .msix artifact for ${{ inputs.host_slug }}, found $($msixFiles.Count)!"
+        }
+        & .\scripts\verify-containers\verify_msix.ps1 -MsixPath $msixFiles[0].FullName
+
+    - name: Install stable Rust toolchain
+      if: inputs.run_timestamp_check == 'true'
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: stable
+
+    - name: Add LLVM to PATH (Windows host toolchain)
+      if: inputs.run_timestamp_check == 'true'
+      shell: pwsh
+      run: |
+        if (Test-Path "C:\Program Files\LLVM\bin") {
+          Add-Content $env:GITHUB_PATH "C:\Program Files\LLVM\bin"
+        }
+
+    - name: Download Tier 2 Windows CLI (signed artifact generation)
+      if: inputs.run_timestamp_check == 'true'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: crorust-windows-x64
+        path: bin
+
+    - name: Build RFC 3161 timestamped MSIX via crorust signing path
+      if: inputs.run_timestamp_check == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        TS_DIR="$RUNNER_TEMP/crorust-timestamped-msix"
+        rm -rf "$TS_DIR"
+        mkdir -p "$TS_DIR/src"
+
+        # Ephemeral self-signed code-signing identity. The Subject DN must match
+        # AppxManifest Identity/@Publisher (Windows rejects mismatches with 0x80073CF0).
+        MSYS_NO_PATHCONV=1 openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+          -subj "/CN=CroRust CI Signer" \
+          -addext "basicConstraints=critical,CA:FALSE" \
+          -addext "keyUsage=critical,digitalSignature" \
+          -addext "extendedKeyUsage=codeSigning" \
+          -keyout "$TS_DIR/codesign.key" -out "$TS_DIR/codesign.crt"
+        cat "$TS_DIR/codesign.key" "$TS_DIR/codesign.crt" > "$TS_DIR/codesign.pem"
+
+        cat > "$TS_DIR/Cargo.toml" <<'EOF'
+        [package]
+        name = "crorust-ci-msix"
+        version = "0.1.0"
+        edition = "2021"
+        publish = false
+
+        [[bin]]
+        name = "crorust-ci-msix"
+        path = "src/main.rs"
+
+        [workspace]
+        EOF
+        cat > "$TS_DIR/src/main.rs" <<'EOF'
+        fn main() {
+            println!("crorust CI timestamped MSIX");
+        }
+        EOF
+        cat > "$TS_DIR/manifest.toml" <<'EOF'
+        package = "crorust-ci-msix"
+        name = "crorust_ci_msix"
+        bin = "crorust-ci-msix"
+        version = "0.1.0"
+        version_code = 1
+
+        [windows.manifest.identity]
+        publisher = "CN=CroRust CI Signer"
+        EOF
+
+        if command -v cygpath >/dev/null 2>&1; then
+          TS_DIR_ARG="$(cygpath -m "$TS_DIR")"
+          PEM_ARG="$(cygpath -m "$TS_DIR/codesign.pem")"
+        else
+          TS_DIR_ARG="$TS_DIR"
+          PEM_ARG="$TS_DIR/codesign.pem"
+        fi
+
+        MSIX_OK=0
+        for TSA in "http://timestamp.digicert.com" "http://timestamp.sectigo.com"; do
+          # Retry from a clean packaging output if the first TSA is transiently unreachable.
+          rm -rf "$TS_DIR/.cache/target/crorust/release/windows"
+          echo "==> Attempting RFC 3161 timestamp signing via $TSA"
+          if ./bin/crorust.exe build \
+               --project "$TS_DIR_ARG" \
+               --platform windows \
+               --arch x64 \
+               --format msix \
+               --release \
+               --pem "$PEM_ARG" \
+               --timestamp-url "$TSA" \
+               --cache-dir "$TS_DIR_ARG/toolchain-cache" \
+               --verbose; then
+            MSIX_OK=1
+            break
+          fi
+          echo "::warning::RFC 3161 timestamp signing via $TSA failed; trying fallback TSA"
+        done
+        if [ "$MSIX_OK" -ne 1 ]; then
+          echo "FAIL: crorust MSIX RFC 3161 timestamp signing failed against all TSAs" >&2
+          exit 1
+        fi
+
+        TS_MSIX=$(find "$TS_DIR" -type f -name "*.msix" -print | awk 'NR==1{print}')
+        test -n "$TS_MSIX"
+        if command -v cygpath >/dev/null 2>&1; then
+          echo "CRORUST_TS_MSIX=$(cygpath -w "$TS_MSIX")" >> "$GITHUB_ENV"
+        else
+          echo "CRORUST_TS_MSIX=$TS_MSIX" >> "$GITHUB_ENV"
+        fi
+
+    - name: Verify RFC 3161 timestamped MSIX
+      if: inputs.run_timestamp_check == 'true'
+      shell: pwsh
+      run: |
+        & .\scripts\verify-containers\verify_msix.ps1 -MsixPath $env:CRORUST_TS_MSIX -RequireTimestamp

@@ -1,0 +1,203 @@
+name: "Tier 4.5: Verify Linux AppImage + Android APK/AAB (single host)"
+description: "Verifies Linux AppImage and Android APK/AAB staged by one Tier 4 host, plus optional OpenPGP AppImage and APK v3.1 key-rotation checks."
+
+inputs:
+  host_slug:
+    description: "Host slug suffix of staged artifacts (linux-x64, macos-arm64, windows-x64)"
+    required: true
+  run_signing_extras:
+    description: "Whether to also run signed OpenPGP v4 AppImage and APK v3.1 rotation checks ('true' or 'false')"
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Install Linux verification tools
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          binutils squashfs-tools xvfb unzip gnupg openssl clang lld \
+          libgl1-mesa-dri mesa-vulkan-drivers libgl1 libegl1 libxkbcommon-x11-0
+
+    - name: Install stable Rust toolchain
+      if: inputs.run_signing_extras == 'true'
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: stable
+
+    - name: Configure Cargo Cache
+      if: inputs.run_signing_extras == 'true'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        workspaces: ". -> .cache/target"
+        shared-key: "crorust-workspace-dev-v2-ubuntu-24.04"
+        cache-on-failure: false
+        save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
+
+    - name: Download Tier 2 Linux CLI (signed artifact generation)
+      if: inputs.run_signing_extras == 'true'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: crorust-linux-x64
+        path: bin
+
+    - name: Ensure Linux CLI executable permission
+      if: inputs.run_signing_extras == 'true'
+      shell: bash
+      run: chmod +x bin/crorust
+
+    - name: Download bundletool
+      shell: bash
+      run: |
+        set -euo pipefail
+        BUNDLETOOL_VER="1.17.2"
+        BUNDLETOOL_SHA256="2d4ad908faea64047c1cc9cb747e6aa667c6ab192e09607bd16b67246a8cd6ae"
+        curl -fsSL --retry 3 --retry-delay 2 -o bundletool.jar \
+          "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VER}/bundletool-all-${BUNDLETOOL_VER}.jar"
+        echo "${BUNDLETOOL_SHA256}  bundletool.jar" | sha256sum -c -
+
+    - name: Download staged Linux artifact (${{ inputs.host_slug }})
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        pattern: ruxt-linux-*-via-${{ inputs.host_slug }}
+        path: downloaded_artifacts
+
+    - name: Download staged Android artifact (${{ inputs.host_slug }})
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        pattern: ruxt-android-*-via-${{ inputs.host_slug }}
+        path: downloaded_artifacts
+
+    - name: Verify Linux AppImage (via ${{ inputs.host_slug }})
+      shell: bash
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        dirs=(downloaded_artifacts/ruxt-linux-*-via-${{ inputs.host_slug }})
+        if [[ "${#dirs[@]}" -ne 1 ]]; then
+          echo "FAIL: Expected 1 Linux artifact directory for ${{ inputs.host_slug }}, found ${#dirs[@]}" >&2
+          exit 1
+        fi
+        APPIMAGE=$(find "${dirs[0]}" -maxdepth 2 -type f -name "*.AppImage" -print | awk 'NR==1{print}')
+        test -n "$APPIMAGE"
+        bash scripts/verify-containers/verify_appimage.sh "$APPIMAGE"
+
+    - name: Verify Android APK and AAB (via ${{ inputs.host_slug }})
+      shell: bash
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        dirs=(downloaded_artifacts/ruxt-android-*-via-${{ inputs.host_slug }})
+        if [[ "${#dirs[@]}" -ne 1 ]]; then
+          echo "FAIL: Expected 1 Android artifact directory for ${{ inputs.host_slug }}, found ${#dirs[@]}" >&2
+          exit 1
+        fi
+        APK=$(find "${dirs[0]}" -maxdepth 2 -type f -name "*.apk" -print | awk 'NR==1{print}')
+        AAB=$(find "${dirs[0]}" -maxdepth 2 -type f -name "*.aab" -print | awk 'NR==1{print}')
+        test -n "$APK"
+        test -n "$AAB"
+        bash scripts/verify-containers/verify_android.sh "$APK" "$AAB" "$PWD/bundletool.jar"
+
+    - name: Verify signed OpenPGP v4 AppImage with real gpg
+      if: inputs.run_signing_extras == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        SIG_APP_DIR="$RUNNER_TEMP/crorust-signed-appimage"
+        rm -rf "$SIG_APP_DIR"
+        mkdir -p "$SIG_APP_DIR/src"
+
+        # Ephemeral RSA-2048 identity: crorust's --pem expects a combined key + certificate PEM.
+        openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+          -subj "/CN=CroRust CI Linux Signer/O=CroRust CI" \
+          -keyout "$SIG_APP_DIR/linux.key" -out "$SIG_APP_DIR/linux.crt"
+        cat "$SIG_APP_DIR/linux.key" "$SIG_APP_DIR/linux.crt" > "$SIG_APP_DIR/linux.pem"
+
+        cat > "$SIG_APP_DIR/Cargo.toml" <<'EOF'
+        [package]
+        name = "crorust-ci-signed-app"
+        version = "0.1.0"
+        edition = "2021"
+        publish = false
+
+        [[bin]]
+        name = "crorust-ci-signed-app"
+        path = "src/main.rs"
+
+        [workspace]
+        EOF
+        cat > "$SIG_APP_DIR/src/main.rs" <<'EOF'
+        fn main() {
+            println!("crorust CI signed AppImage");
+        }
+        EOF
+        cat > "$SIG_APP_DIR/manifest.toml" <<'EOF'
+        package = "crorust-ci-signed-app"
+        name = "crorust_ci_signed_app"
+        bin = "crorust-ci-signed-app"
+        version = "0.1.0"
+        version_code = 1
+        EOF
+
+        ./bin/crorust build \
+          --project "$SIG_APP_DIR" \
+          --platform linux \
+          --arch x64 \
+          --release \
+          --pem "$SIG_APP_DIR/linux.pem" \
+          --cache-dir "$SIG_APP_DIR/toolchain-cache" \
+          --verbose
+
+        SIGNED_APPIMAGE=$(find "$SIG_APP_DIR" -type f -name "*.AppImage" -print | awk 'NR==1{print}')
+        test -n "$SIGNED_APPIMAGE"
+        bash scripts/verify-containers/verify_appimage.sh --expect-signed "$SIGNED_APPIMAGE"
+
+    - name: Verify APK v3.1 key rotation with real apksigner
+      if: inputs.run_signing_extras == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        V31_WORK="$RUNNER_TEMP/crorust-v31-rotation"
+        rm -rf "$V31_WORK"
+        mkdir -p "$V31_WORK"
+
+        # Ephemeral legacy (old) and rotated (new) RSA-2048 signing identities.
+        openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+          -subj "/CN=CroRust CI Old Signer/O=CroRust CI" \
+          -keyout "$V31_WORK/old.key" -out "$V31_WORK/old.crt"
+        openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+          -subj "/CN=CroRust CI New Signer/O=CroRust CI" \
+          -keyout "$V31_WORK/new.key" -out "$V31_WORK/new.crt"
+        cat "$V31_WORK/old.key" "$V31_WORK/old.crt" > "$V31_WORK/old.pem"
+        cat "$V31_WORK/new.key" "$V31_WORK/new.crt" > "$V31_WORK/new.pem"
+
+        # apksigner consumes Java KeyStores; PKCS#12 works without the JDK keytool.
+        openssl pkcs12 -export -inkey "$V31_WORK/old.key" -in "$V31_WORK/old.crt" \
+          -name old -out "$V31_WORK/old.p12" -passout pass:crorust
+        openssl pkcs12 -export -inkey "$V31_WORK/new.key" -in "$V31_WORK/new.crt" \
+          -name new -out "$V31_WORK/new.p12" -passout pass:crorust
+
+        ANDROID_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+        BUILD_TOOLS_DIR=$(find "$ANDROID_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+        test -n "$BUILD_TOOLS_DIR"
+        "$BUILD_TOOLS_DIR/apksigner" rotate --out "$V31_WORK/lineage.bin" \
+          --old-signer --ks "$V31_WORK/old.p12" --ks-key-alias old \
+          --ks-pass pass:crorust --key-pass pass:crorust \
+          --new-signer --ks "$V31_WORK/new.p12" --ks-key-alias new \
+          --ks-pass pass:crorust --key-pass pass:crorust
+
+        # Re-sign a real cross-built APK with the official apksigner-generated lineage.
+        SRC_APK=$(find downloaded_artifacts/ruxt-android-*-via-${{ inputs.host_slug }} -maxdepth 2 -type f -name "*.apk" -print | sort | awk 'NR==1{print}')
+        test -n "$SRC_APK"
+        # cargo test runs the harness with cwd set to the crate root, so pass absolute paths.
+        SRC_APK="$(cd "$(dirname "$SRC_APK")" && pwd)/$(basename "$SRC_APK")"
+        CRORUST_V31_INPUT_APK="$SRC_APK" \
+        CRORUST_V31_OUTPUT_APK="$V31_WORK/ruxt-v31-rotated.apk" \
+        CRORUST_V31_NEW_PEM="$V31_WORK/new.pem" \
+        CRORUST_V31_OLD_PEM="$V31_WORK/old.pem" \
+        CRORUST_V31_LINEAGE="$V31_WORK/lineage.bin" \
+          cargo test -p crorust-android --test v31_rotation_apksigner --locked -- --ignored --nocapture
+
+        bash scripts/verify-containers/verify_android.sh --expect-v31-rotation "$V31_WORK/ruxt-v31-rotated.apk"

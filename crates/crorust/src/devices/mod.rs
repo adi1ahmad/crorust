@@ -1,15 +1,51 @@
 use crate::devices::apple::AppleMobileDeviceBridge;
 use crate::devices::host::LocalWorkstationHost;
+use crate::toolchain::host_discovery::{ordered_cache_roots, ToolSource};
 use crate::{SessionExecutionContext, TargetArch, TargetPlatform};
 use anyhow::{bail, Context, Result};
-use std::path::Path;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
 
 pub mod adb;
 pub mod apple;
 pub mod host;
 
-pub use adb::AndroidDebugBridgeController;
+pub use adb::{AdbDeviceEntry, AndroidDebugBridgeController};
 pub use apple::AppleSimulator;
+
+/// Health and provenance of a device discovery backend.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BackendHealth {
+    Ready {
+        tool_path: PathBuf,
+        source: ToolSource,
+        connected_count: usize,
+        warnings: Vec<String>,
+    },
+    ToolMissing {
+        tool_name: String,
+        remediation: String,
+        optional: bool,
+    },
+    QueryFailed {
+        tool_path: PathBuf,
+        source: ToolSource,
+        error: String,
+    },
+    UnsupportedOnHost {
+        reason: String,
+    },
+}
+
+/// Complete device discovery result including connected targets and per-backend diagnostics.
+#[derive(Clone, Debug)]
+pub struct DeviceDiscoveryReport {
+    pub devices: Vec<TargetDevice>,
+    pub android_adb: BackendHealth,
+    pub ios_usbmuxd: BackendHealth,
+    pub ios_simulator: BackendHealth,
+}
 
 /// Supported target device backends.
 #[derive(Clone, Debug)]
@@ -51,29 +87,134 @@ impl std::fmt::Display for TargetDevice {
 }
 
 impl TargetDevice {
-    pub fn discover_available_devices() -> Result<Vec<Self>> {
+    fn default_cache_roots() -> Vec<PathBuf> {
+        let project_root = crate::commands::cache::detect_project_root(None);
+        ordered_cache_roots(None, project_root.as_deref(), None)
+    }
+
+    pub fn discover_with_report() -> Result<DeviceDiscoveryReport> {
+        let roots = Self::default_cache_roots();
+        Self::discover_with_report_in(&roots)
+    }
+
+    pub fn discover_with_report_in(cache_roots: &[PathBuf]) -> Result<DeviceDiscoveryReport> {
         let mut targets = vec![Self::local_host_device()];
 
-        if let Ok(adb) = AndroidDebugBridgeController::which() {
-            let _ = adb.query_connected_devices(&mut targets);
-        }
-        if let Ok(apple) = AppleMobileDeviceBridge::which() {
-            let _ = apple.query_connected_devices(&mut targets);
-        }
-        if AppleSimulator::is_supported() {
-            if let Ok(simulators) = AppleSimulator::list() {
-                for sim in simulators {
-                    if sim.state == "Booted" {
-                        targets.push(TargetDevice {
-                            id: sim.udid.clone(),
-                            backend: DeviceBackend::Simulator(sim),
-                        });
-                    }
+        // 1. Android (ADB)
+        let android_adb = match AndroidDebugBridgeController::locate_in_cache_roots(cache_roots) {
+            Ok(adb) => {
+                let before = targets.len();
+                match adb.query_connected_devices_with_warnings(&mut targets) {
+                    Ok(warnings) => BackendHealth::Ready {
+                        tool_path: adb.executable_path().to_path_buf(),
+                        source: adb.tool_source().clone(),
+                        connected_count: targets.len().saturating_sub(before),
+                        warnings,
+                    },
+                    Err(err) => BackendHealth::QueryFailed {
+                        tool_path: adb.executable_path().to_path_buf(),
+                        source: adb.tool_source().clone(),
+                        error: format!("{err:#}"),
+                    },
                 }
             }
-        }
+            Err(_) => BackendHealth::ToolMissing {
+                tool_name: "adb".to_string(),
+                remediation:
+                    "run `crorust i --fix --platform android` to install Android Platform Tools"
+                        .to_string(),
+                optional: false,
+            },
+        };
 
-        Ok(targets)
+        // 2. Physical iOS (USB / libimobiledevice)
+        let ios_usbmuxd = match AppleMobileDeviceBridge::which() {
+            Ok(apple) => {
+                let before = targets.len();
+                match apple.query_connected_devices(&mut targets) {
+                    Ok(()) => BackendHealth::Ready {
+                        tool_path: apple.device_id_tool_path().to_path_buf(),
+                        source: ToolSource::SystemPath,
+                        connected_count: targets.len().saturating_sub(before),
+                        warnings: Vec::new(),
+                    },
+                    Err(err) => BackendHealth::QueryFailed {
+                        tool_path: apple.device_id_tool_path().to_path_buf(),
+                        source: ToolSource::SystemPath,
+                        error: format!("{err:#}"),
+                    },
+                }
+            }
+            Err(_) => BackendHealth::ToolMissing {
+                tool_name: "idevice_id".to_string(),
+                remediation: if cfg!(target_os = "macos") {
+                    "install `brew install libimobiledevice ideviceinstaller` to deploy to physical iOS devices".to_string()
+                } else if cfg!(target_os = "linux") {
+                    "install `libimobiledevice-utils ideviceinstaller` to deploy to physical iOS devices".to_string()
+                } else {
+                    "install libimobiledevice to deploy to physical iOS devices".to_string()
+                },
+                optional: true,
+            },
+        };
+
+        // 3. Apple iOS Simulator (macOS only)
+        let ios_simulator = if !cfg!(target_os = "macos") {
+            BackendHealth::UnsupportedOnHost {
+                reason: "macOS only (requires Xcode simctl)".to_string(),
+            }
+        } else if let Ok(xcrun_path) = which::which("xcrun") {
+            let before = targets.len();
+            match AppleSimulator::list() {
+                Ok(simulators) => {
+                    let available_count = simulators.len();
+                    for sim in simulators {
+                        if sim.state == "Booted" {
+                            targets.push(TargetDevice {
+                                id: sim.udid.clone(),
+                                backend: DeviceBackend::Simulator(sim),
+                            });
+                        }
+                    }
+                    let booted = targets.len().saturating_sub(before);
+                    let mut warnings = Vec::new();
+                    if booted == 0 && available_count > 0 {
+                        warnings.push(format!(
+                            "{available_count} simulator(s) available but none are booted — open Simulator.app or run `xcrun simctl boot <udid>`."
+                        ));
+                    }
+                    BackendHealth::Ready {
+                        tool_path: xcrun_path,
+                        source: ToolSource::SystemPath,
+                        connected_count: booted,
+                        warnings,
+                    }
+                }
+                Err(err) => BackendHealth::QueryFailed {
+                    tool_path: xcrun_path,
+                    source: ToolSource::SystemPath,
+                    error: format!("{err:#}"),
+                },
+            }
+        } else {
+            BackendHealth::ToolMissing {
+                tool_name: "xcrun".to_string(),
+                remediation: "install Xcode (`xcode-select --install`) for iOS Simulator support"
+                    .to_string(),
+                optional: true,
+            }
+        };
+
+        Ok(DeviceDiscoveryReport {
+            devices: targets,
+            android_adb,
+            ios_usbmuxd,
+            ios_simulator,
+        })
+    }
+
+    pub fn discover_available_devices() -> Result<Vec<Self>> {
+        Ok(Self::discover_with_report()?.devices)
     }
 
     pub fn list() -> Result<Vec<Self>> {
@@ -86,7 +227,30 @@ impl TargetDevice {
     }
 
     pub fn auto_select(platform_filter: Option<TargetPlatform>) -> Result<Self> {
-        let connected = Self::list_connected_targets()?;
+        let roots = Self::default_cache_roots();
+        Self::auto_select_in(platform_filter, &roots, None, false)
+    }
+
+    pub fn auto_select_in(
+        platform_filter: Option<TargetPlatform>,
+        cache_roots: &[PathBuf],
+        provision_root: Option<&Path>,
+        offline: bool,
+    ) -> Result<Self> {
+        if platform_filter == Some(TargetPlatform::Android) && provision_root.is_some() && !offline
+        {
+            let _ = AndroidDebugBridgeController::locate_or_provision_in(
+                cache_roots,
+                provision_root,
+                offline,
+            );
+        }
+
+        let mut report = Self::discover_with_report_in(cache_roots)?;
+        let connected: Vec<Self> = std::mem::take(&mut report.devices)
+            .into_iter()
+            .filter(|d| !d.is_host())
+            .collect();
 
         if let Some(target_platform) = platform_filter {
             if target_platform == TargetPlatform::Android || target_platform == TargetPlatform::Ios
@@ -95,16 +259,7 @@ impl TargetDevice {
                     .into_iter()
                     .find(|d| d.platform().map(|p| p == target_platform).unwrap_or(false));
 
-                matching.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "No connected {} devices or emulators found.\n\
-                         Troubleshooting:\n\
-                         1. For Android: verify with `adb devices` or start an Android Virtual Device.\n\
-                         2. For iOS: verify USB connection and trust pairing, or boot an iOS Simulator.\n\
-                         3. Run `crorust devices` to list recognized devices.",
-                        target_platform
-                    )
-                })
+                matching.ok_or_else(|| Self::format_missing_device_error(target_platform, &report))
             } else {
                 validate_desktop_host_match(target_platform, TargetPlatform::detect_host()?)?;
                 Ok(Self::host())
@@ -116,42 +271,127 @@ impl TargetDevice {
         }
     }
 
+    fn format_missing_device_error(
+        target_platform: TargetPlatform,
+        report: &DeviceDiscoveryReport,
+    ) -> anyhow::Error {
+        let mut msg = format!("No connected {target_platform} devices or emulators found.\n");
+        match target_platform {
+            TargetPlatform::Android => match &report.android_adb {
+                BackendHealth::ToolMissing { remediation, .. } => {
+                    msg.push_str(&format!("  Cause: ADB is not installed — {remediation}.\n"));
+                }
+                BackendHealth::QueryFailed { error, .. } => {
+                    msg.push_str(&format!("  Cause: `adb devices -l` failed: {error}\n"));
+                }
+                BackendHealth::Ready { warnings, .. } if !warnings.is_empty() => {
+                    msg.push_str("  Detected Android device issue(s):\n");
+                    for w in warnings {
+                        msg.push_str(&format!("    - {w}\n"));
+                    }
+                }
+                _ => {}
+            },
+            TargetPlatform::Ios => {
+                if let BackendHealth::ToolMissing { remediation, .. } = &report.ios_usbmuxd {
+                    msg.push_str(&format!("  iOS USB: {remediation}.\n"));
+                }
+                if let BackendHealth::Ready { warnings, .. } = &report.ios_simulator {
+                    for w in warnings {
+                        msg.push_str(&format!("  iOS Simulator: {w}\n"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        msg.push_str(
+            "Troubleshooting:\n\
+             1. For Android: enable USB debugging on your phone or start an emulator, then check `crorust devices`.\n\
+             2. For iOS: verify USB connection and trust pairing, or boot an iOS Simulator on macOS.\n\
+             3. Run `crorust devices` to inspect backend health and connected targets.",
+        );
+        anyhow::anyhow!(msg)
+    }
+
     pub fn first_connected(platform_filter: Option<TargetPlatform>) -> Result<Self> {
-        let targets = Self::list_connected_targets()?;
+        let roots = Self::default_cache_roots();
+        Self::first_connected_in(platform_filter, &roots, None, false)
+    }
+
+    pub fn first_connected_in(
+        platform_filter: Option<TargetPlatform>,
+        cache_roots: &[PathBuf],
+        provision_root: Option<&Path>,
+        offline: bool,
+    ) -> Result<Self> {
+        if platform_filter == Some(TargetPlatform::Android) && provision_root.is_some() && !offline
+        {
+            let _ = AndroidDebugBridgeController::locate_or_provision_in(
+                cache_roots,
+                provision_root,
+                offline,
+            );
+        }
+        let mut report = Self::discover_with_report_in(cache_roots)?;
+        let targets: Vec<Self> = std::mem::take(&mut report.devices)
+            .into_iter()
+            .filter(|d| !d.is_host())
+            .collect();
 
         if let Some(target_platform) = platform_filter {
             let matched = targets
                 .into_iter()
                 .find(|d| d.platform().map(|p| p == target_platform).unwrap_or(false));
 
-            matched.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "No connected {} hardware or virtual devices detected.",
-                    target_platform
-                )
-            })
+            matched.ok_or_else(|| Self::format_missing_device_error(target_platform, &report))
         } else {
             targets.into_iter().next().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "No mobile or remote execution targets connected. Ensure USB debugging is enabled."
+                    "No mobile or remote execution targets connected. Run `crorust devices` for backend diagnostics."
                 )
             })
         }
     }
 
     pub fn parse_target_device(selector: &str) -> Result<Self> {
+        let roots = Self::default_cache_roots();
+        Self::parse_target_device_in(selector, &roots, None, false)
+    }
+
+    pub fn parse_target_device_in(
+        selector: &str,
+        cache_roots: &[PathBuf],
+        provision_root: Option<&Path>,
+        offline: bool,
+    ) -> Result<Self> {
         let trimmed = selector.trim();
         match trimmed {
             "host" => Ok(Self::local_host_device()),
-            "first" | "auto" | "connected" => Self::first_connected(None),
-            "android" => Self::first_connected(Some(TargetPlatform::Android)),
-            "ios" => Self::first_connected(Some(TargetPlatform::Ios)),
+            "first" | "auto" | "connected" => {
+                Self::first_connected_in(None, cache_roots, provision_root, offline)
+            }
+            "android" => Self::first_connected_in(
+                Some(TargetPlatform::Android),
+                cache_roots,
+                provision_root,
+                offline,
+            ),
+            "ios" => Self::first_connected_in(
+                Some(TargetPlatform::Ios),
+                cache_roots,
+                provision_root,
+                offline,
+            ),
             _ => {
                 if let Some((prefix, ident)) = trimmed.split_once(':') {
                     let backend = match prefix {
-                        "adb" | "android" => {
-                            DeviceBackend::Android(AndroidDebugBridgeController::which()?)
-                        }
+                        "adb" | "android" => DeviceBackend::Android(
+                            AndroidDebugBridgeController::locate_or_provision_in(
+                                cache_roots,
+                                provision_root,
+                                offline,
+                            )?,
+                        ),
                         "imd" | "ios" | "apple" => {
                             DeviceBackend::Apple(AppleMobileDeviceBridge::which()?)
                         }
@@ -172,12 +412,16 @@ impl TargetDevice {
                     });
                 }
 
-                let all_targets = Self::discover_available_devices()?;
+                let all_targets = Self::discover_with_report_in(cache_roots)?.devices;
                 if let Some(found) = all_targets.into_iter().find(|d| d.id == trimmed) {
                     return Ok(found);
                 }
 
-                if let Ok(adb) = AndroidDebugBridgeController::which() {
+                if let Ok(adb) = AndroidDebugBridgeController::locate_or_provision_in(
+                    cache_roots,
+                    provision_root,
+                    offline,
+                ) {
                     return Ok(Self {
                         id: trimmed.to_string(),
                         backend: DeviceBackend::Android(adb),

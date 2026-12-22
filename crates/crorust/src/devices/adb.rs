@@ -1,5 +1,8 @@
 use crate::config::AndroidDebugIdentityConfig;
 use crate::devices::{DeviceBackend, TargetDevice};
+use crate::toolchain::host_discovery::{
+    locate_adb_in_roots, ordered_cache_roots, LocatedTool, ToolSource,
+};
 use crate::{SessionExecutionContext, TargetArch, TargetPlatform};
 use anyhow::{bail, Context, Result};
 use crorust_android::AndroidPackageContainer;
@@ -8,10 +11,84 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
+/// A single row parsed from `adb devices -l`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdbDeviceEntry {
+    pub serial: String,
+    pub state: String,
+    pub model: Option<String>,
+    pub device: Option<String>,
+}
+
+/// Parses `adb devices -l` stdout, ignoring cold-start daemon banner lines
+/// (`* daemon not running...`, `* daemon started successfully`) before
+/// `List of devices attached`.
+pub fn parse_adb_devices_output(stdout: &str) -> Vec<AdbDeviceEntry> {
+    let lines: Vec<&str> = stdout.lines().collect();
+    let start_idx = lines
+        .iter()
+        .position(|l| l.trim().starts_with("List of devices attached"))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+
+    let mut entries = Vec::new();
+    for raw_line in &lines[start_idx..] {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('*') {
+            continue;
+        }
+        let mut cols = line.split_whitespace();
+        let Some(serial) = cols.next() else {
+            continue;
+        };
+        let Some(first_state) = cols.next() else {
+            continue;
+        };
+
+        // Handle two-word `no permissions` state emitted by ADB on Linux without udev rules.
+        let mut remaining: Vec<&str> = cols.collect();
+        let state = if first_state == "no" && remaining.first().copied() == Some("permissions") {
+            remaining.remove(0);
+            "no permissions".to_string()
+        } else {
+            first_state.to_string()
+        };
+
+        let mut model = None;
+        let mut device = None;
+        for token in remaining {
+            if let Some(m) = token.strip_prefix("model:") {
+                model = Some(m.replace('_', " "));
+            } else if let Some(d) = token.strip_prefix("device:") {
+                device = Some(d.to_string());
+            }
+        }
+
+        entries.push(AdbDeviceEntry {
+            serial: serial.to_string(),
+            state,
+            model,
+            device,
+        });
+    }
+    entries
+}
+
 #[derive(Clone, Debug)]
-pub struct AndroidDebugBridgeController(PathBuf);
+pub struct AndroidDebugBridgeController {
+    path: PathBuf,
+    source: ToolSource,
+}
 
 impl AndroidDebugBridgeController {
+    pub fn executable_path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn tool_source(&self) -> &ToolSource {
+        &self.source
+    }
+
     pub fn locate_adb_executable() -> Result<Self> {
         Self::locate_with_optional_env(None)
     }
@@ -20,41 +97,95 @@ impl AndroidDebugBridgeController {
         Self::locate_adb_executable()
     }
 
-    pub fn locate_with_optional_env(env: Option<&SessionExecutionContext>) -> Result<Self> {
-        if let Ok(adb_path) = which::which(crorust_common::host_executable_name("adb")) {
-            return Ok(Self(adb_path));
+    /// Read-only ADB lookup across `PATH`, the supplied managed `cache_roots`,
+    /// `ANDROID_HOME` / `ANDROID_SDK_ROOT`, and standard OS Android SDK paths.
+    pub fn locate_in_cache_roots(cache_roots: &[PathBuf]) -> Result<Self> {
+        if let Some(LocatedTool { path, source }) = locate_adb_in_roots(cache_roots) {
+            return Ok(Self { path, source });
         }
 
-        if let Some(env) = env {
-            let sdk_adb = env
-                .locate_android_sdk()
-                .join("platform-tools")
-                .join(crorust_common::host_executable_name("adb"));
-            if sdk_adb.exists() {
-                return Ok(Self(sdk_adb));
-            }
+        bail!(
+            "ADB executable not found on system PATH, in managed crorust caches, or in ANDROID_HOME.\n\
+             Run `crorust i --fix --platform android` to install Android Platform Tools (ADB) automatically."
+        )
+    }
 
-            let host_platform = crate::TargetPlatform::detect_host()?;
-            if let Some(artifact) =
-                crate::toolchain::catalog::ToolCatalog::get_platform_tools(host_platform)
-            {
-                let tool_mgr = crate::toolchain::manager::ToolManager::new(env)?;
-                let tool_dir = tool_mgr.ensure_tool(&artifact)?;
-                let managed_adb = tool_dir.join(crorust_common::host_executable_name("adb"));
-                if managed_adb.exists() {
-                    return Ok(Self(managed_adb));
+    /// Locates ADB in `cache_roots`, optionally auto-provisioning `platform-tools` into
+    /// `provision_root` when online and ADB is missing.
+    pub fn locate_or_provision_in(
+        cache_roots: &[PathBuf],
+        provision_root: Option<&Path>,
+        offline: bool,
+    ) -> Result<Self> {
+        if let Ok(found) = Self::locate_in_cache_roots(cache_roots) {
+            return Ok(found);
+        }
+
+        if let Some(target_cache) = provision_root {
+            if !offline {
+                let host_platform = TargetPlatform::detect_host()?;
+                if let Some(artifact) =
+                    crate::toolchain::catalog::ToolCatalog::get_platform_tools(host_platform)
+                {
+                    let host_triple = crate::cargo::CargoWorkspaceSession::detect_host_triple();
+                    let tool_mgr = crate::toolchain::manager::ToolManager::with_cache_dir(
+                        target_cache.to_path_buf(),
+                        host_triple,
+                        None,
+                        false,
+                    )?;
+                    let tool_dir = tool_mgr.ensure_tool(&artifact)?;
+                    let managed_adb = tool_dir.join(crorust_common::host_executable_name("adb"));
+                    if managed_adb.is_file() {
+                        return Ok(Self {
+                            path: dunce::simplified(&managed_adb).to_path_buf(),
+                            source: ToolSource::ManagedCache {
+                                cache_root: target_cache.to_path_buf(),
+                                version: artifact.version.to_string(),
+                            },
+                        });
+                    }
                 }
             }
         }
 
-        bail!(
-            "ADB executable not found on system PATH, in ANDROID_HOME, or in managed tools.\n\
-             Ensure an Android device or emulator is connected, or run with internet to auto-provision."
-        )
+        Self::locate_in_cache_roots(cache_roots)
+    }
+
+    pub fn locate_with_optional_env(env: Option<&SessionExecutionContext>) -> Result<Self> {
+        let project_root = crate::commands::cache::detect_project_root(None);
+        let mut roots = Vec::new();
+        if let Some(e) = env {
+            roots.push(e.cache_directory().to_path_buf());
+        }
+        for r in ordered_cache_roots(None, project_root.as_deref(), None) {
+            if !roots.contains(&r) {
+                roots.push(r);
+            }
+        }
+
+        if let Some(e) = env {
+            // Also check manifest-configured Android SDK if present
+            let sdk_adb = e
+                .locate_android_sdk()
+                .join("platform-tools")
+                .join(crorust_common::host_executable_name("adb"));
+            if sdk_adb.is_file() {
+                return Ok(Self {
+                    path: dunce::simplified(&sdk_adb).to_path_buf(),
+                    source: ToolSource::StandardHostDir {
+                        dir: e.locate_android_sdk().join("platform-tools"),
+                    },
+                });
+            }
+            return Self::locate_or_provision_in(&roots, Some(e.cache_directory()), e.is_offline());
+        }
+
+        Self::locate_in_cache_roots(&roots)
     }
 
     fn adb_cmd(&self, serial: &str) -> Command {
-        let mut cmd = Command::new(&self.0);
+        let mut cmd = Command::new(&self.path);
         cmd.args(["-s", serial]);
         cmd
     }
@@ -87,10 +218,20 @@ impl AndroidDebugBridgeController {
     }
 
     pub fn query_connected_devices(&self, devices: &mut Vec<TargetDevice>) -> Result<()> {
-        let query_cmd = Command::new(&self.0)
-            .args(["devices"])
+        let _ = self.query_connected_devices_with_warnings(devices)?;
+        Ok(())
+    }
+
+    /// Runs `adb devices -l`, appending ready devices to `devices` and returning
+    /// actionable warnings for non-ready devices (`unauthorized`, `offline`, `no permissions`, etc.).
+    pub fn query_connected_devices_with_warnings(
+        &self,
+        devices: &mut Vec<TargetDevice>,
+    ) -> Result<Vec<String>> {
+        let query_cmd = Command::new(&self.path)
+            .args(["devices", "-l"])
             .output()
-            .context("Failed running 'adb devices'")?;
+            .with_context(|| format!("Failed running '{} devices -l'", self.path.display()))?;
 
         if !query_cmd.status.success() {
             let stderr_str = String::from_utf8_lossy(&query_cmd.stderr);
@@ -102,18 +243,42 @@ impl AndroidDebugBridgeController {
         }
 
         let stdout = String::from_utf8_lossy(&query_cmd.stdout);
-        for line in stdout.lines().skip(1) {
-            let mut cols = line.split_whitespace();
-            if let (Some(serial), Some(state)) = (cols.next(), cols.next()) {
-                if state == "device" {
+        let mut warnings = Vec::new();
+        for entry in parse_adb_devices_output(&stdout) {
+            let label = match &entry.model {
+                Some(model) => format!("{} ({model})", entry.serial),
+                None => entry.serial.clone(),
+            };
+            match entry.state.as_str() {
+                "device" => {
                     devices.push(TargetDevice {
                         backend: DeviceBackend::Android(self.clone()),
-                        id: serial.to_string(),
+                        id: entry.serial,
                     });
+                }
+                "unauthorized" => {
+                    warnings.push(format!(
+                        "Device {label} is unauthorized — unlock your Android phone and tap \"Allow USB debugging\"."
+                    ));
+                }
+                "offline" => {
+                    warnings.push(format!(
+                        "Device {label} is offline — reconnect the USB cable or run `adb reconnect`."
+                    ));
+                }
+                "no permissions" => {
+                    warnings.push(format!(
+                        "Device {label} has insufficient USB permissions — install Android udev rules or restart the ADB server."
+                    ));
+                }
+                other => {
+                    warnings.push(format!(
+                        "Device {label} is in state `{other}` and cannot run applications."
+                    ));
                 }
             }
         }
-        Ok(())
+        Ok(warnings)
     }
 
     fn query_prop(&self, serial: &str, property_name: &str) -> Result<String> {
@@ -383,7 +548,11 @@ impl AndroidDebugBridgeController {
         let local_port = self.forward_tcp_port(serial, 10086)?;
         cleanup.local_port = Some(local_port);
 
-        let lldb_session = Command::new("lldb")
+        let lldb_bin =
+            crate::cargo::tool_resolver::locate_readonly(&crate::cargo::tool_resolver::LLDB, &[])
+                .map(|t| t.path)
+                .unwrap_or_else(|| PathBuf::from("lldb"));
+        let lldb_session = Command::new(&lldb_bin)
             .args([
                 "-O",
                 "platform select remote-android",
@@ -392,7 +561,12 @@ impl AndroidDebugBridgeController {
             ])
             .arg(executable)
             .status()
-            .context("Failed executing host LLDB debugger")?;
+            .with_context(|| {
+                format!(
+                    "Failed executing host LLDB debugger (`{}`)",
+                    lldb_bin.display()
+                )
+            })?;
 
         drop(cleanup);
         if !lldb_session.success() {
@@ -621,5 +795,86 @@ mod tests {
                 "expected invalid activity name `{bad_act}` to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_adb_devices_output_handles_cold_daemon_and_all_states() {
+        let output = "\
+* daemon not running; starting now at tcp:5037
+* daemon started successfully
+List of devices attached
+R5CT12345AB            device product:shiba model:Pixel_8 device:shiba transport_id:1
+ZY22334455             unauthorized usb:1-2 transport_id:2
+emulator-5554          offline transport_id:3
+0123456789ABCDEF       no permissions (user in plugdev group; are your udev rules wrong?) usb:1-3
+RECOVERY123            recovery product:redfin model:Pixel_5
+";
+        let entries = parse_adb_devices_output(output);
+        assert_eq!(entries.len(), 5);
+
+        assert_eq!(entries[0].serial, "R5CT12345AB");
+        assert_eq!(entries[0].state, "device");
+        assert_eq!(entries[0].model.as_deref(), Some("Pixel 8"));
+        assert_eq!(entries[0].device.as_deref(), Some("shiba"));
+
+        assert_eq!(entries[1].serial, "ZY22334455");
+        assert_eq!(entries[1].state, "unauthorized");
+
+        assert_eq!(entries[2].serial, "emulator-5554");
+        assert_eq!(entries[2].state, "offline");
+
+        assert_eq!(entries[3].serial, "0123456789ABCDEF");
+        assert_eq!(entries[3].state, "no permissions");
+
+        assert_eq!(entries[4].serial, "RECOVERY123");
+        assert_eq!(entries[4].state, "recovery");
+    }
+
+    #[test]
+    fn test_locate_adb_in_cache_roots_finds_managed_cache_without_env() {
+        let _guard = crate::core::env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_path = std::env::var_os("PATH");
+        let prev_home = std::env::var_os("ANDROID_HOME");
+        let prev_root = std::env::var_os("ANDROID_SDK_ROOT");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_path = tmp.path().join("empty_bin");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        std::env::set_var("PATH", &empty_path);
+        std::env::remove_var("ANDROID_HOME");
+        std::env::remove_var("ANDROID_SDK_ROOT");
+
+        let host = crate::cargo::CargoWorkspaceSession::detect_host_triple();
+        let adb_dir = tmp
+            .path()
+            .join("cache")
+            .join("tools")
+            .join(host)
+            .join("platform-tools")
+            .join("35.0.0");
+        std::fs::create_dir_all(&adb_dir).unwrap();
+        let adb_bin = adb_dir.join(crorust_common::host_executable_name("adb"));
+        std::fs::write(&adb_bin, b"stub").unwrap();
+        std::fs::write(adb_dir.join(".complete"), b"ok").unwrap();
+
+        let located =
+            AndroidDebugBridgeController::locate_in_cache_roots(&[tmp.path().join("cache")]);
+
+        match prev_path {
+            Some(v) => std::env::set_var("PATH", v),
+            None => std::env::remove_var("PATH"),
+        }
+        if let Some(v) = prev_home {
+            std::env::set_var("ANDROID_HOME", v);
+        }
+        if let Some(v) = prev_root {
+            std::env::set_var("ANDROID_SDK_ROOT", v);
+        }
+
+        let adb = located.expect("ADB must be located from managed cache even when PATH is empty");
+        assert_eq!(adb.executable_path(), dunce::simplified(&adb_bin));
+        assert!(matches!(adb.tool_source(), ToolSource::ManagedCache { .. }));
     }
 }

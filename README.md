@@ -50,7 +50,7 @@ Shipping a Rust app to five platforms usually means five toolchains, and three o
 | **Web (WASM)** | `trunk`, `wasm-bindgen`, custom static bundler | `crorust build -p web` |
 
 - **Same commands on every host.** Linux, macOS and Windows behave identically.
-- **Hermetic toolchains.** Missing SDKs (NDK, JDK 17, Kotlin, D8, Windows SDK, Apple SDKs) are downloaded once, SHA-256 verified, and kept in your project's `.cache/crorust/`. Delete the project, reclaim the space. Opt into a shared cache with `cache_scope = "global"`.
+- **Hermetic toolchains.** Missing SDKs (NDK, JDK 17, Kotlin, D8, Windows SDK, Apple SDKs) are downloaded once, SHA-256 verified, and shared in the global user cache (`~/.cache/crorust/` on Linux, `~/Library/Caches/crorust/` on macOS, `%LOCALAPPDATA%\crorust\` on Windows) so every project reuses them without re-downloading. Opt into per-project isolation with `cache_scope = "project"` or `--project-cache`.
 - **Pure-Rust packaging and signing.** APK (v2/v3/v3.1 with key rotation, ECDSA/RSA-PSS, full AAR `values.xml` and `.9.png` `npTc` compilation), `.app`/HFSX UDIF `.dmg`/IPA (clean-room Mach-O `CS_SuperBlob` signing, CloudKit ticket stapling, and Notary v2), MSIX (OPC, CA chain, RFC 3161 timestamping), and Linux Type-2 AppImage (FUSE-free Gzip SquashFS + OpenPGP v4 `.sha256_sig`/`.sig_key` signing) are all built in Rust, so output is the same whichever machine built it. Debug certificates are built in.
 - **No Gradle by default.** Android compiles with `kotlinc`/`javac`, D8 and a PubGrub Maven resolver. Gradle remains an opt-in fallback (`--gradle`).
 - **Drives plain LLVM.** `clang`, `lld`, `llvm-ar` and Cargo run through synthesized `RUSTFLAGS`/`CFLAGS`, with no IDE wrappers.
@@ -124,7 +124,7 @@ crorust template init my_app
 # Or scaffold the full egui + wgpu showcase:
 # crorust template init my_app --template showcase
 cd my_app
-crorust i --fix
+crorust i --fix --platform android   # Fast (~1 min): Android only (or `crorust i --fix` for all targets)
 ```
 
 **2. Run it.** No flags needed:
@@ -263,8 +263,8 @@ crorust completions <shell>    # bash, zsh, fish, powershell
 --verbose, -v
 
 # Cache
---project-cache           <project>/.cache/crorust/ (default)
---global-cache            ~/.cache/crorust/ (or %LOCALAPPDATA%\crorust\)
+--global-cache            ~/.cache/crorust/ or %LOCALAPPDATA%\crorust\ (default)
+--project-cache           <project>/.cache/crorust/
 --cache-dir <path>        explicit location
 --skip-artifact-verification
 
@@ -275,7 +275,10 @@ crorust completions <shell>    # bash, zsh, fish, powershell
 --store <store>           target app store
 
 # `crorust i`
---fix  --system  --allow-partial  --clean-cache  --cache-dir <p>  --global-cache
+--fix  --platform, -p <android|windows|linux|macos|ios|web|all>  --force-xwin  --include-gradle  --system  --allow-partial  --clean-cache  --cache-dir <p>  --global-cache  --project-cache
+
+# `crorust devices`
+--json  --cache-dir <p>  --project, -C <p>
 ```
 </details>
 
@@ -296,7 +299,7 @@ version_code = 1
 icon = "assets/icon.png"             # PNG or WebP, square, at least 512x512
 
 [toolchain]
-cache_scope = "project"              # "project" (default) | "global"
+cache_scope = "global"               # "global" (default) | "project"
 offline = false
 # mirror_url = "https://artifactory.corp/mirrors"
 
@@ -361,10 +364,11 @@ address = "127.0.0.1"
 
 **Check toolchain health**
 ```sh
-crorust i                       # report
-crorust i --fix                 # install into the project-local cache
-crorust i --fix --global-cache  # install into ~/.cache/crorust/ instead
-crorust i --fix --system        # let the OS package manager install Clang, libimobiledevice
+crorust i                             # platform readiness + cache-aware diagnostics
+crorust i --fix --platform android    # install Android toolchains into the shared global cache
+crorust i --fix                       # install all supported toolchains into the shared global cache
+crorust i --fix --project-cache       # install into `<project>/.cache/crorust/` instead
+crorust i --fix --system              # let the OS package manager install optional cross-OS LLVM / libimobiledevice
 ```
 
 **Linux GUI builds fail on `glib-sys` / `gtk`**: install the development libraries.
@@ -473,7 +477,7 @@ When a cross-compile needs an SDK or sysroot, `crorust` stages it in the cache. 
 **Cache layout**
 - `tools/<host-triple>/`: host executables (JDK, Kotlin, D8, adb, Clang/LLDB). Namespaced by host triple so shared folders across VMs, dual boots or network drives never mix architectures.
 - `sysroots/`: target SDKs and link libraries. Independent of the host, so they are shared.
-- **Scope:** project-local by default, so deleting the project reclaims all the space. Switch to global with `toolchain.cache_scope = "global"` or `--global-cache`.
+- **Scope:** global user cache by default (`~/.cache/crorust/` on Linux, `~/Library/Caches/crorust/` on macOS, `%LOCALAPPDATA%\crorust\` on Windows) so toolchains are downloaded once and shared across all projects (existing populated `<project>/.cache/crorust/` directories are still detected automatically). Switch to per-project isolation with `toolchain.cache_scope = "project"` or `--project-cache`.
 
 **Reliability**
 1. Downloads are verified against SHA-256 while streaming. A bad payload is aborted and its `.part` file removed.

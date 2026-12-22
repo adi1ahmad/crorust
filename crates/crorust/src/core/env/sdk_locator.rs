@@ -162,11 +162,27 @@ impl SessionExecutionContext {
             .macos_platform_config()
             .sdk_version
             .as_deref();
-        self.resolve_cached_apple_sysroot(
+        let cached = self.resolve_cached_apple_sysroot(
             "MacOSX.sdk",
             requested_ver,
             Self::DEFAULT_MACOS_SDK_VERSION,
-        )
+        );
+        if cached.join(".complete").is_file() || cached.join("SDKSettings.json").is_file() {
+            return cached;
+        }
+        let has_custom_override = self
+            .manifest_config()
+            .toolchain()
+            .get_macos_sdk_override()
+            .is_some();
+        if !has_custom_override && self.host_sdk_discovery_enabled() {
+            if let Some(host_sdk) =
+                crate::toolchain::apple_discovery::AppleSdkDiscovery::locate_macos_sdk()
+            {
+                return dunce::simplified(&host_sdk).to_path_buf();
+            }
+        }
+        cached
     }
 
     fn resolve_cached_apple_sysroot(
@@ -265,103 +281,11 @@ impl SessionExecutionContext {
     }
 
     pub fn locate_java_jdk(&self) -> Option<PathBuf> {
-        if let Ok(java_home) = std::env::var("JAVA_HOME").map(PathBuf::from) {
-            let java_bin = java_home
-                .join("bin")
-                .join(crorust_common::host_executable_name("java"));
-            if java_bin.exists() {
-                return Some(dunce::simplified(&java_home).to_path_buf());
-            }
-        }
-
-        if let Ok(java_bin) = which::which("java") {
-            if let Ok(real_java) = dunce::canonicalize(&java_bin) {
-                if let Some(parent) = real_java.parent() {
-                    if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
-                        if let Some(jdk_root) = parent.parent() {
-                            if jdk_root
-                                .join("bin")
-                                .join(crorust_common::host_executable_name("java"))
-                                .exists()
-                            {
-                                return Some(dunce::simplified(jdk_root).to_path_buf());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let candidates: Vec<Option<PathBuf>> = if cfg!(target_os = "macos") {
-            vec![
-                Some(PathBuf::from(
-                    "/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home",
-                )),
-                Some(PathBuf::from("/Library/Java/Home")),
-                Some(PathBuf::from("/opt/homebrew/opt/openjdk@17")),
-            ]
-        } else if cfg!(target_os = "windows") {
-            vec![
-                std::env::var("ProgramFiles").ok().map(|p| {
-                    PathBuf::from(p)
-                        .join("Eclipse Adoptium")
-                        .join("jdk-17.0.10.7-hotspot")
-                }),
-                std::env::var("ProgramFiles")
-                    .ok()
-                    .map(|p| PathBuf::from(p).join("Java")),
-            ]
-        } else {
-            let mut paths = vec![
-                Some(PathBuf::from("/usr/lib/jvm/default")),
-                Some(PathBuf::from("/usr/lib/jvm/java-17-openjdk")),
-                Some(PathBuf::from("/usr/lib/jvm/java-21-openjdk")),
-                Some(PathBuf::from("/usr/lib/jvm/default-runtime")),
-            ];
-            if let Ok(entries) = std::fs::read_dir("/usr/lib/jvm") {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path
-                        .join("bin")
-                        .join(crorust_common::host_executable_name("java"))
-                        .exists()
-                    {
-                        paths.push(Some(path));
-                    }
-                }
-            }
-            paths
-        };
-
-        for candidate in candidates.into_iter().flatten() {
-            if candidate
-                .join("bin")
-                .join(crorust_common::host_executable_name("java"))
-                .exists()
-            {
-                return Some(dunce::simplified(&candidate).to_path_buf());
-            }
-        }
-
-        let host_triple = self.cargo_session().host_triple();
-        for version in &["17.0.10_7", "17.0.10+7"] {
-            let namespaced_jdk = self
-                .cache_directory()
-                .join("tools")
-                .join(host_triple)
-                .join("jdk")
-                .join(version);
-            if namespaced_jdk.join(".complete").exists()
-                && namespaced_jdk
-                    .join("bin")
-                    .join(crorust_common::host_executable_name("java"))
-                    .exists()
-            {
-                return Some(dunce::simplified(&namespaced_jdk).to_path_buf());
-            }
-        }
-
-        None
+        let roots = vec![
+            self.cache_directory().to_path_buf(),
+            Self::global_cache_dir(),
+        ];
+        crate::toolchain::host_discovery::locate_java_jdk_in_roots(&roots, 17).map(|t| t.path)
     }
 
     pub fn locate_d8(&self) -> Result<PathBuf> {

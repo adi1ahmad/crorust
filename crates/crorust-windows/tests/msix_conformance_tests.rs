@@ -100,7 +100,8 @@ fn test_msix_xml_root_tags_namespaces_and_blockmap_rules() -> Result<()> {
     assert_eq!(total_block_sum, deflated.len() as u64);
 
     // 5. Verify Authenticode P7X signature parses, passes MessageDigest check, and
-    //    that AXCD hashes the pre-signature Central Directory bytes + pre-signature EOCD
+    //    that the archive emits the 98-byte ZIP64 EOCD tail + version_made_by=0x002d
+    //    and hashes pre-signature CD + pre-signature ZIP64 EOCD tail into AXCD
     //    (matching Windows AppxSip.dll).
     let mut p7x = Vec::new();
     zip.by_name("AppxSignature.p7x")?.read_to_end(&mut p7x)?;
@@ -113,31 +114,77 @@ fn test_msix_xml_root_tags_namespaces_and_blockmap_rules() -> Result<()> {
         let raw_msix = std::fs::read(&out_msix)?;
         let mut cur = Cursor::new(raw_msix.as_slice());
         let loc = crorust_common::CentralDirectoryLocator::new(&mut cur)?;
-        let cd_slice = &raw_msix[loc.cd_start as usize..loc.cde_start as usize];
+        assert!(
+            loc.is_zip64,
+            "MSIX archive must emit ZIP64 EOCD tail required by Windows AppxSip.dll"
+        );
+        let z64_start = loc
+            .zip64_eocd_start
+            .expect("ZIP64 EOCD offset must be present") as usize;
+        let cd_start = loc.cd_start as usize;
+        let cd_end = cd_start + loc.cd_size as usize;
+        assert_eq!(
+            cd_end, z64_start,
+            "No gap allowed between CD and ZIP64 EOCD"
+        );
+
+        let cd_slice = &raw_msix[cd_start..cd_end];
+        // Every CDH must carry version_made_by = 0x002d (ZIP 4.5).
+        let mut pos = 0usize;
+        while pos < cd_slice.len() {
+            assert_eq!(&cd_slice[pos..pos + 4], b"PK\x01\x02");
+            let vmade = u16::from_le_bytes(cd_slice[pos + 4..pos + 6].try_into()?);
+            assert_eq!(
+                vmade, 0x002d,
+                "MSIX CDH version_made_by must be 0x002d for Windows AppxSip.dll"
+            );
+            let nlen = u16::from_le_bytes(cd_slice[pos + 28..pos + 30].try_into()?) as usize;
+            let elen = u16::from_le_bytes(cd_slice[pos + 30..pos + 32].try_into()?) as usize;
+            let clen = u16::from_le_bytes(cd_slice[pos + 32..pos + 34].try_into()?) as usize;
+            pos += 46 + nlen + elen + clen;
+        }
+
         // The final CD record is AppxSignature.p7x; its CD header starts with PK\x01\x02
-        // and ends at loc.cde_start (46 bytes fixed header + "AppxSignature.p7x".len()).
+        // and ends at cd_end (46 bytes fixed header + "AppxSignature.p7x".len()).
         let sig_cd_len = 46 + "AppxSignature.p7x".len();
         let pre_sig_cd = &cd_slice[..cd_slice.len() - sig_cd_len];
         let sig_cd_header = &cd_slice[cd_slice.len() - sig_cd_len..];
-        let pre_sig_cd_start = u32::from_le_bytes(sig_cd_header[42..46].try_into()?);
-        let eocd = &raw_msix[loc.cde_start as usize..];
-        let total_entries = u16::from_le_bytes(eocd[10..12].try_into()?);
+        let pre_sig_cd_start = u64::from(u32::from_le_bytes(sig_cd_header[42..46].try_into()?));
+
+        let locator_start = loc.cde_start as usize - 20;
+        let z64_eocd = &raw_msix[z64_start..locator_start];
+        assert_eq!(z64_eocd.len(), 56);
+        assert_eq!(u16::from_le_bytes(z64_eocd[12..14].try_into()?), 0x002d);
+        assert_eq!(u16::from_le_bytes(z64_eocd[14..16].try_into()?), 0x002d);
+        let total_entries = u64::from_le_bytes(z64_eocd[32..40].try_into()?);
         let pre_sig_entries = total_entries - 1;
 
-        let mut pre_sig_eocd = [0u8; 22];
-        pre_sig_eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
-        pre_sig_eocd[8..10].copy_from_slice(&pre_sig_entries.to_le_bytes());
-        pre_sig_eocd[10..12].copy_from_slice(&pre_sig_entries.to_le_bytes());
-        pre_sig_eocd[12..16].copy_from_slice(&(pre_sig_cd.len() as u32).to_le_bytes());
-        pre_sig_eocd[16..20].copy_from_slice(&pre_sig_cd_start.to_le_bytes());
+        let eocd = &raw_msix[loc.cde_start as usize..];
+        assert_eq!(eocd.len(), 22);
+        assert_eq!(u16::from_le_bytes(eocd[8..10].try_into()?), u16::MAX);
+        assert_eq!(u16::from_le_bytes(eocd[10..12].try_into()?), u16::MAX);
+        assert_eq!(u32::from_le_bytes(eocd[12..16].try_into()?), u32::MAX);
+        assert_eq!(u32::from_le_bytes(eocd[16..20].try_into()?), u32::MAX);
+
+        let mut pre_z64_eocd = z64_eocd.to_vec();
+        pre_z64_eocd[24..32].copy_from_slice(&pre_sig_entries.to_le_bytes());
+        pre_z64_eocd[32..40].copy_from_slice(&pre_sig_entries.to_le_bytes());
+        pre_z64_eocd[40..48].copy_from_slice(&(pre_sig_cd.len() as u64).to_le_bytes());
+        pre_z64_eocd[48..56].copy_from_slice(&pre_sig_cd_start.to_le_bytes());
+
+        let mut pre_z64_locator = raw_msix[locator_start..loc.cde_start as usize].to_vec();
+        let pre_z64_off = pre_sig_cd_start + pre_sig_cd.len() as u64;
+        pre_z64_locator[8..16].copy_from_slice(&pre_z64_off.to_le_bytes());
 
         let mut hasher = Sha256::new();
         hasher.update(pre_sig_cd);
-        hasher.update(pre_sig_eocd);
+        hasher.update(&pre_z64_eocd);
+        hasher.update(&pre_z64_locator);
+        hasher.update(eocd);
         let expected_axcd: [u8; 32] = hasher.finalize().into();
         assert_eq!(
             digests.axcd, expected_axcd,
-            "AXCD must hash pre-signature Central Directory bytes + pre-signature EOCD"
+            "AXCD must hash pre-signature Central Directory bytes + 98-byte pre-signature ZIP64 EOCD tail"
         );
     }
 
@@ -1273,5 +1320,74 @@ fn test_authenticode_spc_parsing_and_archive_cross_check_reject_tampering() -> R
         err.to_string().contains("AXPC digest mismatch"),
         "expected AXPC digest mismatch, got: {err}"
     );
+    Ok(())
+}
+
+#[test]
+fn test_msix_zip64_eocd_tamper_detection_and_repackage_invariants() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+
+    for compress in [true, false] {
+        let msix_path = dir.path().join(format!("z64_comp_{compress}.msix"));
+        let mut pkg = WindowsPackageContainer::new(
+            msix_path.clone(),
+            WindowsPackageManifestDocument::default(),
+            compress,
+        )?;
+        pkg.add_data(
+            std::path::Path::new("app.exe"),
+            b"MZ\x90\x00PAYLOAD",
+            crorust_common::ArchiveEntryOptions::Compressed,
+        )?;
+        pkg.add_data(
+            std::path::Path::new("empty.dat"),
+            b"",
+            crorust_common::ArchiveEntryOptions::Compressed,
+        )?;
+        pkg.finalize_package(None)?;
+
+        // Must pass full self-verification and emit ZIP64 EOCD + version_made_by=0x002d.
+        crorust_windows::read_p7x_from_archive(&msix_path)?;
+        let raw = std::fs::read(&msix_path)?;
+        let loc = crorust_common::CentralDirectoryLocator::new(&mut Cursor::new(raw.as_slice()))?;
+        assert!(loc.is_zip64);
+        let z64_start = loc.zip64_eocd_start.expect("zip64_eocd_start") as usize;
+        assert_eq!(
+            u16::from_le_bytes(raw[z64_start + 12..z64_start + 14].try_into()?),
+            0x002d
+        );
+        assert_eq!(
+            u16::from_le_bytes(raw[z64_start + 14..z64_start + 16].try_into()?),
+            0x002d
+        );
+
+        // Tampering with version_made_by in the ZIP64 EOCD record must be caught by AXCD.
+        let mut tampered_z64 = raw.clone();
+        tampered_z64[z64_start + 12..z64_start + 14].copy_from_slice(&0x0014u16.to_le_bytes());
+        let tampered_path = dir.path().join(format!("tampered_z64_{compress}.msix"));
+        std::fs::write(&tampered_path, &tampered_z64)?;
+        let err = crorust_windows::read_p7x_from_archive(&tampered_path)
+            .expect_err("tampered ZIP64 EOCD must fail AXCD verification");
+        assert!(
+            err.to_string().contains("AXCD digest mismatch"),
+            "expected AXCD digest mismatch, got: {err}"
+        );
+
+        // Repackaging must preserve ZIP64 EOCD + version_made_by=0x002d and pass verification.
+        let repl = dir.path().join(format!("repl_{compress}.exe"));
+        std::fs::write(&repl, b"MZ\x90\x00UPDATED")?;
+        WindowsPackageContainer::repackage_binaries(
+            &msix_path,
+            &[(&repl, "app.exe".to_string())],
+            None,
+            compress,
+        )?;
+        crorust_windows::read_p7x_from_archive(&msix_path)?;
+        let repack_raw = std::fs::read(&msix_path)?;
+        let repack_loc =
+            crorust_common::CentralDirectoryLocator::new(&mut Cursor::new(repack_raw.as_slice()))?;
+        assert!(repack_loc.is_zip64);
+    }
+
     Ok(())
 }

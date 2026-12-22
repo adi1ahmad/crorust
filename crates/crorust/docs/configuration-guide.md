@@ -43,9 +43,9 @@ Controls how external compilers, sysroots, and SDKs are provisioned and stored:
 ```toml
 [toolchain]
 # Cache storage scoping:
-# - "project" (default): Stages assets in <project_root>/.cache/crorust/ for strict isolation.
-# - "global": Shares assets in ~/.cache/crorust/ (or %LOCALAPPDATA%\crorust on Windows).
-cache_scope = "project"
+# - "global" (default): Shares assets in ~/.cache/crorust/ (macOS: ~/Library/Caches/crorust, Windows: %LOCALAPPDATA%\crorust).
+# - "project": Stages assets in <project_root>/.cache/crorust/ for strict isolation.
+cache_scope = "global"
 
 # Explicit cache directory override (optional)
 # cache_dir = "/path/to/shared/cache"

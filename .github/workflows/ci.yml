@@ -445,25 +445,13 @@ jobs:
           bin: crorust.exe
 
   # ============================================================================
-  # TIER 3: Stable-Rust Scaffolding E2E Smoke Tests (Linux, macOS, Windows matrix)
+  # TIER 3: Stable-Rust Scaffolding E2E Smoke Tests (Independent per host OS)
   # ============================================================================
-  tier3-scaffolding-smoke-test:
-    name: "Tier 3: Scaffolding E2E Smoke Test (${{ matrix.os }})"
-    needs: [changes, tier2-build-cli-linux, tier2-build-cli-macos, tier2-build-cli-windows]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            artifact: crorust-linux-x64
-            bin: crorust
-          - os: ${{ needs.changes.outputs.macos_runner }}
-            artifact: crorust-macos-arm64
-            bin: crorust
-          - os: windows-2025
-            artifact: crorust-windows-x64
-            bin: crorust.exe
-    runs-on: ${{ matrix.os }}
+  tier3-scaffolding-smoke-test-linux:
+    name: "Tier 3: Scaffolding E2E Smoke Test (ubuntu-24.04)"
+    needs: [changes, tier2-build-cli-linux]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Checkout repository
@@ -471,113 +459,50 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Optimize Windows File I/O (Disable Defender Scanning)
-        if: runner.os == 'Windows'
-        uses: ./.github/actions/setup-windows-defender
-
-      - name: Download crorust CLI artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Run scaffolding E2E smoke test
+        uses: ./.github/actions/scaffolding-smoke-test
         with:
-          name: ${{ matrix.artifact }}
-          path: bin
+          os: ubuntu-24.04
+          artifact: crorust-linux-x64
+          bin: crorust
 
-      - name: Ensure crorust binary is executable
-        if: runner.os != 'Windows'
-        shell: bash
-        run: chmod +x bin/crorust
-
-      - name: Install stable Rust toolchain (zero nightly required for minimal template)
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+  tier3-scaffolding-smoke-test-macos:
+    name: "Tier 3: Scaffolding E2E Smoke Test (${{ needs.changes.outputs.macos_runner }})"
+    needs: [changes, tier2-build-cli-macos]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ needs.changes.outputs.macos_runner }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          toolchain: stable
-          targets: wasm32-unknown-unknown
+          persist-credentials: false
 
-      - name: Configure Cargo Cache for Minimal Template
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run scaffolding E2E smoke test
+        uses: ./.github/actions/scaffolding-smoke-test
         with:
-          workspaces: |
-            . -> .cache/target
-            templates/minimal -> .cache/target
-          shared-key: "template-minimal-v2-${{ matrix.os }}"
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
+          os: ${{ needs.changes.outputs.macos_runner }}
+          artifact: crorust-macos-arm64
+          bin: crorust
 
-      - name: Install Linux Desktop Dependencies (Wayland, X11, XKB)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            clang \
-            lld \
-            squashfs-tools \
-            libasound2-dev \
-            libudev-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-0
+  tier3-scaffolding-smoke-test-windows:
+    name: "Tier 3: Scaffolding E2E Smoke Test (windows-2025)"
+    needs: [changes, tier2-build-cli-windows]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
-      - name: Inspect embedded template metadata (crorust template info)
-        shell: bash
-        run: |
-          "./bin/${{ matrix.bin }}" template info
-          "./bin/${{ matrix.bin }}" template info --template showcase
-
-      - name: Scaffold new application with crorust template init (default minimal)
-        shell: bash
-        run: |
-          SANDBOX="$RUNNER_TEMP/e2e_sandbox"
-          mkdir -p "$SANDBOX"
-          echo "APP=$SANDBOX/smoke_test_app" >> "$GITHUB_ENV"
-          "./bin/${{ matrix.bin }}" template init "$SANDBOX/smoke_test_app"
-
-      - name: Verify Substituted Identifiers & Preserved Comments in Scaffolded Minimal Project
-        shell: bash
-        run: |
-          echo "Verifying substituted identifiers in $APP..."
-          grep -q 'name = "smoke-test-app"' "$APP/Cargo.toml"
-          grep -q 'package = "smoke-test-app"' "$APP/manifest.toml"
-          grep -q 'name = "smoke_test_app"' "$APP/manifest.toml"
-          grep -q 'label = "Smoke Test App"' "$APP/manifest.toml"
-          grep -q 'package com.example.smoke_test_app' "$APP/kotlin/MainActivity.kt"
-          grep -q 'System.loadLibrary("smoke_test_app")' "$APP/kotlin/MainActivity.kt"
-          grep -q '^# name = "com.example.minimal.MainActivity"' "$APP/manifest.toml"
-          echo "All minimal template identifiers substituted and comments preserved."
-
-      - name: Verify Scaffolded Minimal App Compilation (cargo check --locked)
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            export RUSTFLAGS="-C linker=rust-lld.exe"
-          fi
-          cd "$APP"
-          cargo check --locked
-
-      - name: Verify Reference Minimal Template Self-Check (crorust template check)
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            export RUSTFLAGS="-C linker=rust-lld.exe"
-          fi
-          "./bin/${{ matrix.bin }}" template check
-
-      - name: Smoke-package scaffolded minimal app as Linux AppImage
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          ./bin/crorust build --project "$APP" --platform linux --arch x64
-
-      - name: Verify --template showcase scaffolding & identifier substitution
-        shell: bash
-        run: |
-          SHOWCASE_APP="$RUNNER_TEMP/e2e_sandbox/showcase_smoke_app"
-          "./bin/${{ matrix.bin }}" template init "$SHOWCASE_APP" --template showcase
-          grep -q 'name = "showcase-smoke-app"' "$SHOWCASE_APP/Cargo.toml"
-          grep -q 'package = "showcase-smoke-app"' "$SHOWCASE_APP/manifest.toml"
-          grep -q 'package com.example.showcase_smoke_app' "$SHOWCASE_APP/kotlin/MainActivity.kt"
+      - name: Run scaffolding E2E smoke test
+        uses: ./.github/actions/scaffolding-smoke-test
+        with:
+          os: windows-2025
+          artifact: crorust-windows-x64
+          bin: crorust.exe
 
   # ============================================================================
   # TIER 4: Multi-Host Cross-Platform Matrix Dogfooding
@@ -767,11 +692,13 @@ jobs:
           tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/toolchain/**', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
 
   # ============================================================================
-  # TIER 4.5: Native Container Verification (Linux, Android, Windows, Apple, Web)
+  # TIER 4.5: Native Container Verification (Decoupled per Tier 4 host OS)
+  # Each host's staged artifacts are verified immediately once that host's
+  # Tier 4 matrix completes so Linux, Windows, and macOS never block each other.
   # ============================================================================
-  tier4_5-verify-linux-and-android:
-    name: "Tier 4.5: Native Verification (Linux AppImage + Android APK/AAB)"
-    needs: [tier2-build-cli-linux, tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
+  tier4_5-verify-linux-and-android-via-linux:
+    name: "Tier 4.5: Native Verification (Linux AppImage + Android APK/AAB, via linux-x64)"
+    needs: [tier2-build-cli-linux, tier4-dogfood-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -780,192 +707,47 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Linux verification tools
-        run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            binutils squashfs-tools xvfb unzip gnupg openssl clang lld \
-            libgl1-mesa-dri mesa-vulkan-drivers libgl1 libegl1 libxkbcommon-x11-0
-
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - name: Verify Linux AppImage, Android APK/AAB & signing extras
+        uses: ./.github/actions/verify-linux-and-android
         with:
-          toolchain: stable
+          host_slug: linux-x64
+          run_signing_extras: "true"
 
-      - name: Configure Cargo Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+  tier4_5-verify-linux-and-android-via-windows:
+    name: "Tier 4.5: Native Verification (Linux AppImage + Android APK/AAB, via windows-x64)"
+    needs: [tier4-dogfood-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          workspaces: ". -> .cache/target"
-          shared-key: "crorust-workspace-dev-v2-ubuntu-24.04"
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
+          persist-credentials: false
 
-      - name: Download Tier 2 Linux CLI (signed artifact generation)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Verify Linux AppImage & Android APK/AAB
+        uses: ./.github/actions/verify-linux-and-android
         with:
-          name: crorust-linux-x64
-          path: bin
+          host_slug: windows-x64
 
-      - name: Ensure Linux CLI executable permission
-        shell: bash
-        run: chmod +x bin/crorust
-
-      - name: Download bundletool
-        run: |
-          set -euo pipefail
-          BUNDLETOOL_VER="1.17.2"
-          BUNDLETOOL_SHA256="2d4ad908faea64047c1cc9cb747e6aa667c6ab192e09607bd16b67246a8cd6ae"
-          curl -fsSL --retry 3 --retry-delay 2 -o bundletool.jar \
-            "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VER}/bundletool-all-${BUNDLETOOL_VER}.jar"
-          echo "${BUNDLETOOL_SHA256}  bundletool.jar" | sha256sum -c -
-
-      - name: Download staged Linux artifacts from all hosts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+  tier4_5-verify-linux-and-android-via-macos:
+    name: "Tier 4.5: Native Verification (Linux AppImage + Android APK/AAB, via macos-arm64)"
+    needs: [tier4-dogfood-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          pattern: ruxt-linux-*
-          path: downloaded_artifacts
+          persist-credentials: false
 
-      - name: Download staged Android artifacts from all hosts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Verify Linux AppImage & Android APK/AAB
+        uses: ./.github/actions/verify-linux-and-android
         with:
-          pattern: ruxt-android-*
-          path: downloaded_artifacts
+          host_slug: macos-arm64
 
-      - name: Verify all cross-built Linux AppImages
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          dirs=(downloaded_artifacts/ruxt-linux-*)
-          if [[ "${#dirs[@]}" -ne 3 ]]; then
-            echo "FAIL: Expected 3 cross-built Linux artifact directories, found ${#dirs[@]}" >&2
-            exit 1
-          fi
-          for dir in "${dirs[@]}"; do
-            APPIMAGE=$(find "$dir" -maxdepth 2 -type f -name "*.AppImage" -print | awk 'NR==1{print}')
-            test -n "$APPIMAGE"
-            bash scripts/verify-containers/verify_appimage.sh "$APPIMAGE"
-          done
-
-      - name: Verify all cross-built Android APKs and AABs
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          dirs=(downloaded_artifacts/ruxt-android-*)
-          if [[ "${#dirs[@]}" -ne 3 ]]; then
-            echo "FAIL: Expected 3 cross-built Android artifact directories, found ${#dirs[@]}" >&2
-            exit 1
-          fi
-          for dir in "${dirs[@]}"; do
-            APK=$(find "$dir" -maxdepth 2 -type f -name "*.apk" -print | awk 'NR==1{print}')
-            AAB=$(find "$dir" -maxdepth 2 -type f -name "*.aab" -print | awk 'NR==1{print}')
-            test -n "$APK"
-            test -n "$AAB"
-            bash scripts/verify-containers/verify_android.sh "$APK" "$AAB" "$PWD/bundletool.jar"
-          done
-
-      - name: Verify signed OpenPGP v4 AppImage with real gpg
-        shell: bash
-        run: |
-          set -euo pipefail
-          SIG_APP_DIR="$RUNNER_TEMP/crorust-signed-appimage"
-          rm -rf "$SIG_APP_DIR"
-          mkdir -p "$SIG_APP_DIR/src"
-
-          # Ephemeral RSA-2048 identity: crorust's --pem expects a combined key + certificate PEM.
-          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
-            -subj "/CN=CroRust CI Linux Signer/O=CroRust CI" \
-            -keyout "$SIG_APP_DIR/linux.key" -out "$SIG_APP_DIR/linux.crt"
-          cat "$SIG_APP_DIR/linux.key" "$SIG_APP_DIR/linux.crt" > "$SIG_APP_DIR/linux.pem"
-
-          cat > "$SIG_APP_DIR/Cargo.toml" <<'EOF'
-          [package]
-          name = "crorust-ci-signed-app"
-          version = "0.1.0"
-          edition = "2021"
-          publish = false
-
-          [[bin]]
-          name = "crorust-ci-signed-app"
-          path = "src/main.rs"
-
-          [workspace]
-          EOF
-          cat > "$SIG_APP_DIR/src/main.rs" <<'EOF'
-          fn main() {
-              println!("crorust CI signed AppImage");
-          }
-          EOF
-          cat > "$SIG_APP_DIR/manifest.toml" <<'EOF'
-          package = "crorust-ci-signed-app"
-          name = "crorust_ci_signed_app"
-          bin = "crorust-ci-signed-app"
-          version = "0.1.0"
-          version_code = 1
-          EOF
-
-          ./bin/crorust build \
-            --project "$SIG_APP_DIR" \
-            --platform linux \
-            --arch x64 \
-            --release \
-            --pem "$SIG_APP_DIR/linux.pem" \
-            --cache-dir "$SIG_APP_DIR/toolchain-cache" \
-            --verbose
-
-          SIGNED_APPIMAGE=$(find "$SIG_APP_DIR" -type f -name "*.AppImage" -print | awk 'NR==1{print}')
-          test -n "$SIGNED_APPIMAGE"
-          bash scripts/verify-containers/verify_appimage.sh --expect-signed "$SIGNED_APPIMAGE"
-
-      - name: Verify APK v3.1 key rotation with real apksigner
-        shell: bash
-        run: |
-          set -euo pipefail
-          V31_WORK="$RUNNER_TEMP/crorust-v31-rotation"
-          rm -rf "$V31_WORK"
-          mkdir -p "$V31_WORK"
-
-          # Ephemeral legacy (old) and rotated (new) RSA-2048 signing identities.
-          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
-            -subj "/CN=CroRust CI Old Signer/O=CroRust CI" \
-            -keyout "$V31_WORK/old.key" -out "$V31_WORK/old.crt"
-          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
-            -subj "/CN=CroRust CI New Signer/O=CroRust CI" \
-            -keyout "$V31_WORK/new.key" -out "$V31_WORK/new.crt"
-          cat "$V31_WORK/old.key" "$V31_WORK/old.crt" > "$V31_WORK/old.pem"
-          cat "$V31_WORK/new.key" "$V31_WORK/new.crt" > "$V31_WORK/new.pem"
-
-          # apksigner consumes Java KeyStores; PKCS#12 works without the JDK keytool.
-          openssl pkcs12 -export -inkey "$V31_WORK/old.key" -in "$V31_WORK/old.crt" \
-            -name old -out "$V31_WORK/old.p12" -passout pass:crorust
-          openssl pkcs12 -export -inkey "$V31_WORK/new.key" -in "$V31_WORK/new.crt" \
-            -name new -out "$V31_WORK/new.p12" -passout pass:crorust
-
-          ANDROID_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          BUILD_TOOLS_DIR=$(find "$ANDROID_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
-          test -n "$BUILD_TOOLS_DIR"
-          "$BUILD_TOOLS_DIR/apksigner" rotate --out "$V31_WORK/lineage.bin" \
-            --old-signer --ks "$V31_WORK/old.p12" --ks-key-alias old \
-            --ks-pass pass:crorust --key-pass pass:crorust \
-            --new-signer --ks "$V31_WORK/new.p12" --ks-key-alias new \
-            --ks-pass pass:crorust --key-pass pass:crorust
-
-          # Re-sign a real cross-built APK with the official apksigner-generated lineage.
-          SRC_APK=$(find downloaded_artifacts/ruxt-android-* -maxdepth 2 -type f -name "*.apk" -print | sort | awk 'NR==1{print}')
-          test -n "$SRC_APK"
-          # cargo test runs the harness with cwd set to the crate root, so pass absolute paths.
-          SRC_APK="$(cd "$(dirname "$SRC_APK")" && pwd)/$(basename "$SRC_APK")"
-          CRORUST_V31_INPUT_APK="$SRC_APK" \
-          CRORUST_V31_OUTPUT_APK="$V31_WORK/ruxt-v31-rotated.apk" \
-          CRORUST_V31_NEW_PEM="$V31_WORK/new.pem" \
-          CRORUST_V31_OLD_PEM="$V31_WORK/old.pem" \
-          CRORUST_V31_LINEAGE="$V31_WORK/lineage.bin" \
-            cargo test -p crorust-android --test v31_rotation_apksigner --locked -- --ignored --nocapture
-
-          bash scripts/verify-containers/verify_android.sh --expect-v31-rotation "$V31_WORK/ruxt-v31-rotated.apk"
-
-  tier4_5-verify-web:
-    name: "Tier 4.5: Native Verification (Web WASM + Headless Chromium)"
-    needs: [tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
+  tier4_5-verify-web-via-linux:
+    name: "Tier 4.5: Native Verification (Web WASM + Chromium, via linux-x64)"
+    needs: [tier4-dogfood-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -974,35 +756,46 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install WebAssembly validator (wabt)
-        run: |
-          sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends wabt
-
-      - name: Download staged Web artifacts from all hosts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Verify Web bundle
+        uses: ./.github/actions/verify-web
         with:
-          pattern: ruxt-web-*
-          path: downloaded_artifacts
+          host_slug: linux-x64
 
-      - name: Verify all cross-built Web bundles (wasm-validate + headless Chromium)
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          dirs=(downloaded_artifacts/ruxt-web-*)
-          if [[ "${#dirs[@]}" -ne 3 ]]; then
-            echo "FAIL: Expected 3 cross-built Web artifact directories, found ${#dirs[@]}" >&2
-            exit 1
-          fi
-          for dir in "${dirs[@]}"; do
-            DIST_DIR=$(find "$dir" -maxdepth 2 -type f -name "index.html" -exec dirname {} \; | awk 'NR==1{print}')
-            test -n "$DIST_DIR"
-            bash scripts/verify-containers/verify_web.sh "$DIST_DIR"
-          done
+  tier4_5-verify-web-via-windows:
+    name: "Tier 4.5: Native Verification (Web WASM + Chromium, via windows-x64)"
+    needs: [tier4-dogfood-windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
-  tier4_5-verify-windows:
-    name: "Tier 4.5: Native Verification (Windows MSIX)"
-    needs: [tier2-build-cli-windows, tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
+      - name: Verify Web bundle
+        uses: ./.github/actions/verify-web
+        with:
+          host_slug: windows-x64
+
+  tier4_5-verify-web-via-macos:
+    name: "Tier 4.5: Native Verification (Web WASM + Chromium, via macos-arm64)"
+    needs: [tier4-dogfood-macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Verify Web bundle
+        uses: ./.github/actions/verify-web
+        with:
+          host_slug: macos-arm64
+
+  tier4_5-verify-windows-via-windows:
+    name: "Tier 4.5: Native Verification (Windows MSIX + RFC 3161, via windows-x64)"
+    needs: [tier2-build-cli-windows, tier4-dogfood-windows]
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -1011,137 +804,47 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - name: Verify Windows MSIX & RFC 3161 timestamp signing
+        uses: ./.github/actions/verify-windows-msix
         with:
-          toolchain: stable
+          host_slug: windows-x64
+          run_timestamp_check: "true"
 
-      - name: Add LLVM to PATH (Windows host toolchain)
-        shell: pwsh
-        run: |
-          if (Test-Path "C:\Program Files\LLVM\bin") {
-            Add-Content $env:GITHUB_PATH "C:\Program Files\LLVM\bin"
-          }
-
-      - name: Download Tier 2 Windows CLI (signed artifact generation)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+  tier4_5-verify-windows-via-linux:
+    name: "Tier 4.5: Native Verification (Windows MSIX, via linux-x64)"
+    needs: [tier4-dogfood-linux]
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          name: crorust-windows-x64
-          path: bin
+          persist-credentials: false
 
-      - name: Download staged Windows artifacts from all hosts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Verify Windows MSIX
+        uses: ./.github/actions/verify-windows-msix
         with:
-          pattern: ruxt-windows-*
-          path: downloaded_artifacts
+          host_slug: linux-x64
 
-      - name: Verify all cross-built Windows MSIX packages
-        shell: pwsh
-        run: |
-          $msixFiles = @(Get-ChildItem -Path downloaded_artifacts -Recurse -Filter "*.msix")
-          if ($msixFiles.Count -ne 3) {
-            throw "Expected 3 cross-built Windows .msix artifacts, found $($msixFiles.Count)!"
-          }
-          foreach ($msix in $msixFiles) {
-            & .\scripts\verify-containers\verify_msix.ps1 -MsixPath $msix.FullName
-          }
+  tier4_5-verify-windows-via-macos:
+    name: "Tier 4.5: Native Verification (Windows MSIX, via macos-arm64)"
+    needs: [tier4-dogfood-macos]
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
-      - name: Build RFC 3161 timestamped MSIX via crorust signing path
-        shell: bash
-        run: |
-          set -euo pipefail
-          TS_DIR="$RUNNER_TEMP/crorust-timestamped-msix"
-          rm -rf "$TS_DIR"
-          mkdir -p "$TS_DIR/src"
+      - name: Verify Windows MSIX
+        uses: ./.github/actions/verify-windows-msix
+        with:
+          host_slug: macos-arm64
 
-          # Ephemeral self-signed code-signing identity. The Subject DN must match
-          # AppxManifest Identity/@Publisher (Windows rejects mismatches with 0x80073CF0).
-          MSYS_NO_PATHCONV=1 openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
-            -subj "/CN=CroRust CI Signer" \
-            -addext "basicConstraints=critical,CA:FALSE" \
-            -addext "keyUsage=critical,digitalSignature" \
-            -addext "extendedKeyUsage=codeSigning" \
-            -keyout "$TS_DIR/codesign.key" -out "$TS_DIR/codesign.crt"
-          cat "$TS_DIR/codesign.key" "$TS_DIR/codesign.crt" > "$TS_DIR/codesign.pem"
-
-          cat > "$TS_DIR/Cargo.toml" <<'EOF'
-          [package]
-          name = "crorust-ci-msix"
-          version = "0.1.0"
-          edition = "2021"
-          publish = false
-
-          [[bin]]
-          name = "crorust-ci-msix"
-          path = "src/main.rs"
-
-          [workspace]
-          EOF
-          cat > "$TS_DIR/src/main.rs" <<'EOF'
-          fn main() {
-              println!("crorust CI timestamped MSIX");
-          }
-          EOF
-          cat > "$TS_DIR/manifest.toml" <<'EOF'
-          package = "crorust-ci-msix"
-          name = "crorust_ci_msix"
-          bin = "crorust-ci-msix"
-          version = "0.1.0"
-          version_code = 1
-
-          [windows.manifest.identity]
-          publisher = "CN=CroRust CI Signer"
-          EOF
-
-          if command -v cygpath >/dev/null 2>&1; then
-            TS_DIR_ARG="$(cygpath -m "$TS_DIR")"
-            PEM_ARG="$(cygpath -m "$TS_DIR/codesign.pem")"
-          else
-            TS_DIR_ARG="$TS_DIR"
-            PEM_ARG="$TS_DIR/codesign.pem"
-          fi
-
-          MSIX_OK=0
-          for TSA in "http://timestamp.digicert.com" "http://timestamp.sectigo.com"; do
-            # Retry from a clean packaging output if the first TSA is transiently unreachable.
-            rm -rf "$TS_DIR/.cache/target/crorust/release/windows"
-            echo "==> Attempting RFC 3161 timestamp signing via $TSA"
-            if ./bin/crorust.exe build \
-                 --project "$TS_DIR_ARG" \
-                 --platform windows \
-                 --arch x64 \
-                 --format msix \
-                 --release \
-                 --pem "$PEM_ARG" \
-                 --timestamp-url "$TSA" \
-                 --cache-dir "$TS_DIR_ARG/toolchain-cache" \
-                 --verbose; then
-              MSIX_OK=1
-              break
-            fi
-            echo "::warning::RFC 3161 timestamp signing via $TSA failed; trying fallback TSA"
-          done
-          if [ "$MSIX_OK" -ne 1 ]; then
-            echo "FAIL: crorust MSIX RFC 3161 timestamp signing failed against all TSAs" >&2
-            exit 1
-          fi
-
-          TS_MSIX=$(find "$TS_DIR" -type f -name "*.msix" -print | awk 'NR==1{print}')
-          test -n "$TS_MSIX"
-          if command -v cygpath >/dev/null 2>&1; then
-            echo "CRORUST_TS_MSIX=$(cygpath -w "$TS_MSIX")" >> "$GITHUB_ENV"
-          else
-            echo "CRORUST_TS_MSIX=$TS_MSIX" >> "$GITHUB_ENV"
-          fi
-
-      - name: Verify RFC 3161 timestamped MSIX
-        shell: pwsh
-        run: |
-          & .\scripts\verify-containers\verify_msix.ps1 -MsixPath $env:CRORUST_TS_MSIX -RequireTimestamp
-
-  tier4_5-verify-apple:
-    name: "Tier 4.5: Native Verification (macOS APP/DMG + iOS APP/IPA)"
-    needs: [changes, tier4-dogfood-linux, tier4-dogfood-macos, tier4-dogfood-windows]
+  tier4_5-verify-apple-via-linux:
+    name: "Tier 4.5: Native Verification (macOS/iOS Bundles, via linux-x64)"
+    needs: [changes, tier4-dogfood-linux]
     runs-on: ${{ needs.changes.outputs.macos_runner }}
     timeout-minutes: 20
     steps:
@@ -1150,51 +853,42 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download staged macOS artifacts from all hosts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Verify macOS & iOS bundles
+        uses: ./.github/actions/verify-apple
         with:
-          pattern: ruxt-macos-*
-          path: downloaded_artifacts
+          host_slug: linux-x64
 
-      - name: Download staged iOS artifacts from all hosts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+  tier4_5-verify-apple-via-windows:
+    name: "Tier 4.5: Native Verification (macOS/iOS Bundles, via windows-x64)"
+    needs: [changes, tier4-dogfood-windows]
+    runs-on: ${{ needs.changes.outputs.macos_runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          pattern: ruxt-ios-*
-          path: downloaded_artifacts
+          persist-credentials: false
 
-      - name: Verify all cross-built macOS bundles & DMGs
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          dirs=(downloaded_artifacts/ruxt-macos-*)
-          if [[ "${#dirs[@]}" -ne 3 ]]; then
-            echo "FAIL: Expected 3 cross-built macOS artifact directories, found ${#dirs[@]}" >&2
-            exit 1
-          fi
-          for dir in "${dirs[@]}"; do
-            for tar_file in "$dir"/*.app.tar; do
-              test -f "$tar_file"
-              tar -xf "$tar_file" -C "$dir"
-            done
-            bash scripts/verify-containers/verify_apple.sh macos "$dir"
-          done
+      - name: Verify macOS & iOS bundles
+        uses: ./.github/actions/verify-apple
+        with:
+          host_slug: windows-x64
 
-      - name: Verify all cross-built iOS bundles & IPAs
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          dirs=(downloaded_artifacts/ruxt-ios-*)
-          if [[ "${#dirs[@]}" -ne 3 ]]; then
-            echo "FAIL: Expected 3 cross-built iOS artifact directories, found ${#dirs[@]}" >&2
-            exit 1
-          fi
-          for dir in "${dirs[@]}"; do
-            for tar_file in "$dir"/*.app.tar; do
-              test -f "$tar_file"
-              tar -xf "$tar_file" -C "$dir"
-            done
-            bash scripts/verify-containers/verify_apple.sh ios "$dir"
-          done
+  tier4_5-verify-apple-via-macos:
+    name: "Tier 4.5: Native Verification (macOS/iOS Bundles, via macos-arm64)"
+    needs: [changes, tier4-dogfood-macos]
+    runs-on: ${{ needs.changes.outputs.macos_runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Verify macOS & iOS bundles
+        uses: ./.github/actions/verify-apple
+        with:
+          host_slug: macos-arm64
 
   # ============================================================================
   # TIER 5: Unified CI Gate & Diagnostics Summary
@@ -1212,14 +906,24 @@ jobs:
       - tier2-build-cli-linux
       - tier2-build-cli-macos
       - tier2-build-cli-windows
-      - tier3-scaffolding-smoke-test
+      - tier3-scaffolding-smoke-test-linux
+      - tier3-scaffolding-smoke-test-macos
+      - tier3-scaffolding-smoke-test-windows
       - tier4-dogfood-linux
       - tier4-dogfood-macos
       - tier4-dogfood-windows
-      - tier4_5-verify-linux-and-android
-      - tier4_5-verify-web
-      - tier4_5-verify-windows
-      - tier4_5-verify-apple
+      - tier4_5-verify-linux-and-android-via-linux
+      - tier4_5-verify-linux-and-android-via-windows
+      - tier4_5-verify-linux-and-android-via-macos
+      - tier4_5-verify-web-via-linux
+      - tier4_5-verify-web-via-windows
+      - tier4_5-verify-web-via-macos
+      - tier4_5-verify-windows-via-windows
+      - tier4_5-verify-windows-via-linux
+      - tier4_5-verify-windows-via-macos
+      - tier4_5-verify-apple-via-linux
+      - tier4_5-verify-apple-via-windows
+      - tier4_5-verify-apple-via-macos
     runs-on: ubuntu-24.04
     if: always()
     steps:
@@ -1237,14 +941,24 @@ jobs:
           T2_L: ${{ needs.tier2-build-cli-linux.result }}
           T2_M: ${{ needs.tier2-build-cli-macos.result }}
           T2_W: ${{ needs.tier2-build-cli-windows.result }}
-          T3: ${{ needs.tier3-scaffolding-smoke-test.result }}
+          T3_L: ${{ needs.tier3-scaffolding-smoke-test-linux.result }}
+          T3_M: ${{ needs.tier3-scaffolding-smoke-test-macos.result }}
+          T3_W: ${{ needs.tier3-scaffolding-smoke-test-windows.result }}
           T4_L: ${{ needs.tier4-dogfood-linux.result }}
           T4_M: ${{ needs.tier4-dogfood-macos.result }}
           T4_W: ${{ needs.tier4-dogfood-windows.result }}
-          T45_LA: ${{ needs.tier4_5-verify-linux-and-android.result }}
-          T45_WEB: ${{ needs.tier4_5-verify-web.result }}
-          T45_W: ${{ needs.tier4_5-verify-windows.result }}
-          T45_A: ${{ needs.tier4_5-verify-apple.result }}
+          T45_LA_L: ${{ needs.tier4_5-verify-linux-and-android-via-linux.result }}
+          T45_LA_W: ${{ needs.tier4_5-verify-linux-and-android-via-windows.result }}
+          T45_LA_M: ${{ needs.tier4_5-verify-linux-and-android-via-macos.result }}
+          T45_WEB_L: ${{ needs.tier4_5-verify-web-via-linux.result }}
+          T45_WEB_W: ${{ needs.tier4_5-verify-web-via-windows.result }}
+          T45_WEB_M: ${{ needs.tier4_5-verify-web-via-macos.result }}
+          T45_W_W: ${{ needs.tier4_5-verify-windows-via-windows.result }}
+          T45_W_L: ${{ needs.tier4_5-verify-windows-via-linux.result }}
+          T45_W_M: ${{ needs.tier4_5-verify-windows-via-macos.result }}
+          T45_A_L: ${{ needs.tier4_5-verify-apple-via-linux.result }}
+          T45_A_W: ${{ needs.tier4_5-verify-apple-via-windows.result }}
+          T45_A_M: ${{ needs.tier4_5-verify-apple-via-macos.result }}
         run: |
           icon() {
             case "$1" in
@@ -1267,14 +981,24 @@ jobs:
             echo "| Tier 2: CLI Binary Compilation (Linux) | $(icon "$T2_L") \`$T2_L\` |"
             echo "| Tier 2: CLI Binary Compilation (macOS) | $(icon "$T2_M") \`$T2_M\` |"
             echo "| Tier 2: CLI Binary Compilation (Windows) | $(icon "$T2_W") \`$T2_W\` |"
-            echo "| Tier 3: Scaffolding E2E Smoke Test (Linux/macOS/Windows) | $(icon "$T3") \`$T3\` |"
+            echo "| Tier 3: Scaffolding E2E Smoke Test (Linux) | $(icon "$T3_L") \`$T3_L\` |"
+            echo "| Tier 3: Scaffolding E2E Smoke Test (macOS) | $(icon "$T3_M") \`$T3_M\` |"
+            echo "| Tier 3: Scaffolding E2E Smoke Test (Windows) | $(icon "$T3_W") \`$T3_W\` |"
             echo "| Tier 4: Cross-Platform Matrix Dogfooding (Linux Host) | $(icon "$T4_L") \`$T4_L\` |"
             echo "| Tier 4: Cross-Platform Matrix Dogfooding (macOS Host) | $(icon "$T4_M") \`$T4_M\` |"
             echo "| Tier 4: Cross-Platform Matrix Dogfooding (Windows Host) | $(icon "$T4_W") \`$T4_W\` |"
-            echo "| Tier 4.5: Native Verification (AppImage + APK/AAB) | $(icon "$T45_LA") \`$T45_LA\` |"
-            echo "| Tier 4.5: Native Verification (Web WASM + Chromium) | $(icon "$T45_WEB") \`$T45_WEB\` |"
-            echo "| Tier 4.5: Native Verification (Windows MSIX) | $(icon "$T45_W") \`$T45_W\` |"
-            echo "| Tier 4.5: Native Verification (macOS/iOS Bundles) | $(icon "$T45_A") \`$T45_A\` |"
+            echo "| Tier 4.5: Verify AppImage + APK/AAB (via Linux) | $(icon "$T45_LA_L") \`$T45_LA_L\` |"
+            echo "| Tier 4.5: Verify AppImage + APK/AAB (via Windows) | $(icon "$T45_LA_W") \`$T45_LA_W\` |"
+            echo "| Tier 4.5: Verify AppImage + APK/AAB (via macOS) | $(icon "$T45_LA_M") \`$T45_LA_M\` |"
+            echo "| Tier 4.5: Verify Web WASM + Chromium (via Linux) | $(icon "$T45_WEB_L") \`$T45_WEB_L\` |"
+            echo "| Tier 4.5: Verify Web WASM + Chromium (via Windows) | $(icon "$T45_WEB_W") \`$T45_WEB_W\` |"
+            echo "| Tier 4.5: Verify Web WASM + Chromium (via macOS) | $(icon "$T45_WEB_M") \`$T45_WEB_M\` |"
+            echo "| Tier 4.5: Verify Windows MSIX + RFC 3161 (via Windows) | $(icon "$T45_W_W") \`$T45_W_W\` |"
+            echo "| Tier 4.5: Verify Windows MSIX (via Linux) | $(icon "$T45_W_L") \`$T45_W_L\` |"
+            echo "| Tier 4.5: Verify Windows MSIX (via macOS) | $(icon "$T45_W_M") \`$T45_W_M\` |"
+            echo "| Tier 4.5: Verify macOS/iOS Bundles (via Linux) | $(icon "$T45_A_L") \`$T45_A_L\` |"
+            echo "| Tier 4.5: Verify macOS/iOS Bundles (via Windows) | $(icon "$T45_A_W") \`$T45_A_W\` |"
+            echo "| Tier 4.5: Verify macOS/iOS Bundles (via macOS) | $(icon "$T45_A_M") \`$T45_A_M\` |"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
 

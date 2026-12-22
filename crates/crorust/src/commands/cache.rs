@@ -23,15 +23,19 @@ pub enum CacheSubcommand {
         after_help = "EXAMPLES:
   crorust cache import-xcode /path/to/Xcode_15.xip
   crorust cache import-xcode /Applications/Xcode.app
-  crorust cache import-xcode Xcode_15.xip --global"
+  crorust cache import-xcode Xcode_15.xip --project-cache"
     )]
     ImportXcode {
         /// Path to Xcode .xip archive, .pkg installer, or extracted Xcode.app directory
         path: PathBuf,
 
-        /// Import into machine-wide global cache (~/.cache/crorust/sysroots/) instead of project-local cache
-        #[clap(long)]
+        /// Import into machine-wide global cache (default)
+        #[clap(long, conflicts_with = "project_cache")]
         global: bool,
+
+        /// Import into project-local cache (`<project>`/.cache/crorust/sysroots/) instead of global cache
+        #[clap(long, conflicts_with = "global")]
+        project_cache: bool,
 
         /// Path to project root (defaults to current directory)
         #[clap(short = 'C', long)]
@@ -86,8 +90,9 @@ pub fn run(subcommand: CacheSubcommand) -> Result<()> {
         CacheSubcommand::ImportXcode {
             path,
             global,
+            project_cache,
             project,
-        } => run_import_xcode(&path, global, project.as_deref()),
+        } => run_import_xcode(&path, global || !project_cache, project.as_deref()),
     }
 }
 
@@ -173,12 +178,12 @@ pub fn run_info(project_hint: Option<&Path>) -> Result<()> {
         println!("Project Workspace: None detected (running outside a crorust project)");
     }
 
-    println!("\nMachine-Wide Global Cache:");
+    println!("\nMachine-Wide Global Cache (Default):");
     println!("  Cache Directory:  {}", global_dir.display());
     println!("  Total Size:       {}", format_bytes(global_size));
     if global_size > 0 {
         print_global_breakdown(&global_dir);
-        println!("\n  Recommendation: Run 'crorust cache clean --global' to reclaim space.");
+        println!("\n  Tip: Run 'crorust cache clean --global' to reclaim shared toolchain space.");
     }
 
     println!();

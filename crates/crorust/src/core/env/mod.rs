@@ -110,7 +110,12 @@ impl SessionExecutionContext {
 
         // Resolve target platform/environment (including iOS Device vs Simulator) before
         // harmonizing manifest defaults so Info.plist and PackagingStamp reflect the true target.
-        let build_target = args.build_target.build_target_with_mode(&config, mode)?;
+        let build_target = args.build_target.build_target_with_mode_and_cache(
+            &config,
+            mode,
+            Some(&cache_dir),
+            offline,
+        )?;
         let custom_lib_name = cargo
             .package_manifest_data()
             .lib
@@ -217,11 +222,23 @@ impl SessionExecutionContext {
                     return cfg_dir.to_path_buf();
                 }
             }
-            if cfg.toolchain.cache_scope() == crate::config::CacheScope::Global {
-                return Self::global_cache_dir();
+            if let Some(scope) = cfg.toolchain.cache_scope {
+                return match scope {
+                    crate::config::CacheScope::Global => Self::global_cache_dir(),
+                    crate::config::CacheScope::Project => project_cache_path(),
+                };
             }
         }
-        project_cache_path()
+        // Backward-compatible fallback: if this project already has a populated
+        // `.cache/crorust/` (e.g. from pre-0.0.3 checkouts), keep reusing it rather
+        // than forcing a re-download.
+        if let Some(root) = project_root {
+            let existing_proj_cache = root.join(".cache").join("crorust");
+            if crate::toolchain::host_discovery::is_populated_cache_dir(&existing_proj_cache) {
+                return existing_proj_cache;
+            }
+        }
+        Self::global_cache_dir()
     }
 
     pub fn resolve_cache_dir(
@@ -427,11 +444,33 @@ mod cache_tests {
 
         let config = ManifestConfig::default();
         let args = make_args(None, false, false);
+        // Fresh project without populated `.cache/crorust` defaults to global cache.
+        assert_eq!(
+            SessionExecutionContext::resolve_cache_dir(project_root, &config, &args),
+            SessionExecutionContext::global_cache_dir()
+        );
+
+        // Explicit manifest `cache_scope = "project"` overrides the global default.
+        let mut cfg_project = ManifestConfig::default();
+        cfg_project.toolchain.cache_scope = Some(CacheScope::Project);
+        assert_eq!(
+            SessionExecutionContext::resolve_cache_dir(project_root, &cfg_project, &args),
+            project_root.join(".cache").join("crorust")
+        );
+
+        // Backward-compatible fallback: populated `.cache/crorust` is reused when manifest omits scope.
+        let populated = project_root
+            .join(".cache")
+            .join("crorust")
+            .join("tools")
+            .join("jdk");
+        std::fs::create_dir_all(&populated).unwrap();
         assert_eq!(
             SessionExecutionContext::resolve_cache_dir(project_root, &config, &args),
             project_root.join(".cache").join("crorust")
         );
 
+        // Explicit manifest `cache_scope = "global"` overrides even a populated `.cache/crorust`.
         let mut cfg_global = ManifestConfig::default();
         cfg_global.toolchain.cache_scope = Some(CacheScope::Global);
         assert_eq!(

@@ -14,7 +14,7 @@ version_code = 1
 icon = "assets/icon_512.png"
 
 [toolchain]
-cache_scope = "project"
+cache_scope = "global"
 offline = false
 
 [android]

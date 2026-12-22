@@ -6,14 +6,14 @@ When cross-compiling, build performance and reproducibility depend on how toolch
 
 | Cache Scope | Location | Primary Use Case | Advantages |
 | :--- | :--- | :--- | :--- |
-| **Project-Local** *(Default)* | `<workspace_root>/.cache/crorust/` | Day-to-day development; CI uses `CRORUST_CACHE_DIR` for a single OS-independent path | Hermetic isolation: deleting the project folder cleans 100% of artifacts without leaving orphaned files on the host. |
-| **Global** | Linux: `~/.cache/crorust/`<br/>macOS: `~/Library/Caches/crorust/`<br/>Windows: `%LOCALAPPDATA%\crorust\` | Workstations with limited disk space | Shared toolchains across multiple projects; downloads JDK, NDK, and SDKs only once. |
+| **Global** *(Default)* | Linux: `~/.cache/crorust/`<br/>macOS: `~/Library/Caches/crorust/`<br/>Windows: `%LOCALAPPDATA%\crorust\` | Day-to-day local development across multiple projects | Shared toolchains across all projects on the machine; downloads JDK, NDK, and SDKs only once. Existing populated `.cache/crorust/` folders remain automatically reused as a backward-compatible fallback. |
+| **Project-Local** | `<workspace_root>/.cache/crorust/` | Strict per-project isolation; CI uses `CRORUST_CACHE_DIR` for a single OS-independent path | Hermetic isolation: deleting the project folder cleans 100% of artifacts without leaving orphaned files on the host. |
 
 To toggle between scopes, configure `[toolchain] cache_scope` in `manifest.toml` or pass the `--global-cache` or `--project-cache` CLI flag:
 
 ```sh
-# Force global cache usage for a single command
-crorust build --global-cache -p android
+# Force project-local cache usage for a single command
+crorust build --project-cache -p android
 ```
 
 ---

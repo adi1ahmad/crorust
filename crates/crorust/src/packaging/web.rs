@@ -12,20 +12,22 @@ pub fn has_trunk_project(project_root: &Path) -> bool {
     project_root.join("Trunk.toml").exists() || project_root.join("index.html").exists()
 }
 
-/// Locates the `trunk` executable on `PATH`, returning an actionable installation hint if missing.
+/// Locates the `trunk` executable on `PATH` or in `$CARGO_HOME/bin`, returning an actionable installation hint if missing.
 pub fn find_trunk_binary(action: &str) -> Result<PathBuf> {
-    which::which("trunk").map_err(|_| {
-        anyhow::anyhow!(
-            "{action} web applications requires `trunk` to be installed on PATH.\n\
-             Install via:\n\
-               cargo install trunk\n\
-             Or via your host package manager:\n\
-               Linux:   cargo install trunk\n\
-               macOS:   brew install trunk\n\
-               Windows: winget install trunk.trunk\n\
-             Or ensure Trunk.toml / index.html exists in the project root."
-        )
-    })
+    crate::toolchain::host_discovery::locate_trunk()
+        .map(|t| t.path)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{action} web applications requires `trunk` to be installed.\n\
+                 Install via:\n\
+                   crorust i --fix --platform web\n\
+                 Or directly:\n\
+                   cargo install trunk --locked\n\
+                 Or via your host package manager:\n\
+                   macOS:   brew install trunk\n\
+                   Windows: winget install trunk.trunk"
+            )
+        })
 }
 
 /// Default web static distribution directory under `<project_root>/.cache/web-static/dist`.

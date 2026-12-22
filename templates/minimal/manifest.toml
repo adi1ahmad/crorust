@@ -24,10 +24,11 @@ icon = "assets/icon.png"
 # Manages hermetic SDK downloading, caching scope, and network behavior.
 [toolchain]
 # Cache storage tier for downloaded SDKs, sysroots, and compilers:
-# - "project" (default): Stages tools in `<project>/.cache/crorust/`. Cleanly reclaims 100% of
-#                        disk space when the project directory is deleted.
-# - "global": Stages tools in `~/.cache/crorust/`. Recommended for CI runners or multi-project setups.
-cache_scope = "project"
+# - "global" (default): Stages tools once in the shared user cache (`~/.cache/crorust/` on Linux,
+#                       `~/Library/Caches/crorust/` on macOS, `%LOCALAPPDATA%\crorust\` on Windows)
+#                       so every project reuses the same toolchains without re-downloading.
+# - "project": Stages tools in `<project>/.cache/crorust/` for strict per-project isolation.
+cache_scope = "global"
 
 # Offline mode enforcement:
 # - false (default): Automatically downloads and verifies missing SDKs and sysroots via streaming SHA-256.

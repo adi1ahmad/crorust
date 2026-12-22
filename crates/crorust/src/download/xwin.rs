@@ -23,14 +23,28 @@ fn normalize_xwin_sdk_version(version: &str) -> &str {
 
 /// Builds the `xwin` invocation arguments used to splat the Windows SDK sysroot.
 ///
-/// Kept as a pure helper so unit tests can verify `--sdk-version` pinning and path wiring
-/// without executing `xwin` or touching the network.
+/// Kept as a pure helper so unit tests can verify `--sdk-version` pinning, path wiring,
+/// and Windows `--disable-symlinks` behavior without executing `xwin` or touching the network.
 pub(crate) fn build_xwin_splat_args(
     cache_download_dir: &Path,
     staging: &Path,
     sdk_version: &str,
 ) -> Vec<OsString> {
-    vec![
+    build_xwin_splat_args_for_os(
+        cache_download_dir,
+        staging,
+        sdk_version,
+        cfg!(target_os = "windows"),
+    )
+}
+
+pub(crate) fn build_xwin_splat_args_for_os(
+    cache_download_dir: &Path,
+    staging: &Path,
+    sdk_version: &str,
+    is_windows_host: bool,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
         "--accept-license".into(),
         "--arch".into(),
         "x86_64,aarch64".into(),
@@ -39,9 +53,16 @@ pub(crate) fn build_xwin_splat_args(
         "--cache-dir".into(),
         cache_download_dir.as_os_str().to_os_string(),
         "splat".into(),
-        "--output".into(),
-        staging.as_os_str().to_os_string(),
-    ]
+    ];
+    // On Windows NTFS (case-insensitive), convenience casing symlinks are unnecessary
+    // and fail with ERROR_PRIVILEGE_NOT_HELD (os error 1314) in non-elevated terminals
+    // without Developer Mode.
+    if is_windows_host {
+        args.push("--disable-symlinks".into());
+    }
+    args.push("--output".into());
+    args.push(staging.as_os_str().to_os_string());
+    args
 }
 
 pub struct XWinManager {
@@ -184,17 +205,29 @@ impl XWinManager {
         })
     }
 
-    fn ensure_xwin_binary(&self) -> Result<PathBuf> {
+    fn find_existing_xwin_binary() -> Option<PathBuf> {
         if let Ok(bin) = which::which("xwin") {
-            return Ok(bin);
+            return Some(bin);
         }
-
         let xwin_exe = crorust_common::host_executable_name("xwin");
+        if let Some(cargo_bin) = crate::toolchain::host_discovery::cargo_home_bin_dir() {
+            let cargo_xwin = cargo_bin.join(&xwin_exe);
+            if cargo_xwin.is_file() {
+                return Some(cargo_xwin);
+            }
+        }
         if let Some(home) = dirs::home_dir() {
             let cargo_xwin = home.join(".cargo").join("bin").join(&xwin_exe);
-            if cargo_xwin.exists() {
-                return Ok(cargo_xwin);
+            if cargo_xwin.is_file() {
+                return Some(cargo_xwin);
             }
+        }
+        None
+    }
+
+    fn ensure_xwin_binary(&self) -> Result<PathBuf> {
+        if let Some(bin) = Self::find_existing_xwin_binary() {
+            return Ok(bin);
         }
 
         if self.is_offline {
@@ -206,21 +239,23 @@ impl XWinManager {
 
         let lock_dir = self.target_dir.parent().unwrap_or_else(|| Path::new("."));
         super::atomic::with_tool_lock(lock_dir, ".xwin-bin", || {
-            if let Ok(bin) = which::which("xwin") {
+            if let Some(bin) = Self::find_existing_xwin_binary() {
                 return Ok(bin);
             }
-            if let Some(home) = dirs::home_dir() {
-                let cargo_xwin = home.join(".cargo").join("bin").join(&xwin_exe);
-                if cargo_xwin.exists() {
-                    return Ok(cargo_xwin);
-                }
-            }
+
+            std::fs::create_dir_all(&self.cache_download_dir)?;
 
             println!(
                 "==> `xwin` not found on PATH. Automatically installing xwin ({}) via cargo...",
                 XWIN_VERSION_REQ
             );
+            // Run `cargo install` outside any project directory and clear toolchain overrides
+            // so a local `rust-toolchain.toml` (e.g. nightly in showcase templates) does not
+            // interfere with installing `xwin`.
             let status = Command::new("cargo")
+                .current_dir(&self.cache_download_dir)
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .env_remove("CARGO_TARGET_DIR")
                 .args(["install", "xwin", "--locked", "--version", XWIN_VERSION_REQ])
                 .status()
                 .context("Failed to invoke `cargo install xwin`")?;
@@ -233,15 +268,8 @@ impl XWinManager {
                 );
             }
 
-            if let Ok(bin) = which::which("xwin") {
+            if let Some(bin) = Self::find_existing_xwin_binary() {
                 return Ok(bin);
-            }
-
-            if let Some(home) = dirs::home_dir() {
-                let cargo_xwin = home.join(".cargo").join("bin").join(&xwin_exe);
-                if cargo_xwin.exists() {
-                    return Ok(cargo_xwin);
-                }
             }
 
             bail!("`cargo install xwin` finished but `xwin` executable could not be located.");
@@ -276,7 +304,7 @@ mod tests {
     fn test_build_xwin_splat_args_pins_sdk_version_and_paths() {
         let cache = Path::new("/tmp/xwin-cache");
         let staging = Path::new("/tmp/windows-sdk-staging");
-        let args = build_xwin_splat_args(cache, staging, "10.0.22621.0");
+        let args = build_xwin_splat_args_for_os(cache, staging, "10.0.22621.0", false);
         let args: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -299,10 +327,40 @@ mod tests {
             .position(|a| a == "splat")
             .expect("splat subcommand must be present");
         assert!(sdk_idx < splat_idx, "--sdk-version must precede subcommand");
+        assert!(
+            !args.iter().any(|a| a == "--disable-symlinks"),
+            "non-Windows hosts should preserve case-folding symlinks"
+        );
         assert_eq!(
             args.get(splat_idx + 1).map(String::as_str),
             Some("--output")
         );
         assert_eq!(args[splat_idx + 2], staging.to_string_lossy().into_owned());
+    }
+
+    #[test]
+    fn test_build_xwin_splat_args_windows_disables_symlinks() {
+        let cache = Path::new(r"C:\cache\xwin");
+        let staging = Path::new(r"C:\cache\windows-sdk");
+        let args = build_xwin_splat_args_for_os(cache, staging, "10.0.22621.0", true);
+        let args: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let splat_idx = args
+            .iter()
+            .position(|a| a == "splat")
+            .expect("splat subcommand must be present");
+        assert_eq!(
+            args.get(splat_idx + 1).map(String::as_str),
+            Some("--disable-symlinks"),
+            "Windows hosts must pass --disable-symlinks immediately after splat: {args:?}"
+        );
+        assert_eq!(
+            args.get(splat_idx + 2).map(String::as_str),
+            Some("--output")
+        );
+        assert_eq!(args[splat_idx + 3], staging.to_string_lossy().into_owned());
     }
 }

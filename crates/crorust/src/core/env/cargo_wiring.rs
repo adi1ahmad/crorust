@@ -69,6 +69,18 @@ impl SessionExecutionContext {
         cargo: &mut CargoCompilationEnvironment,
         target: TargetCompilationUnit,
     ) -> Result<()> {
+        let has_explicit_sdk = self
+            .manifest_config()
+            .windows_platform_config()
+            .sdk
+            .is_some();
+        // Native Windows builds use the host MSVC toolchain directly unless the user
+        // explicitly pinned a custom `[windows].sdk` override. Attaching an xwin sysroot
+        // on native Windows forces `clang-cl` / `llvm-lib`, breaking fresh Rust+MSVC hosts
+        // that do not have LLVM installed.
+        if target.targets_current_host()? && !has_explicit_sdk {
+            return Ok(());
+        }
         let win_sdk = self.resolve_windows_sdk();
         if win_sdk.exists() {
             cargo.attach_windows_sdk_sysroot(&win_sdk, target)?;
@@ -81,6 +93,13 @@ impl SessionExecutionContext {
         cargo: &mut CargoCompilationEnvironment,
         target: TargetCompilationUnit,
     ) -> Result<()> {
+        let has_explicit_sdk = self.manifest_config().macos_platform_config().sdk.is_some();
+        if target.targets_current_host()? && !has_explicit_sdk {
+            cargo.append_linker_arg("-rpath");
+            cargo.append_linker_arg("@executable_path/../Frameworks");
+            cargo.append_linker_arg("-Wl,-headerpad,0x1000");
+            return Ok(());
+        }
         let mac_sdk = self.resolve_macos_sdk();
         if mac_sdk.exists() {
             let min_sys = self
@@ -91,6 +110,7 @@ impl SessionExecutionContext {
         } else {
             cargo.append_linker_arg("-rpath");
             cargo.append_linker_arg("@executable_path/../Frameworks");
+            cargo.append_linker_arg("-Wl,-headerpad,0x1000");
         }
         Ok(())
     }

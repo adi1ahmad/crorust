@@ -145,12 +145,12 @@ pub(super) fn execute_system_package_installation(
     Ok(())
 }
 
-pub(super) fn print_system_remediation_hints(missing: &[&str], nix_override: Option<bool>) {
-    if missing.is_empty() {
-        return;
-    }
-
-    let needs_llvm = missing.iter().any(|t| {
+pub(super) fn print_system_remediation_hints(
+    missing_core: &[&str],
+    missing_imobile: &[&str],
+    nix_override: Option<bool>,
+) {
+    let needs_llvm = missing_core.iter().any(|t| {
         matches!(
             *t,
             "clang"
@@ -164,52 +164,52 @@ pub(super) fn print_system_remediation_hints(missing: &[&str], nix_override: Opt
                 | "lldb-server"
         )
     });
-    let needs_imobile = missing.iter().any(|t| t.starts_with("idevice"));
+    let needs_imobile = !missing_imobile.is_empty() && !cfg!(target_os = "windows");
 
     if !needs_llvm && !needs_imobile {
         return;
     }
 
-    println!("\nSystem Package Remediation Suggestions:");
+    println!("\nOptional System Package Suggestions:");
+    if needs_llvm {
+        println!("  Note: System LLVM is NOT required for native desktop, Android, or Web builds.");
+        println!("        Install it only when cross-compiling to Linux (glibc), Windows, macOS, or iOS:");
+    }
     if cfg!(target_os = "linux") {
         if is_nix_managed(nix_override) {
-            println!("  NixOS / Nix: Run `nix develop` in the repository root to enter the hermetic devShell.");
+            println!("  NixOS / Nix:   Run `nix develop` in the repository root to enter the hermetic devShell.");
         } else if which::which("apt-get").is_ok() {
-            let mut pkgs = Vec::new();
             if needs_llvm {
-                pkgs.extend(["clang", "llvm", "lld", "lldb"]);
+                println!(
+                    "  Debian/Ubuntu (Cross-OS LLVM): sudo apt-get install clang llvm lld lldb"
+                );
             }
             if needs_imobile {
-                pkgs.extend(["libimobiledevice-utils", "ideviceinstaller"]);
+                println!("  Debian/Ubuntu (iOS USB):       sudo apt-get install libimobiledevice-utils ideviceinstaller");
             }
-            println!("  Debian/Ubuntu: sudo apt-get install {}", pkgs.join(" "));
         } else if which::which("dnf").is_ok() {
-            let mut pkgs = Vec::new();
             if needs_llvm {
-                pkgs.extend(["clang", "llvm", "lld", "lldb"]);
+                println!("  Fedora/RHEL (Cross-OS LLVM):   sudo dnf install clang llvm lld lldb");
             }
             if needs_imobile {
-                pkgs.extend(["libimobiledevice-utils", "ideviceinstaller"]);
+                println!("  Fedora/RHEL (iOS USB):         sudo dnf install libimobiledevice-utils ideviceinstaller");
             }
-            println!("  Fedora/RHEL:   sudo dnf install {}", pkgs.join(" "));
         } else if which::which("pacman").is_ok() {
-            let mut pkgs = Vec::new();
             if needs_llvm {
-                pkgs.extend(["clang", "llvm", "lld", "lldb"]);
+                println!("  Arch Linux (Cross-OS LLVM):    sudo pacman -S clang llvm lld lldb");
             }
             if needs_imobile {
-                pkgs.extend(["libimobiledevice", "ideviceinstaller"]);
+                println!("  Arch Linux (iOS USB):          sudo pacman -S libimobiledevice ideviceinstaller");
             }
-            println!("  Arch Linux:    sudo pacman -S {}", pkgs.join(" "));
         }
     } else if cfg!(target_os = "macos") {
         if needs_llvm {
-            println!("  macOS (LLVM):  xcode-select --install   OR   brew install llvm lld");
+            println!("  macOS (Cross-OS LLVM): brew install llvm lld");
         }
         if needs_imobile {
-            println!("  macOS (iOS):   brew install libimobiledevice ideviceinstaller");
+            println!("  macOS (iOS USB):       brew install libimobiledevice ideviceinstaller");
         }
     } else if cfg!(target_os = "windows") && needs_llvm {
-        println!("  Windows:       winget install LLVM.LLVM");
+        println!("  Windows (Cross-OS LLVM): winget install LLVM.LLVM");
     }
 }

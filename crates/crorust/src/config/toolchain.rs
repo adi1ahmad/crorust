@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CacheScope {
-    #[default]
     Project,
+    #[default]
     Global,
 }
 
@@ -17,7 +17,7 @@ impl std::str::FromStr for CacheScope {
             "project" | "local" => Ok(Self::Project),
             "global" | "shared" => Ok(Self::Global),
             unknown => anyhow::bail!(
-                "Invalid cache scope `{unknown}`. Supported values: `project` (default), `global`."
+                "Invalid cache scope `{unknown}`. Supported values: `global` (default), `project`."
             ),
         }
     }

@@ -62,10 +62,14 @@ impl LocalWorkstationHost {
     }
 
     pub fn lldb(&self, executable: &Path) -> Result<()> {
-        let status = Command::new("lldb")
+        let lldb_bin =
+            crate::cargo::tool_resolver::locate_readonly(&crate::cargo::tool_resolver::LLDB, &[])
+                .map(|t| t.path)
+                .unwrap_or_else(|| std::path::PathBuf::from("lldb"));
+        let status = Command::new(&lldb_bin)
             .arg(executable)
             .status()
-            .with_context(|| "Failed to spawn LLDB debugger")?;
+            .with_context(|| format!("Failed to spawn LLDB debugger (`{}`)", lldb_bin.display()))?;
         if !status.success() {
             bail!("LLDB session finished with exit code {:?}", status.code());
         }

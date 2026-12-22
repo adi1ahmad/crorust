@@ -1,0 +1,124 @@
+name: "Tier 3: Scaffolding E2E Smoke Test"
+description: "Verifies crorust template metadata, scaffolding, identifier substitution, cargo check, and template self-check for a single host OS."
+
+inputs:
+  os:
+    description: "Runner OS identifier used in the Cargo cache key (e.g. ubuntu-24.04, macos-15, windows-2025)"
+    required: true
+  artifact:
+    description: "Tier 2 CLI artifact name to download (e.g. crorust-linux-x64)"
+    required: true
+  bin:
+    description: "Compiled executable filename (crorust or crorust.exe)"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Optimize Windows File I/O (Disable Defender Scanning)
+      if: runner.os == 'Windows'
+      uses: ./.github/actions/setup-windows-defender
+
+    - name: Download crorust CLI artifact
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        name: ${{ inputs.artifact }}
+        path: bin
+
+    - name: Ensure crorust binary is executable
+      if: runner.os != 'Windows'
+      shell: bash
+      run: chmod +x bin/crorust
+
+    - name: Install stable Rust toolchain (zero nightly required for minimal template)
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: stable
+        targets: wasm32-unknown-unknown
+
+    - name: Configure Cargo Cache for Minimal Template
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      with:
+        workspaces: |
+          . -> .cache/target
+          templates/minimal -> .cache/target
+        shared-key: "template-minimal-v2-${{ inputs.os }}"
+        cache-on-failure: false
+        save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
+
+    - name: Install Linux Desktop Dependencies (Wayland, X11, XKB)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          clang \
+          lld \
+          squashfs-tools \
+          libasound2-dev \
+          libudev-dev \
+          libwayland-dev \
+          libx11-dev \
+          libxkbcommon-dev \
+          libxkbcommon-x11-0
+
+    - name: Inspect embedded template metadata (crorust template info)
+      shell: bash
+      run: |
+        "./bin/${{ inputs.bin }}" template info
+        "./bin/${{ inputs.bin }}" template info --template showcase
+
+    - name: Scaffold new application with crorust template init (default minimal)
+      shell: bash
+      run: |
+        SANDBOX="$RUNNER_TEMP/e2e_sandbox"
+        mkdir -p "$SANDBOX"
+        echo "APP=$SANDBOX/smoke_test_app" >> "$GITHUB_ENV"
+        "./bin/${{ inputs.bin }}" template init "$SANDBOX/smoke_test_app"
+
+    - name: Verify Substituted Identifiers & Preserved Comments in Scaffolded Minimal Project
+      shell: bash
+      run: |
+        echo "Verifying substituted identifiers in $APP..."
+        grep -q 'name = "smoke-test-app"' "$APP/Cargo.toml"
+        grep -q 'package = "smoke-test-app"' "$APP/manifest.toml"
+        grep -q 'name = "smoke_test_app"' "$APP/manifest.toml"
+        grep -q 'label = "Smoke Test App"' "$APP/manifest.toml"
+        grep -q 'package com.example.smoke_test_app' "$APP/kotlin/MainActivity.kt"
+        grep -q 'System.loadLibrary("smoke_test_app")' "$APP/kotlin/MainActivity.kt"
+        grep -q '^# name = "com.example.minimal.MainActivity"' "$APP/manifest.toml"
+        echo "All minimal template identifiers substituted and comments preserved."
+
+    - name: Verify Scaffolded Minimal App Compilation (cargo check --locked)
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          export RUSTFLAGS="-C linker=rust-lld.exe"
+        fi
+        cd "$APP"
+        cargo check --locked
+
+    - name: Verify Reference Minimal Template Self-Check (crorust template check)
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          export RUSTFLAGS="-C linker=rust-lld.exe"
+        fi
+        "./bin/${{ inputs.bin }}" template check
+
+    - name: Smoke-package scaffolded minimal app as Linux AppImage
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        ./bin/crorust build --project "$APP" --platform linux --arch x64
+
+    - name: Verify --template showcase scaffolding & identifier substitution
+      shell: bash
+      run: |
+        SHOWCASE_APP="$RUNNER_TEMP/e2e_sandbox/showcase_smoke_app"
+        "./bin/${{ inputs.bin }}" template init "$SHOWCASE_APP" --template showcase
+        grep -q 'name = "showcase-smoke-app"' "$SHOWCASE_APP/Cargo.toml"
+        grep -q 'package = "showcase-smoke-app"' "$SHOWCASE_APP/manifest.toml"
+        grep -q 'package com.example.showcase_smoke_app' "$SHOWCASE_APP/kotlin/MainActivity.kt"

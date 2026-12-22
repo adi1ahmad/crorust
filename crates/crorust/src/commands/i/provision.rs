@@ -1,7 +1,9 @@
-use super::IArgs;
+use super::{IArgs, InfoPlatformScope};
 use crate::config::{ManifestConfig, WindowsPlatformConfig};
 use crate::core::target::{TargetArch, TargetPlatform};
+use crate::download::apple_discovery::AppleSdkDiscovery;
 use crate::toolchain::catalog::ToolCatalog;
+use crate::toolchain::host_discovery::{detect_host_windows_sdk, locate_trunk};
 use crate::toolchain::manager::ToolManager;
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -25,7 +27,170 @@ pub const UNIVERSAL_TARGET_TRIPLES: &[&str] = &[
     "aarch64-unknown-linux-gnu",
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",
+    "wasm32-unknown-unknown",
 ];
+
+/// Normalizes `--platform` arguments into the effective platform set.
+/// An empty list or `All` activates every platform supported on the current host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ActivePlatforms {
+    pub android: bool,
+    pub windows: bool,
+    pub linux: bool,
+    pub macos: bool,
+    pub ios: bool,
+    pub web: bool,
+    pub explicit_web: bool,
+    pub all: bool,
+}
+
+impl ActivePlatforms {
+    pub(super) fn from_scopes(scopes: &[InfoPlatformScope]) -> Self {
+        let all = scopes.is_empty() || scopes.contains(&InfoPlatformScope::All);
+        if all {
+            Self {
+                android: true,
+                windows: true,
+                linux: true,
+                macos: true,
+                ios: true,
+                web: true,
+                explicit_web: false,
+                all: true,
+            }
+        } else {
+            Self {
+                android: scopes.contains(&InfoPlatformScope::Android),
+                windows: scopes.contains(&InfoPlatformScope::Windows),
+                linux: scopes.contains(&InfoPlatformScope::Linux),
+                macos: scopes.contains(&InfoPlatformScope::Macos),
+                ios: scopes.contains(&InfoPlatformScope::Ios),
+                web: scopes.contains(&InfoPlatformScope::Web),
+                explicit_web: scopes.contains(&InfoPlatformScope::Web),
+                all: false,
+            }
+        }
+    }
+}
+
+/// Computes the Rustup target triples to install for the selected platform scope(s).
+pub(super) fn resolve_rustup_targets_for_platforms(
+    host_triple: &'static str,
+    host_platform: TargetPlatform,
+    scopes: &[InfoPlatformScope],
+) -> Vec<&'static str> {
+    let active = ActivePlatforms::from_scopes(scopes);
+    let mut triples = vec![host_triple];
+    let mut push = |t: &'static str| {
+        if !triples.contains(&t) {
+            triples.push(t);
+        }
+    };
+
+    if active.all {
+        for &t in UNIVERSAL_TARGET_TRIPLES {
+            // Skip iOS Simulator targets on non-macOS hosts unless explicitly requested.
+            if host_platform != TargetPlatform::Macos
+                && (t == "aarch64-apple-ios-sim" || t == "x86_64-apple-ios")
+            {
+                continue;
+            }
+            push(t);
+        }
+        return triples;
+    }
+
+    if active.android {
+        push("aarch64-linux-android");
+        push("x86_64-linux-android");
+    }
+    if active.windows {
+        push("x86_64-pc-windows-msvc");
+        push("aarch64-pc-windows-msvc");
+    }
+    if active.linux {
+        push("x86_64-unknown-linux-gnu");
+        push("aarch64-unknown-linux-gnu");
+        push("x86_64-unknown-linux-musl");
+        push("aarch64-unknown-linux-musl");
+    }
+    if active.macos {
+        push("aarch64-apple-darwin");
+        push("x86_64-apple-darwin");
+    }
+    if active.ios {
+        push("aarch64-apple-ios");
+        if host_platform == TargetPlatform::Macos {
+            push("aarch64-apple-ios-sim");
+            push("x86_64-apple-ios");
+        }
+    }
+    if active.web {
+        push("wasm32-unknown-unknown");
+    }
+
+    triples
+}
+
+/// Pure provisioning plan used both by `provision_managed_tools` and unit tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ProvisionPlan {
+    pub android_toolchain: bool,
+    pub android_compile_sdk: u32,
+    pub include_gradle: bool,
+    pub windows_sdk: bool,
+    pub macos_sdk: bool,
+    pub ios_sdk: bool,
+    pub ios_simulator_sdk: bool,
+    pub linux_sysroot_x64: bool,
+    pub linux_sysroot_arm64: bool,
+    pub install_trunk: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_provisioning_steps(
+    host_platform: TargetPlatform,
+    host_arch: TargetArch,
+    scopes: &[InfoPlatformScope],
+    manifest: Option<&ManifestConfig>,
+    force_xwin: bool,
+    include_gradle_flag: bool,
+    has_host_windows_sdk: bool,
+    has_host_macos_sdk: bool,
+    has_host_ios_sdk: bool,
+) -> ProvisionPlan {
+    let active = ActivePlatforms::from_scopes(scopes);
+    let android_cfg = manifest.map(|m| m.android_platform_config());
+    let android_compile_sdk = android_cfg
+        .map(|a| a.resolved_sdk_levels().compile_sdk)
+        .unwrap_or(35);
+    let manifest_uses_gradle = android_cfg.is_some_and(|a| a.use_gradle());
+
+    let windows_sdk = active.windows
+        && (force_xwin || host_platform != TargetPlatform::Windows || !has_host_windows_sdk);
+    let macos_sdk = active.macos && (host_platform != TargetPlatform::Macos || !has_host_macos_sdk);
+    let ios_sdk = active.ios && (host_platform != TargetPlatform::Macos || !has_host_ios_sdk);
+    // iOS Simulator only runs on macOS; never attempt to provision it on Windows/Linux.
+    let ios_simulator_sdk = active.ios && host_platform == TargetPlatform::Macos;
+
+    let linux_sysroot_x64 =
+        active.linux && !(host_platform == TargetPlatform::Linux && host_arch == TargetArch::X64);
+    let linux_sysroot_arm64 =
+        active.linux && !(host_platform == TargetPlatform::Linux && host_arch == TargetArch::Arm64);
+
+    ProvisionPlan {
+        android_toolchain: active.android,
+        android_compile_sdk,
+        include_gradle: active.android && (include_gradle_flag || manifest_uses_gradle),
+        windows_sdk,
+        macos_sdk,
+        ios_sdk,
+        ios_simulator_sdk,
+        linux_sysroot_x64,
+        linux_sysroot_arm64,
+        install_trunk: active.explicit_web,
+    }
+}
 
 pub(super) fn ensure_rustup_targets(triples: &[&str]) -> Result<Vec<String>> {
     if which::which("rustup").is_err() {
@@ -54,7 +219,9 @@ pub(super) fn ensure_rustup_targets(triples: &[&str]) -> Result<Vec<String>> {
             if status.success() {
                 newly_added.push(triple.to_string());
             } else {
-                println!("  [i --fix] Warning: `rustup target add {triple}` exited with non-zero status.");
+                println!(
+                    "  [i --fix] Warning: `rustup target add {triple}` exited with non-zero status."
+                );
             }
         }
     }
@@ -89,7 +256,9 @@ pub(super) fn ensure_rustup_components(components: &[&str]) -> Result<Vec<String
             if status.success() {
                 newly_added.push(comp.to_string());
             } else {
-                println!("  [i --fix] Warning: `rustup component add {comp}` exited with non-zero status.");
+                println!(
+                    "  [i --fix] Warning: `rustup component add {comp}` exited with non-zero status."
+                );
             }
         }
     }
@@ -163,9 +332,6 @@ pub(super) fn provision_artifact_with_verification(
     );
     let _ = std::io::stdout().flush();
 
-    // A catalog entry without a URL has nothing to download (host-provided,
-    // e.g. the iOS Simulator SDK from Xcode). Trying anyway only produced
-    // "relative URL without a base".
     if artifact.url.is_empty() {
         let why =
             "no download source; provided by the host (Xcode) or set an SDK path in the manifest";
@@ -190,16 +356,45 @@ pub(super) fn provision_artifact_with_verification(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn provision_managed_tools(
     cache_root: &Path,
     host_triple: &str,
     mirror: Option<String>,
     windows_sdk_version: &str,
+    scopes: &[InfoPlatformScope],
+    manifest: Option<&ManifestConfig>,
+    force_xwin: bool,
+    include_gradle: bool,
     allow_partial: bool,
 ) -> Result<()> {
     let host_platform = TargetPlatform::detect_host()?;
     let host_arch = TargetArch::detect_host()?;
     let mgr = ToolManager::with_cache_dir(cache_root.to_path_buf(), host_triple, mirror, false)?;
+
+    let host_win_sdk = detect_host_windows_sdk();
+    let host_mac_sdk = if host_platform == TargetPlatform::Macos {
+        AppleSdkDiscovery::locate_macos_sdk()
+    } else {
+        None
+    };
+    let host_ios_sdk = if host_platform == TargetPlatform::Macos {
+        AppleSdkDiscovery::locate_ios_device_sdk()
+    } else {
+        None
+    };
+
+    let plan = plan_provisioning_steps(
+        host_platform,
+        host_arch,
+        scopes,
+        manifest,
+        force_xwin,
+        include_gradle,
+        host_win_sdk.is_some(),
+        host_mac_sdk.is_some(),
+        host_ios_sdk.is_some(),
+    );
 
     println!(
         "\n  [i --fix] Provisioning hermetic compilers & tools into {}...",
@@ -208,61 +403,89 @@ pub(super) fn provision_managed_tools(
 
     let mut report = ProvisioningReport::default();
 
-    // 1. Managed Compilers & Bytecode Tools
-    if let Some(jdk) = ToolCatalog::get_jdk(host_platform, host_arch) {
-        provision_artifact_with_verification(&mgr, &jdk, "JDK 17", &mut report);
-    }
-    if let Some(kotlin) = ToolCatalog::get_kotlinc("2.1.0") {
-        provision_artifact_with_verification(&mgr, &kotlin, "Kotlin Compiler", &mut report);
-    }
-    if let Some(r8) = ToolCatalog::get_r8("9.5.26") {
-        provision_artifact_with_verification(&mgr, &r8, "Android D8/R8 Dexer", &mut report);
-    }
-    if let Some(pt) = ToolCatalog::get_platform_tools(host_platform) {
-        provision_artifact_with_verification(
-            &mgr,
-            &pt,
-            "Android Platform Tools (ADB)",
-            &mut report,
-        );
-    }
-    if let Some(gradle) = ToolCatalog::get_gradle("8.7") {
-        provision_artifact_with_verification(&mgr, &gradle, "Gradle 8.7", &mut report);
-    }
-    if let Some(desugar) = ToolCatalog::get_desugar_jdk_libs("2.1.4") {
-        provision_artifact_with_verification(
-            &mgr,
-            &desugar,
-            "Android Desugar JDK Libs",
-            &mut report,
-        );
-    }
-    if let Some(desugar_cfg) = ToolCatalog::get_desugar_jdk_libs_config("2.1.4") {
-        provision_artifact_with_verification(
-            &mgr,
-            &desugar_cfg,
-            "Android Desugar Config",
-            &mut report,
-        );
+    // 1. Android Toolchain & Platform SDK
+    if plan.android_toolchain {
+        if let Some(jdk) = ToolCatalog::get_jdk(host_platform, host_arch) {
+            provision_artifact_with_verification(&mgr, &jdk, "JDK 17", &mut report);
+        }
+        if let Some(kotlin) = ToolCatalog::get_kotlinc("2.1.0") {
+            provision_artifact_with_verification(&mgr, &kotlin, "Kotlin Compiler", &mut report);
+        }
+        if let Some(r8) = ToolCatalog::get_r8("9.5.26") {
+            provision_artifact_with_verification(&mgr, &r8, "Android D8/R8 Dexer", &mut report);
+        }
+        if let Some(pt) = ToolCatalog::get_platform_tools(host_platform) {
+            provision_artifact_with_verification(
+                &mgr,
+                &pt,
+                "Android Platform Tools (ADB)",
+                &mut report,
+            );
+        }
+        if plan.include_gradle {
+            if let Some(gradle) = ToolCatalog::get_gradle("8.7") {
+                provision_artifact_with_verification(&mgr, &gradle, "Gradle 8.7", &mut report);
+            }
+        }
+        if let Some(desugar) = ToolCatalog::get_desugar_jdk_libs("2.1.4") {
+            provision_artifact_with_verification(
+                &mgr,
+                &desugar,
+                "Android Desugar JDK Libs",
+                &mut report,
+            );
+        }
+        if let Some(desugar_cfg) = ToolCatalog::get_desugar_jdk_libs_config("2.1.4") {
+            provision_artifact_with_verification(
+                &mgr,
+                &desugar_cfg,
+                "Android Desugar Config",
+                &mut report,
+            );
+        }
+
+        let ndk = ToolCatalog::get_ndk();
+        provision_artifact_with_verification(&mgr, &ndk, "Android NDK", &mut report);
+
+        if let Some(platform_art) = ToolCatalog::get_android_platform(plan.android_compile_sdk) {
+            let dest_dir = cache_root
+                .join("Android.sdk")
+                .join("platforms")
+                .join(format!("android-{}", plan.android_compile_sdk));
+            let title = format!("Android Platform API {}", plan.android_compile_sdk);
+            print!("  [i --fix] Provisioning {title} (android.jar)... ");
+            let _ = std::io::stdout().flush();
+            match mgr.ensure_tool_to_dir(&platform_art, &dest_dir) {
+                Ok(dir) => {
+                    println!("\x1b[32m✓ ready at {}\x1b[0m", dir.display());
+                    report.succeeded.push((title, dir));
+                }
+                Err(err) => {
+                    println!("\x1b[31m✗ failed ({err:#})\x1b[0m");
+                    report.failed.push((title, format!("{err:#}")));
+                }
+            }
+        }
     }
 
     // 2. Cross-Target Managed Sysroots & SDKs
-    println!("\n  [i --fix] Provisioning cross-compilation target sysroots...");
+    let active = ActivePlatforms::from_scopes(scopes);
+    let any_sysroot_stage = active.windows || active.macos || active.ios || active.linux;
+    if any_sysroot_stage {
+        println!("\n  [i --fix] Provisioning cross-compilation target sysroots...");
+    }
 
-    let ndk = ToolCatalog::get_ndk();
-    provision_artifact_with_verification(&mgr, &ndk, "Android NDK", &mut report);
-
-    let sysroot_names = [
-        ("Windows.sdk", "Windows SDK"),
-        ("MacOSX.sdk", "macOS SDK"),
-        ("iPhoneOS.sdk", "iOS Device SDK"),
-        ("iPhoneSimulator.sdk", "iOS Simulator SDK"),
-        ("Linux.sysroot-x86_64", "Linux Sysroot x86_64"),
-        ("Linux.sysroot-aarch64", "Linux Sysroot aarch64"),
-    ];
-
-    for (sdk_key, sdk_title) in sysroot_names {
-        if sdk_key == "Windows.sdk" {
+    if active.windows {
+        if !plan.windows_sdk {
+            if let Some(host_win) = &host_win_sdk {
+                let why = format!(
+                    "host Visual Studio MSVC / Windows Kits {} already installed (pass --force-xwin to also cache cross-sysroot)",
+                    host_win.sdk_version
+                );
+                println!("  [i --fix] Windows SDK... \x1b[32m✓ ready ({why})\x1b[0m");
+                report.skipped.push(("Windows SDK".to_string(), why));
+            }
+        } else {
             let xwin_mgr = crate::toolchain::xwin::XWinManager::with_cache_dir(
                 cache_root,
                 windows_sdk_version,
@@ -273,21 +496,33 @@ pub(super) fn provision_managed_tools(
             match xwin_mgr.ensure_sysroot() {
                 Ok(sdk_dir) => {
                     println!("\x1b[32m✓ ready at {}\x1b[0m", sdk_dir.display());
-                    report.succeeded.push((sdk_title.to_string(), sdk_dir));
+                    report.succeeded.push(("Windows SDK".to_string(), sdk_dir));
                 }
                 Err(e) => {
                     println!("\x1b[31m✗ failed ({})\x1b[0m", e);
-                    report.failed.push((sdk_title.to_string(), e.to_string()));
+                    report
+                        .failed
+                        .push(("Windows SDK".to_string(), e.to_string()));
                 }
             }
-        } else if sdk_key == "MacOSX.sdk" {
+        }
+    }
+
+    if active.macos {
+        if !plan.macos_sdk {
+            if let Some(sdk) = &host_mac_sdk {
+                let why = format!("host Apple SDK already installed at {}", sdk.display());
+                println!("  [i --fix] macOS SDK... \x1b[32m✓ ready ({why})\x1b[0m");
+                report.skipped.push(("macOS SDK".to_string(), why));
+            }
+        } else {
             let dest_dir = cache_root.join("sysroots").join("MacOSX.sdk").join("14.0");
             if dest_dir.join(".complete").exists() {
                 println!(
                     "  [i --fix] Provisioning macOS SDK (v14.0)... \x1b[32m✓ ready at {}\x1b[0m",
                     dest_dir.display()
                 );
-                report.succeeded.push((sdk_title.to_string(), dest_dir));
+                report.succeeded.push(("macOS SDK".to_string(), dest_dir));
             } else {
                 print!("  [i --fix] Provisioning macOS SDK (v14.0)... ");
                 let _ = std::io::stdout().flush();
@@ -296,16 +531,135 @@ pub(super) fn provision_managed_tools(
                 ) {
                     Ok(()) => {
                         println!("\x1b[32m✓ ready at {}\x1b[0m", dest_dir.display());
-                        report.succeeded.push((sdk_title.to_string(), dest_dir));
+                        report.succeeded.push(("macOS SDK".to_string(), dest_dir));
                     }
                     Err(e) => {
                         println!("\x1b[31m✗ failed ({})\x1b[0m", e);
-                        report.failed.push((sdk_title.to_string(), e.to_string()));
+                        report.failed.push(("macOS SDK".to_string(), e.to_string()));
                     }
                 }
             }
-        } else if let Some(sysroot) = ToolCatalog::get_sysroot(sdk_key) {
-            provision_artifact_with_verification(&mgr, &sysroot, sdk_title, &mut report);
+        }
+    }
+
+    if active.ios {
+        if !plan.ios_sdk {
+            if let Some(sdk) = &host_ios_sdk {
+                let why = format!(
+                    "host Xcode iPhoneOS SDK already installed at {}",
+                    sdk.display()
+                );
+                println!("  [i --fix] iOS Device SDK... \x1b[32m✓ ready ({why})\x1b[0m");
+                report.skipped.push(("iOS Device SDK".to_string(), why));
+            }
+        } else if let Some(sysroot) = ToolCatalog::get_sysroot("iPhoneOS.sdk") {
+            provision_artifact_with_verification(&mgr, &sysroot, "iOS Device SDK", &mut report);
+        }
+
+        if plan.ios_simulator_sdk {
+            if let Some(sim_sdk) = AppleSdkDiscovery::locate_ios_simulator_sdk() {
+                let why = format!(
+                    "host Xcode iOS Simulator SDK already installed at {}",
+                    sim_sdk.display()
+                );
+                println!("  [i --fix] iOS Simulator SDK... \x1b[32m✓ ready ({why})\x1b[0m");
+                report.skipped.push(("iOS Simulator SDK".to_string(), why));
+            } else if let Some(sysroot) = ToolCatalog::get_sysroot("iPhoneSimulator.sdk") {
+                provision_artifact_with_verification(
+                    &mgr,
+                    &sysroot,
+                    "iOS Simulator SDK",
+                    &mut report,
+                );
+            }
+        } else {
+            let why = format!("macOS only (skipped on {host_platform})");
+            report.skipped.push(("iOS Simulator SDK".to_string(), why));
+        }
+    }
+
+    if active.linux {
+        if plan.linux_sysroot_x64 {
+            if let Some(sysroot) = ToolCatalog::get_sysroot("Linux.sysroot-x86_64") {
+                provision_artifact_with_verification(
+                    &mgr,
+                    &sysroot,
+                    "Linux Sysroot x86_64",
+                    &mut report,
+                );
+            }
+        } else {
+            report.skipped.push((
+                "Linux Sysroot x86_64".to_string(),
+                "native Linux x64 host".to_string(),
+            ));
+        }
+
+        if plan.linux_sysroot_arm64 {
+            if let Some(sysroot) = ToolCatalog::get_sysroot("Linux.sysroot-aarch64") {
+                provision_artifact_with_verification(
+                    &mgr,
+                    &sysroot,
+                    "Linux Sysroot aarch64",
+                    &mut report,
+                );
+            }
+        } else {
+            report.skipped.push((
+                "Linux Sysroot aarch64".to_string(),
+                "native Linux arm64 host".to_string(),
+            ));
+        }
+    }
+
+    // 3. Web (WASM / trunk)
+    if active.web {
+        if let Some(trunk) = locate_trunk() {
+            println!(
+                "  [i --fix] Web bundler (trunk)... \x1b[32m✓ ready at {}\x1b[0m",
+                trunk.path.display()
+            );
+            report
+                .succeeded
+                .push(("Web Bundler (trunk)".to_string(), trunk.path));
+        } else if plan.install_trunk {
+            print!("  [i --fix] Installing `trunk` via `cargo install trunk --locked`... ");
+            let _ = std::io::stdout().flush();
+            let dl_dir = cache_root.join("download");
+            let _ = std::fs::create_dir_all(&dl_dir);
+            let status = Command::new("cargo")
+                .current_dir(&dl_dir)
+                .env_remove("RUSTUP_TOOLCHAIN")
+                .env_remove("CARGO_TARGET_DIR")
+                .args(["install", "trunk", "--locked"])
+                .status();
+            match status {
+                Ok(s) if s.success() => {
+                    let path = locate_trunk()
+                        .map(|t| t.path)
+                        .unwrap_or_else(|| PathBuf::from("trunk"));
+                    println!("\x1b[32m✓ ready at {}\x1b[0m", path.display());
+                    report
+                        .succeeded
+                        .push(("Web Bundler (trunk)".to_string(), path));
+                }
+                Ok(s) => {
+                    let msg = format!("cargo install trunk exited with status {s}");
+                    println!("\x1b[31m✗ failed ({msg})\x1b[0m");
+                    report.failed.push(("Web Bundler (trunk)".to_string(), msg));
+                }
+                Err(err) => {
+                    println!("\x1b[31m✗ failed ({err})\x1b[0m");
+                    report
+                        .failed
+                        .push(("Web Bundler (trunk)".to_string(), err.to_string()));
+                }
+            }
+        } else {
+            report.skipped.push((
+                "Web Bundler (trunk)".to_string(),
+                "run `crorust i --fix --platform web` or `cargo install trunk --locked` when targeting Web".to_string(),
+            ));
         }
     }
 
@@ -316,7 +670,10 @@ pub(super) fn provision_managed_tools(
         report.succeeded.len()
     );
     if !report.skipped.is_empty() {
-        println!("    - Skipped: {} tools", report.skipped.len());
+        println!(
+            "    - Skipped / host-provided: {} tools",
+            report.skipped.len()
+        );
         for (name, why) in &report.skipped {
             println!("       - {}: {}", name, why);
         }
@@ -358,5 +715,144 @@ sdk_version = "10.0.19041.0"
         )
         .unwrap();
         assert_eq!(resolve_windows_sdk_version(Some(&manifest)), "10.0.19041.0");
+    }
+
+    #[test]
+    fn test_resolve_rustup_targets_for_platforms_scoping() {
+        let android = resolve_rustup_targets_for_platforms(
+            "x86_64-pc-windows-msvc",
+            TargetPlatform::Windows,
+            &[InfoPlatformScope::Android],
+        );
+        assert!(android.contains(&"x86_64-pc-windows-msvc"));
+        assert!(android.contains(&"aarch64-linux-android"));
+        assert!(android.contains(&"x86_64-linux-android"));
+        assert!(!android.contains(&"aarch64-apple-darwin"));
+        assert!(!android.contains(&"wasm32-unknown-unknown"));
+
+        let web = resolve_rustup_targets_for_platforms(
+            "x86_64-unknown-linux-gnu",
+            TargetPlatform::Linux,
+            &[InfoPlatformScope::Web],
+        );
+        assert_eq!(
+            web,
+            vec!["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"]
+        );
+
+        let all_win = resolve_rustup_targets_for_platforms(
+            "x86_64-pc-windows-msvc",
+            TargetPlatform::Windows,
+            &[],
+        );
+        assert!(all_win.contains(&"wasm32-unknown-unknown"));
+        assert!(
+            !all_win.contains(&"aarch64-apple-ios-sim"),
+            "iOS simulator triples should be omitted on non-macOS hosts"
+        );
+    }
+
+    #[test]
+    fn test_plan_provisioning_steps_scoped_and_host_aware() {
+        // Windows host with native VS/Windows SDK scoping to `--platform android`
+        let android_plan = plan_provisioning_steps(
+            TargetPlatform::Windows,
+            TargetArch::X64,
+            &[InfoPlatformScope::Android],
+            None,
+            false,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(android_plan.android_toolchain);
+        assert_eq!(android_plan.android_compile_sdk, 35);
+        assert!(!android_plan.include_gradle);
+        assert!(!android_plan.windows_sdk);
+        assert!(!android_plan.macos_sdk);
+        assert!(!android_plan.ios_sdk);
+        assert!(!android_plan.ios_simulator_sdk);
+        assert!(!android_plan.linux_sysroot_x64);
+        assert!(!android_plan.install_trunk);
+
+        // Windows host with native VS/Windows SDK running `--fix` (all): skips xwin & iOS sim
+        let all_win = plan_provisioning_steps(
+            TargetPlatform::Windows,
+            TargetArch::X64,
+            &[],
+            None,
+            false,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(!all_win.windows_sdk);
+        assert!(!all_win.ios_simulator_sdk);
+        assert!(all_win.macos_sdk);
+        assert!(all_win.linux_sysroot_x64);
+        assert!(!all_win.install_trunk);
+
+        // `--force-xwin` forces Windows SDK download even on Windows host
+        let forced = plan_provisioning_steps(
+            TargetPlatform::Windows,
+            TargetArch::X64,
+            &[InfoPlatformScope::Windows],
+            None,
+            true,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(forced.windows_sdk);
+
+        // macOS host with Xcode/CLT skips MacOSX.sdk and iPhoneOS.sdk
+        let all_mac = plan_provisioning_steps(
+            TargetPlatform::Macos,
+            TargetArch::Arm64,
+            &[],
+            None,
+            false,
+            false,
+            false,
+            true,
+            true,
+        );
+        assert!(!all_mac.macos_sdk);
+        assert!(!all_mac.ios_sdk);
+        assert!(all_mac.ios_simulator_sdk);
+        assert!(all_mac.windows_sdk);
+
+        // Linux x64 host skips x86_64 sysroot but keeps aarch64 sysroot
+        let lin_plan = plan_provisioning_steps(
+            TargetPlatform::Linux,
+            TargetArch::X64,
+            &[InfoPlatformScope::Linux],
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(!lin_plan.linux_sysroot_x64);
+        assert!(lin_plan.linux_sysroot_arm64);
+
+        // Explicit `--platform web` installs trunk
+        let web_plan = plan_provisioning_steps(
+            TargetPlatform::Linux,
+            TargetArch::X64,
+            &[InfoPlatformScope::Web],
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(web_plan.install_trunk);
+        assert!(!web_plan.android_toolchain);
     }
 }

@@ -13,6 +13,7 @@ pub struct CargoCompilationEnvironment {
     pub(super) rust_compiler_flags: Vec<String>,
     pub(super) shim_dir: PathBuf,
     pub(super) output_dir: PathBuf,
+    pub(super) extra_path_dirs: Vec<PathBuf>,
 }
 
 impl CargoCompilationEnvironment {
@@ -79,12 +80,32 @@ impl CargoCompilationEnvironment {
             rust_compiler_flags: Vec::new(),
             shim_dir: tool_resolver::default_shim_dir(),
             output_dir: output_dir.to_path_buf(),
+            extra_path_dirs: Vec::new(),
         })
     }
 
     pub fn with_shim_dir(mut self, shim_dir: PathBuf) -> Self {
         self.shim_dir = shim_dir;
         self
+    }
+
+    /// Registers a directory to be prepended to the Cargo subprocess `PATH` so
+    /// tools installed in standard host locations (e.g. `C:\Program Files\LLVM\bin`,
+    /// Homebrew keg-only `/opt/homebrew/opt/llvm/bin` and `/opt/homebrew/opt/lld/bin`)
+    /// are visible to `clang`, `cc-rs`, and `rustc` without manual `PATH` edits.
+    pub fn prepend_path_dir(&mut self, dir: PathBuf) {
+        let clean = dunce::simplified(&dir).to_path_buf();
+        if clean.is_dir() && !self.extra_path_dirs.contains(&clean) {
+            self.extra_path_dirs.push(clean);
+        }
+    }
+
+    fn record_tool_parent_dir(&mut self, tool_path: &Path) {
+        if let Some(parent) = tool_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                self.prepend_path_dir(parent.to_path_buf());
+            }
+        }
     }
 
     /// `extra_dirs` are searched for LLVM binaries when they are not on `PATH`
@@ -96,12 +117,35 @@ impl CargoCompilationEnvironment {
     ) -> Result<()> {
         let shim_dir = self.shim_dir.clone();
         let archiver = tool_resolver::resolve(&tool_resolver::LLVM_AR, extra_dirs, &shim_dir)?;
-        let c_compiler = tool_resolver::resolve(&tool_resolver::CLANG, extra_dirs, &shim_dir)
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "clang".to_string());
-        let cxx_compiler = tool_resolver::resolve(&tool_resolver::CLANG_CXX, extra_dirs, &shim_dir)
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| "clang++".to_string());
+        self.record_tool_parent_dir(&archiver);
+
+        let c_compiler_path = tool_resolver::resolve(&tool_resolver::CLANG, extra_dirs, &shim_dir);
+        let c_compiler = match &c_compiler_path {
+            Ok(p) => {
+                self.record_tool_parent_dir(p);
+                p.to_string_lossy().to_string()
+            }
+            Err(_) => "clang".to_string(),
+        };
+        let cxx_compiler_path =
+            tool_resolver::resolve(&tool_resolver::CLANG_CXX, extra_dirs, &shim_dir);
+        let cxx_compiler = match &cxx_compiler_path {
+            Ok(p) => {
+                self.record_tool_parent_dir(p);
+                p.to_string_lossy().to_string()
+            }
+            Err(_) => "clang++".to_string(),
+        };
+
+        // Ensure `lld` (e.g. Homebrew keg-only `/opt/homebrew/opt/lld/bin` or Windows `LLVM\bin`)
+        // is reachable on `PATH` when `-fuse-ld=lld` is active.
+        if linker_name == Some("lld") {
+            if let Some(located_lld) =
+                tool_resolver::locate_readonly(&tool_resolver::LLD, extra_dirs)
+            {
+                self.record_tool_parent_dir(&located_lld.path);
+            }
+        }
 
         self.configure_tool_executable(CompilationTool::CCompiler, &c_compiler);
         self.configure_tool_executable(CompilationTool::CxxCompiler, &cxx_compiler);
@@ -117,6 +161,11 @@ impl CargoCompilationEnvironment {
         let shim_dir = self.shim_dir.clone();
         let cl = tool_resolver::resolve(&tool_resolver::CLANG_CL, &[], &shim_dir)?;
         let lib = tool_resolver::resolve(&tool_resolver::LLVM_LIB, &[], &shim_dir)?;
+        self.record_tool_parent_dir(&cl);
+        self.record_tool_parent_dir(&lib);
+        if let Some(lld_link) = tool_resolver::locate_readonly(&tool_resolver::LLD_LINK, &[]) {
+            self.record_tool_parent_dir(&lld_link.path);
+        }
         self.configure_tool_executable(CompilationTool::CCompiler, &cl);
         self.configure_tool_executable(CompilationTool::CxxCompiler, &cl);
         self.configure_tool_executable(CompilationTool::StaticArchiver, lib);
@@ -268,6 +317,13 @@ impl CargoCompilationEnvironment {
     }
 
     pub fn execute_compilation_task(mut self) -> Result<()> {
+        if !self.extra_path_dirs.is_empty() {
+            let mut synth = crate::toolchain::env::EnvSynthesizer::new();
+            for dir in &self.extra_path_dirs {
+                synth.prepend_path(dir);
+            }
+            synth.apply(&mut self.execution_command)?;
+        }
         let encoded_rustflags = self.build_encoded_rustflags();
         if !encoded_rustflags.is_empty() {
             self.execution_command
@@ -282,6 +338,11 @@ impl CargoCompilationEnvironment {
         );
         task::run(&mut self.execution_command)?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn extra_path_dirs_for_test(&self) -> &[PathBuf] {
+        &self.extra_path_dirs
     }
 
     #[cfg(test)]

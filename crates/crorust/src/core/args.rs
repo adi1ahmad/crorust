@@ -363,9 +363,27 @@ impl PlatformTargetArguments {
         &self,
         mode: BuildMode,
         store: Option<AppStore>,
+        cache_dir: Option<&Path>,
+        offline: bool,
     ) -> Result<Option<TargetDevice>> {
+        let project_root = crate::commands::cache::detect_project_root(None);
+        let cache_roots = crate::toolchain::host_discovery::ordered_cache_roots(
+            cache_dir,
+            project_root.as_deref(),
+            None,
+        );
+        let provision_root = match mode {
+            BuildMode::Run | BuildMode::Deploy | BuildMode::Debug => cache_dir,
+            BuildMode::Build => None,
+        };
+
         if let Some(dev_spec) = self.device.as_deref() {
-            let device = TargetDevice::parse_target_device(dev_spec)?;
+            let device = TargetDevice::parse_target_device_in(
+                dev_spec,
+                &cache_roots,
+                provision_root,
+                offline,
+            )?;
             if let Some(expected_platform) = self.platform {
                 let device_platform = device.platform()?;
                 anyhow::ensure!(
@@ -376,14 +394,24 @@ impl PlatformTargetArguments {
             return Ok(Some(device));
         }
         if self.first_device {
-            return Ok(Some(TargetDevice::first_connected(self.platform)?));
+            return Ok(Some(TargetDevice::first_connected_in(
+                self.platform,
+                &cache_roots,
+                provision_root,
+                offline,
+            )?));
         }
         match mode {
             BuildMode::Run | BuildMode::Deploy | BuildMode::Debug => {
                 if self.platform == Some(TargetPlatform::Web) {
                     Ok(None)
                 } else {
-                    Ok(Some(TargetDevice::auto_select(self.platform)?))
+                    Ok(Some(TargetDevice::auto_select_in(
+                        self.platform,
+                        &cache_roots,
+                        provision_root,
+                        offline,
+                    )?))
                 }
             }
             BuildMode::Build => {
@@ -546,10 +574,20 @@ impl PlatformTargetArguments {
         config: &ManifestConfig,
         mode: BuildMode,
     ) -> Result<SessionBuildTarget> {
+        self.build_target_with_mode_and_cache(config, mode, None, false)
+    }
+
+    pub fn build_target_with_mode_and_cache(
+        self,
+        config: &ManifestConfig,
+        mode: BuildMode,
+        cache_dir: Option<&Path>,
+        offline: bool,
+    ) -> Result<SessionBuildTarget> {
         let opt = self.opt_for_mode(mode);
         let store = self.store;
         let signer = self.resolve_signing_key()?;
-        let device = self.resolve_target_device(mode, store)?;
+        let device = self.resolve_target_device(mode, store, cache_dir, offline)?;
         let platform = self.resolve_deployment_platform(store, device.as_ref())?;
         let archs = self.resolve_target_architectures(platform, store, device.as_ref())?;
         let apple_env = self.resolve_apple_environment(platform, device.as_ref(), config);

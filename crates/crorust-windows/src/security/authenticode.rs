@@ -397,6 +397,57 @@ pub fn parse_authenticode_signature(signature_data: &[u8]) -> Result<Authenticod
 
 const MAX_P7X_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_XML_PART_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CD_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ZIP64_EOCD_BYTES: u64 = 1024 * 1024;
+const ZIP64_LOCATOR_LEN: u64 = 20;
+
+/// Resolves a Central Directory Header's Local File Header offset, supporting ZIP64
+/// `0x0001` extra fields when the 32-bit offset field holds the `0xFFFF_FFFF` sentinel.
+fn resolve_cdh_lfh_offset(
+    cd_bytes: &[u8],
+    pos: usize,
+    name_len: usize,
+    extra_len: usize,
+) -> Result<u64> {
+    let lfh_offset_32 = u32::from_le_bytes(cd_bytes[pos + 42..pos + 46].try_into()?);
+    if lfh_offset_32 != u32::MAX {
+        return Ok(u64::from(lfh_offset_32));
+    }
+
+    let comp_size_32 = u32::from_le_bytes(cd_bytes[pos + 20..pos + 24].try_into()?);
+    let uncomp_size_32 = u32::from_le_bytes(cd_bytes[pos + 24..pos + 28].try_into()?);
+    let extra_start = pos + 46 + name_len;
+    let extra = &cd_bytes[extra_start..extra_start + extra_len];
+
+    let mut cur = 0usize;
+    while cur + 4 <= extra.len() {
+        let header_id = u16::from_le_bytes(extra[cur..cur + 2].try_into()?);
+        let data_size = u16::from_le_bytes(extra[cur + 2..cur + 4].try_into()?) as usize;
+        cur += 4;
+        ensure!(
+            cur + data_size <= extra.len(),
+            "Truncated extra field in MSIX Central Directory Header"
+        );
+        if header_id == 0x0001 {
+            let field = &extra[cur..cur + data_size];
+            let mut fpos = 0usize;
+            if uncomp_size_32 == u32::MAX {
+                fpos += 8;
+            }
+            if comp_size_32 == u32::MAX {
+                fpos += 8;
+            }
+            ensure!(
+                fpos + 8 <= field.len(),
+                "ZIP64 extra field missing 64-bit Local File Header offset"
+            );
+            return Ok(u64::from_le_bytes(field[fpos..fpos + 8].try_into()?));
+        }
+        cur += data_size;
+    }
+
+    bail!("Central Directory Header uses ZIP64 LFH offset sentinel without 0x0001 extra field")
+}
 
 fn hash_reader_with_algorithm(
     reader: &mut impl Read,
@@ -484,36 +535,31 @@ pub fn verify_authenticode_digests_against_archive(
     }
 
     // 2. Verify AXPC (all Local File Headers + Payloads before AppxSignature.p7x) and
-    //    AXCD (pre-signature Central Directory + pre-signature 22-byte EOCD).
+    //    AXCD (pre-signature Central Directory + pre-signature ZIP64/ZIP32 EOCD tail).
     let mut f = File::open(path)?;
+    let file_len = f.seek(SeekFrom::End(0))?;
     let loc = crorust_common::CentralDirectoryLocator::new(&mut f)
         .context("Failed locating ZIP Central Directory in MSIX archive")?;
     ensure!(
-        loc.cd_start <= loc.cde_start,
-        "Malformed ZIP Central Directory offsets in MSIX archive"
+        loc.cd_size <= MAX_CD_BYTES,
+        "MSIX Central Directory exceeds maximum allowed size ({MAX_CD_BYTES} bytes)"
     );
+    let cd_end = loc
+        .cd_start
+        .checked_add(loc.cd_size)
+        .context("MSIX Central Directory end offset overflow")?;
 
-    let cd_len = usize::try_from(loc.cde_start - loc.cd_start)
-        .context("MSIX Central Directory size overflow")?;
+    let cd_len = usize::try_from(loc.cd_size).context("MSIX Central Directory size overflow")?;
     f.seek(SeekFrom::Start(loc.cd_start))?;
     let mut cd_bytes = vec![0u8; cd_len];
     f.read_exact(&mut cd_bytes)?;
-
-    let mut eocd = [0u8; 22];
-    f.seek(SeekFrom::Start(loc.cde_start))?;
-    f.read_exact(&mut eocd)?;
-    let total_entries = u16::from_le_bytes(eocd[10..12].try_into()?);
-    ensure!(
-        total_entries >= 1,
-        "MSIX archive Central Directory has zero entries"
-    );
 
     // Walk CDH entries to locate the final record (which must be AppxSignature.p7x).
     let mut pos = 0usize;
     let mut last_rec_start = 0usize;
     let mut last_name = String::new();
-    let mut last_lfh_offset = 0u32;
-    let mut seen_entries = 0u16;
+    let mut last_lfh_offset = 0u64;
+    let mut seen_entries = 0u64;
     while pos < cd_bytes.len() {
         ensure!(
             pos + 46 <= cd_bytes.len() && &cd_bytes[pos..pos + 4] == b"PK\x01\x02",
@@ -522,7 +568,6 @@ pub fn verify_authenticode_digests_against_archive(
         let name_len = u16::from_le_bytes(cd_bytes[pos + 28..pos + 30].try_into()?) as usize;
         let extra_len = u16::from_le_bytes(cd_bytes[pos + 30..pos + 32].try_into()?) as usize;
         let comment_len = u16::from_le_bytes(cd_bytes[pos + 32..pos + 34].try_into()?) as usize;
-        let lfh_offset = u32::from_le_bytes(cd_bytes[pos + 42..pos + 46].try_into()?);
         let rec_end = pos
             .checked_add(46)
             .and_then(|v| v.checked_add(name_len))
@@ -533,6 +578,7 @@ pub fn verify_authenticode_digests_against_archive(
             rec_end <= cd_bytes.len(),
             "Central Directory Header extends past Central Directory end"
         );
+        let lfh_offset = resolve_cdh_lfh_offset(&cd_bytes, pos, name_len, extra_len)?;
         last_rec_start = pos;
         last_name = String::from_utf8_lossy(&cd_bytes[pos + 46..pos + 46 + name_len]).into_owned();
         last_lfh_offset = lfh_offset;
@@ -543,28 +589,121 @@ pub fn verify_authenticode_digests_against_archive(
     }
 
     ensure!(
-        seen_entries == total_entries,
-        "MSIX Central Directory entry count mismatch ({seen_entries} != {total_entries})"
+        seen_entries >= 1,
+        "MSIX archive Central Directory has zero entries"
     );
     ensure!(
         last_name == "AppxSignature.p7x",
         "AppxSignature.p7x must be the final ZIP entry in MSIX archive, found `{last_name}`"
     );
+    ensure!(
+        last_lfh_offset <= loc.cd_start,
+        "AppxSignature.p7x LFH offset ({last_lfh_offset}) exceeds Central Directory start ({})",
+        loc.cd_start
+    );
 
     let pre_sig_cd = &cd_bytes[..last_rec_start];
-    let pre_sig_entries = total_entries - 1;
-    let pre_sig_cd_size = u32::try_from(pre_sig_cd.len())
-        .context("MSIX pre-signature Central Directory size exceeds ZIP32")?;
-    let mut pre_sig_eocd = [0u8; 22];
-    pre_sig_eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
-    pre_sig_eocd[8..10].copy_from_slice(&pre_sig_entries.to_le_bytes());
-    pre_sig_eocd[10..12].copy_from_slice(&pre_sig_entries.to_le_bytes());
-    pre_sig_eocd[12..16].copy_from_slice(&pre_sig_cd_size.to_le_bytes());
-    pre_sig_eocd[16..20].copy_from_slice(&last_lfh_offset.to_le_bytes());
+    let pre_sig_cd_size = pre_sig_cd.len() as u64;
 
-    let mut axcd_input = Vec::with_capacity(pre_sig_cd.len() + pre_sig_eocd.len());
-    axcd_input.extend_from_slice(pre_sig_cd);
-    axcd_input.extend_from_slice(&pre_sig_eocd);
+    // Read EOCD (including any ZIP comment) and ensure no trailing bytes follow it.
+    let eocd_len = usize::try_from(
+        file_len
+            .checked_sub(loc.cde_start)
+            .context("MSIX EOCD offset exceeds file length")?,
+    )
+    .context("MSIX EOCD length overflow")?;
+    ensure!(eocd_len >= 22, "Truncated ZIP EOCD in MSIX archive");
+    f.seek(SeekFrom::Start(loc.cde_start))?;
+    let mut eocd = vec![0u8; eocd_len];
+    f.read_exact(&mut eocd)?;
+    let comment_len = u16::from_le_bytes(eocd[20..22].try_into()?) as usize;
+    ensure!(
+        22 + comment_len == eocd.len(),
+        "Unexpected trailing bytes after MSIX ZIP EOCD"
+    );
+
+    let mut axcd_input = Vec::new();
+    if loc.is_zip64 {
+        let z64_start = loc
+            .zip64_eocd_start
+            .context("ZIP64 MSIX archive missing ZIP64 EOCD offset")?;
+        ensure!(
+            cd_end == z64_start,
+            "Unexpected gap between MSIX Central Directory ({cd_end}) and ZIP64 EOCD ({z64_start})"
+        );
+        ensure!(
+            loc.cde_start >= ZIP64_LOCATOR_LEN,
+            "Malformed ZIP64 EOCD Locator offset in MSIX archive"
+        );
+        let locator_pos = loc.cde_start - ZIP64_LOCATOR_LEN;
+        let z64_len_u64 = locator_pos
+            .checked_sub(z64_start)
+            .context("ZIP64 EOCD Record overlaps ZIP64 Locator")?;
+        ensure!(
+            (56..=MAX_ZIP64_EOCD_BYTES).contains(&z64_len_u64),
+            "Invalid ZIP64 EOCD Record length ({z64_len_u64} bytes)"
+        );
+        let mut z64_eocd = vec![0u8; z64_len_u64 as usize];
+        f.seek(SeekFrom::Start(z64_start))?;
+        f.read_exact(&mut z64_eocd)?;
+        let declared_z64_rem = u64::from_le_bytes(z64_eocd[4..12].try_into()?);
+        ensure!(
+            12u64.checked_add(declared_z64_rem) == Some(z64_len_u64),
+            "Unexpected gap between ZIP64 EOCD Record and ZIP64 EOCD Locator"
+        );
+        let entries_on_disk = u64::from_le_bytes(z64_eocd[24..32].try_into()?);
+        let total_entries = u64::from_le_bytes(z64_eocd[32..40].try_into()?);
+        ensure!(
+            entries_on_disk == total_entries && seen_entries == total_entries,
+            "MSIX ZIP64 Central Directory entry count mismatch (seen={seen_entries}, disk={entries_on_disk}, total={total_entries})"
+        );
+
+        let mut z64_locator = [0u8; 20];
+        f.seek(SeekFrom::Start(locator_pos))?;
+        f.read_exact(&mut z64_locator)?;
+
+        let pre_sig_entries = total_entries - 1;
+        let pre_z64_offset = last_lfh_offset
+            .checked_add(pre_sig_cd_size)
+            .context("MSIX pre-signature ZIP64 EOCD offset overflow")?;
+        z64_eocd[24..32].copy_from_slice(&pre_sig_entries.to_le_bytes());
+        z64_eocd[32..40].copy_from_slice(&pre_sig_entries.to_le_bytes());
+        z64_eocd[40..48].copy_from_slice(&pre_sig_cd_size.to_le_bytes());
+        z64_eocd[48..56].copy_from_slice(&last_lfh_offset.to_le_bytes());
+        z64_locator[8..16].copy_from_slice(&pre_z64_offset.to_le_bytes());
+
+        axcd_input.reserve(pre_sig_cd.len() + z64_eocd.len() + z64_locator.len() + eocd.len());
+        axcd_input.extend_from_slice(pre_sig_cd);
+        axcd_input.extend_from_slice(&z64_eocd);
+        axcd_input.extend_from_slice(&z64_locator);
+        axcd_input.extend_from_slice(&eocd);
+    } else {
+        ensure!(
+            cd_end == loc.cde_start,
+            "Unexpected gap between MSIX Central Directory ({cd_end}) and EOCD ({})",
+            loc.cde_start
+        );
+        let total_entries = u16::from_le_bytes(eocd[10..12].try_into()?);
+        ensure!(
+            seen_entries == u64::from(total_entries),
+            "MSIX Central Directory entry count mismatch ({seen_entries} != {total_entries})"
+        );
+        let pre_sig_entries = total_entries - 1;
+        let pre_sig_cd_size_32 = u32::try_from(pre_sig_cd.len())
+            .context("MSIX pre-signature Central Directory size exceeds ZIP32")?;
+        let last_lfh_offset_32 =
+            u32::try_from(last_lfh_offset).context("MSIX signature LFH offset exceeds ZIP32")?;
+        let mut pre_sig_eocd = eocd;
+        pre_sig_eocd[8..10].copy_from_slice(&pre_sig_entries.to_le_bytes());
+        pre_sig_eocd[10..12].copy_from_slice(&pre_sig_entries.to_le_bytes());
+        pre_sig_eocd[12..16].copy_from_slice(&pre_sig_cd_size_32.to_le_bytes());
+        pre_sig_eocd[16..20].copy_from_slice(&last_lfh_offset_32.to_le_bytes());
+
+        axcd_input.reserve(pre_sig_cd.len() + pre_sig_eocd.len());
+        axcd_input.extend_from_slice(pre_sig_cd);
+        axcd_input.extend_from_slice(&pre_sig_eocd);
+    }
+
     let actual_axcd = alg.hash_bytes(&axcd_input);
     ensure!(
         actual_axcd == digests.axcd,
@@ -572,7 +711,7 @@ pub fn verify_authenticode_digests_against_archive(
     );
 
     f.seek(SeekFrom::Start(0))?;
-    let mut axpc_reader = (&mut f).take(u64::from(last_lfh_offset));
+    let mut axpc_reader = (&mut f).take(last_lfh_offset);
     let actual_axpc = hash_reader_with_algorithm(&mut axpc_reader, alg)?;
     ensure!(
         actual_axpc == digests.axpc,

@@ -89,17 +89,22 @@ pub enum CliSubcommand {
     #[clap(
         name = "devices",
         after_help = "EXAMPLES:
-  crorust devices                          Display table of all connected targets"
+  crorust devices                          Display table of all connected targets & backend health
+  crorust devices --json                   Emit JSON output for IDE extensions & scripts"
     )]
-    Devices,
+    Devices {
+        #[clap(flatten)]
+        args: commands::devices::DevicesArgs,
+    },
 
     /// Audit host compilers, platform SDKs, linkers, sysroots, and install missing toolchains
     #[clap(
         name = "i",
         after_help = "EXAMPLES:
-  crorust i                                Perform comprehensive system diagnostics
-  crorust i --fix                          Automatically download missing platform SDKs
-  crorust i --system                       Use host package manager to install tools"
+  crorust i                                Perform comprehensive system & platform readiness diagnostics
+  crorust i --fix --platform android       Provision only Android toolchains (NDK, JDK 17, kotlinc, R8, ADB)
+  crorust i --fix                          Provision all supported platform toolchains into the shared global cache
+  crorust i --fix --system                 Use host package manager to install optional cross-OS system tools"
     )]
     I {
         #[clap(flatten)]
@@ -310,9 +315,9 @@ impl CliSubcommand {
                 commands::build(&env)?;
                 commands::debug(&env)?;
             }
-            Self::Devices => {
+            Self::Devices { args } => {
                 partial_build_env()?;
-                commands::devices::list_connected_devices()?;
+                commands::devices::list_connected_devices_with_args(&args)?;
             }
             Self::I { args } => {
                 partial_build_env()?;
@@ -438,7 +443,17 @@ mod tests {
     fn test_devices_command_parses() {
         let args = CliArguments::try_parse_from(["crorust", "devices"])
             .expect("crorust devices must parse successfully");
-        assert!(matches!(args.selected_command, CliSubcommand::Devices));
+        assert!(matches!(
+            args.selected_command,
+            CliSubcommand::Devices { .. }
+        ));
+
+        let args_json = CliArguments::try_parse_from(["crorust", "devices", "--json"])
+            .expect("crorust devices --json must parse successfully");
+        match args_json.selected_command {
+            CliSubcommand::Devices { args } => assert!(args.json),
+            _ => panic!("Expected Devices variant"),
+        }
     }
 
     #[test]

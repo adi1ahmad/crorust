@@ -288,9 +288,12 @@ pub fn init(path_or_name: &str, variant: TemplateVariant, offline: bool) -> Resu
     );
     println!("To start development:");
     println!("  cd {}", path_or_name);
-    println!("  crorust build --platform host     # Build native desktop executable");
-    println!("  crorust run                       # Run on host or connected Android device");
-    println!("  crorust build --platform android  # Build signed Android APK");
+    println!("  crorust build                        # Build native desktop app for this host");
+    println!("  crorust run                          # Run on host or connected device");
+    println!(
+        "  crorust i --fix --platform android   # Install Android toolchains (NDK, JDK 17, ADB)"
+    );
+    println!("  crorust build -p android             # Build signed Android APK");
     if variant == TemplateVariant::Showcase {
         println!(
             "  nix develop                       # Enter hermetic development shell (optional)"

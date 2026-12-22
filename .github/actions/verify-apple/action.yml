@@ -1,0 +1,54 @@
+name: "Tier 4.5: Verify Apple macOS APP/DMG + iOS APP/IPA (single host)"
+description: "Verifies macOS and iOS bundles staged by one Tier 4 host natively on macOS."
+
+inputs:
+  host_slug:
+    description: "Host slug suffix of staged artifacts (linux-x64, macos-arm64, windows-x64)"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Download staged macOS artifact (${{ inputs.host_slug }})
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        pattern: ruxt-macos-*-via-${{ inputs.host_slug }}
+        path: downloaded_artifacts
+
+    - name: Download staged iOS artifact (${{ inputs.host_slug }})
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        pattern: ruxt-ios-*-via-${{ inputs.host_slug }}
+        path: downloaded_artifacts
+
+    - name: Verify macOS bundle & DMG (via ${{ inputs.host_slug }})
+      shell: bash
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        dirs=(downloaded_artifacts/ruxt-macos-*-via-${{ inputs.host_slug }})
+        if [[ "${#dirs[@]}" -ne 1 ]]; then
+          echo "FAIL: Expected 1 macOS artifact directory for ${{ inputs.host_slug }}, found ${#dirs[@]}" >&2
+          exit 1
+        fi
+        for tar_file in "${dirs[0]}"/*.app.tar; do
+          test -f "$tar_file"
+          tar -xf "$tar_file" -C "${dirs[0]}"
+        done
+        bash scripts/verify-containers/verify_apple.sh macos "${dirs[0]}"
+
+    - name: Verify iOS bundle & IPA (via ${{ inputs.host_slug }})
+      shell: bash
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        dirs=(downloaded_artifacts/ruxt-ios-*-via-${{ inputs.host_slug }})
+        if [[ "${#dirs[@]}" -ne 1 ]]; then
+          echo "FAIL: Expected 1 iOS artifact directory for ${{ inputs.host_slug }}, found ${#dirs[@]}" >&2
+          exit 1
+        fi
+        for tar_file in "${dirs[0]}"/*.app.tar; do
+          test -f "$tar_file"
+          tar -xf "$tar_file" -C "${dirs[0]}"
+        done
+        bash scripts/verify-containers/verify_apple.sh ios "${dirs[0]}"

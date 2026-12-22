@@ -4,6 +4,7 @@
 //! provisioning, and LLVM/sysroot environment wiring behind a single boundary.
 
 pub mod catalog;
+pub mod host_discovery;
 pub mod locator;
 pub mod provision;
 pub mod wiring;

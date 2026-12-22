@@ -10,19 +10,43 @@ pub use provision::{determine_info_target_cache, UNIVERSAL_TARGET_TRIPLES};
 
 use crate::core::target::{TargetArch, TargetCompilationUnit, TargetOpt, TargetPlatform};
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use probe::DiagnosticCategory;
 use provision::{
     ensure_rustup_components, ensure_rustup_targets, provision_managed_tools,
-    resolve_windows_sdk_version,
+    resolve_rustup_targets_for_platforms, resolve_windows_sdk_version,
 };
 use std::path::{Path, PathBuf};
 use system_install::{execute_system_package_installation, print_system_remediation_hints};
+
+/// Target platform scope for `crorust i --fix --platform <PLATFORM>`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum InfoPlatformScope {
+    All,
+    Android,
+    Windows,
+    Linux,
+    Macos,
+    Ios,
+    Web,
+}
 
 #[derive(Parser, Clone, Debug, Default)]
 pub struct IArgs {
     #[clap(long)]
     pub fix: bool,
+
+    /// Scope `--fix` provisioning to specific platform(s) (repeatable or comma-separated: android, windows, linux, macos, ios, web, all)
+    #[clap(long = "platform", short = 'p', value_delimiter = ',')]
+    pub platforms: Vec<InfoPlatformScope>,
+
+    /// Force downloading xwin Windows SDK even on Windows hosts with native Visual Studio / Windows Kits
+    #[clap(long)]
+    pub force_xwin: bool,
+
+    /// Also provision legacy Gradle 8.7 (normally skipped unless manifest sets android.use_gradle = true)
+    #[clap(long)]
+    pub include_gradle: bool,
 
     /// With --fix: exit successfully even if some required tools could not be provisioned
     #[clap(long)]
@@ -39,7 +63,7 @@ pub struct IArgs {
     #[clap(long)]
     pub cache_dir: Option<PathBuf>,
 
-    /// Force global cache (~/.cache/crorust/) instead of default project-local .cache
+    /// Force global cache (~/.cache/crorust/ or %LOCALAPPDATA%\crorust\)
     #[clap(long)]
     pub global_cache: bool,
 
@@ -151,21 +175,15 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
 
     if args.fix {
         println!("Running diagnostic self-healing (`crorust i --fix`)...");
-        let host_target = TargetCompilationUnit::new(
-            TargetPlatform::detect_host()?,
-            TargetArch::detect_host()?,
-            TargetOpt::Debug,
-        );
+        let host_platform = TargetPlatform::detect_host()?;
+        let host_target =
+            TargetCompilationUnit::new(host_platform, TargetArch::detect_host()?, TargetOpt::Debug);
         let host_triple = host_target.rust_target_triple()?;
-        let mut target_triples = vec![host_triple];
-        for &triple in UNIVERSAL_TARGET_TRIPLES {
-            if !target_triples.contains(&triple) {
-                target_triples.push(triple);
-            }
-        }
+        let target_triples =
+            resolve_rustup_targets_for_platforms(host_triple, host_platform, &args.platforms);
         let added = ensure_rustup_targets(&target_triples)?;
         if added.is_empty() {
-            println!("  [i --fix] ✓ Universal Rust target triples are already installed.");
+            println!("  [i --fix] ✓ Requested Rust target triples are already installed.");
         } else {
             println!(
                 "  [i --fix] ✓ Added Rust target triples: {}",
@@ -175,7 +193,9 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
 
         let added_components = ensure_rustup_components(&["llvm-tools-preview"])?;
         if added_components.is_empty() {
-            println!("  [i --fix] ✓ Required Rustup components (`llvm-tools-preview`) already installed.");
+            println!(
+                "  [i --fix] ✓ Required Rustup components (`llvm-tools-preview`) already installed."
+            );
         } else {
             println!(
                 "  [i --fix] ✓ Added Rustup components: {}",
@@ -193,13 +213,14 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
             host_triple,
             mirror,
             &windows_sdk_version,
+            &args.platforms,
+            parsed_manifest.as_ref(),
+            args.force_xwin,
+            args.include_gradle,
             args.allow_partial,
         )?;
         println!();
     }
-
-    let inspector = SystemIEngine::default();
-    print!("{inspector}");
 
     let mut cache_roots: Vec<PathBuf> = Vec::new();
     if !cache_roots.contains(&target_cache) {
@@ -214,20 +235,41 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
         cache_roots.push(global_cache.clone());
     }
 
-    let managed = inspector.check_managed_tools(&cache_roots);
+    let compile_sdk = parsed_manifest
+        .as_ref()
+        .map(|m| {
+            m.android_platform_config()
+                .resolved_sdk_levels()
+                .compile_sdk
+        })
+        .unwrap_or(35);
+
+    let inspector = SystemIEngine::default();
+    inspector.print_platform_readiness_summary(&cache_roots, compile_sdk);
+    print!("{}", inspector.render_report(&cache_roots));
+
+    let managed = inspector.check_managed_tools_for_api(&cache_roots, compile_sdk);
     if !managed.is_empty() {
         println!("\n-----------------------managed tools------------------------");
         for tool in managed {
             let status = match (&tool.managed_version, &tool.system_version) {
                 (Some(managed), _) => managed.clone(),
-                (None, Some(system)) => format!("Not cached ({system})"),
+                (None, Some(system)) => system.clone(),
                 (None, None) => "Not installed (run `crorust i --fix` to provision)".into(),
             };
-            println!("{:<28} {}", tool.name, status);
+            println!("{:<30} {}", tool.name, status);
         }
     }
 
     println!("\nCache Diagnostics:");
+    let scope_label = if target_cache == global_cache {
+        "global (shared across projects)"
+    } else if project_cache.as_ref() == Some(&target_cache) {
+        "project-local"
+    } else {
+        "custom"
+    };
+    println!("  Active Cache Scope:      {scope_label}");
     println!(
         "  Active Cache Directory:  {} ({})",
         target_cache.display(),
@@ -238,11 +280,13 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
     if let Some(proj_cache) = &project_cache {
         if *proj_cache != target_cache {
             let proj_size = crate::commands::cache::compute_dir_size(proj_cache);
-            println!(
-                "  Project Cache Directory: {} ({})",
-                proj_cache.display(),
-                crate::commands::cache::format_bytes(proj_size)
-            );
+            if proj_size > 0 {
+                println!(
+                    "  Project Cache Directory: {} ({})",
+                    proj_cache.display(),
+                    crate::commands::cache::format_bytes(proj_size)
+                );
+            }
         }
     }
 
@@ -253,17 +297,17 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
             global_cache.display(),
             crate::commands::cache::format_bytes(global_size)
         );
-        if global_size > 0 {
-            println!("  Recommendation:          Run 'crorust cache clean --global' if not sharing SDKs across projects.");
-        }
     }
 
-    let missing_sys = inspector.missing_required_tools();
+    let missing_sys = inspector.missing_system_packages_in(&cache_roots);
+    let missing_imobile = inspector.missing_optional_imobile_tools(&cache_roots);
     let nix_override = parsed_manifest.as_ref().and_then(|m| m.toolchain.nix);
     if args.fix && args.system {
-        execute_system_package_installation(&missing_sys, nix_override)?;
+        let mut all_missing = missing_sys.clone();
+        all_missing.extend(missing_imobile.iter().copied());
+        execute_system_package_installation(&all_missing, nix_override)?;
     } else {
-        print_system_remediation_hints(&missing_sys, nix_override);
+        print_system_remediation_hints(&missing_sys, &missing_imobile, nix_override);
     }
 
     let emit_sideload = args.emit_sideload_manifest || args.sideload_out.is_some();
@@ -377,24 +421,42 @@ mod tests {
     }
 
     #[test]
-    fn test_determine_info_target_cache_defaults_to_dot_cache() {
+    fn test_determine_info_target_cache_defaults_to_global_with_populated_project_fallback() {
         let _guard = crate::core::env::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let prev_cache = std::env::var("CRORUST_CACHE_DIR").ok();
+        let prev_scope = std::env::var("CRORUST_CACHE_SCOPE").ok();
         std::env::remove_var("CRORUST_CACHE_DIR");
+        std::env::remove_var("CRORUST_CACHE_SCOPE");
 
         let temp = TempDir::new().unwrap();
         let project_root = temp.path();
 
         let args = IArgs::default();
         let cache = determine_info_target_cache(&args, Some(project_root), None);
+        assert_eq!(cache, crate::SessionExecutionContext::global_cache_dir());
+
+        // Backward-compatible fallback: if `<project>/.cache/crorust` is already populated,
+        // reuse it automatically when no explicit scope is configured.
+        std::fs::create_dir_all(
+            project_root
+                .join(".cache")
+                .join("crorust")
+                .join("tools")
+                .join("jdk"),
+        )
+        .unwrap();
+        let cache_fallback = determine_info_target_cache(&args, Some(project_root), None);
 
         if let Some(val) = prev_cache {
             std::env::set_var("CRORUST_CACHE_DIR", val);
         }
+        if let Some(val) = prev_scope {
+            std::env::set_var("CRORUST_CACHE_SCOPE", val);
+        }
 
-        assert_eq!(cache, project_root.join(".cache").join("crorust"));
+        assert_eq!(cache_fallback, project_root.join(".cache").join("crorust"));
     }
 
     #[test]
@@ -480,6 +542,20 @@ mod tests {
         let cache = determine_info_target_cache(&args, Some(project_root), Some(&manifest_global));
         assert_eq!(cache, crate::SessionExecutionContext::global_cache_dir());
 
+        // Manifest with explicit cache_scope = "project"
+        let manifest_project: crate::config::ManifestConfig = toml::from_str(
+            r#"
+            name = "test"
+            version = "1.0.0"
+            [toolchain]
+            cache_scope = "project"
+            "#,
+        )
+        .unwrap();
+        let cache_proj =
+            determine_info_target_cache(&args, Some(project_root), Some(&manifest_project));
+        assert_eq!(cache_proj, project_root.join(".cache").join("crorust"));
+
         // Manifest with explicit cache_dir
         let manifest_dir: crate::config::ManifestConfig = toml::from_str(
             r#"
@@ -552,5 +628,80 @@ mod tests {
         assert_eq!(report.skipped.len(), 1);
         assert!(report.failed.is_empty());
         assert!(report.succeeded.is_empty());
+    }
+
+    #[test]
+    fn test_render_report_detects_managed_cache_android_tools() {
+        let temp = TempDir::new().unwrap();
+        let cache_root = temp.path();
+        let host = crate::cargo::CargoWorkspaceSession::detect_host_triple();
+
+        // Stage managed adb, jdk 17, and kotlinc
+        let adb_dir = cache_root
+            .join("tools")
+            .join(host)
+            .join("platform-tools")
+            .join("35.0.0");
+        std::fs::create_dir_all(&adb_dir).unwrap();
+        std::fs::write(
+            adb_dir.join(crorust_common::host_executable_name("adb")),
+            b"stub",
+        )
+        .unwrap();
+        std::fs::write(adb_dir.join(".complete"), b"ok").unwrap();
+
+        let jdk_dir = cache_root
+            .join("tools")
+            .join(host)
+            .join("jdk")
+            .join("17.0.10_7");
+        std::fs::create_dir_all(jdk_dir.join("bin")).unwrap();
+        std::fs::write(
+            jdk_dir
+                .join("bin")
+                .join(crorust_common::host_executable_name("java")),
+            b"stub",
+        )
+        .unwrap();
+        std::fs::write(
+            jdk_dir
+                .join("bin")
+                .join(crorust_common::host_executable_name("javac")),
+            b"stub",
+        )
+        .unwrap();
+        std::fs::write(jdk_dir.join("release"), "JAVA_VERSION=\"17.0.10\"\n").unwrap();
+        std::fs::write(jdk_dir.join(".complete"), b"ok").unwrap();
+
+        let kotlin_dir = cache_root
+            .join("tools")
+            .join(host)
+            .join("kotlinc")
+            .join("2.1.0");
+        std::fs::create_dir_all(kotlin_dir.join("bin")).unwrap();
+        let kotlinc_name = if cfg!(windows) {
+            "kotlinc.bat"
+        } else {
+            "kotlinc"
+        };
+        std::fs::write(kotlin_dir.join("bin").join(kotlinc_name), b"stub").unwrap();
+        std::fs::write(kotlin_dir.join(".complete"), b"ok").unwrap();
+
+        let engine = SystemIEngine::default();
+        let rendered = engine.render_report(&[cache_root.to_path_buf()]);
+        for tool in ["adb", "javac", "java", "kotlinc"] {
+            let line = rendered
+                .lines()
+                .find(|l| l.trim_start().starts_with(&format!("- {tool} ")))
+                .unwrap_or_else(|| panic!("missing probe line for {tool} in:\n{rendered}"));
+            assert!(
+                line.contains("✓"),
+                "managed tool `{tool}` must be reported as ready, got: {line}"
+            );
+            assert!(
+                !line.contains("missing from system PATH"),
+                "managed tool `{tool}` must not be reported as missing from system PATH: {line}"
+            );
+        }
     }
 }

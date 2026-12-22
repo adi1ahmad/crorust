@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Result};
 
 /// A tool we need, plus the other places and names it may be found under.
+#[derive(Debug)]
 pub struct ToolSpec {
     pub canonical: &'static str,
     /// Environment variable that pins an exact path, e.g. `CRORUST_LLVM_AR`.
@@ -97,9 +98,53 @@ pub static CLANG_CL: ToolSpec = ToolSpec {
     shim_of: Some(&CLANG),
 };
 
+pub static LLD: ToolSpec = ToolSpec {
+    canonical: "lld",
+    env_override: "CRORUST_LLD",
+    versioned_names: &["ld.lld", "lld-21", "lld-20", "lld-19", "lld-18", "lld-17"],
+    fallback_names: &[],
+    shim_of: None,
+};
+
+pub static LLD_LINK: ToolSpec = ToolSpec {
+    canonical: "lld-link",
+    env_override: "CRORUST_LLD_LINK",
+    versioned_names: &[
+        "lld-link-21",
+        "lld-link-20",
+        "lld-link-19",
+        "lld-link-18",
+        "lld-link-17",
+    ],
+    fallback_names: &[],
+    shim_of: None,
+};
+
+pub static LLVM_READOBJ: ToolSpec = ToolSpec {
+    canonical: "llvm-readobj",
+    env_override: "CRORUST_LLVM_READOBJ",
+    versioned_names: &[
+        "llvm-readobj-21",
+        "llvm-readobj-20",
+        "llvm-readobj-19",
+        "llvm-readobj-18",
+        "llvm-readobj-17",
+    ],
+    fallback_names: &[],
+    shim_of: None,
+};
+
+pub static LLDB: ToolSpec = ToolSpec {
+    canonical: "lldb",
+    env_override: "CRORUST_LLDB",
+    versioned_names: &["lldb-21", "lldb-20", "lldb-19", "lldb-18", "lldb-17"],
+    fallback_names: &[],
+    shim_of: None,
+};
+
 /// Directories that commonly hold LLVM binaries without being on `PATH`.
 pub fn well_known_llvm_dirs() -> Vec<PathBuf> {
-    [
+    let mut dirs: Vec<PathBuf> = [
         "/opt/homebrew/opt/llvm/bin",
         "/opt/homebrew/opt/llvm@21/bin",
         "/opt/homebrew/opt/llvm@20/bin",
@@ -117,11 +162,39 @@ pub fn well_known_llvm_dirs() -> Vec<PathBuf> {
         "/usr/lib/llvm-19/bin",
         "/usr/lib/llvm-18/bin",
         "/usr/lib/llvm-17/bin",
-        r"C:\Program Files\LLVM\bin",
     ]
     .iter()
     .map(PathBuf::from)
-    .collect()
+    .collect();
+
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(pf) = std::env::var(var) {
+            let trimmed = pf.trim();
+            if !trimmed.is_empty() {
+                push_unique(PathBuf::from(trimmed).join("LLVM").join("bin"));
+            }
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            push_unique(
+                PathBuf::from(trimmed)
+                    .join("Programs")
+                    .join("LLVM")
+                    .join("bin"),
+            );
+        }
+    }
+    push_unique(PathBuf::from(r"C:\Program Files\LLVM\bin"));
+
+    dirs
 }
 
 /// Directory where symlink shims are created under a specific cache root.
@@ -147,6 +220,84 @@ pub fn resolve(spec: &ToolSpec, extra_dirs: &[PathBuf], shim_dir: &Path) -> Resu
         true,
         shim_dir,
     )
+}
+
+/// Read-only probe for `spec` that reports both the discovered binary path and its `ToolSource`
+/// (without synthesizing shims). Used by `crorust i`, `env_builder` PATH wiring, and `lldb` lookup.
+pub fn locate_readonly(
+    spec: &ToolSpec,
+    extra_dirs: &[PathBuf],
+) -> Option<crate::toolchain::host_discovery::LocatedTool> {
+    locate_readonly_with(
+        spec,
+        std::env::var_os(spec.env_override),
+        std::env::var_os("PATH"),
+        extra_dirs,
+        true,
+    )
+}
+
+pub fn locate_readonly_with(
+    spec: &ToolSpec,
+    env_override: Option<OsString>,
+    path_var: Option<OsString>,
+    extra_dirs: &[PathBuf],
+    include_well_known: bool,
+) -> Option<crate::toolchain::host_discovery::LocatedTool> {
+    use crate::toolchain::host_discovery::{LocatedTool, ToolSource};
+
+    if let Some(v) = env_override {
+        let p = PathBuf::from(&v);
+        if p.is_file() {
+            return Some(LocatedTool {
+                path: dunce::simplified(&p).to_path_buf(),
+                source: ToolSource::EnvOverride {
+                    var: spec.env_override.to_string(),
+                },
+            });
+        }
+        return None;
+    }
+
+    let names: Vec<&str> = std::iter::once(spec.canonical)
+        .chain(spec.versioned_names.iter().copied())
+        .collect();
+
+    for &name in &names {
+        if let Some(found) = lookup_in_dirs(name, extra_dirs) {
+            let dir = found.parent().unwrap_or(Path::new(".")).to_path_buf();
+            return Some(LocatedTool {
+                path: dunce::simplified(&found).to_path_buf(),
+                source: ToolSource::StandardHostDir { dir },
+            });
+        }
+    }
+
+    if let Some(p) = path_var.as_deref() {
+        for &name in &names {
+            if let Ok(found) = which::which_in(name, Some(p), ".") {
+                return Some(LocatedTool {
+                    path: dunce::simplified(&found).to_path_buf(),
+                    source: ToolSource::SystemPath,
+                });
+            }
+        }
+    }
+
+    if include_well_known {
+        let wk = well_known_llvm_dirs();
+        for &name in &names {
+            if let Some(found) = lookup_in_dirs(name, &wk) {
+                let dir = found.parent().unwrap_or(Path::new(".")).to_path_buf();
+                return Some(LocatedTool {
+                    path: dunce::simplified(&found).to_path_buf(),
+                    source: ToolSource::StandardHostDir { dir },
+                });
+            }
+        }
+    }
+
+    None
 }
 
 /// Same as [`resolve`] but with the environment passed in, so it can be tested
