@@ -4,6 +4,9 @@
 # Embedded template files maintain LF line endings for text files
 templates/** text=auto eol=lf
 
+# Tracked git hooks must always use LF so Git Bash on Windows executes the shebang cleanly
+.githooks/* text eol=lf
+
 # Explicit binary file declarations to prevent CRLF/LF corruption of assets
 *.png -text -eol binary
 *.jpg -text -eol binary

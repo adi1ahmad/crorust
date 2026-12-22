@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+# Only trigger when staged changes touch templates/minimal/
+if ! git diff --cached --name-only -- templates/minimal | grep -q .; then
+    exit 0
+fi
+
+echo "pre-commit: templates/minimal/ changed; refreshing crates/crorust/assets/template.tar.zst..."
+CRORUST_REFRESH_TEMPLATE_ARCHIVE=1 cargo build -p crorust --lib --quiet
+git add crates/crorust/assets/template.tar.zst
+echo "pre-commit: refreshed and staged crates/crorust/assets/template.tar.zst."

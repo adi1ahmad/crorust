@@ -312,6 +312,22 @@ fn test_template_manifest_parses_successfully() {
         "templates/minimal/manifest.toml must not contain duplicate [[windows.manifest.applications.application]] blocks"
     );
 
+    // Ensure the committed crates.io fallback archive stays in sync whenever templates/minimal/ changes
+    let committed_archive_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/template.tar.zst");
+    let committed_archive = std::fs::read(&committed_archive_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to read committed template archive '{}': {e}",
+            committed_archive_path.display()
+        )
+    });
+    assert_eq!(
+        committed_archive.as_slice(),
+        crorust::commands::template::scaffold::embedded_minimal_template_archive(),
+        "crates/crorust/assets/template.tar.zst is out of sync with templates/minimal/.\n\
+         Run: CRORUST_REFRESH_TEMPLATE_ARCHIVE=1 cargo build -p crorust --lib"
+    );
+
     // 2. Dogfood showcase manifest (`templates/crorust.ruxt/manifest.toml`)
     let showcase_manifest_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/crorust.ruxt/manifest.toml");

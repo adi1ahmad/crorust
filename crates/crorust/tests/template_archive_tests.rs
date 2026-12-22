@@ -54,3 +54,22 @@ fn test_checked_in_fallback_template_archive_integrity() {
         "Embedded fallback archive must contain templates/minimal (crorust-minimal), got:\n{cargo_toml_contents}"
     );
 }
+
+#[test]
+fn test_committed_template_archive_matches_minimal_template() {
+    let archive_path =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/template.tar.zst");
+    let committed = std::fs::read(&archive_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to read committed template archive '{}': {e}",
+            archive_path.display()
+        )
+    });
+    let built = crorust::commands::template::scaffold::embedded_minimal_template_archive();
+
+    assert_eq!(
+        committed, built,
+        "crates/crorust/assets/template.tar.zst is out of sync with templates/minimal/.\n\
+         Run: CRORUST_REFRESH_TEMPLATE_ARCHIVE=1 cargo build -p crorust --lib"
+    );
+}

@@ -7,6 +7,11 @@ use tar::Archive;
 
 const TEMPLATE_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/template.tar.zst"));
 
+/// Returns the deterministic `.tar.zst` bytes for `templates/minimal` embedded at build time.
+pub fn embedded_minimal_template_archive() -> &'static [u8] {
+    TEMPLATE_ARCHIVE
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum TemplateVariant {
     #[default]
