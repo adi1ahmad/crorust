@@ -82,11 +82,26 @@ compile_sdk = 35
 # - true: Legacy Gradle wrapper fallback (uses hermetic Gradle 8.7 + Adoptium JDK 17).
 use_gradle = false
 
-# APK Signature Scheme v3/v3.1 key rotation (optional):
+# APK Signature Scheme v2/v3/v3.1 & key rotation (optional):
 # [android.signing]
+# signing_scheme = "auto"             # "auto" | "v2-v3" | "v1-v2-v3" | "v3-only" | "v2-only"
 # lineage_path = "signing/lineage.bin"
 # legacy_v2_key_path = "signing/old-v2-key.pem"
+# rsa_pss = false                     # Prefer RSA-PSS (0x0101 / 0x0102) over RSA-PKCS#1 v1.5
 # rotation_min_sdk = 33               # Android 13+ v3.1 targeting
+
+# Android Activity entrypoint mode:
+# [android.activity]
+# type = "game"                       # "game" | "native" | "wry" | "tauri" | "custom"
+#                                     # ("wry" and "tauri" auto-inject webkit/appcompat/core-ktx + AppCompat theme)
+# version = "4.4.2"                   # Optional GameActivity version override
+# name = "com.example.myapp.MainActivity"
+
+# Optional ADB port forwarding for debugging:
+# [android.debug.reverse]
+# "tcp:8080" = "tcp:8080"
+# [android.debug.forward]
+# "tcp:5005" = "tcp:5005"
 
 # Enable Google GameActivity JNI bindings for low-latency graphics applications
 game_activity = false
@@ -107,12 +122,28 @@ dependencies = [
     "androidx.appcompat:appcompat:1.6.1",
 ]
 
-# Static assets to embed into the APK assets/ directory
+# Static assets to embed into the APK assets/ directory (string paths or extended tables)
 assets = [
     "assets",
     # Specific asset with custom alignment (e.g. 4096-byte alignment for fast mmap):
-    # { path = "assets/models/scene.glb", dest = "models/scene.glb", alignment = 4096 }
+    # { path = "assets/models/scene.glb", dest = "models/scene.glb", optional = false, alignment = 4096 }
 ]
+
+# Android Binary XML (AXML) Manifest descriptor:
+[android.manifest]
+package = "com.example.myapp"
+[android.manifest.sdk]
+min_sdk_version = 23
+target_sdk_version = 34
+[[android.manifest.uses_permission]]
+name = "android.permission.INTERNET"
+
+[android.manifest.application]
+label = "My Application"
+has_code = true
+theme = "@style/Theme.AppCompat.NoActionBar"
+# uses_cleartext_traffic = false      # Allow HTTP/WS cleartext to all hosts (prefer network_security_config)
+# network_security_config = "@xml/network_security_config" # Auto-synthesized as loopback-only for debug WebView apps when unset
 ```
 
 ### Apple iOS Configuration (`[ios]`)
@@ -210,4 +241,21 @@ open = false
 
 # Output directory for compiled WASM, JS glue, and HTML assets
 dist = ".cache/web-static/dist"
+
+# Explicit files/directories watched for live-reload (optional)
+# watch = ["src", "index.html", "Cargo.toml", "assets"]
+
+# Paths ignored during live-reload file watching
+watch_ignore = [".cache", "target"]
+```
+
+### Shared WebView Configuration (`[webview]`)
+
+```toml
+# Platform-neutral settings for WebView-based apps (Dioxus, Wry, Tauri) on Android and iOS
+# [webview]
+# Allow loopback/local networking (http://127.0.0.1, ws://127.0.0.1, .local) in Android
+# (@xml/network_security_config) and iOS (NSAppTransportSecurity.NSAllowsLocalNetworking).
+# Defaults to true in Debug builds for WebView apps and false in Release builds.
+# local_networking = false
 ```

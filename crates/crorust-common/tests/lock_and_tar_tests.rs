@@ -100,8 +100,12 @@ fn test_with_file_lock_serializes_relative_and_absolute_paths() {
         1,
         "with_file_lock must strictly serialize threads even with non-canonical lock_dir paths"
     );
+    let has_lock_file = std::fs::read_dir(&abs_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("lock"));
     assert!(
-        abs_dir.join("shared-tool-lock.lock").exists(),
+        has_lock_file,
         "lock sidecar file must not be unlinked on drop"
     );
 }

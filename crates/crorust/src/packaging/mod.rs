@@ -1,8 +1,14 @@
 pub mod android;
 pub mod apple;
+pub mod deliverable;
 pub mod linux;
 pub mod web;
 pub mod windows;
+
+pub use deliverable::{
+    BuildWarning, CompiledArtifacts, Deliverable, DeliverableKind, PackagingReport,
+    PackagingRequest,
+};
 
 use crate::core::env::SessionExecutionContext;
 use crate::core::target::{PackageFormat, SessionBuildTarget, TargetOpt, TargetPlatform};
@@ -13,9 +19,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Enforces `AGENTS.md` Invariant 14: `--release` distribution artifacts that require
-/// cryptographic signing (`Apk`, `Aab`, `Msix`, `Ipa`, `Dmg`) must not silently fall back
-/// to the publicly committed `debug.pem`, unsigned DMGs, or ad-hoc IPAs unless the user
-/// explicitly opts in via the CLI-only `--allow-debug-signing` flag.
+/// cryptographic signing (`Apk`, `Aab`, `Msix`, `Ipa`, `Dmg`, `Appbundle`, `Appimage`) must not
+/// silently fall back to the publicly committed `debug.pem`, unsigned DMGs/AppImages, or ad-hoc
+/// bundles unless the user explicitly opts in via the CLI-only `--allow-debug-signing` flag.
 pub fn enforce_release_signing_policy(target: &SessionBuildTarget) -> Result<()> {
     if target.optimization_profile() != TargetOpt::Release || target.allow_debug_signing() {
         return Ok(());
@@ -23,6 +29,15 @@ pub fn enforce_release_signing_policy(target: &SessionBuildTarget) -> Result<()>
 
     let format = target.package_format();
     let has_signer = target.target_signer().is_some();
+
+    if let Some(signer) = target.target_signer() {
+        anyhow::ensure!(
+            !crorust_common::is_default_debug_cert_der(signer.leaf_certificate_der()),
+            "Refusing to sign a `--release` {format} with the publicly committed built-in debug certificate.\n\
+             Provide a production signing key via `--pem <PATH>` or `CRORUST_PEM`.\n\
+             For local testing or unsigned CI smoke builds, pass `--allow-debug-signing`."
+        );
+    }
 
     match format {
         PackageFormat::Apk | PackageFormat::Aab => {
@@ -49,6 +64,22 @@ pub fn enforce_release_signing_policy(target: &SessionBuildTarget) -> Result<()>
                  For local testing or unsigned CI smoke builds, pass `--allow-debug-signing`."
             );
         }
+        PackageFormat::Appbundle => {
+            anyhow::ensure!(
+                has_signer,
+                "Refusing to package an ad-hoc `--release` Apple AppBundle.\n\
+                 Provide a signing certificate/key via `--pem <PATH>` or `CRORUST_PEM`.\n\
+                 For local testing or unsigned CI smoke builds, pass `--allow-debug-signing`."
+            );
+        }
+        PackageFormat::Appimage => {
+            anyhow::ensure!(
+                has_signer,
+                "Refusing to package an unsigned `--release` Linux AppImage.\n\
+                 Provide a signing key via `--pem <PATH>` or `CRORUST_PEM`.\n\
+                 For local testing or unsigned CI smoke builds, pass `--allow-debug-signing`."
+            );
+        }
         PackageFormat::Ipa => {
             anyhow::ensure!(
                 has_signer,
@@ -64,11 +95,7 @@ pub fn enforce_release_signing_policy(target: &SessionBuildTarget) -> Result<()>
                  For local testing or unsigned CI smoke builds, pass `--allow-debug-signing`."
             );
         }
-        PackageFormat::Appbundle
-        | PackageFormat::Appdir
-        | PackageFormat::Appimage
-        | PackageFormat::Exe
-        | PackageFormat::Web => {}
+        PackageFormat::Appdir | PackageFormat::Exe | PackageFormat::Web => {}
     }
 
     Ok(())
@@ -193,8 +220,8 @@ impl PackagingContext {
         compiled_binaries: Vec<PathBuf>,
         compiled_cdylibs: Vec<PathBuf>,
     ) -> Self {
-        let has_lib = env.project_root_dir().join("src").join("lib.rs").exists();
-        let has_cdylib = env.cargo_session().package_manifest_data().has_cdylib();
+        let has_lib = env.has_lib();
+        let has_cdylib = env.has_cdylib();
 
         let config_bytes =
             compute_packaging_config_bytes(env.manifest_config(), env.build_target());
@@ -224,6 +251,8 @@ pub struct PackagingOutput {
     pub auxiliary_artifacts: Vec<PathBuf>,
 
     pub verified: bool,
+
+    pub report: PackagingReport,
 }
 
 impl PackagingOutput {
@@ -232,11 +261,22 @@ impl PackagingOutput {
             primary_artifact,
             auxiliary_artifacts: Vec::new(),
             verified: false,
+            report: PackagingReport::new(),
         }
     }
 
     pub fn with_auxiliary(mut self, aux: PathBuf) -> Self {
         self.auxiliary_artifacts.push(aux);
+        self
+    }
+
+    pub fn with_report(mut self, report: PackagingReport) -> Self {
+        self.report = report;
+        self
+    }
+
+    pub fn with_deliverable(mut self, deliverable: Deliverable) -> Self {
+        self.report.push_deliverable(deliverable);
         self
     }
 
@@ -403,6 +443,9 @@ mod tests {
             config: crate::config::ManifestConfig::default(),
             name: app_name.to_string(),
             icon: None,
+            has_bin: true,
+            has_lib: false,
+            has_cdylib: false,
             verbose: false,
             offline: true,
             skip_artifact_verification,
@@ -499,6 +542,8 @@ mod tests {
             (TargetPlatform::Android, PackageFormat::Aab),
             (TargetPlatform::Windows, PackageFormat::Msix),
             (TargetPlatform::Macos, PackageFormat::Dmg),
+            (TargetPlatform::Macos, PackageFormat::Appbundle),
+            (TargetPlatform::Linux, PackageFormat::Appimage),
             (TargetPlatform::Ios, PackageFormat::Ipa),
         ] {
             let mut target = make_test_target(platform, format, TargetOpt::Release);
@@ -523,10 +568,10 @@ mod tests {
             );
         }
 
-        // IPA also requires a provisioning profile even when a signer is provided.
+        // IPA also requires a provisioning profile even when a non-debug signer is provided.
         let mut ipa_target =
             make_test_target(TargetPlatform::Ios, PackageFormat::Ipa, TargetOpt::Release);
-        ipa_target.signer = Some(crorust_common::IdentityKeypair::debug_identity().clone());
+        ipa_target.signer = Some(crorust_common::IdentityKeypair::test_ecdsa_p256_identity());
         assert!(
             enforce_release_signing_policy(&ipa_target).is_err(),
             "release IPA without provisioning profile must fail"
@@ -534,11 +579,10 @@ mod tests {
         ipa_target.provisioning_profile = Some(b"dummy-profile".to_vec());
         assert!(enforce_release_signing_policy(&ipa_target).is_ok());
 
-        // Unsigned formats on Release (AppImage, Exe, Appbundle, Web) remain allowed.
+        // Unsigned formats on Release (Appdir, Exe, Web) remain allowed.
         for (platform, format) in [
-            (TargetPlatform::Linux, PackageFormat::Appimage),
+            (TargetPlatform::Linux, PackageFormat::Appdir),
             (TargetPlatform::Windows, PackageFormat::Exe),
-            (TargetPlatform::Macos, PackageFormat::Appbundle),
             (TargetPlatform::Web, PackageFormat::Web),
         ] {
             let target = make_test_target(platform, format, TargetOpt::Release);
@@ -629,5 +673,38 @@ mod tests {
             after_manifest,
             compute_packaging_config_bytes(&cfg1, &target_rel)
         );
+    }
+
+    #[test]
+    fn test_enforce_release_signing_policy_rejects_debug_cert_and_unsigned_appbundle_appimage() {
+        let mut appbundle = make_test_target(
+            TargetPlatform::Macos,
+            PackageFormat::Appbundle,
+            TargetOpt::Release,
+        );
+        assert!(enforce_release_signing_policy(&appbundle).is_err());
+
+        let mut appimage = make_test_target(
+            TargetPlatform::Linux,
+            PackageFormat::Appimage,
+            TargetOpt::Release,
+        );
+        assert!(enforce_release_signing_policy(&appimage).is_err());
+
+        // Passing DEFAULT_DEBUG_PEM explicitly via --pem must still be rejected in --release
+        let mut apk_with_debug =
+            make_test_target(TargetPlatform::Android, PackageFormat::Apk, TargetOpt::Release);
+        apk_with_debug.signer = Some(crorust_common::IdentityKeypair::debug_identity().clone());
+        let err = enforce_release_signing_policy(&apk_with_debug)
+            .expect_err("DEFAULT_DEBUG_PEM must be rejected in --release");
+        assert!(err.to_string().contains("built-in debug certificate"));
+
+        // Explicit --allow-debug-signing permits it
+        apk_with_debug.allow_debug_signing = true;
+        assert!(enforce_release_signing_policy(&apk_with_debug).is_ok());
+        appbundle.allow_debug_signing = true;
+        assert!(enforce_release_signing_policy(&appbundle).is_ok());
+        appimage.allow_debug_signing = true;
+        assert!(enforce_release_signing_policy(&appimage).is_ok());
     }
 }

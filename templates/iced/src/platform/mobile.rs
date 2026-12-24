@@ -48,6 +48,7 @@ struct ActiveSurface {
 }
 
 struct MobileRunner {
+    runtime: tokio::runtime::Runtime,
     state: CounterState,
     theme: Theme,
     cache: Option<user_interface::Cache>,
@@ -59,7 +60,11 @@ struct MobileRunner {
 
 impl MobileRunner {
     fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("Create tokio current-thread runtime");
         Self {
+            runtime,
             state: CounterState::new(),
             theme: Theme::Dark,
             cache: Some(user_interface::Cache::new()),
@@ -85,16 +90,12 @@ impl MobileRunner {
         let scale_factor = window.scale_factor() as f32;
         let viewport = Viewport::with_physical_size(Size::new(width, height), scale_factor);
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("Create tokio current-thread runtime");
-
         let wgpu_settings = iced_wgpu::Settings {
             default_font: iced_core::Font::with_name("Fira Sans"),
             ..iced_wgpu::Settings::default()
         };
 
-        let mut compositor = match rt.block_on(compositor::new(
+        let mut compositor = match self.runtime.block_on(compositor::new(
             wgpu_settings,
             window.clone(),
             Shell::headless(),

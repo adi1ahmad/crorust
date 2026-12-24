@@ -17,6 +17,9 @@ categories = ["development-tools::build-utils", "os::macos-apis"]
 all-features = true
 rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
 crorust-common = { workspace = true, default-features = true }
@@ -34,6 +37,11 @@ walkdir.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+criterion.workspace = true
 image = { workspace = true, features = ["png"] }
 tracing-subscriber.workspace = true
 zip.workspace = true
+
+[[bench]]
+name = "apple_perf"
+harness = false

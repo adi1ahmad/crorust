@@ -3,7 +3,7 @@ use super::block_map::{
 };
 use super::manifest::WindowsPackageManifestDocument;
 use super::msix_zip::{MsixZipWriter, ZIP_METHOD_DEFLATED, ZIP_METHOD_STORED};
-use super::opc::OpcContentTypesBuilder;
+use super::opc::{OpcContentTypesBuilder, OpcContentTypesManifest};
 #[cfg(feature = "experimental-mrm")]
 use crate::mrm::MrmPriPackageBuilder;
 use crate::security::{compute_authenticode_envelope_with_tsa, AuthenticodeDigests};
@@ -401,10 +401,19 @@ impl WindowsPackageContainer {
     }
 
     pub fn finalize_package_with_tsa(
-        mut self,
+        self,
         signer: Option<IdentityKeypair>,
         tsa_client: Option<TsaTransportCallback<'_>>,
     ) -> Result<()> {
+        let _ = self.finalize_package_with_digest(signer, tsa_client)?;
+        Ok(())
+    }
+
+    pub fn finalize_package_with_digest(
+        mut self,
+        signer: Option<IdentityKeypair>,
+        tsa_client: Option<TsaTransportCallback<'_>>,
+    ) -> Result<(String, u64)> {
         #[cfg(feature = "experimental-mrm")]
         if self.emit_experimental_pri && !self.has_pri && !self.icon_variants.is_empty() {
             self.generate_pri()?;
@@ -506,7 +515,7 @@ impl WindowsPackageContainer {
             None,
         )?;
 
-        sign_and_finish_writer(
+        let (sha256_hex, file_size_bytes) = sign_and_finish_writer(
             archive,
             &signing_key,
             alg,
@@ -517,7 +526,7 @@ impl WindowsPackageContainer {
         )?;
         atomic_replace_file(&self.staging_path, &self.path)?;
         self.staging_guard.disarm();
-        Ok(())
+        Ok((sha256_hex, file_size_bytes))
     }
 
     pub fn repackage_binaries(
@@ -600,9 +609,23 @@ impl WindowsPackageContainer {
                 let name = normalize_zip_entry_path(Path::new(&src_slash))?;
                 let name_lower = name.to_ascii_lowercase();
 
+                if name.eq_ignore_ascii_case(OPC_CONTENT_TYPES_PART) {
+                    let mut entry = archive.by_index(i)?;
+                    let ct_bytes = read_bounded_xml_part(
+                        &mut entry,
+                        OPC_CONTENT_TYPES_PART,
+                        MAX_APPX_MANIFEST_BYTES,
+                    )?;
+                    let ct_str = std::str::from_utf8(&ct_bytes)
+                        .context("[Content_Types].xml is not valid UTF-8")?;
+                    let existing_ct: OpcContentTypesManifest = quick_xml::de::from_str(ct_str)
+                        .context("Failed parsing existing [Content_Types].xml")?;
+                    content_types.seed_from_manifest(&existing_ct);
+                    continue;
+                }
+
                 if updated_names_lower.contains(&name_lower)
                     || name.eq_ignore_ascii_case(PACKAGE_BLOCK_MAP_PART)
-                    || name.eq_ignore_ascii_case(OPC_CONTENT_TYPES_PART)
                     || name.eq_ignore_ascii_case(PACKAGE_SIGNATURE_PART)
                 {
                     continue;
@@ -725,17 +748,25 @@ impl WindowsPackageContainer {
 
 const MAX_APPX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
-fn read_bounded_appx_manifest<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
-    let mut manifest_bytes = Vec::new();
+fn read_bounded_xml_part<R: Read>(
+    reader: &mut R,
+    part_name: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
     reader
         .by_ref()
-        .take(MAX_APPX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut manifest_bytes)?;
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)?;
     ensure!(
-        manifest_bytes.len() as u64 <= MAX_APPX_MANIFEST_BYTES,
-        "AppxManifest.xml exceeds maximum allowed size ({MAX_APPX_MANIFEST_BYTES} bytes)"
+        bytes.len() as u64 <= max_bytes,
+        "{part_name} exceeds maximum allowed size ({max_bytes} bytes)"
     );
-    Ok(manifest_bytes)
+    Ok(bytes)
+}
+
+fn read_bounded_appx_manifest<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
+    read_bounded_xml_part(reader, "AppxManifest.xml", MAX_APPX_MANIFEST_BYTES)
 }
 
 fn validate_appx_manifest_publisher(manifest_bytes: &[u8], expected_publisher: &str) -> Result<()> {
@@ -886,7 +917,7 @@ fn sign_and_finish_writer(
     content_types_hash: Vec<u8>,
     compress: bool,
     tsa_client: Option<TsaTransportCallback<'_>>,
-) -> Result<()> {
+) -> Result<(String, u64)> {
     let (axpc, axcd) = writer.compute_axpc_axcd_with_algorithm(algorithm)?;
 
     let digest_spec = AuthenticodeDigests {
@@ -912,8 +943,8 @@ fn sign_and_finish_writer(
         algorithm,
         None,
     )?;
-    writer.finish_into_file()?;
-    Ok(())
+    let (_file, sha256_hex, file_size_bytes) = writer.finish_into_file_with_digest()?;
+    Ok((sha256_hex, file_size_bytes))
 }
 
 fn synthesize_transparent_png(width: u32, height: u32) -> Result<Vec<u8>> {
@@ -922,4 +953,86 @@ fn synthesize_transparent_png(width: u32, height: u32) -> Result<Vec<u8>> {
     img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
         .context("Failed encoding fallback transparent PNG for MSIX logo")?;
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn test_repackage_binaries_preserves_custom_content_types() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let msix_path = dir.path().join("custom_ct.msix");
+
+        let manifest_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+  <Identity Name="Test.CustomCt" Publisher="CN=CroRust Debug Certificate, O=CroRust Development, C=US" Version="1.0.0.0" />
+  <Properties>
+    <DisplayName>Test</DisplayName>
+    <PublisherDisplayName>Test</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.19041.0" />
+  </Dependencies>
+</Package>"#;
+
+        let ct_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="webp" ContentType="image/webp" />
+  <Default Extension="exe" ContentType="application/x-msdownload" />
+  <Override PartName="/custom.xml" ContentType="application/vnd.custom+xml" />
+  <Override PartName="/AppxManifest.xml" ContentType="application/vnd.ms-appx.manifest+xml" />
+</Types>"#;
+
+        {
+            let file = File::create(&msix_path)?;
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("AppxManifest.xml", opts)?;
+            zip.write_all(manifest_xml.as_bytes())?;
+            zip.start_file("[Content_Types].xml", opts)?;
+            zip.write_all(ct_xml.as_bytes())?;
+            zip.start_file("custom.xml", opts)?;
+            zip.write_all(b"<custom/>")?;
+            zip.start_file("app.exe", opts)?;
+            zip.write_all(b"old-exe")?;
+            zip.finish()?;
+        }
+
+        let new_exe = dir.path().join("new_app.exe");
+        std::fs::write(&new_exe, b"new-exe-payload")?;
+
+        WindowsPackageContainer::repackage_binaries(
+            &msix_path,
+            &[(&new_exe, "app.exe".to_string())],
+            None,
+            true,
+        )?;
+
+        let mut zip = ZipArchive::new(File::open(&msix_path)?)?;
+        let mut out_ct = String::new();
+        zip.by_name(OPC_CONTENT_TYPES_PART)?
+            .read_to_string(&mut out_ct)?;
+        let parsed: OpcContentTypesManifest = quick_xml::de::from_str(&out_ct)?;
+
+        assert!(
+            parsed
+                .defaults
+                .iter()
+                .any(|d| d.extension == "webp" && d.content_type == "image/webp"),
+            "custom <Default Extension=\"webp\"/> must survive repackaging: {out_ct}"
+        );
+        assert!(
+            parsed
+                .overrides
+                .iter()
+                .any(|o| o.part_name == "/custom.xml"
+                    && o.content_type == "application/vnd.custom+xml"),
+            "custom <Override PartName=\"/custom.xml\"/> must survive repackaging: {out_ct}"
+        );
+
+        Ok(())
+    }
 }

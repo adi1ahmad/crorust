@@ -1,9 +1,10 @@
 use super::manifest_dom::{
-    ActivityComponentDescriptor, AndroidCustomPermissionDescriptor, AndroidFeatureDescriptor,
-    AndroidIntentFilterDataDescriptor, AndroidIntentFilterDescriptor, AndroidMetaDataDescriptor,
-    AndroidPermissionDescriptor, AndroidProviderDescriptor, AndroidQueriesDescriptor,
-    AndroidReceiverDescriptor, AndroidServiceDescriptor, AndroidUsesLibraryDescriptor,
-    AndroidXmlManifestDescriptor,
+    ActivityAliasDescriptor, ActivityComponentDescriptor, AndroidCustomPermissionDescriptor,
+    AndroidFeatureDescriptor, AndroidIntentFilterDataDescriptor, AndroidIntentFilterDescriptor,
+    AndroidMetaDataDescriptor, AndroidPermissionDescriptor, AndroidProviderDescriptor,
+    AndroidQueriesDescriptor, AndroidReceiverDescriptor, AndroidServiceDescriptor,
+    AndroidUsesLibraryDescriptor, AndroidXmlManifestDescriptor, RawXmlNode,
+    UsesPermissionSdk23Descriptor,
 };
 use anyhow::{Context, Result};
 use quick_xml::events::{BytesStart, Event};
@@ -94,8 +95,18 @@ fn extract_attrs_with_tools(
             .replace("${applicationId}", package_name);
 
         if let Some(tools_attr) = key.strip_prefix("tools:") {
-            if tools_attr == "node" && val == "remove" {
-                is_remove = true;
+            if tools_attr == "node" {
+                if val == "remove" {
+                    is_remove = true;
+                } else if val != "merge" {
+                    let qname = e.name();
+                    let tag_name = qname.as_ref();
+                    tracing::warn!(
+                        "Unsupported tools:node='{}' on <{}> — falling back to default merge",
+                        val,
+                        tag_name
+                    );
+                }
             } else if tools_attr == "replace" {
                 for item in val.split(',') {
                     let trimmed = item.trim();
@@ -184,6 +195,51 @@ fn merge_application_attributes(
     if let Some(has_code) = find_bool_attr(&attrs, "hasCode") {
         if base.application.has_code.is_none() || replace_attrs.contains("hasCode") {
             base.application.has_code = Some(has_code);
+        }
+    }
+    if let Some(nsc) = find_attr(&attrs, "networkSecurityConfig").filter(|s| !s.is_empty()) {
+        if base.application.network_security_config.is_none()
+            || replace_attrs.contains("networkSecurityConfig")
+        {
+            base.application.network_security_config = Some(nsc.to_string());
+        }
+    }
+    // Preserve any unrecognized non-tools attributes on <application> losslessly.
+    for attr in e.attributes().filter_map(|a| a.ok()) {
+        let key = attr.key.as_ref().to_string();
+        if key.starts_with("tools:") || key.starts_with("xmlns:") || key == "xmlns" {
+            continue;
+        }
+        let local = key.rsplit_once(':').map(|(_, l)| l).unwrap_or(&key);
+        let is_known = matches!(
+            local,
+            "appComponentFactory"
+                | "extractNativeLibs"
+                | "usesCleartextTraffic"
+                | "theme"
+                | "icon"
+                | "label"
+                | "debuggable"
+                | "hasCode"
+                | "networkSecurityConfig"
+        );
+        if !is_known {
+            let val = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+                .to_string()
+                .replace("${applicationId}", package_name);
+            if let Some((_, existing_val)) = base
+                .application
+                .extra_attrs
+                .iter_mut()
+                .find(|(ek, _)| ek == &key)
+            {
+                if replace_attrs.contains(local) {
+                    *existing_val = val;
+                }
+            } else {
+                base.application.extra_attrs.push((key, val));
+            }
         }
     }
     Ok(())
@@ -370,12 +426,18 @@ fn parse_provider(
         .map(str::to_string);
     let exported = find_bool_attr(&attrs, "exported");
     let grant_uri_permissions = find_bool_attr(&attrs, "grantUriPermissions");
+    let enabled = find_bool_attr(&attrs, "enabled");
+    let permission = find_attr(&attrs, "permission")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     Ok((
         Some(AndroidProviderDescriptor {
             name: Some(name_str),
             authorities,
             exported,
             grant_uri_permissions,
+            enabled,
+            permission,
             meta_data: Vec::new(),
         }),
         false,
@@ -462,12 +524,66 @@ fn parse_activity(
             exported: find_bool_attr(&attrs, "exported"),
             hardware_accelerated: find_bool_attr(&attrs, "hardwareAccelerated"),
             color_mode: find_attr(&attrs, "colorMode").map(str::to_string),
+            process: find_attr(&attrs, "process").map(str::to_string),
+            task_affinity: find_attr(&attrs, "taskAffinity").map(str::to_string),
             meta_data: Vec::new(),
             intent_filters: Vec::new(),
         }),
         false,
         None,
     ))
+}
+
+fn parse_activity_alias(
+    e: &BytesStart<'_>,
+    package_name: &str,
+) -> Result<(Option<ActivityAliasDescriptor>, bool, Option<String>)> {
+    let (attrs, is_remove) = extract_attrs(e, package_name)?;
+    let name = find_attr(&attrs, "name").map(str::to_string);
+    if is_remove {
+        return Ok((None, true, name));
+    }
+    let Some(name_str) = name.filter(|s| !s.is_empty()) else {
+        return Ok((None, false, None));
+    };
+    let target_activity = find_attr(&attrs, "targetActivity")
+        .unwrap_or_default()
+        .to_string();
+    Ok((
+        Some(ActivityAliasDescriptor {
+            name: name_str,
+            target_activity,
+            enabled: find_bool_attr(&attrs, "enabled"),
+            exported: find_bool_attr(&attrs, "exported"),
+            label: find_attr(&attrs, "label").map(str::to_string),
+            icon: find_attr(&attrs, "icon").map(str::to_string),
+            intent_filters: Vec::new(),
+            meta_data: Vec::new(),
+        }),
+        false,
+        None,
+    ))
+}
+
+fn parse_raw_xml_node(e: &BytesStart<'_>, package_name: &str) -> Result<RawXmlNode> {
+    let tag = e.name().as_ref().to_string();
+    let mut attrs = Vec::new();
+    for attr in e.attributes().filter_map(|a| a.ok()) {
+        let key = attr.key.as_ref().to_string();
+        if key.starts_with("tools:") {
+            continue;
+        }
+        let val = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+            .to_string()
+            .replace("${applicationId}", package_name);
+        attrs.push((key, val));
+    }
+    Ok(RawXmlNode {
+        tag,
+        attrs,
+        children: Vec::new(),
+    })
 }
 
 fn parse_meta_data(
@@ -520,6 +636,7 @@ enum ActiveComponent {
     Service(AndroidServiceDescriptor),
     Receiver(AndroidReceiverDescriptor),
     Activity(ActivityComponentDescriptor),
+    ActivityAlias(ActivityAliasDescriptor),
 }
 
 struct ManifestMergeState<'a> {
@@ -533,6 +650,7 @@ struct ManifestMergeState<'a> {
     active_queries: Option<AndroidQueriesDescriptor>,
     active_query_intent: Option<AndroidIntentFilterDescriptor>,
     skip_depth: usize,
+    raw_node_stack: Vec<RawXmlNode>,
 }
 
 impl<'a> ManifestMergeState<'a> {
@@ -544,7 +662,64 @@ impl<'a> ManifestMergeState<'a> {
             return Ok(());
         }
 
+        if !self.raw_node_stack.is_empty() {
+            let node = parse_raw_xml_node(e, self.package_name)?;
+            if is_empty {
+                if let Some(parent) = self.raw_node_stack.last_mut() {
+                    parent.children.push(node);
+                }
+            } else {
+                self.raw_node_stack.push(node);
+            }
+            return Ok(());
+        }
+
         match e.name().as_ref().as_bytes() {
+            b"manifest" => {}
+            b"uses-sdk" => {
+                let (attrs, _) = extract_attrs(e, self.package_name)?;
+                if self.base.sdk.min_sdk_version.is_none() {
+                    if let Some(v) = find_attr(&attrs, "minSdkVersion").and_then(|s| s.parse().ok())
+                    {
+                        self.base.sdk.min_sdk_version = Some(v);
+                    }
+                }
+                if self.base.sdk.target_sdk_version.is_none() {
+                    if let Some(v) =
+                        find_attr(&attrs, "targetSdkVersion").and_then(|s| s.parse().ok())
+                    {
+                        self.base.sdk.target_sdk_version = Some(v);
+                    }
+                }
+                if self.base.sdk.max_sdk_version.is_none() {
+                    if let Some(v) = find_attr(&attrs, "maxSdkVersion").and_then(|s| s.parse().ok())
+                    {
+                        self.base.sdk.max_sdk_version = Some(v);
+                    }
+                }
+            }
+            b"uses-permission-sdk-23" => {
+                let (attrs, is_remove) = extract_attrs(e, self.package_name)?;
+                if let Some(name) = find_attr(&attrs, "name").filter(|s| !s.is_empty()) {
+                    if is_remove {
+                        self.base.uses_permission_sdk_23.retain(|p| p.name != name);
+                    } else if !self
+                        .base
+                        .uses_permission_sdk_23
+                        .iter()
+                        .any(|p| p.name == name)
+                    {
+                        let max_sdk_version =
+                            find_attr(&attrs, "maxSdkVersion").and_then(|s| s.parse::<u32>().ok());
+                        self.base
+                            .uses_permission_sdk_23
+                            .push(UsesPermissionSdk23Descriptor {
+                                name: name.to_string(),
+                                max_sdk_version,
+                            });
+                    }
+                }
+            }
             b"uses-permission" => {
                 merge_permission_element(
                     e,
@@ -673,6 +848,26 @@ impl<'a> ManifestMergeState<'a> {
                     }
                 }
             }
+            b"activity-alias" if self.in_application => {
+                let (alias, is_remove, remove_name) = parse_activity_alias(e, self.package_name)?;
+                if is_remove {
+                    if let Some(n) = remove_name {
+                        self.base
+                            .application
+                            .activity_aliases
+                            .retain(|a| a.name != n);
+                    }
+                    if !is_empty {
+                        self.skip_depth = 1;
+                    }
+                } else if let Some(a) = alias {
+                    if is_empty {
+                        add_or_merge_activity_alias(&mut self.base.application.activity_aliases, a);
+                    } else {
+                        self.active_component = Some(ActiveComponent::ActivityAlias(a));
+                    }
+                }
+            }
             b"intent-filter" if !is_empty && self.active_component.is_some() => {
                 self.active_intent_filter = Some(AndroidIntentFilterDescriptor::default());
             }
@@ -725,7 +920,21 @@ impl<'a> ManifestMergeState<'a> {
                     );
                 }
             }
-            _ => {}
+            _ => {
+                let node = parse_raw_xml_node(e, self.package_name)?;
+                if is_empty {
+                    let target = if self.in_application {
+                        &mut self.base.application.extra_children
+                    } else {
+                        &mut self.base.extra_children
+                    };
+                    if !target.contains(&node) {
+                        target.push(node);
+                    }
+                } else {
+                    self.raw_node_stack.push(node);
+                }
+            }
         }
         Ok(())
     }
@@ -733,6 +942,21 @@ impl<'a> ManifestMergeState<'a> {
     fn handle_end(&mut self, tag: &[u8]) {
         if self.skip_depth > 0 {
             self.skip_depth -= 1;
+            return;
+        }
+        if let Some(node) = self.raw_node_stack.pop() {
+            if let Some(parent) = self.raw_node_stack.last_mut() {
+                parent.children.push(node);
+            } else {
+                let target = if self.in_application {
+                    &mut self.base.application.extra_children
+                } else {
+                    &mut self.base.extra_children
+                };
+                if !target.contains(&node) {
+                    target.push(node);
+                }
+            }
             return;
         }
         match tag {
@@ -749,6 +973,9 @@ impl<'a> ManifestMergeState<'a> {
                             r.intent_filters.push(filter);
                         }
                         Some(ActiveComponent::Activity(ref mut a)) => {
+                            a.intent_filters.push(filter);
+                        }
+                        Some(ActiveComponent::ActivityAlias(ref mut a)) => {
                             a.intent_filters.push(filter);
                         }
                         _ => {}
@@ -789,6 +1016,11 @@ impl<'a> ManifestMergeState<'a> {
                     add_or_merge_activity(&mut self.base.application.activities, activity);
                 }
             }
+            b"activity-alias" => {
+                if let Some(ActiveComponent::ActivityAlias(alias)) = self.active_component.take() {
+                    add_or_merge_activity_alias(&mut self.base.application.activity_aliases, alias);
+                }
+            }
             _ => {}
         }
     }
@@ -814,6 +1046,7 @@ fn parse_and_merge_aar_manifest(
         active_queries: None,
         active_query_intent: None,
         skip_depth: 0,
+        raw_node_stack: Vec::new(),
     };
     let mut buf = Vec::new();
 
@@ -842,6 +1075,7 @@ fn push_meta_data(
         Some(ActiveComponent::Service(s)) => &mut s.meta_data,
         Some(ActiveComponent::Receiver(r)) => &mut r.meta_data,
         Some(ActiveComponent::Activity(a)) => &mut a.meta_data,
+        Some(ActiveComponent::ActivityAlias(a)) => &mut a.meta_data,
         None => app_meta,
     };
     if !target.iter().any(|m| m.name == md.name) {
@@ -859,6 +1093,7 @@ fn remove_meta_data(
         Some(ActiveComponent::Service(s)) => &mut s.meta_data,
         Some(ActiveComponent::Receiver(r)) => &mut r.meta_data,
         Some(ActiveComponent::Activity(a)) => &mut a.meta_data,
+        Some(ActiveComponent::ActivityAlias(a)) => &mut a.meta_data,
         None => app_meta,
     };
     target.retain(|m| m.name.as_deref() != Some(name));
@@ -877,6 +1112,12 @@ fn add_or_merge_provider(
         }
         if existing.grant_uri_permissions.is_none() {
             existing.grant_uri_permissions = new_prov.grant_uri_permissions;
+        }
+        if existing.enabled.is_none() {
+            existing.enabled = new_prov.enabled;
+        }
+        if existing.permission.is_none() {
+            existing.permission = new_prov.permission;
         }
         for md in new_prov.meta_data {
             if !existing.meta_data.iter().any(|m| m.name == md.name) {
@@ -969,6 +1210,12 @@ fn add_or_merge_activity(
         if existing.exported.is_none() {
             existing.exported = new_act.exported;
         }
+        if existing.process.is_none() {
+            existing.process = new_act.process;
+        }
+        if existing.task_affinity.is_none() {
+            existing.task_affinity = new_act.task_affinity;
+        }
         for f in new_act.intent_filters {
             if !existing.intent_filters.contains(&f) {
                 existing.intent_filters.push(f);
@@ -981,6 +1228,41 @@ fn add_or_merge_activity(
         }
     } else {
         activities.push(new_act);
+    }
+}
+
+fn add_or_merge_activity_alias(
+    aliases: &mut Vec<ActivityAliasDescriptor>,
+    new_alias: ActivityAliasDescriptor,
+) {
+    if let Some(existing) = aliases.iter_mut().find(|a| a.name == new_alias.name) {
+        if existing.target_activity.is_empty() {
+            existing.target_activity = new_alias.target_activity;
+        }
+        if existing.enabled.is_none() {
+            existing.enabled = new_alias.enabled;
+        }
+        if existing.exported.is_none() {
+            existing.exported = new_alias.exported;
+        }
+        if existing.label.is_none() {
+            existing.label = new_alias.label;
+        }
+        if existing.icon.is_none() {
+            existing.icon = new_alias.icon;
+        }
+        for f in new_alias.intent_filters {
+            if !existing.intent_filters.contains(&f) {
+                existing.intent_filters.push(f);
+            }
+        }
+        for md in new_alias.meta_data {
+            if !existing.meta_data.iter().any(|m| m.name == md.name) {
+                existing.meta_data.push(md);
+            }
+        }
+    } else {
+        aliases.push(new_alias);
     }
 }
 
@@ -1010,6 +1292,57 @@ fn merge_queries(target: &mut Vec<AndroidQueriesDescriptor>, incoming: AndroidQu
     }
 }
 
+pub(crate) fn extract_strings_from_xml(content: &str, strings: &mut BTreeMap<String, String>) {
+    let mut reader = Reader::from_str(content);
+    let mut current_name: Option<String> = None;
+    let mut current_text = String::new();
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) if e.name().as_ref() == "string" => {
+                current_text.clear();
+                for attr in e.attributes().filter_map(|a| a.ok()) {
+                    if attr.key.as_ref() == "name" {
+                        if let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
+                            current_name = Some(val.into_owned());
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                if current_name.is_some() {
+                    current_text.push_str(&e.xml10_content());
+                }
+            }
+            Ok(Event::GeneralRef(ref r)) => {
+                if current_name.is_some() {
+                    if let Ok(Some(ch)) = r.resolve_char_ref() {
+                        current_text.push(ch);
+                    } else if let Some(ent) = quick_xml::escape::resolve_predefined_entity(r) {
+                        current_text.push_str(ent);
+                    }
+                }
+            }
+            Ok(Event::CData(ref e)) => {
+                if current_name.is_some() {
+                    current_text.push_str(e.as_ref());
+                }
+            }
+            Ok(Event::End(ref e)) if e.name().as_ref() == "string" => {
+                if let Some(name) = current_name.take() {
+                    let text_clean = current_text.trim().to_string();
+                    strings.entry(name).or_insert(text_clean);
+                }
+                current_text.clear();
+            }
+            Ok(Event::Eof) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
 fn parse_single_aar_strings(res_dir: &Path) -> Result<BTreeMap<String, String>> {
     let mut strings = BTreeMap::new();
     let values_dir = res_dir.join("values");
@@ -1026,58 +1359,7 @@ fn parse_single_aar_strings(res_dir: &Path) -> Result<BTreeMap<String, String>> 
         let path = entry.path();
         if path.is_file() && path.extension().is_some_and(|ext| ext == "xml") {
             if let Ok(content) = std::fs::read_to_string(&path) {
-                let mut reader = Reader::from_str(&content);
-                let mut current_name: Option<String> = None;
-                let mut current_text = String::new();
-                let mut buf = Vec::new();
-
-                loop {
-                    match reader.read_event_into(&mut buf) {
-                        Ok(Event::Start(ref e)) if e.name().as_ref() == "string" => {
-                            current_text.clear();
-                            for attr in e.attributes().filter_map(|a| a.ok()) {
-                                if attr.key.as_ref() == "name" {
-                                    if let Ok(val) =
-                                        attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                                    {
-                                        current_name = Some(val.into_owned());
-                                    }
-                                }
-                            }
-                        }
-                        Ok(Event::Text(ref e)) => {
-                            if current_name.is_some() {
-                                current_text.push_str(&e.xml10_content());
-                            }
-                        }
-                        Ok(Event::GeneralRef(ref r)) => {
-                            if current_name.is_some() {
-                                if let Ok(Some(ch)) = r.resolve_char_ref() {
-                                    current_text.push(ch);
-                                } else if let Some(ent) =
-                                    quick_xml::escape::resolve_predefined_entity(r)
-                                {
-                                    current_text.push_str(ent);
-                                }
-                            }
-                        }
-                        Ok(Event::CData(ref e)) => {
-                            if current_name.is_some() {
-                                current_text.push_str(e.as_ref());
-                            }
-                        }
-                        Ok(Event::End(ref e)) if e.name().as_ref() == "string" => {
-                            if let Some(name) = current_name.take() {
-                                let text_clean = current_text.trim().to_string();
-                                strings.entry(name).or_insert(text_clean);
-                            }
-                            current_text.clear();
-                        }
-                        Ok(Event::Eof) => break,
-                        _ => {}
-                    }
-                    buf.clear();
-                }
+                extract_strings_from_xml(&content, &mut strings);
             }
         }
     }
@@ -1433,6 +1715,122 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains('$'));
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_merge_preserves_activity_alias_sdk23_and_unknown_nodes() -> Result<()> {
+        let mut manifest = AndroidXmlManifestDescriptor {
+            package: Some("com.example.app".to_string()),
+            ..Default::default()
+        };
+
+        let aar_manifest = r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.vendor.lib">
+    <uses-permission-sdk-23 android:name="android.permission.CAMERA" />
+    <application android:allowBackup="true">
+        <activity
+            android:name=".BgActivity"
+            android:process=":bg"
+            android:taskAffinity="" />
+        <activity-alias
+            android:name=".Alias"
+            android:targetActivity=".MainActivity"
+            android:exported="true" />
+        <provider
+            android:name=".CustomProvider"
+            android:authorities="${applicationId}.provider"
+            android:enabled="false"
+            android:permission="com.example.PERM" />
+        <property android:name="custom.key" android:value="1" />
+    </application>
+</manifest>"#;
+
+        let tmp = tempfile::tempdir()?;
+        let p = tmp.path().join("AndroidManifest.xml");
+        std::fs::write(&p, aar_manifest)?;
+
+        merge_manifests(&mut manifest, &[&p])?;
+
+        assert_eq!(manifest.uses_permission_sdk_23.len(), 1);
+        assert_eq!(
+            manifest.uses_permission_sdk_23[0].name,
+            "android.permission.CAMERA"
+        );
+        assert_eq!(manifest.application.activity_aliases.len(), 1);
+        assert_eq!(manifest.application.activity_aliases[0].name, ".Alias");
+        assert_eq!(
+            manifest.application.activity_aliases[0].target_activity,
+            ".MainActivity"
+        );
+        assert_eq!(manifest.application.providers.len(), 1);
+        assert_eq!(manifest.application.providers[0].enabled, Some(false));
+        assert_eq!(
+            manifest.application.providers[0].permission.as_deref(),
+            Some("com.example.PERM")
+        );
+        assert_eq!(manifest.application.activities.len(), 1);
+        assert_eq!(
+            manifest.application.activities[0].process.as_deref(),
+            Some(":bg")
+        );
+        assert_eq!(
+            manifest.application.activities[0].task_affinity.as_deref(),
+            Some("")
+        );
+        assert_eq!(manifest.application.extra_children.len(), 1);
+        assert_eq!(manifest.application.extra_children[0].tag, "property");
+
+        // Compile to AXML and verify tags/attributes survive.
+        let axml_bytes = crate::manifest::compile_manifest(&manifest)?;
+        let chunk = crate::protocol::AndroidChunk::parse(&mut std::io::Cursor::new(&axml_bytes))?;
+        let crate::protocol::AndroidChunk::Xml(xml_nodes) = chunk else {
+            panic!("expected Xml chunk");
+        };
+        let pool = xml_nodes
+            .iter()
+            .find_map(|c| match c {
+                crate::protocol::AndroidChunk::StringPool(sp, _) => Some(sp),
+                _ => None,
+            })
+            .expect("AXML must contain StringPool");
+        let mut saw_sdk23 = false;
+        let mut saw_alias = false;
+        let mut saw_property = false;
+        for node in &xml_nodes {
+            if let crate::protocol::AndroidChunk::XmlStartElement(_, el, attrs) = node {
+                let tag = pool
+                    .get(el.element_name_index as usize)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                match tag {
+                    "uses-permission-sdk-23" => saw_sdk23 = true,
+                    "activity-alias" => saw_alias = true,
+                    "property" => {
+                        saw_property = true;
+                        assert!(attrs.iter().any(|a| {
+                            pool.get(a.attribute_name_index as usize)
+                                .map(String::as_str)
+                                == Some("name")
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_sdk23, "AXML missing uses-permission-sdk-23");
+        assert!(saw_alias, "AXML missing activity-alias");
+        assert!(saw_property, "AXML missing unknown property node");
+
+        // Compile to AAB ProtoXML and verify tags/attributes survive.
+        let proto_bytes = crate::aab::proto::encode_manifest_xml(&manifest)?;
+        let proto_str = String::from_utf8_lossy(&proto_bytes);
+        assert!(proto_str.contains("uses-permission-sdk-23"));
+        assert!(proto_str.contains("activity-alias"));
+        assert!(proto_str.contains("custom.key"));
+        assert!(proto_str.contains("com.example.PERM"));
+        assert!(proto_str.contains(":bg"));
 
         Ok(())
     }

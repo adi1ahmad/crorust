@@ -2,7 +2,7 @@ use crate::commands;
 use crate::core::args::ProjectBuildArguments;
 use crate::core::env::SessionExecutionContext;
 use crate::core::target::TargetPlatform;
-use crate::download::{create_hardened_http_client, VerifiableDownload};
+use crate::download::VerifiableDownload;
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 
@@ -81,9 +81,7 @@ pub fn resolve_template_source(variant: TemplateVariant, offline: bool) -> Resul
         return Ok(TemplateSource::Archive(local_cache_path));
     }
 
-    let global_cache_dir = dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from(".cache"))
-        .join("crorust/templates");
+    let global_cache_dir = crate::SessionExecutionContext::global_cache_dir().join("templates");
     let global_cache_path = global_cache_dir.join(&archive_name);
     if global_cache_path.is_file() {
         return Ok(TemplateSource::Archive(global_cache_path));
@@ -104,7 +102,7 @@ pub fn resolve_template_source(variant: TemplateVariant, offline: bool) -> Resul
     let sums_url = format!("{base_url}/SHA256SUMS.txt");
     let asset_url = format!("{base_url}/{asset_name}");
 
-    let client = create_hardened_http_client()?;
+    let client = crate::core::services::BuildServices::shared_http_client()?;
     let sums_resp = client
         .get(&sums_url)
         .send()
@@ -197,8 +195,10 @@ pub fn run(
         );
     }
 
-    if env.build_target().target_platform() != TargetPlatform::Web {
-        commands::build(&env)?;
+    let plan = env.build_plan();
+    if plan.platform != TargetPlatform::Web {
+        let services = crate::core::services::BuildServices::new(&env)?;
+        commands::build_with_services(&env, &plan, &services)?;
     }
     commands::run(&env, launch_args)
 }
@@ -223,8 +223,10 @@ pub fn deploy(
         );
     }
 
-    if env.build_target().target_platform() != TargetPlatform::Web {
-        commands::build(&env)?;
+    let plan = env.build_plan();
+    if plan.platform != TargetPlatform::Web {
+        let services = crate::core::services::BuildServices::new(&env)?;
+        commands::build_with_services(&env, &plan, &services)?;
     }
     commands::run(&env, launch_args)
 }
@@ -232,7 +234,10 @@ pub fn deploy(
 pub fn build(args: ProjectBuildArguments, variant: TemplateVariant) -> Result<()> {
     let args = inject_template_project(args, variant)?;
     let env = SessionExecutionContext::new(args)?;
-    commands::build(&env)
+    let plan = env.build_plan();
+    let services = crate::core::services::BuildServices::new(&env)?;
+    commands::build_with_services(&env, &plan, &services)?;
+    Ok(())
 }
 
 pub fn check(
@@ -311,7 +316,29 @@ pub fn check(
 }
 
 /// List all available templates in the registry
-pub fn list() -> Result<()> {
+pub fn list(json: bool) -> Result<()> {
+    if json {
+        let entries: Vec<_> = TemplateRegistry::entries()
+            .iter()
+            .map(|entry| {
+                let m = &entry.manifest.template;
+                serde_json::json!({
+                    "id": m.id,
+                    "display_name": m.display_name,
+                    "category": m.category,
+                    "tier": m.tier,
+                    "summary": m.summary,
+                    "rust_toolchain": m.rust_toolchain,
+                    "edition": m.edition,
+                    "platforms": m.platforms,
+                    "embedded": m.embedded,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&entries)?);
+        return Ok(());
+    }
+
     println!(
         "{:<12} {:<14} {:<14} {:<10} PLATFORMS",
         "ID", "CATEGORY", "TIER", "TOOLCHAIN"
@@ -332,8 +359,26 @@ pub fn list() -> Result<()> {
 }
 
 /// Display metadata and capabilities of the selected template
-pub fn info(variant: TemplateVariant) -> Result<()> {
-    let m = &TemplateRegistry::get(variant).manifest.template;
+pub fn info(variant: TemplateVariant, json: bool) -> Result<()> {
+    let entry = TemplateRegistry::get(variant);
+    let m = &entry.manifest.template;
+    if json {
+        let payload = serde_json::json!({
+            "id": m.id,
+            "display_name": m.display_name,
+            "category": m.category,
+            "tier": m.tier,
+            "summary": m.summary,
+            "rust_toolchain": m.rust_toolchain,
+            "edition": m.edition,
+            "platforms": m.platforms,
+            "embedded": m.embedded,
+            "in_tree_rel_dir": entry.in_tree_rel_dir,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
     let source_kind = if m.embedded {
         "Embedded Starter Template"
     } else {

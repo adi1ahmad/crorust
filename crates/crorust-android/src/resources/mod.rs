@@ -4,6 +4,7 @@ pub(crate) mod framework_ids_gen;
 pub mod nine_patch;
 pub mod symbol_catalog;
 pub mod table_compiler;
+pub mod tree_ir;
 pub mod values_parser;
 pub mod xml_resource_compiler;
 
@@ -24,6 +25,7 @@ pub use table_compiler::{
     compile_mipmap_resources, compile_resources, MipmapResourceRecord, ResourceCatalogEntry,
     ResourceCatalogTable,
 };
+pub use tree_ir::ResourceTreeIr;
 pub use values_parser::{
     clean_android_string, effective_style_parent, expand_macros, res_make_array, AttrDefIr,
     ResourceTableIr, ResourceValueIr, ATTR_FORMAT_ANY, ATTR_TYPE_MAP_KEY, PLURAL_FEW, PLURAL_MANY,

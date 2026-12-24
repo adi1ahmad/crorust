@@ -2,10 +2,11 @@ mod cargo_wiring;
 mod sdk_locator;
 
 use super::args::{BuildMode, CargoPipelineArguments, ProjectBuildArguments};
+use super::plan::{BuildPlan, ResolvedProject, SigningMaterial};
 use super::target::{PackageFormat, SessionBuildTarget, TargetArch, TargetPlatform};
 use crate::cargo::CargoWorkspaceSession;
 use crate::config::ManifestConfig;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 pub use crorust_common::sanitize_path;
@@ -48,6 +49,9 @@ pub struct SessionExecutionContext {
     pub(crate) config: ManifestConfig,
     pub(crate) name: String,
     pub(crate) icon: Option<PathBuf>,
+    pub(crate) has_bin: bool,
+    pub(crate) has_lib: bool,
+    pub(crate) has_cdylib: bool,
 
     pub(crate) verbose: bool,
     pub(crate) offline: bool,
@@ -75,35 +79,15 @@ impl SessionExecutionContext {
         let cli_offline = args.cargo.offline;
         let skip_artifact_verification = args.cargo.skip_artifact_verification;
         let mut cargo = args.cargo.clone().cargo()?;
-        let package = cargo
-            .package_manifest_data()
-            .package
-            .as_ref()
-            .context("Cargo.toml is missing a [package] section")?;
 
-        let mut config = if let Some(ws_root) = cargo.workspace_root_path() {
-            let ws_cargo = ws_root.join("Cargo.toml");
-            let mut ws_config = ManifestConfig::parse_project(ws_root, &ws_cargo)?;
-            let pkg_root = cargo.package_root_path();
-            if pkg_root != ws_root {
-                let pkg_cargo = pkg_root.join("Cargo.toml");
-                let pkg_config = ManifestConfig::parse_project(pkg_root, &pkg_cargo)?;
-                ws_config.merge(pkg_config);
-            }
-            ws_config
-        } else {
-            let pkg_root = cargo.package_root_path();
-            let pkg_cargo = pkg_root.join("Cargo.toml");
-            ManifestConfig::parse_project(pkg_root, &pkg_cargo)?
-        };
-
-        let offline = cli_offline || config.toolchain.is_offline_enforced();
+        let raw_config = cargo.merged_manifest_config().clone();
+        let offline = cli_offline || raw_config.toolchain.is_offline_enforced();
 
         let project_root = cargo
             .workspace_root_path()
             .unwrap_or_else(|| cargo.package_root_path());
 
-        let cache_dir = Self::resolve_cache_dir(project_root, &config, &args.cargo);
+        let cache_dir = Self::resolve_cache_dir(project_root, &raw_config, &args.cargo);
         std::fs::create_dir_all(&cache_dir).ok();
 
         let build_dir = cargo.target_directory().join("crorust");
@@ -111,45 +95,26 @@ impl SessionExecutionContext {
         // Resolve target platform/environment (including iOS Device vs Simulator) before
         // harmonizing manifest defaults so Info.plist and PackagingStamp reflect the true target.
         let build_target = args.build_target.build_target_with_mode_and_cache(
-            &config,
+            &raw_config,
             mode,
             Some(&cache_dir),
             offline,
         )?;
-        let custom_lib_name = cargo
-            .package_manifest_data()
-            .lib
-            .as_ref()
-            .and_then(|l| l.name.as_deref());
-        config.harmonize_with_cargo_package_for_target(
-            package,
-            custom_lib_name,
-            cargo.workspace_manifest_data(),
-            build_target.optimization_profile(),
-            build_target.target_apple_env(),
-            cargo.package_root_path(),
-            cargo.workspace_root_path(),
-        )?;
-        let icon = config
-            .app_icon(build_target.target_platform())
-            .map(|icon| cargo.package_root_path().join(icon));
-
-        let name = if build_target.target_platform() == TargetPlatform::Android {
-            package.name.clone()
-        } else {
-            cargo.selected_bin().unwrap_or(&package.name).to_string()
-        };
 
         cargo.set_offline(offline);
+        let resolved = ResolvedProject::resolve_with_cargo(cargo, &build_target)?;
 
         Ok(Self {
             build_target,
             build_dir,
             cache_dir,
-            cargo,
-            config,
-            name,
-            icon,
+            cargo: resolved.cargo,
+            config: resolved.config,
+            name: resolved.app_name,
+            icon: resolved.icon,
+            has_bin: resolved.has_bin,
+            has_lib: resolved.has_lib,
+            has_cdylib: resolved.has_cdylib,
             verbose,
             offline,
             skip_artifact_verification,
@@ -275,6 +240,26 @@ impl SessionExecutionContext {
 
     pub fn build_target(&self) -> &SessionBuildTarget {
         &self.build_target
+    }
+
+    pub fn build_plan(&self) -> BuildPlan {
+        BuildPlan::from_env(self)
+    }
+
+    pub fn signing_material(&self) -> SigningMaterial {
+        SigningMaterial::from_build_target(&self.build_target)
+    }
+
+    pub fn has_bin(&self) -> bool {
+        self.has_bin
+    }
+
+    pub fn has_lib(&self) -> bool {
+        self.has_lib
+    }
+
+    pub fn has_cdylib(&self) -> bool {
+        self.has_cdylib
     }
 
     pub fn is_verbose(&self) -> bool {

@@ -1,0 +1,91 @@
+[package]
+name = "crorust-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+backhand = { version = "0.25", default-features = false, features = ["gzip"] }
+crorust = { path = "../crates/crorust", features = ["unstable-internals"] }
+crorust-android = { path = "../crates/crorust-android" }
+crorust-apple = { path = "../crates/crorust-apple" }
+crorust-common = { path = "../crates/crorust-common", default-features = true }
+crorust-linux = { path = "../crates/crorust-linux" }
+crorust-mvn = { path = "../crates/crorust-mvn" }
+crorust-path-policy = { path = "../crates/crorust-path-policy" }
+crorust-windows = { path = "../crates/crorust-windows", features = ["experimental-mrm"] }
+libfuzzer-sys = "0.4"
+tempfile = "3"
+
+[[bin]]
+name = "fuzz_axml_arsc"
+path = "fuzz_targets/fuzz_axml_arsc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_macho"
+path = "fuzz_targets/fuzz_macho.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_msix_cms"
+path = "fuzz_targets/fuzz_msix_cms.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_apple_pkg"
+path = "fuzz_targets/fuzz_apple_pkg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_squashfs_stub"
+path = "fuzz_targets/fuzz_squashfs_stub.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_openpgp"
+path = "fuzz_targets/fuzz_openpgp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_apk_sig_verify"
+path = "fuzz_targets/fuzz_apk_sig_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mvn_parsers"
+path = "fuzz_targets/fuzz_mvn_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_elf_resolver"
+path = "fuzz_targets/fuzz_elf_resolver.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_android_xml_and_ninepatch"
+path = "fuzz_targets/fuzz_android_xml_and_ninepatch.rs"
+test = false
+doc = false
+bench = false

@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       macos_runner: ${{ steps.macos_runner.outputs.runner }}
+      template_matrix: ${{ steps.discover_templates.outputs.matrix }}
     steps:
       - name: Resolve macOS runner
         id: macos_runner
@@ -66,6 +67,28 @@ jobs:
           set -euo pipefail
           bash scripts/verify-appimage-runtimes.sh
           bash scripts/verify-docs-sync.sh
+
+      - name: Discover non-minimal templates for release packaging
+        id: discover_templates
+        shell: bash
+        run: |
+          set -euo pipefail
+          MATRIX_JSON="$(python3 - <<'PY'
+          import glob, json, os, tomllib
+          entries = []
+          for path in sorted(glob.glob("templates/*/template.toml")):
+              with open(path, "rb") as f:
+                  data = tomllib.load(f)
+              tid = data["template"]["id"]
+              if tid == "minimal":
+                  continue
+              entries.append({"id": tid, "dir": os.path.dirname(path)})
+          entries.sort(key=lambda e: e["id"])
+          print(json.dumps({"include": entries}, separators=(",", ":")))
+          PY
+          )"
+          echo "Discovered template matrix: ${MATRIX_JSON}"
+          echo "matrix=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
 
   build-cli:
     name: "Build CLI (${{ matrix.slug }})"
@@ -160,20 +183,7 @@ jobs:
     timeout-minutes: 10
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - id: showcase
-            dir: templates/crorust.ruxt
-          - id: bevy
-            dir: templates/bevy
-          - id: slint
-            dir: templates/slint
-          - id: gpui
-            dir: templates/gpui
-          - id: iced
-            dir: templates/iced
-          - id: dioxus
-            dir: templates/dioxus
+      matrix: ${{ fromJson(needs.verify-release-gate.outputs.template_matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -205,6 +215,8 @@ jobs:
     needs: [build-cli, pack-templates]
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -214,7 +226,19 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt and publish GitHub Release
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: release-assets/*
+
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -222,8 +246,6 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum -- * > ../SHA256SUMS.txt
-          mv ../SHA256SUMS.txt .
           gh release create "${TAG_NAME}" * --generate-notes
 
   publish-crates:

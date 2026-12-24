@@ -1,4 +1,3 @@
-use crate::cargo::CargoWorkspaceConfig;
 use crate::{commands, ProjectBuildArguments, SessionExecutionContext, TargetPlatform};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -38,6 +37,14 @@ pub enum CliSubcommand {
     Build {
         #[clap(flatten)]
         args: ProjectBuildArguments,
+
+        /// Print the resolved BuildPlan and exit without compiling or packaging
+        #[clap(long)]
+        dry_run: bool,
+
+        /// Emit machine-readable JSON output (used with --dry-run)
+        #[clap(long)]
+        json: bool,
     },
 
     /// Build, install, launch, and stream logs from a device or host desktop (Debug mode)
@@ -100,6 +107,7 @@ pub enum CliSubcommand {
     /// Audit host compilers, platform SDKs, linkers, sysroots, and install missing toolchains
     #[clap(
         name = "i",
+        alias = "doctor",
         after_help = "EXAMPLES:
   crorust i                                Perform comprehensive system & platform readiness diagnostics
   crorust i --fix --platform android       Provision only Android toolchains (NDK, JDK 17, kotlinc, R8, ADB)
@@ -154,6 +162,19 @@ pub enum CliSubcommand {
         action: crate::commands::cache::CacheSubcommand,
     },
 
+    /// Verify cryptographic integrity and authenticity of a packaged artifact
+    #[clap(
+        name = "verify",
+        after_help = "EXAMPLES:
+  crorust verify app-release.apk --pin-sha256 <HEX>
+  crorust verify app.msix --trust-roots root-ca.pem --json
+  crorust verify App.AppImage --pgp-key signing-key.asc"
+    )]
+    Verify {
+        #[clap(flatten)]
+        args: commands::verify::VerifyArgs,
+    },
+
     /// Generate shell completion scripts for Bash, Zsh, Fish, or PowerShell
     #[clap(
         name = "completions",
@@ -193,7 +214,11 @@ pub enum TemplateCommands {
 
     /// List all available application templates and their supported platforms
     #[clap(name = "list")]
-    List,
+    List {
+        /// Emit structured JSON output
+        #[clap(long)]
+        json: bool,
+    },
 
     /// Display metadata, dependencies, and supported platforms of a template
     #[clap(name = "info")]
@@ -201,6 +226,10 @@ pub enum TemplateCommands {
         /// Template variant to inspect (minimal, showcase, bevy, slint, gpui, iced, dioxus)
         #[clap(long, value_enum, default_value_t = commands::template::TemplateVariant::Minimal)]
         template: commands::template::TemplateVariant,
+
+        /// Emit structured JSON output
+        #[clap(long)]
+        json: bool,
     },
 
     /// Run a reference template in development mode on connected device or host
@@ -259,14 +288,6 @@ pub enum TemplateCommands {
     },
 }
 
-fn partial_build_env() -> Result<()> {
-    let config = CargoWorkspaceConfig::locate_workspace_cargo_config(".")?;
-    if let Some(config) = &config {
-        config.apply_cargo_environment_overrides()?;
-    }
-    Ok(())
-}
-
 fn print_target_banner(env: &SessionExecutionContext) {
     if let Some(device) = env.build_target().target_device() {
         println!(
@@ -289,23 +310,50 @@ impl CliArguments {
 impl CliSubcommand {
     pub fn run(self) -> Result<()> {
         match self {
-            Self::Build { args } => {
+            Self::Build {
+                args,
+                dry_run,
+                json,
+            } => {
                 let env = SessionExecutionContext::new(args)?;
-                commands::build(&env)?;
+                let plan = env.build_plan();
+                if dry_run {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&plan)?);
+                    } else {
+                        println!(
+                            "BuildPlan: package={} platform={} format={} opt={} store={} signing={} offline={}",
+                            plan.package_name,
+                            plan.platform,
+                            plan.format,
+                            plan.opt,
+                            plan.store,
+                            plan.signing.mode,
+                            plan.offline
+                        );
+                    }
+                    return Ok(());
+                }
+                let services = crate::core::services::BuildServices::new(&env)?;
+                commands::build_with_services(&env, &plan, &services)?;
             }
             Self::Run { args, launch_args } => {
                 let env = SessionExecutionContext::new_with_context(args, false)?;
+                let plan = env.build_plan();
                 print_target_banner(&env);
-                if env.build_target().target_platform() != TargetPlatform::Web {
-                    commands::build(&env)?;
+                if plan.platform != TargetPlatform::Web {
+                    let services = crate::core::services::BuildServices::new(&env)?;
+                    commands::build_with_services(&env, &plan, &services)?;
                 }
                 commands::run(&env, &launch_args)?;
             }
             Self::Deploy { args, launch_args } => {
                 let env = SessionExecutionContext::new_with_context(args, true)?;
+                let plan = env.build_plan();
                 print_target_banner(&env);
-                if env.build_target().target_platform() != TargetPlatform::Web {
-                    commands::build(&env)?;
+                if plan.platform != TargetPlatform::Web {
+                    let services = crate::core::services::BuildServices::new(&env)?;
+                    commands::build_with_services(&env, &plan, &services)?;
                 }
                 commands::run(&env, &launch_args)?;
             }
@@ -316,20 +364,20 @@ impl CliSubcommand {
                         "No target device found for debugging. Connect a device or pass `--device <id>`."
                     );
                 }
-                commands::build(&env)?;
+                let plan = env.build_plan();
+                let services = crate::core::services::BuildServices::new(&env)?;
+                commands::build_with_services(&env, &plan, &services)?;
                 commands::debug(&env)?;
             }
             Self::Devices { args } => {
-                partial_build_env()?;
                 commands::devices::list_connected_devices_with_args(&args)?;
             }
             Self::I { args } => {
-                partial_build_env()?;
                 commands::run_system_i_check(&args)?;
             }
             Self::Template { action } => match action {
-                TemplateCommands::List => {
-                    commands::template::list()?;
+                TemplateCommands::List { json } => {
+                    commands::template::list(json)?;
                 }
                 TemplateCommands::Init {
                     name,
@@ -338,8 +386,8 @@ impl CliSubcommand {
                 } => {
                     commands::template::init(&name, template, offline)?;
                 }
-                TemplateCommands::Info { template } => {
-                    commands::template::info(template)?;
+                TemplateCommands::Info { template, json } => {
+                    commands::template::info(template, json)?;
                 }
                 TemplateCommands::Run {
                     template,
@@ -372,6 +420,9 @@ impl CliSubcommand {
             Self::Cache { action } => {
                 commands::cache::run(action)?;
             }
+            Self::Verify { args } => {
+                commands::verify::run_verify(&args)?;
+            }
             Self::Completions { shell } => {
                 commands::completions::generate(shell);
             }
@@ -384,6 +435,27 @@ impl CliSubcommand {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn test_verify_command_parses() {
+        let args = CliArguments::try_parse_from([
+            "crorust",
+            "verify",
+            "dist/app.apk",
+            "--pin-sha256",
+            "abcd",
+            "--json",
+        ])
+        .expect("crorust verify must parse successfully");
+        match args.selected_command {
+            CliSubcommand::Verify { args } => {
+                assert_eq!(args.artifact, PathBuf::from("dist/app.apk"));
+                assert_eq!(args.pin_sha256, vec!["abcd".to_string()]);
+                assert!(args.json);
+            }
+            other => panic!("Expected Verify subcommand, got {other:?}"),
+        }
+    }
 
     #[test]
     fn test_template_init_parses() {
@@ -439,7 +511,7 @@ mod tests {
         assert!(matches!(
             args.selected_command,
             CliSubcommand::Template {
-                action: TemplateCommands::List
+                action: TemplateCommands::List { json: false }
             }
         ));
     }
@@ -450,9 +522,10 @@ mod tests {
             .expect("crorust template info must parse successfully");
         match args.selected_command {
             CliSubcommand::Template {
-                action: TemplateCommands::Info { template },
+                action: TemplateCommands::Info { template, json },
             } => {
                 assert_eq!(template, commands::template::TemplateVariant::Minimal);
+                assert!(!json);
             }
             _ => panic!("Expected Template::Info variant"),
         }
@@ -564,7 +637,7 @@ mod tests {
         ])
         .expect("crorust build --allow-debug-signing must parse");
         match parsed.selected_command {
-            CliSubcommand::Build { args } => {
+            CliSubcommand::Build { args, .. } => {
                 assert!(args.build_target.release);
                 assert!(args.build_target.allow_debug_signing);
             }

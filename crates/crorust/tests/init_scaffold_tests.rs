@@ -417,6 +417,9 @@ fn test_all_non_embedded_templates_are_packed_in_release_workflow() {
     let workspace_toml =
         fs::read_to_string(repo_root.join("Cargo.toml")).expect("read workspace Cargo.toml");
 
+    let uses_dynamic_discovery = release_yml.contains("discover_templates")
+        && release_yml.contains("fromJson(needs.verify-release-gate.outputs.template_matrix)");
+
     for entry in TemplateRegistry::entries() {
         let id = &entry.manifest.template.id;
         assert!(
@@ -424,7 +427,7 @@ fn test_all_non_embedded_templates_are_packed_in_release_workflow() {
             "Root Cargo.toml [workspace].exclude must include '{}'",
             entry.in_tree_rel_dir
         );
-        if !entry.manifest.template.embedded {
+        if !entry.manifest.template.embedded && !uses_dynamic_discovery {
             assert!(
                 release_yml.contains(&format!("id: {id}")),
                 "release.yml pack-templates matrix is missing non-embedded template '{id}'"

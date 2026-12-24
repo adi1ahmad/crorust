@@ -82,6 +82,10 @@ pub struct IArgs {
 
     #[clap(long)]
     pub sideload_out: Option<PathBuf>,
+
+    /// Emit structured JSON diagnostics instead of human-readable text
+    #[clap(long)]
+    pub json: bool,
 }
 
 pub struct ToolStatus {
@@ -245,13 +249,15 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
         .unwrap_or(35);
 
     let inspector = SystemIEngine::default();
-    inspector.print_platform_readiness_summary(&cache_roots, compile_sdk);
-    print!("{}", inspector.render_report(&cache_roots));
+    if !args.json {
+        inspector.print_platform_readiness_summary(&cache_roots, compile_sdk);
+        print!("{}", inspector.render_report(&cache_roots));
+    }
 
     let managed = inspector.check_managed_tools_for_api(&cache_roots, compile_sdk);
-    if !managed.is_empty() {
+    if !args.json && !managed.is_empty() {
         println!("\n-----------------------managed tools------------------------");
-        for tool in managed {
+        for tool in &managed {
             let status = match (&tool.managed_version, &tool.system_version) {
                 (Some(managed), _) => managed.clone(),
                 (None, Some(system)) => system.clone(),
@@ -261,7 +267,6 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
         }
     }
 
-    println!("\nCache Diagnostics:");
     let scope_label = if target_cache == global_cache {
         "global (shared across projects)"
     } else if project_cache.as_ref() == Some(&target_cache) {
@@ -269,17 +274,22 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
     } else {
         "custom"
     };
-    println!("  Active Cache Scope:      {scope_label}");
-    println!(
-        "  Active Cache Directory:  {} ({})",
-        target_cache.display(),
-        crate::commands::cache::format_bytes(crate::commands::cache::compute_dir_size(
-            &target_cache
-        ))
-    );
-    if let Some(proj_cache) = &project_cache {
-        if *proj_cache != target_cache {
-            let proj_size = crate::commands::cache::compute_dir_size(proj_cache);
+    let active_cache_size = crate::commands::cache::compute_dir_size(&target_cache);
+    let project_cache_size = project_cache
+        .as_ref()
+        .filter(|p| *p != &target_cache)
+        .map(|p| crate::commands::cache::compute_dir_size(p));
+    let global_size = crate::commands::cache::compute_dir_size(&global_cache);
+
+    if !args.json {
+        println!("\nCache Diagnostics:");
+        println!("  Active Cache Scope:      {scope_label}");
+        println!(
+            "  Active Cache Directory:  {} ({})",
+            target_cache.display(),
+            crate::commands::cache::format_bytes(active_cache_size)
+        );
+        if let (Some(proj_cache), Some(proj_size)) = (&project_cache, project_cache_size) {
             if proj_size > 0 {
                 println!(
                     "  Project Cache Directory: {} ({})",
@@ -288,22 +298,29 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
                 );
             }
         }
-    }
-
-    let global_size = crate::commands::cache::compute_dir_size(&global_cache);
-    if global_cache != target_cache {
-        println!(
-            "  Global Cache Directory:  {} ({})",
-            global_cache.display(),
-            crate::commands::cache::format_bytes(global_size)
-        );
+        if global_cache != target_cache {
+            println!(
+                "  Global Cache Directory:  {} ({})",
+                global_cache.display(),
+                crate::commands::cache::format_bytes(global_size)
+            );
+        }
     }
 
     let missing_sys = inspector.missing_system_packages_in(&cache_roots);
     let missing_imobile = inspector.missing_optional_imobile_tools(&cache_roots);
     let nix_override = parsed_manifest.as_ref().and_then(|m| m.toolchain.nix);
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let project_root = crate::toolchain::linux_sys_deps::find_cargo_lock_root(&cwd).unwrap_or(cwd);
+    let audit_dir = manifest_base_dir
+        .map(|p| {
+            if p.is_file() {
+                p.parent().unwrap_or(Path::new(".")).to_path_buf()
+            } else {
+                p.to_path_buf()
+            }
+        })
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let project_root =
+        crate::toolchain::linux_sys_deps::find_cargo_lock_root(&audit_dir).unwrap_or(audit_dir);
     let missing_linux_deps =
         crate::toolchain::linux_sys_deps::find_missing_host_deps(&project_root);
     if args.fix && args.system {
@@ -311,12 +328,13 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
         all_missing.extend(missing_imobile.iter().copied());
         execute_system_package_installation(&all_missing, nix_override)?;
         system_install::install_linux_project_sys_deps(&missing_linux_deps, nix_override)?;
-    } else {
+    } else if !args.json {
         print_system_remediation_hints(&missing_sys, &missing_imobile, nix_override);
         system_install::print_linux_project_sys_dep_hints(&missing_linux_deps, nix_override);
     }
 
     let emit_sideload = args.emit_sideload_manifest || args.sideload_out.is_some();
+    let mut offline_ready: Option<bool> = None;
     if args.offline || emit_sideload {
         let host_platform = TargetPlatform::detect_host()?;
         let host_arch = TargetArch::detect_host()?;
@@ -331,9 +349,53 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
             emit_sideload,
             args.sideload_out.as_deref(),
         )?;
+        offline_ready = Some(ready);
         if args.offline && !ready {
-            std::process::exit(1);
+            if args.json {
+                let json_payload = serde_json::json!({
+                    "cache_scope": scope_label,
+                    "active_cache_dir": target_cache,
+                    "active_cache_bytes": active_cache_size,
+                    "global_cache_dir": global_cache,
+                    "global_cache_bytes": global_size,
+                    "project_root": project_root,
+                    "managed_tools": managed.iter().map(|t| serde_json::json!({
+                        "name": t.name,
+                        "managed_version": t.managed_version,
+                        "system_version": t.system_version,
+                    })).collect::<Vec<_>>(),
+                    "missing_system_packages": missing_sys,
+                    "missing_imobile_tools": missing_imobile,
+                    "missing_linux_deps": missing_linux_deps,
+                    "offline_ready": ready,
+                });
+                println!("{}", serde_json::to_string_pretty(&json_payload)?);
+            }
+            anyhow::bail!(
+                "Offline readiness audit failed: one or more required toolchains are missing"
+            );
         }
+    }
+
+    if args.json {
+        let json_payload = serde_json::json!({
+            "cache_scope": scope_label,
+            "active_cache_dir": target_cache,
+            "active_cache_bytes": active_cache_size,
+            "global_cache_dir": global_cache,
+            "global_cache_bytes": global_size,
+            "project_root": project_root,
+            "managed_tools": managed.iter().map(|t| serde_json::json!({
+                "name": t.name,
+                "managed_version": t.managed_version,
+                "system_version": t.system_version,
+            })).collect::<Vec<_>>(),
+            "missing_system_packages": missing_sys,
+            "missing_imobile_tools": missing_imobile,
+            "missing_linux_deps": missing_linux_deps,
+            "offline_ready": offline_ready,
+        });
+        println!("{}", serde_json::to_string_pretty(&json_payload)?);
     }
 
     Ok(())

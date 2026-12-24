@@ -51,8 +51,8 @@ impl CpioExtractor {
         let mut seen_inodes: std::collections::HashMap<u64, PathBuf> =
             std::collections::HashMap::new();
         let mut magic = [0u8; 6];
-        let mut entry_count: usize = 0;
-        let mut total_extracted: u64 = 0;
+        let mut tracker = crorust_common::ExtractionLimitTracker::new(limits);
+        let mut saw_trailer = false;
 
         loop {
             match reader.read_exact(&mut magic) {
@@ -60,13 +60,9 @@ impl CpioExtractor {
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
                 Err(e) => return Err(e).context("Error reading CPIO magic"),
             }
-            entry_count += 1;
-            if entry_count > limits.max_entries {
-                return Err(anyhow::Error::new(PkgSecurityError(format!(
-                    "CPIO archive entry count exceeded limit {}",
-                    limits.max_entries
-                ))));
-            }
+            tracker
+                .record_entry("CPIO archive")
+                .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
 
             let meta = if &magic == b"070707" {
                 // POSIX odc format (76 bytes total header): read remaining 70 bytes
@@ -166,6 +162,7 @@ impl CpioExtractor {
                 .to_string();
 
             if raw_name == "TRAILER!!!" {
+                saw_trailer = true;
                 break;
             }
 
@@ -279,17 +276,9 @@ impl CpioExtractor {
                     let linked = allow_os_hardlink && std::fs::hard_link(src, &target_path).is_ok();
                     if !linked {
                         let src_len = std::fs::metadata(src)?.len();
-                        let new_total = total_extracted.checked_add(src_len).ok_or_else(|| {
-                            anyhow::Error::new(PkgSecurityError(
-                                "CPIO hardlink total byte overflow".into(),
-                            ))
-                        })?;
-                        if new_total > limits.max_total_bytes {
-                            return Err(anyhow::Error::new(PkgSecurityError(format!(
-                                "CPIO archive total extracted bytes exceeded limit {} via hardlink copy",
-                                limits.max_total_bytes
-                            ))));
-                        }
+                        tracker
+                            .check_additional_total_bytes(src_len, "CPIO hardlink copy")
+                            .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
                         std::fs::copy(src, &target_path).with_context(|| {
                             format!(
                                 "Failed hard linking `{}` to `{}`",
@@ -297,7 +286,9 @@ impl CpioExtractor {
                                 src.display()
                             )
                         })?;
-                        total_extracted = new_total;
+                        tracker
+                            .record_bytes(src_len, "CPIO hardlink copy")
+                            .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
                     }
                     if meta.pad_data {
                         Self::skip_payload_padding(&mut reader, meta.filesize)?;
@@ -320,16 +311,9 @@ impl CpioExtractor {
                         ))));
                     }
                 }
-                let remaining_total = limits
-                    .max_total_bytes
-                    .checked_sub(total_extracted)
-                    .ok_or_else(|| {
-                        anyhow::Error::new(PkgSecurityError(format!(
-                            "CPIO archive total extracted bytes exceeded limit {}",
-                            limits.max_total_bytes
-                        )))
-                    })?;
-                let effective_cap = limits.max_entry_bytes.min(remaining_total);
+                let effective_cap = tracker
+                    .remaining_entry_cap("CPIO archive")
+                    .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
                 if meta.filesize > effective_cap {
                     return Err(anyhow::Error::new(PkgSecurityError(format!(
                         "CPIO entry '{}' size {} exceeds extraction byte limit {}",
@@ -337,21 +321,15 @@ impl CpioExtractor {
                     ))));
                 }
 
-                let mut out_file = std::fs::File::create(&target_path).with_context(|| {
-                    format!("Failed creating extracted file `{}`", target_path.display())
-                })?;
+                let mut out_file = crorust_common::fs::create_file_nofollow(&target_path)
+                    .with_context(|| {
+                        format!("Failed creating extracted file `{}`", target_path.display())
+                    })?;
 
-                let mut take = (&mut reader).take(meta.filesize);
-                let copied = std::io::copy(&mut take, &mut out_file)?;
-                if copied > effective_cap {
-                    drop(out_file);
-                    let _ = std::fs::remove_file(&target_path);
-                    return Err(anyhow::Error::new(PkgSecurityError(format!(
-                        "CPIO entry '{}' exceeded extraction byte limit ({} > {} bytes)",
-                        clean, copied, effective_cap
-                    ))));
-                }
-                total_extracted += copied;
+                super::copy_exact(&mut reader, &mut out_file, meta.filesize, clean)?;
+                tracker
+                    .record_bytes(meta.filesize, "CPIO archive")
+                    .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
                 if meta.pad_data {
                     Self::skip_payload_padding(&mut reader, meta.filesize)?;
                 }
@@ -372,6 +350,10 @@ impl CpioExtractor {
             }
         }
 
+        anyhow::ensure!(
+            saw_trailer,
+            "Truncated CPIO archive: missing TRAILER!!! record"
+        );
         Self::resolve_symlinks(&canonical_dest, deferred_symlinks)?;
         Ok(())
     }
@@ -415,8 +397,7 @@ impl CpioExtractor {
         } else {
             // File or symlink: consume exact payload bytes
             if filesize > 0 {
-                let mut take = reader.take(filesize);
-                std::io::copy(&mut take, &mut std::io::sink())?;
+                super::copy_exact(reader, &mut std::io::sink(), filesize, "skipped CPIO entry")?;
             }
             if pad_data {
                 Self::skip_payload_padding(reader, filesize)?;

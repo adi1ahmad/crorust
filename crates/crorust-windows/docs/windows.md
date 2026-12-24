@@ -72,7 +72,7 @@ Windows AppX Deployment Service does not re-download entire multi-gigabyte packa
 
 ### Experimental MRM PRI (`resources.pri`)
 
-The Modern Resource Management (MRM) PRI compiler in `crorust-windows` is **experimental and opt-in**. It is gated behind the `experimental-mrm` Cargo feature (`crorust-windows = { version = "0.0.3", features = ["experimental-mrm"] }`) and the `MrmPriPackage` / `MrmPriPackageBuilder` APIs.
+The Modern Resource Management (MRM) PRI compiler in `crorust-windows` is **experimental and opt-in**. It is gated behind the `experimental-mrm` Cargo feature (`crorust-windows = { version = "0.0.4", features = ["experimental-mrm"] }`) and the `MrmPriPackage` / `MrmPriPackageBuilder` APIs.
 
 MSIX packages assembled by default omit `resources.pri`. Callers can explicitly opt in by passing PRI bytes to `WindowsPackageSpec::resource_index` (or `WindowsPackageContainer::add_pri`). The compiler serializes the in-tree MRM PRI v2 structure; validate generated indexes with `MakePri dump` before shipping them in production.
 
@@ -82,13 +82,16 @@ MSIX packages assembled by default omit `resources.pri`. Callers can explicitly 
 
 Windows validates MSIX packages at install time. If `AppxSignature.p7x` is missing or invalid, installation aborts with `TRUST_E_NOSIGNATURE` (`0x800B0100`).
 
-`crorust-windows` builds the Authenticode envelope in pure Rust:
-1. Computes the SHA-256 digest of `AppxBlockMap.xml`.
-2. Computes the SHA-256 digest of `AppxManifest.xml`.
-3. Computes the SHA-256 digest of `[Content_Types].xml`.
-4. Wraps these digests inside an ASN.1 `SpcIndirectDataContent` structure.
-5. Signs the structure using RSA or ECDSA (`IdentityKeypair`) with canonical DER PKCS#7 v1.5 / CMS encoding, embedding the full intermediate CA certificate chain and optional RFC 3161 counter-signature timestamp (`szOID_RFC3161_counterSign` `1.3.6.1.4.1.311.3.3.1`, configured via `windows.timestamp_url`).
-6. Writes the signature as an uncompressed (`CompressionMethod::Stored`) ZIP entry named `AppxSignature.p7x`.
+`crorust-windows` builds the Authenticode envelope in pure Rust (`MsixDigestAlgorithm::Sha256` or `MsixDigestAlgorithm::Sha384`):
+1. Computes the Microsoft APPX/MSIX SIP digests over the container:
+   - `AXPC`: ZIP Local File Headers and payloads preceding `AppxSignature.p7x`.
+   - `AXCD`: Pre-signature ZIP Central Directory and EOCD tail.
+   - `AXCT`: `[Content_Types].xml`.
+   - `AXBM`: `AppxBlockMap.xml`.
+   - `AXCI` *(optional)*: `AppxMetadata/CodeIntegrity.cat` when bundled.
+2. Wraps these digests inside an ASN.1 `SpcIndirectDataContent` structure.
+3. Signs the structure using RSA or ECDSA (`IdentityKeypair`) with canonical DER PKCS#7 v1.5 / CMS encoding, embedding the full intermediate CA certificate chain and optional RFC 3161 counter-signature timestamp (`szOID_RFC3161_counterSign` `1.3.6.1.4.1.311.3.3.1`, configured via `windows.timestamp_url`).
+4. Writes the signature as an uncompressed (`CompressionMethod::Stored`) ZIP entry named `AppxSignature.p7x`.
 
 ---
 

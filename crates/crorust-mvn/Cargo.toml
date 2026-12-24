@@ -17,6 +17,9 @@ categories = ["development-tools::build-utils", "algorithms"]
 all-features = true
 rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
 crorust-common = { workspace = true, features = ["archive"] }
@@ -35,5 +38,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+proptest.workspace = true
 tempfile.workspace = true
 zip.workspace = true

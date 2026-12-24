@@ -708,6 +708,17 @@ impl AndroidChunk {
                         }
                     }
 
+                    if entry_count > 0 {
+                        let required_slots = max_idx.saturating_add(1);
+                        let max_allowed_slots =
+                            (entry_count as usize).saturating_mul(1024).max(4096);
+                        if required_slots > max_allowed_slots {
+                            anyhow::bail!(
+                                "FLAG_SPARSE chunk amplification limit exceeded: max_idx + 1 ({required_slots}) > limit ({max_allowed_slots}) for {entry_count} entries"
+                            );
+                        }
+                    }
+
                     let mut entries = vec![None; if entry_count > 0 { max_idx + 1 } else { 0 }];
                     for (idx, byte_offset) in sparse_items {
                         if let Some(abs_pos) = chunk_base
@@ -997,8 +1008,14 @@ impl AndroidChunk {
                 Ok(Self::XmlResourceMap(ids))
             }
             _ => {
+                const MAX_UNKNOWN_CHUNK_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
                 let payload_len = usize::try_from(chunk_end.saturating_sub(header_end))
                     .context("Unknown chunk payload length overflow")?;
+                if payload_len > MAX_UNKNOWN_CHUNK_PAYLOAD_BYTES {
+                    anyhow::bail!(
+                        "Unknown chunk (0x{chunk_type:04x}) payload length {payload_len} exceeds 16 MiB limit"
+                    );
+                }
                 let mut data = vec![0u8; payload_len];
                 reader.seek(SeekFrom::Start(header_end))?;
                 reader.read_exact(&mut data)?;
@@ -1272,5 +1289,33 @@ mod encoded_len_tests {
             assert_eq!(entry.encoded_byte_len(), buf.len());
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_flag_sparse_amplification_rejected() {
+        // Craft a TableType chunk (0x0201) with FLAG_SPARSE (0x01), entry_count = 1, idx = 0xFFFF.
+        // Without the amplification cap, this would allocate 65,536 Option slots from 1 entry.
+        let header_size: u16 = 20;
+        let chunk_size: u32 = u32::from(header_size) + 4;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x0201u16.to_le_bytes()); // TableType
+        buf.extend_from_slice(&header_size.to_le_bytes());
+        buf.extend_from_slice(&chunk_size.to_le_bytes());
+        buf.push(1); // type_id
+        buf.push(0x01); // flags = FLAG_SPARSE
+        buf.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        buf.extend_from_slice(&1u32.to_le_bytes()); // entry_count = 1
+        buf.extend_from_slice(&chunk_size.to_le_bytes()); // entries_start
+                                                          // Sparse entry: idx = 0xFFFF, offset_word = 0xFFFF
+        buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
+
+        let mut cursor = std::io::Cursor::new(&buf);
+        let err = AndroidChunk::parse(&mut cursor)
+            .expect_err("crafted FLAG_SPARSE chunk with idx=0xFFFF must be rejected");
+        assert!(
+            err.to_string().contains("FLAG_SPARSE"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -499,7 +499,7 @@ Every row works on Linux, macOS and Windows hosts unless noted.
 
 | Component | Kind | For | Cached at |
 | :--- | :--- | :--- | :--- |
-| Rustup targets (14 triples) | rustup | all | `rustup target add` |
+| Rustup targets (16 triples) | rustup | all | `rustup target add` |
 | `llvm-tools-preview` | rustup component | all | provides `rust-lld`, `llvm-ar`, `llvm-readobj` |
 | Adoptium OpenJDK 17 | tool | Android | `tools/<host>/jdk/` |
 | Kotlin compiler 2.1.0 | tool | Android | `tools/<host>/kotlinc/` |

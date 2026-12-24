@@ -335,6 +335,8 @@ mod tests {
                     authorities: Some("com.example.testapp.androidx-startup".to_string()),
                     exported: Some(false),
                     grant_uri_permissions: None,
+                    enabled: None,
+                    permission: None,
                     meta_data: vec![AndroidMetaDataDescriptor {
                         name: Some("androidx.emoji2.text.EmojiCompatInitializer".to_string()),
                         value: Some("androidx.startup".to_string()),

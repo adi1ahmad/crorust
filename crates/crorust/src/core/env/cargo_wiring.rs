@@ -37,7 +37,8 @@ impl SessionExecutionContext {
         target: TargetCompilationUnit,
     ) -> Result<()> {
         if target.target_linux_libc() == Some(LinuxLibcVariant::Musl) {
-            cargo.attach_linux_musl_toolchain(target, None)?;
+            let musl_sysroot = self.linux_musl_sysroot_for(target.target_arch());
+            cargo.attach_linux_musl_toolchain(target, musl_sysroot.as_deref())?;
         } else if !target.targets_current_host()? {
             let sysroot = self.linux_sysroot_for(target.target_arch());
             if sysroot.exists() {
@@ -66,15 +67,17 @@ impl SessionExecutionContext {
             cargo.set_env_var("ANDROID_JAR", &android_jar);
         }
 
-        if let Ok(tool_mgr) = crate::toolchain::manager::ToolManager::new(self) {
-            if let Some(r8_artifact) = crate::toolchain::catalog::ToolCatalog::get_r8(
-                crate::toolchain::catalog::DEFAULT_R8_VERSION,
+        if let Some(r8_artifact) = crate::toolchain::catalog::ToolCatalog::get_r8(
+            crate::toolchain::catalog::DEFAULT_R8_VERSION,
+        ) {
+            if let Some(r8_dir) = crate::toolchain::manager::ToolManager::find_installed_in(
+                self.cache_directory(),
+                self.cargo_session().host_triple(),
+                &r8_artifact,
             ) {
-                if let Some(r8_dir) = tool_mgr.find_installed(&r8_artifact) {
-                    let r8_jar = r8_dir.join("r8.jar");
-                    if r8_jar.is_file() {
-                        cargo.set_env_var("ANDROID_D8_JAR", &r8_jar);
-                    }
+                let r8_jar = r8_dir.join("r8.jar");
+                if r8_jar.is_file() {
+                    cargo.set_env_var("ANDROID_D8_JAR", &r8_jar);
                 }
             }
         }
@@ -84,8 +87,11 @@ impl SessionExecutionContext {
             let host_arch = TargetArch::detect_host().ok()?;
             let jdk_artifact =
                 crate::toolchain::catalog::ToolCatalog::get_jdk(host_platform, host_arch)?;
-            let tool_mgr = crate::toolchain::manager::ToolManager::new(self).ok()?;
-            tool_mgr.find_installed(&jdk_artifact)
+            crate::toolchain::manager::ToolManager::find_installed_in(
+                self.cache_directory(),
+                self.cargo_session().host_triple(),
+                &jdk_artifact,
+            )
         });
         if let Some(jdk_dir) = jdk_dir {
             cargo.set_env_var("JAVA_HOME", &jdk_dir);

@@ -8,6 +8,9 @@ pub enum CacheSubcommand {
     Info {
         #[clap(long)]
         project: Option<PathBuf>,
+        /// Emit structured JSON output
+        #[clap(long)]
+        json: bool,
     },
 
     Clean(CacheCleanArgs),
@@ -84,7 +87,7 @@ pub struct CacheCleanArgs {
 
 pub fn run(subcommand: CacheSubcommand) -> Result<()> {
     match subcommand {
-        CacheSubcommand::Info { project } => run_info(project.as_deref()),
+        CacheSubcommand::Info { project, json } => run_info(project.as_deref(), json),
         CacheSubcommand::Clean(clean_args) => run_clean(clean_args),
         CacheSubcommand::Prune { project } => run_prune(project.as_deref()),
         CacheSubcommand::ImportXcode {
@@ -93,6 +96,42 @@ pub fn run(subcommand: CacheSubcommand) -> Result<()> {
             project_cache,
             project,
         } => run_import_xcode(&path, global || !project_cache, project.as_deref()),
+    }
+}
+
+/// Single-pass bottom-up directory size index so `cache info` walks each root once.
+pub struct DirSizeTree {
+    sizes: std::collections::HashMap<PathBuf, u64>,
+}
+
+impl DirSizeTree {
+    pub fn scan(root: &Path) -> Self {
+        let mut sizes: std::collections::HashMap<PathBuf, u64> = std::collections::HashMap::new();
+        if !root.exists() {
+            return Self { sizes };
+        }
+        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let len = meta.len();
+            let mut cur = entry.path().parent();
+            while let Some(dir) = cur {
+                *sizes.entry(dir.to_path_buf()).or_insert(0) += len;
+                if dir == root {
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+        Self { sizes }
+    }
+
+    pub fn size_of(&self, path: &Path) -> u64 {
+        self.sizes.get(path).copied().unwrap_or(0)
     }
 }
 
@@ -150,19 +189,49 @@ pub fn discover_project_cache(hint: Option<&Path>) -> Option<PathBuf> {
     detect_project_root(hint).map(|root| root.join(".cache").join("crorust"))
 }
 
-pub fn run_info(project_hint: Option<&Path>) -> Result<()> {
+pub fn run_info(project_hint: Option<&Path>, json: bool) -> Result<()> {
     let global_dir = SessionExecutionContext::global_cache_dir();
-    let global_size = compute_dir_size(&global_dir);
+    let global_tree = DirSizeTree::scan(&global_dir);
+    let global_size = global_tree.size_of(&global_dir);
+    let project_root = detect_project_root(project_hint);
+
+    if json {
+        let project_payload = project_root.as_ref().map(|root| {
+            let dot_cache = root.join(".cache");
+            let target_crorust = root.join("target").join("crorust");
+            let dot_cache_tree = DirSizeTree::scan(&dot_cache);
+            let dot_cache_size = dot_cache_tree.size_of(&dot_cache);
+            let target_size = compute_dir_size(&target_crorust);
+            serde_json::json!({
+                "workspace": root,
+                "cache_dir": dot_cache,
+                "exists": dot_cache.exists() || target_crorust.exists(),
+                "total_bytes": dot_cache_size + target_size,
+                "dot_cache_bytes": dot_cache_size,
+                "target_crorust_bytes": target_size,
+            })
+        });
+        let payload = serde_json::json!({
+            "project": project_payload,
+            "global": {
+                "cache_dir": global_dir,
+                "total_bytes": global_size,
+            },
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
 
     println!("\n╔═══════════════════════════════════════════════════════════════╗");
     println!("║                  crorust Cache Diagnostics                    ║");
     println!("╚═══════════════════════════════════════════════════════════════╝\n");
 
-    if let Some(project_root) = detect_project_root(project_hint) {
+    if let Some(project_root) = project_root {
         let dot_cache = project_root.join(".cache");
         let target_crorust = project_root.join("target").join("crorust");
         let has_cache = dot_cache.exists() || target_crorust.exists();
-        let dot_cache_size = compute_dir_size(&dot_cache);
+        let dot_cache_tree = DirSizeTree::scan(&dot_cache);
+        let dot_cache_size = dot_cache_tree.size_of(&dot_cache);
         let target_size = compute_dir_size(&target_crorust);
         let total_project_size = dot_cache_size + target_size;
 
@@ -170,7 +239,7 @@ pub fn run_info(project_hint: Option<&Path>) -> Result<()> {
         if has_cache {
             println!("  Cache Directory:  {}", dot_cache.display());
             println!("  Total Cache Size: {}", format_bytes(total_project_size));
-            print_project_breakdown(&project_root);
+            print_project_breakdown(&project_root, &dot_cache_tree, target_size);
         } else {
             println!("  Project Cache:    Not created yet (clean project state)");
         }
@@ -182,7 +251,7 @@ pub fn run_info(project_hint: Option<&Path>) -> Result<()> {
     println!("  Cache Directory:  {}", global_dir.display());
     println!("  Total Size:       {}", format_bytes(global_size));
     if global_size > 0 {
-        print_global_breakdown(&global_dir);
+        print_global_breakdown(&global_dir, &global_tree);
         println!("\n  Tip: Run 'crorust cache clean --global' to reclaim shared toolchain space.");
     }
 
@@ -190,7 +259,7 @@ pub fn run_info(project_hint: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn print_project_breakdown(project_root: &Path) {
+fn print_project_breakdown(project_root: &Path, dot_cache_tree: &DirSizeTree, target_crorust_size: u64) {
     let dot_cache = project_root.join(".cache");
     let crorust_cache = dot_cache.join("crorust");
     let cargo_target = dot_cache.join("target");
@@ -207,59 +276,59 @@ fn print_project_breakdown(project_root: &Path) {
     if tools.exists() {
         println!(
             "  ├─ Tools & Compilers: {}",
-            format_bytes(compute_dir_size(&tools))
+            format_bytes(dot_cache_tree.size_of(&tools))
         );
     }
     if sysroots.exists() {
         println!(
             "  ├─ Target Sysroots:   {}",
-            format_bytes(compute_dir_size(&sysroots))
+            format_bytes(dot_cache_tree.size_of(&sysroots))
         );
     }
     if maven.exists() {
         println!(
             "  ├─ Maven Artifacts:   {}",
-            format_bytes(compute_dir_size(&maven))
+            format_bytes(dot_cache_tree.size_of(&maven))
         );
     }
     if cargo_target.exists() {
         println!(
             "  ├─ Cargo Target:      {}",
-            format_bytes(compute_dir_size(&cargo_target))
+            format_bytes(dot_cache_tree.size_of(&cargo_target))
         );
     }
     if web_static.exists() {
         println!(
             "  ├─ Web Static:        {}",
-            format_bytes(compute_dir_size(&web_static))
+            format_bytes(dot_cache_tree.size_of(&web_static))
         );
     }
     if tasks.exists() {
         println!(
             "  ├─ Incremental Tasks: {}",
-            format_bytes(compute_dir_size(&tasks))
+            format_bytes(dot_cache_tree.size_of(&tasks))
         );
     }
     if downloads.exists() {
         println!(
             "  ├─ Raw Downloads:     {}",
-            format_bytes(compute_dir_size(&downloads))
+            format_bytes(dot_cache_tree.size_of(&downloads))
         );
     }
     if target_crorust.exists() {
         println!(
             "  └─ Packaging Outputs: {}",
-            format_bytes(compute_dir_size(&target_crorust))
+            format_bytes(dot_cache_tree.size_of(&target_crorust))
         );
     } else if target_crorust_root.exists() {
         println!(
             "  └─ Packaging Outputs: {}",
-            format_bytes(compute_dir_size(&target_crorust_root))
+            format_bytes(target_crorust_size)
         );
     }
 }
 
-fn print_global_breakdown(base: &Path) {
+fn print_global_breakdown(base: &Path, tree: &DirSizeTree) {
     let tools = base.join("tools");
     let sysroots = base.join("sysroots");
     let maven = base.join("maven");
@@ -269,31 +338,31 @@ fn print_global_breakdown(base: &Path) {
     if tools.exists() {
         println!(
             "  ├─ Tools & Compilers: {}",
-            format_bytes(compute_dir_size(&tools))
+            format_bytes(tree.size_of(&tools))
         );
     }
     if sysroots.exists() {
         println!(
             "  ├─ Target Sysroots:   {}",
-            format_bytes(compute_dir_size(&sysroots))
+            format_bytes(tree.size_of(&sysroots))
         );
     }
     if maven.exists() {
         println!(
             "  ├─ Maven Artifacts:   {}",
-            format_bytes(compute_dir_size(&maven))
+            format_bytes(tree.size_of(&maven))
         );
     }
     if tasks.exists() {
         println!(
             "  ├─ Incremental Tasks: {}",
-            format_bytes(compute_dir_size(&tasks))
+            format_bytes(tree.size_of(&tasks))
         );
     }
     if downloads.exists() {
         println!(
             "  └─ Raw Downloads:     {}",
-            format_bytes(compute_dir_size(&downloads))
+            format_bytes(tree.size_of(&downloads))
         );
     }
 }
@@ -549,7 +618,24 @@ pub fn run_prune(project_hint: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+fn is_older_than(path: &Path, max_age: std::time::Duration) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    match std::time::SystemTime::now().duration_since(modified) {
+        Ok(age) => age >= max_age,
+        Err(_) => false,
+    }
+}
+
 pub fn prune_cache_dir(base: &Path) {
+    prune_cache_dir_with_max_age(base, std::time::Duration::from_secs(3600));
+}
+
+pub(crate) fn prune_cache_dir_with_max_age(base: &Path, max_age: std::time::Duration) {
     if !base.exists() {
         return;
     }
@@ -561,7 +647,9 @@ pub fn prune_cache_dir(base: &Path) {
                 let path = entry.path();
                 if path.is_dir() {
                     let name = entry.file_name();
-                    if name.to_string_lossy().starts_with(".staging-") {
+                    if name.to_string_lossy().starts_with(".staging-")
+                        && is_older_than(&path, max_age)
+                    {
                         let _ = std::fs::remove_dir_all(&path);
                     }
                 }
@@ -576,43 +664,8 @@ pub fn prune_cache_dir(base: &Path) {
                 let path = entry.path();
                 if path.is_file() {
                     let name = entry.file_name();
-                    if name.to_string_lossy().contains(".part-") {
+                    if name.to_string_lossy().contains(".part-") && is_older_than(&path, max_age) {
                         let _ = std::fs::remove_file(&path);
-                    }
-                }
-            }
-        }
-    }
-
-    let lock_root = base.join("locks");
-    if lock_root.exists() {
-        if let Ok(entries) = std::fs::read_dir(&lock_root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("lock") {
-                    // Probe with a non-blocking exclusive lock before unlinking so we never
-                    // remove a lock file held by an active concurrent build process.
-                    if let Ok(file) = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open(&path)
-                    {
-                        let mut rw_lock = fd_lock::RwLock::new(file);
-                        #[cfg(unix)]
-                        {
-                            let try_lock = rw_lock.try_write();
-                            if let Ok(_guard) = try_lock {
-                                let _ = std::fs::remove_file(&path);
-                            }
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            let unlocked = rw_lock.try_write().is_ok();
-                            drop(rw_lock);
-                            if unlocked {
-                                let _ = std::fs::remove_file(&path);
-                            }
-                        }
                     }
                 }
             }
@@ -630,6 +683,7 @@ pub fn prune_cache_dir(base: &Path) {
                         .and_then(|n| n.to_str())
                         .map(|s| s.starts_with(".tmp"))
                         .unwrap_or(false)
+                    && is_older_than(&path, max_age)
                 {
                     let _ = std::fs::remove_dir_all(&path);
                 }
@@ -712,11 +766,11 @@ mod tests {
         let stale_lock = lock_root.join("jdk.lock");
         std::fs::write(&stale_lock, "").unwrap();
 
-        prune_cache_dir(cache_dir);
+        prune_cache_dir_with_max_age(cache_dir, std::time::Duration::ZERO);
 
         assert!(!staging_root.join(".staging-jdk-9999").exists());
         assert!(!download_root.join("Windows.sdk.tar.zst.part-9999").exists());
-        assert!(!lock_root.join("jdk.lock").exists());
+        assert!(lock_root.join("jdk.lock").exists());
 
         assert!(complete_archive.exists());
     }
@@ -817,14 +871,14 @@ mod tests {
     }
 
     #[test]
-    fn test_prune_cache_dir_preserves_actively_held_lock_and_removes_stale_lock() {
+    fn test_prune_cache_dir_leaves_locks_intact_and_preserves_fresh_staging() {
         let temp = tempdir().unwrap();
         let lock_dir = temp.path().join("locks");
         std::fs::create_dir_all(&lock_dir).unwrap();
 
         let active_lock_path = lock_dir.join("active.lock");
-        let stale_lock_path = lock_dir.join("stale.lock");
-        std::fs::write(&stale_lock_path, b"").unwrap();
+        let idle_lock_path = lock_dir.join("idle.lock");
+        std::fs::write(&idle_lock_path, b"").unwrap();
 
         let active_file = std::fs::OpenOptions::new()
             .create(true)
@@ -836,15 +890,32 @@ mod tests {
         let mut active_rw = fd_lock::RwLock::new(active_file);
         let _guard = active_rw.write().unwrap();
 
-        prune_cache_dir(temp.path());
+        let staging_dir = temp.path().join("staging");
+        let fresh_staging = staging_dir.join(".staging-fresh");
+        std::fs::create_dir_all(&fresh_staging).unwrap();
 
+        // With 1-hour guard, both lock files and fresh staging dir are preserved.
+        prune_cache_dir(temp.path());
         assert!(
             active_lock_path.exists(),
             "actively held lock file must not be unlinked by prune_cache_dir"
         );
         assert!(
-            !stale_lock_path.exists(),
-            "unheld stale lock file must be pruned"
+            idle_lock_path.exists(),
+            "idle lock file must never be unlinked on Unix by prune_cache_dir"
         );
+        assert!(
+            fresh_staging.exists(),
+            "fresh .staging-* directory newer than 1 hour must be preserved"
+        );
+
+        // When age exceeds max_age, stale staging dirs are pruned while .lock files stay intact.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        prune_cache_dir_with_max_age(temp.path(), std::time::Duration::from_millis(5));
+        assert!(
+            !fresh_staging.exists(),
+            "stale .staging-* dir must be pruned"
+        );
+        assert!(idle_lock_path.exists(), ".lock files must remain intact");
     }
 }

@@ -7,7 +7,7 @@ To compile C/C++ or Rust code targeting another operating system, the compiler r
 1. **Host-Executable Tools**: Compilers, linkers, and code generators that run on *your current workstation* (e.g., LLVM `clang`, Android `kotlinc`, Adoptium JDK 17, `d8`).
 2. **Target Platform Sysroots**: Header files (`.h`) and binary link libraries (`.so`, `.dylib`, `.lib`, `.a`) that define the Application Binary Interface (ABI) of the *target machine* (e.g., Android Bionic libc, Windows SDK UCRT headers, Apple Frameworks).
 
-Traditional workflows require installing massive host suites (Xcode on macOS, Visual Studio on Windows, Android Studio on Linux) just to obtain these header files and libraries. `crorust` decouples these assets, downloading and staging minimal release archives directly into a project-local or global cache.
+Traditional workflows require installing massive host suites (Xcode on macOS, Visual Studio on Windows, Android Studio on Linux) just to obtain these header files and libraries. `crorust` decouples these assets, downloading and staging minimal release archives directly into the global (default) or project-local cache.
 
 ---
 
@@ -104,7 +104,7 @@ mirror_url = "https://artifactory.internal.corp/crorust-mirrors"
 offline = true
 ```
 
-When `offline = true` is enabled, `crorust` will never initiate an HTTP request. If any required SDK is missing from `.cache/crorust/`, it halts with an explicit error detailing the missing files and explaining how to pre-stage them.
+When `offline = true` is enabled, `crorust` will never initiate an HTTP request. If any required SDK is missing from the active cache directory, it halts with an explicit error detailing the missing files and explaining how to pre-stage them.
 
 ---
 

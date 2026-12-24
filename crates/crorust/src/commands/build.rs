@@ -1,11 +1,16 @@
 use crate::cargo::CompilationCrateKind;
 use crate::core::env::SessionExecutionContext;
+use crate::core::plan::BuildPlan;
+use crate::core::services::BuildServices;
 use crate::core::target::TargetPlatform;
-use crate::packaging::{PackagerRegistry, PackagingContext};
+use crate::packaging::{
+    CompiledArtifacts, PackagerRegistry, PackagingContext, PackagingReport, PackagingRequest,
+};
 use crate::packaging_cache::IncrementalDecision;
 use crate::task::ProgressIndicator;
 use crate::toolchain::SdkToolchainFetcher;
 use anyhow::Result;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerificationAction {
@@ -31,6 +36,17 @@ fn verification_action(
 }
 
 pub fn build(env: &SessionExecutionContext) -> Result<()> {
+    let plan = env.build_plan();
+    let services = BuildServices::new(env)?;
+    let _report = build_with_services(env, &plan, &services)?;
+    Ok(())
+}
+
+pub fn build_with_services(
+    env: &SessionExecutionContext,
+    plan: &BuildPlan,
+    _services: &BuildServices,
+) -> Result<PackagingReport> {
     crate::packaging::enforce_release_signing_policy(env.build_target())?;
 
     let platform_dir = env.target_platform_dir();
@@ -44,24 +60,21 @@ pub fn build(env: &SessionExecutionContext) -> Result<()> {
     runner.complete_verbose_phase();
 
     runner.begin_phase(format!("Build rust `{}`", env.app_name()));
-    let bin_platform = env.build_target().target_platform() != TargetPlatform::Android;
-    let has_bin = bin_platform
-        && (env.cargo_session().selected_bin().is_some()
-            || !env.cargo_session().package_manifest_data().bin.is_empty()
-            || env.project_root_dir().join("src").join("main.rs").is_file());
-    let has_lib = env.project_root_dir().join("src").join("lib.rs").exists()
-        || env.cargo_session().package_manifest_data().lib.is_some();
-    let has_cdylib = env.cargo_session().package_manifest_data().has_cdylib();
+    let has_bin = env.has_bin();
+    let has_lib = env.has_lib();
+    let has_cdylib = env.has_cdylib();
     let cargo_dir = env.build_directory().join("cargo");
 
     let mut compiled_binaries = Vec::new();
     let mut compiled_cdylibs = Vec::new();
+    let mut compiled_map: BTreeMap<crate::core::target::TargetCompilationUnit, CompiledArtifacts> =
+        BTreeMap::new();
 
-    let has_trunk = env.build_target().target_platform() == TargetPlatform::Web
+    let has_trunk = plan.platform == TargetPlatform::Web
         && crate::packaging::web::has_trunk_project(env.project_root_dir());
 
     if (has_bin || has_lib) && !has_trunk {
-        for target in env.build_target().iter_compile_targets() {
+        for &target in &plan.compilation_units {
             let mut cargo = env.prepare_cargo_compilation(target, &cargo_dir)?;
             if !has_bin || has_cdylib {
                 cargo.append_cargo_argument("--lib");
@@ -96,47 +109,57 @@ pub fn build(env: &SessionExecutionContext) -> Result<()> {
                 return Err(err);
             }
 
+            let mut unit_artifacts = CompiledArtifacts::default();
             if has_bin {
                 let bin =
                     env.resolve_cargo_artifact(&cargo_dir, target, CompilationCrateKind::Bin)?;
-                compiled_binaries.push(bin);
+                compiled_binaries.push(bin.clone());
+                unit_artifacts.binary = Some(bin);
             }
             if has_cdylib {
                 let lib =
                     env.resolve_cargo_artifact(&cargo_dir, target, CompilationCrateKind::Cdylib)?;
-                compiled_cdylibs.push(lib);
+                compiled_cdylibs.push(lib.clone());
+                unit_artifacts.cdylib = Some(lib);
             }
+            compiled_map.insert(target, unit_artifacts);
         }
         runner.complete_verbose_phase();
     } else if has_trunk {
         runner.complete_verbose_phase();
     }
 
-    runner.begin_phase(format!("Create {}", env.build_target().package_format()));
+    runner.begin_phase(format!("Create {}", plan.format));
+
+    let signing = env.signing_material();
+    let _request = PackagingRequest {
+        compiled: compiled_map,
+        output_dir: &platform_dir,
+        signing: &signing,
+    };
 
     let ctx = PackagingContext::from_env(env, compiled_binaries, compiled_cdylibs);
     let registry = PackagerRegistry::standard();
-    let packager = registry.get(env.build_target().target_platform())?;
+    let packager = registry.get(plan.platform)?;
 
     let (decision, stamp) = packager.check_incremental(env, &ctx)?;
     let action = verification_action(decision, env.skip_artifact_verification());
-    if decision != IncrementalDecision::SkipAll {
+    let report = if decision != IncrementalDecision::SkipAll {
         let output = packager.package(env, &ctx, decision, stamp)?;
         if action == VerificationAction::VerifyFreshOutput {
             packager.verify_output(&output)?;
         }
+        output.report
     } else {
-        tracing::debug!(
-            "Packaging skipped: inputs unchanged ({})",
-            env.build_target().package_format()
-        );
+        tracing::debug!("Packaging skipped: inputs unchanged ({})", plan.format);
         if action == VerificationAction::VerifyCachedOutput {
             packager.verify_cached_outputs(env, &ctx)?;
         }
-    }
+        PackagingReport::new()
+    };
 
     runner.complete_phase();
-    Ok(())
+    Ok(report)
 }
 
 #[cfg(test)]

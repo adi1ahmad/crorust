@@ -606,3 +606,239 @@ fn test_extract_sdk_canonicalizes_symlinked_source_properly() {
     assert!(dest.join("SDKSettings.plist").is_file());
     assert!(!dest.is_symlink());
 }
+
+fn make_xar_pkg(payload_bytes: &[u8]) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use sha1::{Digest as _, Sha1};
+    use std::io::Write;
+
+    let payload_sha1 = hex::encode(Sha1::digest(payload_bytes));
+    let toc_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><xar><toc><checksum style="sha1"><offset>0</offset><size>20</size></checksum><file id="1"><name>Payload</name><data><offset>20</offset><length>{}</length><archived-checksum style="sha1">{}</archived-checksum></data></file></toc></xar>"#,
+        payload_bytes.len(),
+        payload_sha1
+    );
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(toc_xml.as_bytes()).unwrap();
+    let toc_compressed = enc.finish().unwrap();
+    let toc_sha1 = Sha1::digest(&toc_compressed);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"xar!");
+    out.extend_from_slice(&28u16.to_be_bytes());
+    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&(toc_compressed.len() as u64).to_be_bytes());
+    out.extend_from_slice(&(toc_xml.len() as u64).to_be_bytes());
+    out.extend_from_slice(&1u32.to_be_bytes()); // XAR_CKSUM_SHA1
+    out.extend_from_slice(&toc_compressed);
+    out.extend_from_slice(&toc_sha1);
+    out.extend_from_slice(payload_bytes);
+    out
+}
+
+fn make_yaa_file_entry(path: &str, data: &[u8]) -> Vec<u8> {
+    // YAA1 entry: "YAA1" (4) + total_hdr_len (2 LE) + fields:
+    // TYP1 (4) + 'F' (1) = 5
+    // PATP (4) + path_len (2 LE) + path_bytes
+    // DATB (4) + data_len (4 LE) + data_bytes (follows header)
+    let mut body = Vec::new();
+    body.extend_from_slice(b"TYP1F");
+    body.extend_from_slice(b"PATP");
+    body.extend_from_slice(&(path.len() as u16).to_le_bytes());
+    body.extend_from_slice(path.as_bytes());
+    body.extend_from_slice(b"DATB");
+    body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+
+    let total_hdr_len = (6 + body.len()) as u16;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"YAA1");
+    out.extend_from_slice(&total_hdr_len.to_le_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(data);
+    out
+}
+
+#[test]
+fn test_cpio_truncation_and_missing_trailer_rejected() {
+    let mut archive = Vec::new();
+    archive.extend(make_cpio_entry("usr/lib", 0o040755, &[]));
+    archive.extend(make_cpio_entry(
+        "usr/lib/libSystem.tbd",
+        0o100644,
+        b"--- !tapi-tbd\n",
+    ));
+    let before_trailer = archive.len();
+    archive.extend(make_trailer());
+
+    // 1. Missing TRAILER!!!
+    let dir1 = tempdir().unwrap();
+    let err = CpioExtractor::extract(&archive[..before_trailer], dir1.path())
+        .expect_err("CPIO missing TRAILER!!! must fail");
+    assert!(
+        err.to_string().contains("TRAILER!!!"),
+        "unexpected error: {err}"
+    );
+
+    // 2. Truncated mid-file
+    let dir2 = tempdir().unwrap();
+    let err = CpioExtractor::extract(&archive[..before_trailer - 6], dir2.path())
+        .expect_err("CPIO truncated mid-file must fail");
+    assert!(
+        err.to_string().contains("Truncated"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Truncated mid-skipped-file (usr/share/man/... is skipped by is_skippable_sdk_entry)
+    let mut skipped_archive = Vec::new();
+    skipped_archive.extend(make_cpio_entry(
+        "usr/share/man/man1/foo.1",
+        0o100644,
+        b"0123456789abcdef",
+    ));
+    let mid_skipped = skipped_archive.len() - 8;
+    let dir3 = tempdir().unwrap();
+    assert!(
+        CpioExtractor::extract(&skipped_archive[..mid_skipped], dir3.path()).is_err(),
+        "CPIO truncated mid-skipped-file must fail"
+    );
+}
+
+#[test]
+fn test_yaa_truncated_dat_and_corrupt_magic_rejected() {
+    let valid_yaa = make_yaa_file_entry("usr/lib/test.tbd", b"hello-yaa-world");
+
+    // 1. Truncated mid-DAT
+    let truncated_yaa = &valid_yaa[..valid_yaa.len() - 5];
+    let dir1 = tempdir().unwrap();
+    let pkg1 = dir1.path().join("trunc_yaa.pkg");
+    fs::write(&pkg1, make_xar_pkg(truncated_yaa)).unwrap();
+    assert!(
+        crorust::toolchain::ApplePkgExtractor::extract_pkg(&pkg1, &dir1.path().join("out"))
+            .is_err(),
+        "Truncated YAA DAT must fail"
+    );
+
+    // 2. Corrupt magic after first valid entry
+    let mut corrupt_yaa = valid_yaa;
+    corrupt_yaa.extend_from_slice(b"BAD!00");
+    let dir2 = tempdir().unwrap();
+    let pkg2 = dir2.path().join("corrupt_yaa.pkg");
+    fs::write(&pkg2, make_xar_pkg(&corrupt_yaa)).unwrap();
+    assert!(
+        crorust::toolchain::ApplePkgExtractor::extract_pkg(&pkg2, &dir2.path().join("out"))
+            .is_err(),
+        "Corrupt YAA magic must fail"
+    );
+}
+
+#[test]
+fn test_pbzx_trailing_partial_header_and_corrupt_pkg_rejected() {
+    let mut cpio = Vec::new();
+    cpio.extend(make_cpio_entry("usr/lib/ok.tbd", 0o100644, b"ok"));
+    cpio.extend(make_trailer());
+
+    let mut pbzx = Vec::new();
+    pbzx.extend_from_slice(b"pbzx");
+    pbzx.extend_from_slice(&0u64.to_be_bytes()); // flags
+    pbzx.extend_from_slice(&(cpio.len() as u64).to_be_bytes()); // uncompressed_len
+    pbzx.extend_from_slice(&(cpio.len() as u64).to_be_bytes()); // compressed_len (raw)
+    pbzx.extend_from_slice(&cpio);
+    pbzx.extend_from_slice(&[1, 2, 3, 4, 5]); // 5 trailing bytes of truncated next chunk header
+
+    let dir = tempdir().unwrap();
+    let pkg_path = dir.path().join("trailing_pbzx.pkg");
+    fs::write(&pkg_path, make_xar_pkg(&pbzx)).unwrap();
+    let err =
+        crorust::toolchain::ApplePkgExtractor::extract_pkg(&pkg_path, &dir.path().join("out"))
+            .expect_err("PBZX with 5 trailing bytes must fail");
+    assert!(
+        err.to_string().contains("Truncated pbzx chunk header"),
+        "unexpected error: {err}"
+    );
+
+    // CR-32: traversal inside .pkg fails directly without spawning external bsdtar/cpio
+    let mut evil_cpio = Vec::new();
+    evil_cpio.extend(make_cpio_entry("../../../etc/evil", 0o100644, b"bad"));
+    evil_cpio.extend(make_trailer());
+    let mut evil_pbzx = Vec::new();
+    evil_pbzx.extend_from_slice(b"pbzx");
+    evil_pbzx.extend_from_slice(&0u64.to_be_bytes());
+    evil_pbzx.extend_from_slice(&(evil_cpio.len() as u64).to_be_bytes());
+    evil_pbzx.extend_from_slice(&(evil_cpio.len() as u64).to_be_bytes());
+    evil_pbzx.extend_from_slice(&evil_cpio);
+    let evil_pkg = dir.path().join("evil.pkg");
+    fs::write(&evil_pkg, make_xar_pkg(&evil_pbzx)).unwrap();
+    assert!(
+        crorust::toolchain::ApplePkgExtractor::extract_pkg(&evil_pkg, &dir.path().join("out2"))
+            .is_err(),
+        "Traversal .pkg must fail directly"
+    );
+}
+
+#[test]
+fn test_xar_tampered_toc_and_tampered_payload_rejected() {
+    let mut cpio = Vec::new();
+    cpio.extend(make_cpio_entry(
+        "Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+        0o040755,
+        &[],
+    ));
+    cpio.extend(make_cpio_entry(
+        "Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/SDKSettings.plist",
+        0o100644,
+        b"<plist/>",
+    ));
+    cpio.extend(make_trailer());
+
+    let mut pbzx = Vec::new();
+    pbzx.extend_from_slice(b"pbzx");
+    pbzx.extend_from_slice(&0u64.to_be_bytes());
+    pbzx.extend_from_slice(&(cpio.len() as u64).to_be_bytes());
+    pbzx.extend_from_slice(&(cpio.len() as u64).to_be_bytes());
+    pbzx.extend_from_slice(&cpio);
+
+    let valid_xar = make_xar_pkg(&pbzx);
+    let dir = tempdir().unwrap();
+
+    // 1. Valid XAR extracts cleanly.
+    let valid_pkg = dir.path().join("valid.pkg");
+    fs::write(&valid_pkg, &valid_xar).unwrap();
+    let out_valid = dir.path().join("out_valid");
+    crorust::toolchain::ApplePkgExtractor::extract_pkg(&valid_pkg, &out_valid)
+        .expect("valid XAR pkg must extract");
+    assert!(out_valid.join("SDKSettings.plist").is_file());
+
+    // 2. Tamper 1 byte in XAR TOC checksum in heap (simulating TOC tamper) -> rejected.
+    let toc_len = u64::from_be_bytes(valid_xar[8..16].try_into().unwrap()) as usize;
+    let heap_offset = 28 + toc_len;
+    let mut bad_toc = valid_xar.clone();
+    bad_toc[heap_offset] ^= 0x01;
+    let bad_toc_pkg = dir.path().join("bad_toc.pkg");
+    fs::write(&bad_toc_pkg, &bad_toc).unwrap();
+    let err_toc = crorust::toolchain::ApplePkgExtractor::extract_pkg(
+        &bad_toc_pkg,
+        &dir.path().join("out_toc"),
+    )
+    .expect_err("tampered XAR TOC checksum must be rejected");
+    assert!(
+        err_toc.to_string().contains("TOC checksum mismatch"),
+        "unexpected error: {err_toc:#}"
+    );
+
+    // 3. Tamper 1 byte in XAR heap Payload while leaving TOC and TOC checksum untouched -> rejected.
+    let mut bad_payload = valid_xar;
+    let last = bad_payload.len() - 1;
+    bad_payload[last] ^= 0x01;
+    let bad_payload_pkg = dir.path().join("bad_payload.pkg");
+    fs::write(&bad_payload_pkg, &bad_payload).unwrap();
+    let err_payload = crorust::toolchain::ApplePkgExtractor::extract_pkg(
+        &bad_payload_pkg,
+        &dir.path().join("out_payload"),
+    )
+    .expect_err("tampered XAR Payload must be rejected via archived-checksum");
+    assert!(
+        err_payload.to_string().contains("archived-checksum"),
+        "unexpected error: {err_payload:#}"
+    );
+}

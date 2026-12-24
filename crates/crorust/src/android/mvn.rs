@@ -406,7 +406,7 @@ impl<'a> AndroidMvnResolver<'a> {
             || upper.ends_with(".DSA")
     }
 
-    fn filter_and_register_jar(
+    pub fn filter_and_register_jar(
         jar_path: &Path,
         filtered_dir: &Path,
         seen_classes: &mut HashMap<String, ([u8; 32], String)>,
@@ -417,12 +417,13 @@ impl<'a> AndroidMvnResolver<'a> {
                 jar_path.display()
             )
         })?;
-        let mut archive = zip::ZipArchive::new(file).with_context(|| {
-            format!(
-                "Failed parsing Maven JAR `{}` as ZIP archive",
-                jar_path.display()
-            )
-        })?;
+        let mut archive = zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, file))
+            .with_context(|| {
+                format!(
+                    "Failed parsing Maven JAR `{}` as ZIP archive",
+                    jar_path.display()
+                )
+            })?;
 
         let limits = crorust_common::ArchiveExtractionLimits::AAR_DEPENDENCY;
         anyhow::ensure!(
@@ -439,8 +440,13 @@ impl<'a> AndroidMvnResolver<'a> {
             .unwrap_or("unknown.jar")
             .to_string();
 
-        let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut kept_indices: BTreeMap<String, usize> = BTreeMap::new();
+        let mut tracked_hashes: HashMap<String, [u8; 32]> = HashMap::new();
+        let mut scratch = [0u8; 32 * 1024];
         let mut total_bytes: u64 = 0;
+        let mut has_services = false;
+
+        // Pass 1: stream entries through a single 32 KiB scratch buffer, hashing only tracked `.class` files.
         for i in 0..archive.len() {
             let entry = archive.by_index(i).with_context(|| {
                 format!(
@@ -469,25 +475,48 @@ impl<'a> AndroidMvnResolver<'a> {
                         )
                     })?;
 
+            let is_tracked = Self::is_tracked_class(&normalized_name);
+            let mut hasher = is_tracked.then(Sha256::new);
             let remaining = limits.max_total_bytes.saturating_sub(total_bytes);
             let cap = limits.max_entry_bytes.min(remaining);
-            let mut buf = Vec::new();
-            entry
-                .take(cap.saturating_add(1))
-                .read_to_end(&mut buf)
-                .with_context(|| {
+            let mut reader = entry.take(cap.saturating_add(1));
+            let mut entry_bytes: u64 = 0;
+            loop {
+                let n = reader.read(&mut scratch).with_context(|| {
                     format!(
                         "Failed reading `{normalized_name}` from Maven JAR `{}`",
                         jar_path.display()
                     )
                 })?;
-            anyhow::ensure!(
-                (buf.len() as u64) <= cap,
-                "Maven JAR `{}` entry `{normalized_name}` exceeds safety byte limit ({cap} bytes)",
-                jar_path.display()
-            );
-            total_bytes = total_bytes.saturating_add(buf.len() as u64);
-            entries.insert(normalized_name, buf);
+                if n == 0 {
+                    break;
+                }
+                entry_bytes = entry_bytes.saturating_add(n as u64);
+                anyhow::ensure!(
+                    entry_bytes <= cap,
+                    "Maven JAR `{}` entry `{normalized_name}` exceeds safety byte limit ({cap} bytes)",
+                    jar_path.display()
+                );
+                if let Some(h) = hasher.as_mut() {
+                    h.update(&scratch[..n]);
+                }
+            }
+            total_bytes = total_bytes.saturating_add(entry_bytes);
+
+            if normalized_name.starts_with("META-INF/services/")
+                && normalized_name.len() > "META-INF/services/".len()
+            {
+                has_services = true;
+            }
+
+            kept_indices.insert(normalized_name.clone(), i);
+            if let Some(h) = hasher {
+                let mut digest = [0u8; 32];
+                digest.copy_from_slice(&h.finalize());
+                tracked_hashes.insert(normalized_name, digest);
+            } else {
+                tracked_hashes.remove(&normalized_name);
+            }
         }
 
         let mut dropped_classes: HashSet<String> = HashSet::new();
@@ -495,20 +524,14 @@ impl<'a> AndroidMvnResolver<'a> {
         let mut colliding_count = 0usize;
         let mut diff_bytecode_count = 0usize;
         let mut first_prior_jar: Option<String> = None;
-        let mut has_services = false;
 
-        for (name, bytes) in &entries {
-            if name.starts_with("META-INF/services/") && name.len() > "META-INF/services/".len() {
-                has_services = true;
-            }
-            if !Self::is_tracked_class(name) {
+        for name in kept_indices.keys() {
+            let Some(hash) = tracked_hashes.get(name) else {
                 continue;
-            }
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(&Sha256::digest(bytes));
+            };
             if let Some((prev_hash, prev_jar)) = seen_classes.get(name) {
                 colliding_count += 1;
-                if prev_hash != &hash {
+                if prev_hash != hash {
                     diff_bytecode_count += 1;
                 }
                 if first_prior_jar.is_none() {
@@ -516,7 +539,7 @@ impl<'a> AndroidMvnResolver<'a> {
                 }
                 dropped_classes.insert(name.clone());
             } else {
-                new_classes.push((name.clone(), hash));
+                new_classes.push((name.clone(), *hash));
             }
         }
 
@@ -561,22 +584,48 @@ impl<'a> AndroidMvnResolver<'a> {
         let path_hash = hex::encode(Sha256::digest(jar_path.to_string_lossy().as_bytes()));
         let filtered_path = filtered_dir.join(format!("{stem}-{}.jar", &path_hash[..8]));
 
-        let out_file = File::create(&filtered_path)?;
-        let mut writer = zip::ZipWriter::new(out_file);
-        let deterministic_mtime = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0)
-            .expect("1980-01-01 00:00:00 is a valid DOS timestamp");
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .last_modified_time(deterministic_mtime);
+        // Pass 2: stream non-colliding entries directly from source ZIP to filtered ZIP.
+        let tmp_path = crorust_common::unique_temp_path(filtered_dir, ".jar-filter.tmp");
+        let mut tmp_guard = crorust_common::TempPathGuard::new(tmp_path.clone());
+        {
+            let out_file = File::create(&tmp_path)?;
+            let buf_writer = std::io::BufWriter::with_capacity(64 * 1024, out_file);
+            let mut writer = zip::ZipWriter::new(buf_writer);
+            let deterministic_mtime = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0)
+                .expect("1980-01-01 00:00:00 is a valid DOS timestamp");
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .last_modified_time(deterministic_mtime);
 
-        for (name, bytes) in &entries {
-            if dropped_classes.contains(name) || Self::is_jar_signature_entry(name) {
-                continue;
+            for (name, idx) in &kept_indices {
+                if dropped_classes.contains(name) || Self::is_jar_signature_entry(name) {
+                    continue;
+                }
+                let mut entry = archive.by_index(*idx).with_context(|| {
+                    format!(
+                        "Failed re-reading `{name}` (entry #{idx}) from Maven JAR `{}`",
+                        jar_path.display()
+                    )
+                })?;
+                writer.start_file(name, opts)?;
+                loop {
+                    let n = entry.read(&mut scratch).with_context(|| {
+                        format!(
+                            "Failed streaming `{name}` from Maven JAR `{}`",
+                            jar_path.display()
+                        )
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_all(&scratch[..n])?;
+                }
             }
-            writer.start_file(name, opts)?;
-            writer.write_all(bytes)?;
+            let mut buf_writer = writer.finish()?;
+            buf_writer.flush()?;
         }
-        writer.finish()?;
+        crorust_common::atomic_replace_file(&tmp_path, &filtered_path)?;
+        tmp_guard.disarm();
 
         for (name, hash) in new_classes {
             seen_classes.insert(name, (hash, jar_label.clone()));

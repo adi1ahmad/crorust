@@ -88,12 +88,35 @@ pub fn compute_backoff(
 
 /// Executes an idempotent HTTP request closure with bounded exponential backoff
 /// + jitter on transient HTTP 408/429/5xx responses and transport errors.
-pub fn send_with_retry<F>(policy: RetryPolicy, op_name: &str, mut send_fn: F) -> Result<Response>
+pub fn send_with_retry<F>(policy: RetryPolicy, op_name: &str, send_fn: F) -> Result<Response>
+where
+    F: FnMut() -> std::result::Result<Response, reqwest::Error>,
+{
+    send_with_retry_until(policy, None, op_name, send_fn)
+}
+
+/// Executes an idempotent HTTP request closure with bounded exponential backoff
+/// + jitter on transient HTTP 408/429/5xx responses and transport errors, never
+///   exceeding `deadline` if provided.
+pub fn send_with_retry_until<F>(
+    policy: RetryPolicy,
+    deadline: Option<std::time::Instant>,
+    op_name: &str,
+    mut send_fn: F,
+) -> Result<Response>
 where
     F: FnMut() -> std::result::Result<Response, reqwest::Error>,
 {
     let attempts = policy.max_attempts.max(1);
     for attempt in 0..attempts {
+        if let Some(dl) = deadline {
+            if dl
+                .saturating_duration_since(std::time::Instant::now())
+                .is_zero()
+            {
+                anyhow::bail!("{op_name} timed out before attempt {}", attempt + 1);
+            }
+        }
         let is_last = attempt + 1 == attempts;
         match send_fn() {
             Ok(resp) => {
@@ -102,15 +125,24 @@ where
                 }
                 let retry_after = parse_retry_after(&resp);
                 let delay = compute_backoff(attempt, policy, retry_after);
+                let sleep_dur = if let Some(dl) = deadline {
+                    let rem = dl.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        anyhow::bail!("{op_name} timed out before retry backoff");
+                    }
+                    delay.min(rem)
+                } else {
+                    delay
+                };
                 tracing::warn!(
                     op = op_name,
                     attempt = attempt + 1,
                     max_attempts = attempts,
                     status = %resp.status(),
-                    delay_ms = delay.as_millis() as u64,
+                    delay_ms = sleep_dur.as_millis() as u64,
                     "Transient HTTP status; retrying with backoff"
                 );
-                std::thread::sleep(delay);
+                std::thread::sleep(sleep_dur);
             }
             Err(err) => {
                 if is_last {
@@ -118,15 +150,25 @@ where
                         .context(format!("{op_name} failed after {attempts} attempt(s)")));
                 }
                 let delay = compute_backoff(attempt, policy, None);
+                let sleep_dur = if let Some(dl) = deadline {
+                    let rem = dl.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        return Err(anyhow::Error::from(err)
+                            .context(format!("{op_name} timed out before retry backoff")));
+                    }
+                    delay.min(rem)
+                } else {
+                    delay
+                };
                 tracing::warn!(
                     op = op_name,
                     attempt = attempt + 1,
                     max_attempts = attempts,
                     error = %err,
-                    delay_ms = delay.as_millis() as u64,
+                    delay_ms = sleep_dur.as_millis() as u64,
                     "Transient HTTP transport error; retrying with backoff"
                 );
-                std::thread::sleep(delay);
+                std::thread::sleep(sleep_dur);
             }
         }
     }

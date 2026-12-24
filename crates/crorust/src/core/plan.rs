@@ -1,0 +1,332 @@
+use super::env::SessionExecutionContext;
+use super::target::{
+    AppStore, PackageFormat, SessionBuildTarget, TargetCompilationUnit, TargetOpt, TargetPlatform,
+};
+use crate::cargo::CargoWorkspaceSession;
+use crate::config::ManifestConfig;
+use anyhow::{Context, Result};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SigningPolicy {
+    pub mode: String, // e.g. "release", "debug-builtin", "adhoc", "unsigned"
+    pub scheme: Option<String>,
+    pub cert_sha256: Option<String>, // public fingerprint ONLY — never private keys
+    pub allow_debug_signing: bool,
+    pub has_provisioning_profile: bool,
+}
+
+impl SigningPolicy {
+    pub fn from_build_target(target: &SessionBuildTarget) -> Self {
+        let cert_sha256 = target
+            .target_signer()
+            .map(|s| hex::encode(Sha256::digest(s.leaf_certificate_der())));
+        let has_provisioning_profile = target.apple_provisioning_profile().is_some();
+        let allow_debug_signing = target.allow_debug_signing();
+        let scheme = target.android_signing_scheme().map(|s| format!("{s:?}"));
+
+        let mode = if target.target_signer().is_some() {
+            if target.optimization_profile() == TargetOpt::Release {
+                "release"
+            } else {
+                "debug-custom"
+            }
+        } else if matches!(
+            target.target_platform(),
+            TargetPlatform::Android | TargetPlatform::Windows
+        ) && (target.optimization_profile() == TargetOpt::Debug || allow_debug_signing)
+        {
+            "debug-builtin"
+        } else if matches!(
+            target.target_platform(),
+            TargetPlatform::Ios | TargetPlatform::Macos
+        ) {
+            "adhoc"
+        } else {
+            "unsigned"
+        }
+        .to_string();
+
+        Self {
+            mode,
+            scheme,
+            cert_sha256,
+            allow_debug_signing,
+            has_provisioning_profile,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildPlan {
+    pub package_name: String,
+    pub platform: TargetPlatform,
+    pub format: PackageFormat,
+    pub opt: TargetOpt,
+    pub store: AppStore,
+    pub compilation_units: Vec<TargetCompilationUnit>,
+    pub signing: SigningPolicy,
+    pub cache_dir: PathBuf,
+    pub offline: bool,
+}
+
+impl BuildPlan {
+    pub fn from_parts(
+        package_name: String,
+        build_target: &SessionBuildTarget,
+        cache_dir: PathBuf,
+        offline: bool,
+    ) -> Self {
+        Self {
+            package_name,
+            platform: build_target.target_platform(),
+            format: build_target.package_format(),
+            opt: build_target.optimization_profile(),
+            store: build_target.target_store().unwrap_or(AppStore::Sideload),
+            compilation_units: build_target.iter_compile_targets().collect(),
+            signing: SigningPolicy::from_build_target(build_target),
+            cache_dir,
+            offline,
+        }
+    }
+
+    pub fn from_env(env: &SessionExecutionContext) -> Self {
+        Self::from_parts(
+            env.package_name().to_string(),
+            env.build_target(),
+            env.cache_directory().to_path_buf(),
+            env.is_offline(),
+        )
+    }
+}
+
+/// Holds live secrets — NEVER derives Serialize or prints in logs.
+#[derive(Default)]
+pub struct SigningMaterial {
+    pub identity: Option<crorust_common::IdentityKeypair>,
+    pub provisioning_profile: Option<Vec<u8>>,
+    pub apple_api_key_path: Option<PathBuf>,
+}
+
+impl SigningMaterial {
+    pub fn from_build_target(target: &SessionBuildTarget) -> Self {
+        Self {
+            identity: target.target_signer().cloned(),
+            provisioning_profile: target.apple_provisioning_profile().map(|b| b.to_vec()),
+            apple_api_key_path: target.apple_api_key().map(Path::to_path_buf),
+        }
+    }
+}
+
+/// Resolved project metadata, single-pass harmonized `ManifestConfig`, and target
+/// capability flags (`has_bin`, `has_lib`, `has_cdylib`).
+pub struct ResolvedProject {
+    pub cargo: CargoWorkspaceSession,
+    pub config: ManifestConfig,
+    pub package_name: String,
+    pub app_name: String,
+    pub workspace_root: Option<PathBuf>,
+    pub package_root: PathBuf,
+    pub target_dir: PathBuf,
+    pub has_bin: bool,
+    pub has_lib: bool,
+    pub has_cdylib: bool,
+    pub icon: Option<PathBuf>,
+}
+
+impl ResolvedProject {
+    pub fn resolve_with_cargo(
+        cargo: CargoWorkspaceSession,
+        build_target: &SessionBuildTarget,
+    ) -> Result<Self> {
+        let package = cargo
+            .package_manifest_data()
+            .package
+            .as_ref()
+            .context("Cargo.toml is missing a [package] section")?;
+
+        let mut config = cargo.merged_manifest_config().clone();
+        let custom_lib_name = cargo
+            .package_manifest_data()
+            .lib
+            .as_ref()
+            .and_then(|l| l.name.as_deref());
+
+        config.harmonize_with_cargo_package_for_target(
+            package,
+            custom_lib_name,
+            cargo.workspace_manifest_data(),
+            build_target.optimization_profile(),
+            build_target.target_apple_env(),
+            cargo.package_root_path(),
+            cargo.workspace_root_path(),
+        )?;
+
+        let package_root = cargo.package_root_path().to_path_buf();
+        let workspace_root = cargo.workspace_root_path().map(Path::to_path_buf);
+        let target_dir = cargo.target_directory().to_path_buf();
+        let package_name = package.name.clone();
+
+        let app_name = if build_target.target_platform() == TargetPlatform::Android {
+            package_name.clone()
+        } else {
+            cargo.selected_bin().unwrap_or(&package_name).to_string()
+        };
+
+        let bin_platform = build_target.target_platform() != TargetPlatform::Android;
+        let has_bin = bin_platform
+            && (cargo.selected_bin().is_some()
+                || !cargo.package_manifest_data().bin.is_empty()
+                || package_root.join("src").join("main.rs").is_file());
+        let has_lib = package_root.join("src").join("lib.rs").exists()
+            || cargo.package_manifest_data().lib.is_some();
+        let has_cdylib = cargo.package_manifest_data().has_cdylib();
+
+        let icon = config
+            .app_icon(build_target.target_platform())
+            .map(|icon| package_root.join(icon));
+
+        Ok(Self {
+            cargo,
+            config,
+            package_name,
+            app_name,
+            workspace_root,
+            package_root,
+            target_dir,
+            has_bin,
+            has_lib,
+            has_cdylib,
+            icon,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cargo::CargoWorkspaceSession;
+    use crate::core::target::TargetArch;
+    use crorust_common::identity_keypair::DEFAULT_DEBUG_PEM;
+    use crorust_common::IdentityKeypair;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_build_plan_dry_run_json_contains_no_secrets() {
+        let signer = IdentityKeypair::new(DEFAULT_DEBUG_PEM).expect("load debug pem");
+        let build_target = SessionBuildTarget {
+            opt: TargetOpt::Release,
+            platform: TargetPlatform::Ios,
+            archs: vec![TargetArch::Arm64],
+            format: PackageFormat::Ipa,
+            apple_env: Some(crate::core::target::AppleTargetEnv::Device),
+            linux_libc: None,
+            squashfs_backend: None,
+            device: None,
+            store: Some(AppStore::Apple),
+            signer: Some(signer),
+            provisioning_profile: Some(b"SECRET_PROVISIONING_PROFILE_BYTES".to_vec()),
+            api_key: Some(PathBuf::from("/tmp/AuthKey_SECRET.p8")),
+            timestamp_url: None,
+            android_gradle: false,
+            android_lineage_path: None,
+            android_legacy_v2_signer_path: None,
+            android_signing_scheme: None,
+            android_rsa_pss: false,
+            android_rotation_min_sdk: None,
+            allow_debug_signing: false,
+        };
+
+        let _material = SigningMaterial::from_build_target(&build_target);
+        let plan = BuildPlan::from_parts(
+            "secret_test_app".to_string(),
+            &build_target,
+            PathBuf::from("/tmp/cache"),
+            false,
+        );
+
+        let json = serde_json::to_string_pretty(&plan).expect("serialize BuildPlan to JSON");
+        assert!(
+            json.contains("\"cert_sha256\""),
+            "BuildPlan JSON should expose public cert_sha256 fingerprint"
+        );
+        assert!(
+            !json.contains("BEGIN PRIVATE KEY"),
+            "BuildPlan JSON must NEVER contain private key PEM material"
+        );
+        assert!(
+            !json.contains("SECRET_PROVISIONING_PROFILE_BYTES"),
+            "BuildPlan JSON must NEVER contain provisioning profile bytes"
+        );
+        assert!(
+            !json.contains("AuthKey_SECRET.p8"),
+            "BuildPlan JSON must NEVER contain API key path"
+        );
+    }
+
+    #[test]
+    fn test_resolved_project_detects_custom_lib_path() {
+        let tmp = tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).expect("create src");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"[package]
+name = "custom_lib_demo"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/custom_lib.rs"
+crate-type = ["cdylib", "rlib"]
+"#,
+        )
+        .expect("write Cargo.toml");
+        std::fs::write(root.join("src/custom_lib.rs"), "pub fn hello() {}\n")
+            .expect("write custom_lib.rs");
+
+        let cargo = CargoWorkspaceSession::new(
+            None,
+            None,
+            Vec::new(),
+            false,
+            Some(root.join("Cargo.toml")),
+            None,
+            true,
+        )
+        .expect("load CargoWorkspaceSession");
+
+        let build_target = SessionBuildTarget {
+            opt: TargetOpt::Debug,
+            platform: TargetPlatform::Android,
+            archs: vec![TargetArch::Arm64],
+            format: PackageFormat::Apk,
+            apple_env: None,
+            linux_libc: None,
+            squashfs_backend: None,
+            device: None,
+            store: None,
+            signer: None,
+            provisioning_profile: None,
+            api_key: None,
+            timestamp_url: None,
+            android_gradle: false,
+            android_lineage_path: None,
+            android_legacy_v2_signer_path: None,
+            android_signing_scheme: None,
+            android_rsa_pss: false,
+            android_rotation_min_sdk: None,
+            allow_debug_signing: false,
+        };
+
+        let resolved =
+            ResolvedProject::resolve_with_cargo(cargo, &build_target).expect("resolve project");
+        assert!(
+            resolved.has_lib,
+            "ResolvedProject must detect [lib] path = \"src/custom_lib.rs\" even without src/lib.rs"
+        );
+        assert!(resolved.has_cdylib);
+    }
+}

@@ -37,16 +37,27 @@ if ! cmp -s "$OUT_ARCHIVE" "$COMMITTED_ARCHIVE"; then
 fi
 echo "OK: $COMMITTED_ARCHIVE matches templates/minimal byte-for-byte."
 
-for pair in \
-  "minimal:templates/minimal/template.toml" \
-  "showcase:templates/crorust.ruxt/template.toml" \
-  "bevy:templates/bevy/template.toml" \
-  "slint:templates/slint/template.toml" \
-  "gpui:templates/gpui/template.toml" \
-  "iced:templates/iced/template.toml" \
-  "dioxus:templates/dioxus/template.toml"; do
-    id="${pair%%:*}"
-    live="${pair##*:}"
+for live in templates/*/template.toml; do
+    test -f "$live" || continue
+    id="$("$PYTHON" -c '
+import sys
+in_tpl = False
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    for line in f:
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_tpl = (s == "[template]")
+            continue
+        if in_tpl and s.startswith("id") and "=" in s:
+            val = s.split("=", 1)[1].strip().strip("\"")
+            if val:
+                print(val)
+                break
+' "$live")"
+    if [ -z "$id" ]; then
+        echo "ERROR: could not parse [template].id from $live" >&2
+        exit 1
+    fi
     bundled="crates/crorust/assets/template_manifests/${id}.toml"
     if ! cmp -s "$live" "$bundled"; then
         echo "ERROR: $bundled is out of sync with $live!" >&2

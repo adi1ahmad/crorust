@@ -112,6 +112,45 @@ jobs:
           echo "runner=${RUNNER}" >> "$GITHUB_OUTPUT"
 
   # ============================================================================
+  # MACOS BROWNOUT PROBE & RUNNER RESOLUTION
+  # ============================================================================
+  probe-macos-15:
+    name: "Probe macOS-15 Runner Availability"
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.macos_runner == 'macos-15' && vars.MACOS_AUTO_FALLBACK == 'true'
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Verify macOS-15 runner health
+        run: sw_vers && xcode-select -p
+
+  resolve-macos-runner:
+    name: "Resolve Active macOS Runner"
+    needs: [changes, probe-macos-15]
+    if: always() && needs.changes.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      runner: ${{ steps.resolve.outputs.runner }}
+    steps:
+      - name: Select macOS runner
+        id: resolve
+        shell: bash
+        env:
+          PROBE_RESULT: ${{ needs.probe-macos-15.result }}
+          REQUESTED_RUNNER: ${{ needs.changes.outputs.macos_runner }}
+        run: |
+          set -euo pipefail
+          if [[ "${PROBE_RESULT}" == "failure" || "${PROBE_RESULT}" == "cancelled" ]]; then
+            RUNNER="macos-26"
+            echo "macOS-15 probe ${PROBE_RESULT}; falling back to macos-26."
+          else
+            RUNNER="${REQUESTED_RUNNER}"
+          fi
+          echo "Active macOS runner: ${RUNNER}"
+          echo "runner=${RUNNER}" >> "$GITHUB_OUTPUT"
+
+  # ============================================================================
   # TIER 1: Code Quality, Docs Sync, MSRV & Multi-Host Workspace Tests
   # ============================================================================
   tier1-lint-and-unit-tests-linux:
@@ -128,6 +167,10 @@ jobs:
       - name: Verify documentation mirrors and mermaid headers are in sync
         shell: bash
         run: bash scripts/verify-docs-sync.sh
+
+      - name: Verify local Markdown links and heading anchors
+        shell: bash
+        run: python3 scripts/verify-doc-links.py
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -152,8 +195,8 @@ jobs:
       - name: Verify Rustdoc build (zero warnings + Mermaid header)
         shell: bash
         env:
-          RUSTDOCFLAGS: "--html-in-header docs/mermaid-header.html -D warnings"
-        run: cargo doc --workspace --no-deps --locked
+          RUSTDOCFLAGS: "--html-in-header docs/mermaid-header.html -D warnings -D rustdoc::broken_intra_doc_links"
+        run: cargo doc --workspace --no-deps --all-features --locked
 
       - name: Verify Code Formatting
         if: needs.changes.outputs.code == 'true'
@@ -197,10 +240,16 @@ jobs:
         shell: bash
         run: bash scripts/verify-template-archive.sh
 
-      - name: Verify crates.io package includes assets/template.tar.zst
+      - name: Verify crates.io package includes assets/template.tar.zst and all 7 template manifests
         if: needs.changes.outputs.code == 'true'
         shell: bash
-        run: cargo package --list --allow-dirty -p crorust | grep -qx 'assets/template.tar.zst'
+        run: |
+          set -euo pipefail
+          PKG_LIST="$(cargo package --list --allow-dirty -p crorust)"
+          echo "$PKG_LIST" | grep -qx 'assets/template.tar.zst'
+          for id in bevy dioxus gpui iced minimal showcase slint; do
+            echo "$PKG_LIST" | grep -qx "assets/template_manifests/${id}.toml"
+          done
 
       - name: Verify Cargo.lock hygiene (zero EOL / forbidden crates)
         if: needs.changes.outputs.code == 'true'
@@ -242,6 +291,16 @@ jobs:
         shell: bash
         run: cargo publish --workspace --dry-run --locked
 
+      - name: Supply-chain license & advisory check (cargo-deny)
+        if: needs.changes.outputs.code == 'true'
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+
+      - name: Security advisory audit (cargo-audit)
+        if: needs.changes.outputs.code == 'true'
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   msrv-check:
     name: "Tier 1: MSRV Check (Rust 1.90)"
     needs: [changes]
@@ -275,7 +334,7 @@ jobs:
 
       - name: Check workspace compilation under MSRV 1.90
         shell: bash
-        run: cargo check --workspace --all-features --locked
+        run: cargo check --workspace --all-targets --all-features --locked
 
   tier1-nix-flake-check:
     name: "Tier 1: Nix Flake & Shell Check (ubuntu-24.04)"
@@ -290,7 +349,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -304,10 +363,10 @@ jobs:
         run: nix-instantiate --parse shell.nix default.nix nix/package.nix nix/wrapper.nix >/dev/null
 
   tier1-tests-macos:
-    name: "Tier 1: Tests (${{ needs.changes.outputs.macos_runner }})"
-    needs: [changes]
+    name: "Tier 1: Tests (${{ needs.resolve-macos-runner.outputs.runner }})"
+    needs: [changes, resolve-macos-runner]
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ needs.changes.outputs.macos_runner }}
+    runs-on: ${{ needs.resolve-macos-runner.outputs.runner }}
     timeout-minutes: 25
     steps:
       - name: Checkout repository
@@ -325,7 +384,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> .cache/target"
-          shared-key: "crorust-workspace-dev-v2-${{ needs.changes.outputs.macos_runner }}"
+          shared-key: "crorust-workspace-dev-v2-${{ needs.resolve-macos-runner.outputs.runner }}"
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
 
@@ -407,10 +466,10 @@ jobs:
           bin: crorust
 
   tier2-build-cli-macos:
-    name: "Tier 2: Build CLI (${{ needs.changes.outputs.macos_runner }})"
-    needs: [changes, tier1-tests-macos]
+    name: "Tier 2: Build CLI (${{ needs.resolve-macos-runner.outputs.runner }})"
+    needs: [changes, resolve-macos-runner, tier1-tests-macos]
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ needs.changes.outputs.macos_runner }}
+    runs-on: ${{ needs.resolve-macos-runner.outputs.runner }}
     timeout-minutes: 35
     steps:
       - name: Checkout repository
@@ -421,7 +480,7 @@ jobs:
       - name: Build & stage macOS CLI
         uses: ./.github/actions/build-cli-release
         with:
-          os: ${{ needs.changes.outputs.macos_runner }}
+          os: ${{ needs.resolve-macos-runner.outputs.runner }}
           artifact: crorust-macos-arm64
           bin: crorust
 
@@ -467,10 +526,10 @@ jobs:
           bin: crorust
 
   tier3-scaffolding-smoke-test-macos:
-    name: "Tier 3: Scaffolding E2E Smoke Test (${{ needs.changes.outputs.macos_runner }})"
-    needs: [changes, tier2-build-cli-macos]
+    name: "Tier 3: Scaffolding E2E Smoke Test (${{ needs.resolve-macos-runner.outputs.runner }})"
+    needs: [changes, resolve-macos-runner, tier2-build-cli-macos]
     if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ needs.changes.outputs.macos_runner }}
+    runs-on: ${{ needs.resolve-macos-runner.outputs.runner }}
     timeout-minutes: 25
     steps:
       - name: Checkout repository
@@ -481,7 +540,7 @@ jobs:
       - name: Run scaffolding E2E smoke test
         uses: ./.github/actions/scaffolding-smoke-test
         with:
-          os: ${{ needs.changes.outputs.macos_runner }}
+          os: ${{ needs.resolve-macos-runner.outputs.runner }}
           artifact: crorust-macos-arm64
           bin: crorust
 
@@ -571,8 +630,8 @@ jobs:
           tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/toolchain/**', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
 
   tier4-dogfood-macos:
-    name: "Tier 4: Build (${{ needs.changes.outputs.macos_runner }} -> ${{ matrix.target-platform }}-${{ matrix.target-arch }})"
-    needs: [changes, tier2-build-cli-macos]
+    name: "Tier 4: Build (${{ needs.resolve-macos-runner.outputs.runner }} -> ${{ matrix.target-platform }}-${{ matrix.target-arch }})"
+    needs: [changes, resolve-macos-runner, tier2-build-cli-macos]
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -608,7 +667,7 @@ jobs:
             target-platform: windows
             target-arch: x64
             rust-target: x86_64-pc-windows-msvc
-    runs-on: ${{ needs.changes.outputs.macos_runner }}
+    runs-on: ${{ needs.resolve-macos-runner.outputs.runner }}
     timeout-minutes: 40
     steps:
       - name: Checkout repository
@@ -844,8 +903,8 @@ jobs:
 
   tier4_5-verify-apple-via-linux:
     name: "Tier 4.5: Native Verification (macOS/iOS Bundles, via linux-x64)"
-    needs: [changes, tier4-dogfood-linux]
-    runs-on: ${{ needs.changes.outputs.macos_runner }}
+    needs: [changes, resolve-macos-runner, tier4-dogfood-linux]
+    runs-on: ${{ needs.resolve-macos-runner.outputs.runner }}
     timeout-minutes: 20
     steps:
       - name: Checkout repository
@@ -860,8 +919,8 @@ jobs:
 
   tier4_5-verify-apple-via-windows:
     name: "Tier 4.5: Native Verification (macOS/iOS Bundles, via windows-x64)"
-    needs: [changes, tier4-dogfood-windows]
-    runs-on: ${{ needs.changes.outputs.macos_runner }}
+    needs: [changes, resolve-macos-runner, tier4-dogfood-windows]
+    runs-on: ${{ needs.resolve-macos-runner.outputs.runner }}
     timeout-minutes: 20
     steps:
       - name: Checkout repository
@@ -876,8 +935,8 @@ jobs:
 
   tier4_5-verify-apple-via-macos:
     name: "Tier 4.5: Native Verification (macOS/iOS Bundles, via macos-arm64)"
-    needs: [changes, tier4-dogfood-macos]
-    runs-on: ${{ needs.changes.outputs.macos_runner }}
+    needs: [changes, resolve-macos-runner, tier4-dogfood-macos]
+    runs-on: ${{ needs.resolve-macos-runner.outputs.runner }}
     timeout-minutes: 20
     steps:
       - name: Checkout repository
@@ -898,6 +957,7 @@ jobs:
     name: "Tier 5: CI Run Summary"
     needs:
       - changes
+      - resolve-macos-runner
       - tier1-lint-and-unit-tests-linux
       - msrv-check
       - tier1-nix-flake-check
@@ -932,7 +992,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CODE_CHANGED: ${{ needs.changes.outputs.code }}
-          MACOS_RUNNER: ${{ needs.changes.outputs.macos_runner }}
+          MACOS_RUNNER: ${{ needs.resolve-macos-runner.outputs.runner }}
           T1_L: ${{ needs.tier1-lint-and-unit-tests-linux.result }}
           T1_MSRV: ${{ needs.msrv-check.result }}
           T1_NIX: ${{ needs.tier1-nix-flake-check.result }}

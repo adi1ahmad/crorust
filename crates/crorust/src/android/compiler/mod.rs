@@ -665,12 +665,12 @@ pub(crate) fn build_merged_resource_table(
         return Ok(None);
     }
 
-    let mut ir = crorust_android::ResourceTableIr::parse_res_dirs(&pkg_res_dirs)?;
+    let tree = crorust_android::ResourceTreeIr::collect_pkg_res_dirs(&pkg_res_dirs)?;
+    let mut ir = tree.to_resource_table_ir()?;
 
     // Register any `<aapt:attr>` inline sibling resources into `ir` so they get real 0x7f IDs.
-    let all_dirs: Vec<PathBuf> = pkg_res_dirs.iter().map(|(_, p)| p.clone()).collect();
-    let file_map = crorust_android::manifest::collect_aar_file_resources(&all_dirs)?;
-    for ((res_type, qualifier, base_name), (src_path, apk_rel_path)) in &file_map {
+    let file_map = &tree.file_resources;
+    for ((res_type, qualifier, base_name), (src_path, apk_rel_path)) in file_map {
         if res_type == "raw" || !src_path.extension().is_some_and(|e| e == "xml") {
             continue;
         }

@@ -16,6 +16,21 @@ pub struct LinuxPlatformConfig {
     pub compression: Option<SquashfsCompression>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MacosEntitlementsConfig {
+    pub app_sandbox: Option<bool>,
+    pub network_client: Option<bool>,
+    pub network_server: Option<bool>,
+    pub allow_jit: Option<bool>,
+    pub allow_unsigned_executable_memory: Option<bool>,
+    pub disable_library_validation: Option<bool>,
+    pub files_user_selected_read_only: Option<bool>,
+    pub files_user_selected_read_write: Option<bool>,
+    #[serde(default)]
+    pub custom: std::collections::BTreeMap<String, toml::Value>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MacosPlatformConfig {
@@ -25,6 +40,8 @@ pub struct MacosPlatformConfig {
     pub bundle_identifier: Option<String>,
     #[serde(default)]
     pub info: DarwinPropertyList,
+    #[serde(default)]
+    pub entitlements: Option<MacosEntitlementsConfig>,
 }
 
 impl MacosPlatformConfig {
@@ -150,7 +167,7 @@ impl PackagingAssetMapping {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct WebPlatformConfig {
     pub port: Option<u16>,

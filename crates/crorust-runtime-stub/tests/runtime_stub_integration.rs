@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+#![allow(missing_docs)]
 
 use backhand::compression::Compressor;
 use backhand::{FilesystemCompressor, FilesystemWriter, NodeHeader};

@@ -4,8 +4,8 @@
 //! Apple Mach-O `-Wl,-headerpad,0x1000` load-command padding) and
 //! `EnvSynthesizer` PATH/JAVA_HOME synthesis.
 
+use super::locator::ResolvedToolchainSdkPaths;
 use crate::cargo::CargoCompilationEnvironment;
-use crate::core::env::SessionExecutionContext;
 use crate::core::target::{TargetArch, TargetCompilationUnit};
 use crate::download::env::EnvSynthesizer;
 use anyhow::Result;
@@ -13,13 +13,14 @@ use std::path::Path;
 
 /// Wires located SDKs, sysroots, and host LLVM tools into Cargo build
 /// environments and subprocess tool invocations.
-pub struct ToolchainWiring<'a> {
-    env: &'a SessionExecutionContext,
+#[derive(Clone, Debug)]
+pub struct ToolchainWiring {
+    sdk_paths: ResolvedToolchainSdkPaths,
 }
 
-impl<'a> ToolchainWiring<'a> {
-    pub fn new(env: &'a SessionExecutionContext) -> Self {
-        Self { env }
+impl ToolchainWiring {
+    pub fn new(sdk_paths: ResolvedToolchainSdkPaths) -> Self {
+        Self { sdk_paths }
     }
 
     /// Creates a fresh `EnvSynthesizer` for preparing subprocess environments.
@@ -51,6 +52,9 @@ impl<'a> ToolchainWiring<'a> {
 
     /// Returns the resolved Linux sysroot path for `arch`.
     pub fn linux_sysroot_path(&self, arch: TargetArch) -> std::path::PathBuf {
-        self.env.linux_sysroot_for(arch)
+        match arch {
+            TargetArch::X64 => self.sdk_paths.linux_sysroot_x64.clone(),
+            TargetArch::Arm64 => self.sdk_paths.linux_sysroot_arm64.clone(),
+        }
     }
 }

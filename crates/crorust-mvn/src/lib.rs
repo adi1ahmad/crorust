@@ -33,6 +33,8 @@
 //!
 //! Official Website: [crorust.com](https://crorust.com)
 
+#![forbid(unsafe_code)]
+
 pub mod extract;
 pub mod interval;
 pub mod lockfile;

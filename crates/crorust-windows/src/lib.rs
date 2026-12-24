@@ -36,6 +36,8 @@
 //!
 //! Official Website: [crorust.com](https://crorust.com)
 
+#![forbid(unsafe_code)]
+
 pub mod manual {
     #![doc = include_str!("../docs/windows.md")]
 }
@@ -51,17 +53,18 @@ pub mod security;
 #[cfg(feature = "experimental-mrm")]
 pub use mrm::{AssetVariantRecord, MrmPriPackage, MrmPriPackageBuilder};
 pub use package::{
-    assemble_windows_package, format_windows_x500_dn, format_windows_x500_rdn_value, BlockRecord,
-    ManifestApplicationCollection, ManifestApplicationEntry, ManifestCapability,
-    ManifestDependencyCollection, ManifestResourceCollection, ManifestResourceLanguage,
-    ManifestVisualElements, MsixBlockMapBuilder, MsixBlockMapDescriptor, MsixDigestAlgorithm,
-    OpcContentTypesBuilder, OpcContentTypesManifest, PackageDisplayProperties,
-    PackageIdentityDescriptor, PackageOutputDescriptor, TargetPlatformFamilyConstraint,
-    WindowsPackageContainer, WindowsPackageManifestDocument, WindowsPackageSpec,
-    WindowsPayloadEntry, BLOCK_SIZE, DEBUG_PEM, EMBEDDED_DEBUG_CERTIFICATE_PEM, SHA256_HASH_METHOD,
-    SHA384_HASH_METHOD,
+    assemble_windows_package, assemble_windows_package_with_options, format_windows_x500_dn,
+    format_windows_x500_rdn_value, BlockRecord, ManifestApplicationCollection,
+    ManifestApplicationEntry, ManifestCapability, ManifestDependencyCollection,
+    ManifestResourceCollection, ManifestResourceLanguage, ManifestVisualElements,
+    MsixBlockMapBuilder, MsixBlockMapDescriptor, MsixDigestAlgorithm, OpcContentTypesBuilder,
+    OpcContentTypesManifest, PackageDisplayProperties, PackageIdentityDescriptor,
+    PackageOutputDescriptor, TargetPlatformFamilyConstraint, WindowsPackageContainer,
+    WindowsPackageManifestDocument, WindowsPackageOptions, WindowsPackageSpec, WindowsPayloadEntry,
+    BLOCK_SIZE, DEBUG_PEM, EMBEDDED_DEBUG_CERTIFICATE_PEM, SHA256_HASH_METHOD, SHA384_HASH_METHOD,
 };
 pub use security::{
     compute_authenticode_envelope, compute_authenticode_envelope_with_tsa,
-    parse_authenticode_signature, read_p7x_from_archive, AuthenticodeDigests,
+    parse_authenticode_signature, read_p7x_from_archive, verify_msix_authenticity,
+    verify_msix_integrity, AuthenticodeDigests,
 };

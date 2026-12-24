@@ -1,6 +1,6 @@
 use super::atomic::extract_atomic;
 use super::fetcher::SdkToolchainFetcher;
-use super::http::{create_hardened_http_client, VerifiableDownload};
+use super::http::VerifiableDownload;
 use super::{
     apple_catalog, apple_discovery, apple_pkg, dynamic_platform, manager, xwin, ToolManager,
 };
@@ -270,9 +270,28 @@ impl<'a> SdkToolchainFetcher<'a> {
             );
         }
 
-        // Automatic upstream acquisition via xwin from official Microsoft CDN
-        let xwin_mgr = xwin::XWinManager::new(self.env);
-        xwin_mgr.ensure_sysroot()?;
+        // Automatic upstream acquisition via xwin from official Microsoft CDN (per-arch, non-destructive)
+        let arches = self.env.build_target().target_architectures();
+        if arches.is_empty() {
+            let xwin_mgr = xwin::XWinManager::new(self.env);
+            xwin_mgr.ensure_sysroot()?;
+        } else {
+            let version = self
+                .env
+                .manifest_config()
+                .windows_platform_config()
+                .sdk_version()
+                .to_string();
+            for arch in arches {
+                let xwin_mgr = xwin::XWinManager::with_cache_dir_and_arch(
+                    self.env.cache_directory(),
+                    &version,
+                    xwin::xwin_arch_str(*arch),
+                    self.env.is_offline(),
+                );
+                xwin_mgr.ensure_sysroot()?;
+            }
+        }
 
         Ok(())
     }
@@ -344,7 +363,7 @@ impl<'a> SdkToolchainFetcher<'a> {
     }
 
     pub(crate) fn provision_macos_sdk_to_cache(cache_root: &Path, output: &Path) -> Result<()> {
-        let client = create_hardened_http_client()?;
+        let client = crate::core::services::BuildServices::shared_http_client()?;
         Self::provision_macos_sdk_to_cache_with_client(&client, cache_root, output)
     }
 
@@ -807,7 +826,7 @@ mod tests {
     #[test]
     fn test_fetch_android_jar_does_not_fallback_on_checksum_mismatch() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let client = create_hardened_http_client()?;
+        let client = crate::core::services::BuildServices::shared_http_client()?;
 
         // 1. Checksum mismatch from VerifiableDownload must NOT trigger dynamic XML fallback.
         let bad_url = spawn_single_http_response("200 OK", b"tampered-android-platform-bytes");

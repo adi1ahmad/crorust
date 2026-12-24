@@ -17,7 +17,8 @@ embedded.mobileprovision
 !crates/crorust-android/assets/debug.pem
 !crates/crorust-windows/assets/debug.pem
 
-# Local CI diagnostic logs and downloaded run artifacts
+# Local CI diagnostic logs, downloaded run artifacts, and local planning docs
+# (`plans/` holds local roadmap/design working notes; never commit planning drafts)
 /.ci-logs/
 plans/
 *.log

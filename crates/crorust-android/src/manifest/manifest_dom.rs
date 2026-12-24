@@ -1,7 +1,199 @@
+pub use crate::resources::attribute_index::{
+    lookup_framework_attribute, ATTR_APP_COMPONENT_FACTORY, ATTR_AUTHORITIES, ATTR_COLOR_MODE,
+    ATTR_COMPILE_SDK_VERSION, ATTR_COMPILE_SDK_VERSION_CODENAME, ATTR_CONFIG_CHANGES,
+    ATTR_DEBUGGABLE, ATTR_DIRECT_BOOT_AWARE, ATTR_ENABLED, ATTR_EXPORTED, ATTR_EXTRACT_NATIVE_LIBS,
+    ATTR_FOREGROUND_SERVICE_TYPE, ATTR_GLES_VERSION, ATTR_GRANT_URI_PERMISSIONS,
+    ATTR_HARDWARE_ACCELERATED, ATTR_HAS_CODE, ATTR_HOST, ATTR_ICON, ATTR_LABEL, ATTR_LAUNCH_MODE,
+    ATTR_MAX_SDK_VERSION, ATTR_MIME_TYPE, ATTR_MIN_SDK_VERSION, ATTR_NAME,
+    ATTR_NETWORK_SECURITY_CONFIG, ATTR_PATH, ATTR_PATH_PATTERN, ATTR_PATH_PREFIX, ATTR_PERMISSION,
+    ATTR_PORT, ATTR_PROCESS, ATTR_PROTECTION_LEVEL, ATTR_REQUIRED, ATTR_RESOURCE, ATTR_SCHEME,
+    ATTR_SCREEN_ORIENTATION, ATTR_TARGET_SDK_VERSION, ATTR_TASK_AFFINITY, ATTR_THEME,
+    ATTR_USES_CLEARTEXT_TRAFFIC, ATTR_VALUE, ATTR_VERSION, ATTR_VERSION_CODE, ATTR_VERSION_NAME,
+    ATTR_WINDOW_SOFT_INPUT_MODE,
+};
 pub use crate::utils::AndroidVersionCode;
 use anyhow::Result;
 use serde::ser::{SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+
+const ATTR_TARGET_ACTIVITY: u32 = 0x0101_0202;
+
+/// Canonical attribute representation yielded by [`AndroidXmlManifestDescriptor::visit_dom`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestDomAttr<'a> {
+    pub namespace: Option<&'a str>,
+    pub name: &'a str,
+    pub raw_key: Cow<'a, str>,
+    pub value: Cow<'a, str>,
+    pub resource_id: Option<u32>,
+}
+
+impl<'a> ManifestDomAttr<'a> {
+    pub fn android(
+        ns_uri: &'a str,
+        name: &'a str,
+        raw_key: &'a str,
+        value: impl Into<Cow<'a, str>>,
+        resource_id: u32,
+    ) -> Self {
+        Self {
+            namespace: Some(ns_uri),
+            name,
+            raw_key: Cow::Borrowed(raw_key),
+            value: value.into(),
+            resource_id: Some(resource_id),
+        }
+    }
+
+    pub fn plain(name: &'a str, value: impl Into<Cow<'a, str>>) -> Self {
+        Self {
+            namespace: None,
+            name,
+            raw_key: Cow::Borrowed(name),
+            value: value.into(),
+            resource_id: None,
+        }
+    }
+
+    pub fn from_raw(ns_uri: &'a str, key: &'a str, value: &'a str) -> Self {
+        if let Some(local) = key.strip_prefix("android:") {
+            Self {
+                namespace: Some(ns_uri),
+                name: local,
+                raw_key: Cow::Borrowed(key),
+                value: Cow::Borrowed(value),
+                resource_id: lookup_framework_attribute(local),
+            }
+        } else {
+            Self::plain(key, value)
+        }
+    }
+}
+
+/// Controls target-specific defaults during canonical manifest DOM traversal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ManifestDomOptions {
+    /// Emit `android:hasCode` (default `true`) and `android:extractNativeLibs` (default `false`)
+    /// on `<application>` even when `None` in the descriptor.
+    pub default_app_flags: bool,
+    /// Synthesize a default `MainActivity` (or fallback activity name) with a `MAIN`/`LAUNCHER`
+    /// `<intent-filter>` when `application.activities` is empty (used by AAB proto encoding).
+    pub synthesize_default_activity: bool,
+}
+
+impl ManifestDomOptions {
+    pub const fn xml() -> Self {
+        Self {
+            default_app_flags: false,
+            synthesize_default_activity: false,
+        }
+    }
+
+    pub const fn aab_proto() -> Self {
+        Self {
+            default_app_flags: true,
+            synthesize_default_activity: true,
+        }
+    }
+}
+
+/// Visitor fed by [`AndroidXmlManifestDescriptor::visit_dom`] for AXML, XML, and AAB proto backends.
+pub trait ManifestDomVisitor {
+    type Error;
+
+    fn start_element(
+        &mut self,
+        tag: &str,
+        namespaces: &[(&str, &str)],
+        attrs: &[ManifestDomAttr<'_>],
+        has_children: bool,
+    ) -> std::result::Result<(), Self::Error>;
+
+    fn end_element(
+        &mut self,
+        tag: &str,
+        has_children: bool,
+    ) -> std::result::Result<(), Self::Error>;
+}
+
+pub struct NetworkSecurityConfig;
+
+impl NetworkSecurityConfig {
+    pub fn loopback_only() -> &'static str {
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="true">wry.localhost</domain>
+    </domain-config>
+</network-security-config>
+"#
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RawXmlNode {
+    pub tag: String,
+    /// Preserves original attribute keys (e.g. `"android:name"`, `"custom:foo"`).
+    pub attrs: Vec<(String, String)>,
+    pub children: Vec<RawXmlNode>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UsesPermissionSdk23Descriptor {
+    #[serde(rename(serialize = "@android:name"))]
+    pub name: String,
+    #[serde(
+        rename(serialize = "@android:maxSdkVersion"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_sdk_version: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ActivityAliasDescriptor {
+    #[serde(rename(serialize = "@android:name"))]
+    pub name: String,
+    #[serde(rename(serialize = "@android:targetActivity"))]
+    pub target_activity: String,
+    #[serde(
+        rename(serialize = "@android:enabled"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        rename(serialize = "@android:exported"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exported: Option<bool>,
+    #[serde(
+        rename(serialize = "@android:label"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub label: Option<String>,
+    #[serde(
+        rename(serialize = "@android:icon"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub icon: Option<String>,
+    #[serde(
+        rename(serialize = "intent-filter"),
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub intent_filters: Vec<AndroidIntentFilterDescriptor>,
+    #[serde(
+        rename(serialize = "meta-data"),
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub meta_data: Vec<AndroidMetaDataDescriptor>,
+}
 
 fn android_manifest_default_namespace() -> String {
     String::from("http://schemas.android.com/apk/res/android")
@@ -71,6 +263,12 @@ pub struct AndroidXmlManifestDescriptor {
     )]
     pub uses_permission: Vec<AndroidPermissionDescriptor>,
     #[serde(
+        rename(serialize = "uses-permission-sdk-23"),
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub uses_permission_sdk_23: Vec<UsesPermissionSdk23Descriptor>,
+    #[serde(
         rename(serialize = "queries"),
         default,
         skip_serializing_if = "Vec::is_empty"
@@ -78,6 +276,8 @@ pub struct AndroidXmlManifestDescriptor {
     pub queries: Vec<AndroidQueriesDescriptor>,
     #[serde(rename(serialize = "application"), default)]
     pub application: AndroidApplicationDescriptor,
+    #[serde(skip)]
+    pub extra_children: Vec<RawXmlNode>,
 }
 
 impl Default for AndroidXmlManifestDescriptor {
@@ -95,20 +295,1054 @@ impl Default for AndroidXmlManifestDescriptor {
             permission: Vec::new(),
             uses_feature: Vec::new(),
             uses_permission: Vec::new(),
+            uses_permission_sdk_23: Vec::new(),
             queries: Vec::new(),
             application: AndroidApplicationDescriptor::default(),
+            extra_children: Vec::new(),
         }
     }
 }
 
 impl std::fmt::Display for AndroidXmlManifestDescriptor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let xml = quick_xml::se::to_string(self).map_err(|_| std::fmt::Error)?;
+        let xml = self.to_xml_string().map_err(|_| std::fmt::Error)?;
         write!(f, "{}", xml)
     }
 }
 
+struct XmlWriterVisitor {
+    writer: quick_xml::Writer<Vec<u8>>,
+}
+
+impl XmlWriterVisitor {
+    fn new() -> Self {
+        Self {
+            writer: quick_xml::Writer::new(Vec::new()),
+        }
+    }
+
+    fn into_string(self) -> Result<String> {
+        Ok(String::from_utf8(self.writer.into_inner())?)
+    }
+}
+
+impl ManifestDomVisitor for XmlWriterVisitor {
+    type Error = anyhow::Error;
+
+    fn start_element(
+        &mut self,
+        tag: &str,
+        namespaces: &[(&str, &str)],
+        attrs: &[ManifestDomAttr<'_>],
+        has_children: bool,
+    ) -> Result<()> {
+        let mut elem = quick_xml::events::BytesStart::new(tag);
+        for &(prefix, uri) in namespaces {
+            if prefix.is_empty() {
+                elem.push_attribute(("xmlns", uri));
+            } else {
+                let ns_key = format!("xmlns:{prefix}");
+                elem.push_attribute((ns_key.as_str(), uri));
+            }
+        }
+        for attr in attrs {
+            elem.push_attribute((attr.raw_key.as_ref(), attr.value.as_ref()));
+        }
+        if has_children {
+            self.writer
+                .write_event(quick_xml::events::Event::Start(elem))?;
+        } else {
+            self.writer
+                .write_event(quick_xml::events::Event::Empty(elem))?;
+        }
+        Ok(())
+    }
+
+    fn end_element(&mut self, tag: &str, has_children: bool) -> Result<()> {
+        if has_children {
+            self.writer.write_event(quick_xml::events::Event::End(
+                quick_xml::events::BytesEnd::new(tag),
+            ))?;
+        }
+        Ok(())
+    }
+}
+
+fn push_opt_str_attr<'a>(
+    attrs: &mut Vec<ManifestDomAttr<'a>>,
+    ns_uri: &'a str,
+    name: &'a str,
+    raw_key: &'a str,
+    val: &'a Option<String>,
+    res_id: u32,
+) {
+    if let Some(ref v) = val {
+        attrs.push(ManifestDomAttr::android(
+            ns_uri,
+            name,
+            raw_key,
+            v.as_str(),
+            res_id,
+        ));
+    }
+}
+
+fn push_opt_bool_attr<'a>(
+    attrs: &mut Vec<ManifestDomAttr<'a>>,
+    ns_uri: &'a str,
+    name: &'a str,
+    raw_key: &'a str,
+    val: Option<bool>,
+    res_id: u32,
+) {
+    if let Some(v) = val {
+        attrs.push(ManifestDomAttr::android(
+            ns_uri,
+            name,
+            raw_key,
+            if v { "true" } else { "false" },
+            res_id,
+        ));
+    }
+}
+
+fn push_opt_u32_attr<'a>(
+    attrs: &mut Vec<ManifestDomAttr<'a>>,
+    ns_uri: &'a str,
+    name: &'a str,
+    raw_key: &'a str,
+    val: Option<u32>,
+    res_id: u32,
+) {
+    if let Some(v) = val {
+        attrs.push(ManifestDomAttr::android(
+            ns_uri,
+            name,
+            raw_key,
+            v.to_string(),
+            res_id,
+        ));
+    }
+}
+
+fn visit_meta_data_node<V: ManifestDomVisitor>(
+    ns_uri: &str,
+    md: &AndroidMetaDataDescriptor,
+    visitor: &mut V,
+) -> std::result::Result<(), V::Error> {
+    let mut attrs = Vec::with_capacity(3);
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "name",
+        "android:name",
+        &md.name,
+        ATTR_NAME,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "value",
+        "android:value",
+        &md.value,
+        ATTR_VALUE,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "resource",
+        "android:resource",
+        &md.resource,
+        ATTR_RESOURCE,
+    );
+    visitor.start_element("meta-data", &[], &attrs, false)?;
+    visitor.end_element("meta-data", false)
+}
+
+fn visit_intent_filter_node<V: ManifestDomVisitor>(
+    ns_uri: &str,
+    tag: &str,
+    filter: &AndroidIntentFilterDescriptor,
+    visitor: &mut V,
+) -> std::result::Result<(), V::Error> {
+    let has_children =
+        !filter.actions.is_empty() || !filter.categories.is_empty() || !filter.data.is_empty();
+    visitor.start_element(tag, &[], &[], has_children)?;
+    for action in &filter.actions {
+        let attrs = [ManifestDomAttr::android(
+            ns_uri,
+            "name",
+            "android:name",
+            action.as_str(),
+            ATTR_NAME,
+        )];
+        visitor.start_element("action", &[], &attrs, false)?;
+        visitor.end_element("action", false)?;
+    }
+    for category in &filter.categories {
+        let attrs = [ManifestDomAttr::android(
+            ns_uri,
+            "name",
+            "android:name",
+            category.as_str(),
+            ATTR_NAME,
+        )];
+        visitor.start_element("category", &[], &attrs, false)?;
+        visitor.end_element("category", false)?;
+    }
+    for data in &filter.data {
+        let mut attrs = Vec::with_capacity(7);
+        push_opt_str_attr(
+            &mut attrs,
+            ns_uri,
+            "scheme",
+            "android:scheme",
+            &data.scheme,
+            ATTR_SCHEME,
+        );
+        push_opt_str_attr(
+            &mut attrs,
+            ns_uri,
+            "host",
+            "android:host",
+            &data.host,
+            ATTR_HOST,
+        );
+        push_opt_str_attr(
+            &mut attrs,
+            ns_uri,
+            "port",
+            "android:port",
+            &data.port,
+            ATTR_PORT,
+        );
+        push_opt_str_attr(
+            &mut attrs,
+            ns_uri,
+            "path",
+            "android:path",
+            &data.path,
+            ATTR_PATH,
+        );
+        push_opt_str_attr(
+            &mut attrs,
+            ns_uri,
+            "pathPrefix",
+            "android:pathPrefix",
+            &data.path_prefix,
+            ATTR_PATH_PREFIX,
+        );
+        push_opt_str_attr(
+            &mut attrs,
+            ns_uri,
+            "pathPattern",
+            "android:pathPattern",
+            &data.path_pattern,
+            ATTR_PATH_PATTERN,
+        );
+        push_opt_str_attr(
+            &mut attrs,
+            ns_uri,
+            "mimeType",
+            "android:mimeType",
+            &data.mime_type,
+            ATTR_MIME_TYPE,
+        );
+        visitor.start_element("data", &[], &attrs, false)?;
+        visitor.end_element("data", false)?;
+    }
+    visitor.end_element(tag, has_children)
+}
+
+fn visit_provider_node<V: ManifestDomVisitor>(
+    ns_uri: &str,
+    prov: &AndroidProviderDescriptor,
+    visitor: &mut V,
+) -> std::result::Result<(), V::Error> {
+    let mut attrs = Vec::with_capacity(6);
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "name",
+        "android:name",
+        &prov.name,
+        ATTR_NAME,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "authorities",
+        "android:authorities",
+        &prov.authorities,
+        ATTR_AUTHORITIES,
+    );
+    push_opt_bool_attr(
+        &mut attrs,
+        ns_uri,
+        "exported",
+        "android:exported",
+        prov.exported,
+        ATTR_EXPORTED,
+    );
+    push_opt_bool_attr(
+        &mut attrs,
+        ns_uri,
+        "grantUriPermissions",
+        "android:grantUriPermissions",
+        prov.grant_uri_permissions,
+        ATTR_GRANT_URI_PERMISSIONS,
+    );
+    push_opt_bool_attr(
+        &mut attrs,
+        ns_uri,
+        "enabled",
+        "android:enabled",
+        prov.enabled,
+        ATTR_ENABLED,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "permission",
+        "android:permission",
+        &prov.permission,
+        ATTR_PERMISSION,
+    );
+    let has_children = !prov.meta_data.is_empty();
+    visitor.start_element("provider", &[], &attrs, has_children)?;
+    for md in &prov.meta_data {
+        visit_meta_data_node(ns_uri, md, visitor)?;
+    }
+    visitor.end_element("provider", has_children)
+}
+
+fn visit_activity_node<V: ManifestDomVisitor>(
+    ns_uri: &str,
+    act: &ActivityComponentDescriptor,
+    fallback_act_name: Option<&str>,
+    synthesize_default_launcher: bool,
+    visitor: &mut V,
+) -> std::result::Result<(), V::Error> {
+    let mut attrs = Vec::with_capacity(12);
+    if let Some(name) = act.name.as_deref().or(fallback_act_name) {
+        attrs.push(ManifestDomAttr::android(
+            ns_uri,
+            "name",
+            "android:name",
+            name,
+            ATTR_NAME,
+        ));
+    }
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "label",
+        "android:label",
+        &act.label,
+        ATTR_LABEL,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "configChanges",
+        "android:configChanges",
+        &act.config_changes,
+        ATTR_CONFIG_CHANGES,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "launchMode",
+        "android:launchMode",
+        &act.launch_mode,
+        ATTR_LAUNCH_MODE,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "screenOrientation",
+        "android:screenOrientation",
+        &act.orientation,
+        ATTR_SCREEN_ORIENTATION,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "windowSoftInputMode",
+        "android:windowSoftInputMode",
+        &act.window_soft_input_mode,
+        ATTR_WINDOW_SOFT_INPUT_MODE,
+    );
+    push_opt_bool_attr(
+        &mut attrs,
+        ns_uri,
+        "exported",
+        "android:exported",
+        act.exported,
+        ATTR_EXPORTED,
+    );
+    push_opt_bool_attr(
+        &mut attrs,
+        ns_uri,
+        "hardwareAccelerated",
+        "android:hardwareAccelerated",
+        act.hardware_accelerated,
+        ATTR_HARDWARE_ACCELERATED,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "colorMode",
+        "android:colorMode",
+        &act.color_mode,
+        ATTR_COLOR_MODE,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "theme",
+        "android:theme",
+        &act.theme,
+        ATTR_THEME,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "process",
+        "android:process",
+        &act.process,
+        ATTR_PROCESS,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "taskAffinity",
+        "android:taskAffinity",
+        &act.task_affinity,
+        ATTR_TASK_AFFINITY,
+    );
+
+    let emit_launcher = act.intent_filters.is_empty() && synthesize_default_launcher;
+    let has_children = !act.meta_data.is_empty() || !act.intent_filters.is_empty() || emit_launcher;
+    visitor.start_element("activity", &[], &attrs, has_children)?;
+    for md in &act.meta_data {
+        visit_meta_data_node(ns_uri, md, visitor)?;
+    }
+    if emit_launcher {
+        let default_filter = AndroidIntentFilterDescriptor::launcher();
+        visit_intent_filter_node(ns_uri, "intent-filter", &default_filter, visitor)?;
+    } else {
+        for filter in &act.intent_filters {
+            visit_intent_filter_node(ns_uri, "intent-filter", filter, visitor)?;
+        }
+    }
+    visitor.end_element("activity", has_children)
+}
+
+fn visit_activity_alias_node<V: ManifestDomVisitor>(
+    ns_uri: &str,
+    alias: &ActivityAliasDescriptor,
+    visitor: &mut V,
+) -> std::result::Result<(), V::Error> {
+    let mut attrs = Vec::with_capacity(6);
+    attrs.push(ManifestDomAttr::android(
+        ns_uri,
+        "name",
+        "android:name",
+        alias.name.as_str(),
+        ATTR_NAME,
+    ));
+    attrs.push(ManifestDomAttr::android(
+        ns_uri,
+        "targetActivity",
+        "android:targetActivity",
+        alias.target_activity.as_str(),
+        ATTR_TARGET_ACTIVITY,
+    ));
+    push_opt_bool_attr(
+        &mut attrs,
+        ns_uri,
+        "enabled",
+        "android:enabled",
+        alias.enabled,
+        ATTR_ENABLED,
+    );
+    push_opt_bool_attr(
+        &mut attrs,
+        ns_uri,
+        "exported",
+        "android:exported",
+        alias.exported,
+        ATTR_EXPORTED,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "label",
+        "android:label",
+        &alias.label,
+        ATTR_LABEL,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "icon",
+        "android:icon",
+        &alias.icon,
+        ATTR_ICON,
+    );
+    let has_children = !alias.meta_data.is_empty() || !alias.intent_filters.is_empty();
+    visitor.start_element("activity-alias", &[], &attrs, has_children)?;
+    for md in &alias.meta_data {
+        visit_meta_data_node(ns_uri, md, visitor)?;
+    }
+    for filter in &alias.intent_filters {
+        visit_intent_filter_node(ns_uri, "intent-filter", filter, visitor)?;
+    }
+    visitor.end_element("activity-alias", has_children)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_service_or_receiver_node<V: ManifestDomVisitor>(
+    ns_uri: &str,
+    tag: &str,
+    name: &str,
+    exported: Option<bool>,
+    permission: &Option<String>,
+    foreground_service_type: &Option<String>,
+    enabled: Option<bool>,
+    direct_boot_aware: Option<bool>,
+    meta_data: &[AndroidMetaDataDescriptor],
+    intent_filters: &[AndroidIntentFilterDescriptor],
+    visitor: &mut V,
+) -> std::result::Result<(), V::Error> {
+    let mut attrs = Vec::with_capacity(6);
+    attrs.push(ManifestDomAttr::android(
+        ns_uri,
+        "name",
+        "android:name",
+        name,
+        ATTR_NAME,
+    ));
+    push_opt_bool_attr(
+        &mut attrs,
+        ns_uri,
+        "exported",
+        "android:exported",
+        exported,
+        ATTR_EXPORTED,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "permission",
+        "android:permission",
+        permission,
+        ATTR_PERMISSION,
+    );
+    push_opt_str_attr(
+        &mut attrs,
+        ns_uri,
+        "foregroundServiceType",
+        "android:foregroundServiceType",
+        foreground_service_type,
+        ATTR_FOREGROUND_SERVICE_TYPE,
+    );
+    push_opt_bool_attr(
+        &mut attrs,
+        ns_uri,
+        "enabled",
+        "android:enabled",
+        enabled,
+        ATTR_ENABLED,
+    );
+    push_opt_bool_attr(
+        &mut attrs,
+        ns_uri,
+        "directBootAware",
+        "android:directBootAware",
+        direct_boot_aware,
+        ATTR_DIRECT_BOOT_AWARE,
+    );
+    let has_children = !meta_data.is_empty() || !intent_filters.is_empty();
+    visitor.start_element(tag, &[], &attrs, has_children)?;
+    for md in meta_data {
+        visit_meta_data_node(ns_uri, md, visitor)?;
+    }
+    for filter in intent_filters {
+        visit_intent_filter_node(ns_uri, "intent-filter", filter, visitor)?;
+    }
+    visitor.end_element(tag, has_children)
+}
+
+fn visit_queries_node<V: ManifestDomVisitor>(
+    ns_uri: &str,
+    q: &AndroidQueriesDescriptor,
+    visitor: &mut V,
+) -> std::result::Result<(), V::Error> {
+    let has_children = !q.packages.is_empty() || !q.intents.is_empty() || !q.providers.is_empty();
+    visitor.start_element("queries", &[], &[], has_children)?;
+    for pkg in &q.packages {
+        let attrs = [ManifestDomAttr::android(
+            ns_uri,
+            "name",
+            "android:name",
+            pkg.as_str(),
+            ATTR_NAME,
+        )];
+        visitor.start_element("package", &[], &attrs, false)?;
+        visitor.end_element("package", false)?;
+    }
+    for intent in &q.intents {
+        visit_intent_filter_node(ns_uri, "intent", intent, visitor)?;
+    }
+    for auth in &q.providers {
+        let attrs = [ManifestDomAttr::android(
+            ns_uri,
+            "authorities",
+            "android:authorities",
+            auth.as_str(),
+            ATTR_AUTHORITIES,
+        )];
+        visitor.start_element("provider", &[], &attrs, false)?;
+        visitor.end_element("provider", false)?;
+    }
+    visitor.end_element("queries", has_children)
+}
+
+fn visit_raw_xml_node<V: ManifestDomVisitor>(
+    ns_uri: &str,
+    node: &RawXmlNode,
+    visitor: &mut V,
+) -> std::result::Result<(), V::Error> {
+    let attrs: Vec<ManifestDomAttr<'_>> = node
+        .attrs
+        .iter()
+        .map(|(k, v)| ManifestDomAttr::from_raw(ns_uri, k, v))
+        .collect();
+    let has_children = !node.children.is_empty();
+    visitor.start_element(&node.tag, &[], &attrs, has_children)?;
+    for child in &node.children {
+        visit_raw_xml_node(ns_uri, child, visitor)?;
+    }
+    visitor.end_element(&node.tag, has_children)
+}
+
 impl AndroidXmlManifestDescriptor {
+    /// Traverses the canonical manifest DOM, feeding any [`ManifestDomVisitor`] backend
+    /// (XML writer, AXML compiler, or AAB proto encoder).
+    pub fn visit_dom<V: ManifestDomVisitor>(
+        &self,
+        options: ManifestDomOptions,
+        visitor: &mut V,
+    ) -> std::result::Result<(), V::Error> {
+        let ns_uri = self.ns_android.as_str();
+        let pkg_name = self.package.as_deref().unwrap_or("app");
+
+        let mut root_attrs = Vec::with_capacity(7);
+        if let Some(ref pkg) = self.package {
+            root_attrs.push(ManifestDomAttr::plain("package", pkg.as_str()));
+        }
+        push_opt_u32_attr(
+            &mut root_attrs,
+            ns_uri,
+            "versionCode",
+            "android:versionCode",
+            self.version_code,
+            ATTR_VERSION_CODE,
+        );
+        push_opt_str_attr(
+            &mut root_attrs,
+            ns_uri,
+            "versionName",
+            "android:versionName",
+            &self.version_name,
+            ATTR_VERSION_NAME,
+        );
+        push_opt_u32_attr(
+            &mut root_attrs,
+            ns_uri,
+            "compileSdkVersion",
+            "android:compileSdkVersion",
+            self.compile_sdk_version,
+            ATTR_COMPILE_SDK_VERSION,
+        );
+        push_opt_str_attr(
+            &mut root_attrs,
+            ns_uri,
+            "compileSdkVersionCodename",
+            "android:compileSdkVersionCodename",
+            &self.compile_sdk_version_codename,
+            ATTR_COMPILE_SDK_VERSION_CODENAME,
+        );
+        if let Some(pb_code) = self.platform_build_version_code {
+            root_attrs.push(ManifestDomAttr::plain(
+                "platformBuildVersionCode",
+                pb_code.to_string(),
+            ));
+        }
+        if let Some(ref pb_name) = self.platform_build_version_name {
+            root_attrs.push(ManifestDomAttr::plain(
+                "platformBuildVersionName",
+                pb_name.as_str(),
+            ));
+        }
+
+        let namespaces = [("android", ns_uri)];
+        visitor.start_element("manifest", &namespaces, &root_attrs, true)?;
+
+        // <uses-sdk>
+        let mut sdk_attrs = Vec::with_capacity(3);
+        push_opt_u32_attr(
+            &mut sdk_attrs,
+            ns_uri,
+            "minSdkVersion",
+            "android:minSdkVersion",
+            self.sdk.min_sdk_version,
+            ATTR_MIN_SDK_VERSION,
+        );
+        push_opt_u32_attr(
+            &mut sdk_attrs,
+            ns_uri,
+            "targetSdkVersion",
+            "android:targetSdkVersion",
+            self.sdk.target_sdk_version,
+            ATTR_TARGET_SDK_VERSION,
+        );
+        push_opt_u32_attr(
+            &mut sdk_attrs,
+            ns_uri,
+            "maxSdkVersion",
+            "android:maxSdkVersion",
+            self.sdk.max_sdk_version,
+            ATTR_MAX_SDK_VERSION,
+        );
+        visitor.start_element("uses-sdk", &[], &sdk_attrs, false)?;
+        visitor.end_element("uses-sdk", false)?;
+
+        // <uses-feature>
+        for feat in &self.uses_feature {
+            let mut attrs = Vec::with_capacity(4);
+            push_opt_str_attr(
+                &mut attrs,
+                ns_uri,
+                "name",
+                "android:name",
+                &feat.name,
+                ATTR_NAME,
+            );
+            push_opt_bool_attr(
+                &mut attrs,
+                ns_uri,
+                "required",
+                "android:required",
+                feat.required,
+                ATTR_REQUIRED,
+            );
+            push_opt_u32_attr(
+                &mut attrs,
+                ns_uri,
+                "version",
+                "android:version",
+                feat.version,
+                ATTR_VERSION,
+            );
+            if let Some((maj, min)) = feat.opengles_version {
+                attrs.push(ManifestDomAttr::android(
+                    ns_uri,
+                    "glEsVersion",
+                    "android:glEsVersion",
+                    format!("0x{:04x}{:04x}", maj, min),
+                    ATTR_GLES_VERSION,
+                ));
+            }
+            visitor.start_element("uses-feature", &[], &attrs, false)?;
+            visitor.end_element("uses-feature", false)?;
+        }
+
+        // <permission>
+        for perm in &self.permission {
+            let mut attrs = Vec::with_capacity(2);
+            push_opt_str_attr(
+                &mut attrs,
+                ns_uri,
+                "name",
+                "android:name",
+                &perm.name,
+                ATTR_NAME,
+            );
+            push_opt_str_attr(
+                &mut attrs,
+                ns_uri,
+                "protectionLevel",
+                "android:protectionLevel",
+                &perm.protection_level,
+                ATTR_PROTECTION_LEVEL,
+            );
+            visitor.start_element("permission", &[], &attrs, false)?;
+            visitor.end_element("permission", false)?;
+        }
+
+        // <uses-permission>
+        for perm in &self.uses_permission {
+            let mut attrs = Vec::with_capacity(2);
+            push_opt_str_attr(
+                &mut attrs,
+                ns_uri,
+                "name",
+                "android:name",
+                &perm.name,
+                ATTR_NAME,
+            );
+            push_opt_u32_attr(
+                &mut attrs,
+                ns_uri,
+                "maxSdkVersion",
+                "android:maxSdkVersion",
+                perm.max_sdk_version,
+                ATTR_MAX_SDK_VERSION,
+            );
+            visitor.start_element("uses-permission", &[], &attrs, false)?;
+            visitor.end_element("uses-permission", false)?;
+        }
+
+        // <uses-permission-sdk-23>
+        for perm in &self.uses_permission_sdk_23 {
+            let mut attrs = Vec::with_capacity(2);
+            attrs.push(ManifestDomAttr::android(
+                ns_uri,
+                "name",
+                "android:name",
+                perm.name.as_str(),
+                ATTR_NAME,
+            ));
+            push_opt_u32_attr(
+                &mut attrs,
+                ns_uri,
+                "maxSdkVersion",
+                "android:maxSdkVersion",
+                perm.max_sdk_version,
+                ATTR_MAX_SDK_VERSION,
+            );
+            visitor.start_element("uses-permission-sdk-23", &[], &attrs, false)?;
+            visitor.end_element("uses-permission-sdk-23", false)?;
+        }
+
+        // <queries>
+        for q in &self.queries {
+            visit_queries_node(ns_uri, q, visitor)?;
+        }
+
+        // <application>
+        let app = &self.application;
+        let mut app_attrs = Vec::with_capacity(9 + app.extra_attrs.len());
+        push_opt_str_attr(
+            &mut app_attrs,
+            ns_uri,
+            "label",
+            "android:label",
+            &app.label,
+            ATTR_LABEL,
+        );
+        push_opt_str_attr(
+            &mut app_attrs,
+            ns_uri,
+            "icon",
+            "android:icon",
+            &app.icon,
+            ATTR_ICON,
+        );
+        push_opt_str_attr(
+            &mut app_attrs,
+            ns_uri,
+            "theme",
+            "android:theme",
+            &app.theme,
+            ATTR_THEME,
+        );
+        push_opt_bool_attr(
+            &mut app_attrs,
+            ns_uri,
+            "debuggable",
+            "android:debuggable",
+            app.debuggable,
+            ATTR_DEBUGGABLE,
+        );
+        push_opt_str_attr(
+            &mut app_attrs,
+            ns_uri,
+            "appComponentFactory",
+            "android:appComponentFactory",
+            &app.app_component_factory,
+            ATTR_APP_COMPONENT_FACTORY,
+        );
+        let has_code = if options.default_app_flags {
+            Some(app.has_code.unwrap_or(true))
+        } else {
+            app.has_code
+        };
+        push_opt_bool_attr(
+            &mut app_attrs,
+            ns_uri,
+            "hasCode",
+            "android:hasCode",
+            has_code,
+            ATTR_HAS_CODE,
+        );
+        let extract_native_libs = if options.default_app_flags {
+            Some(app.extract_native_libs.unwrap_or(false))
+        } else {
+            app.extract_native_libs
+        };
+        push_opt_bool_attr(
+            &mut app_attrs,
+            ns_uri,
+            "extractNativeLibs",
+            "android:extractNativeLibs",
+            extract_native_libs,
+            ATTR_EXTRACT_NATIVE_LIBS,
+        );
+        push_opt_bool_attr(
+            &mut app_attrs,
+            ns_uri,
+            "usesCleartextTraffic",
+            "android:usesCleartextTraffic",
+            app.uses_cleartext_traffic,
+            ATTR_USES_CLEARTEXT_TRAFFIC,
+        );
+        push_opt_str_attr(
+            &mut app_attrs,
+            ns_uri,
+            "networkSecurityConfig",
+            "android:networkSecurityConfig",
+            &app.network_security_config,
+            ATTR_NETWORK_SECURITY_CONFIG,
+        );
+        for (k, v) in &app.extra_attrs {
+            app_attrs.push(ManifestDomAttr::from_raw(ns_uri, k, v));
+        }
+
+        let app_has_children = !app.uses_library.is_empty()
+            || !app.meta_data.is_empty()
+            || !app.providers.is_empty()
+            || !app.activities.is_empty()
+            || options.synthesize_default_activity
+            || !app.activity_aliases.is_empty()
+            || !app.services.is_empty()
+            || !app.receivers.is_empty()
+            || !app.extra_children.is_empty();
+
+        visitor.start_element("application", &[], &app_attrs, app_has_children)?;
+
+        for lib in &app.uses_library {
+            let mut attrs = Vec::with_capacity(2);
+            push_opt_str_attr(
+                &mut attrs,
+                ns_uri,
+                "name",
+                "android:name",
+                &lib.name,
+                ATTR_NAME,
+            );
+            push_opt_bool_attr(
+                &mut attrs,
+                ns_uri,
+                "required",
+                "android:required",
+                lib.required,
+                ATTR_REQUIRED,
+            );
+            visitor.start_element("uses-library", &[], &attrs, false)?;
+            visitor.end_element("uses-library", false)?;
+        }
+
+        for md in &app.meta_data {
+            visit_meta_data_node(ns_uri, md, visitor)?;
+        }
+
+        for prov in &app.providers {
+            visit_provider_node(ns_uri, prov, visitor)?;
+        }
+
+        let fallback_act_name = format!("{pkg_name}.MainActivity");
+        if app.activities.is_empty() && options.synthesize_default_activity {
+            let default_act = ActivityComponentDescriptor {
+                name: Some(fallback_act_name.clone()),
+                exported: Some(true),
+                ..Default::default()
+            };
+            visit_activity_node(
+                ns_uri,
+                &default_act,
+                Some(&fallback_act_name),
+                true,
+                visitor,
+            )?;
+        } else {
+            let fallback = options
+                .synthesize_default_activity
+                .then_some(fallback_act_name.as_str());
+            for act in &app.activities {
+                visit_activity_node(ns_uri, act, fallback, false, visitor)?;
+            }
+        }
+
+        for svc in &app.services {
+            visit_service_or_receiver_node(
+                ns_uri,
+                "service",
+                &svc.name,
+                svc.exported,
+                &svc.permission,
+                &svc.foreground_service_type,
+                svc.enabled,
+                svc.direct_boot_aware,
+                &svc.meta_data,
+                &svc.intent_filters,
+                visitor,
+            )?;
+        }
+
+        for rcv in &app.receivers {
+            visit_service_or_receiver_node(
+                ns_uri,
+                "receiver",
+                &rcv.name,
+                rcv.exported,
+                &rcv.permission,
+                &None,
+                rcv.enabled,
+                rcv.direct_boot_aware,
+                &rcv.meta_data,
+                &rcv.intent_filters,
+                visitor,
+            )?;
+        }
+
+        for alias in &app.activity_aliases {
+            visit_activity_alias_node(ns_uri, alias, visitor)?;
+        }
+
+        for node in &app.extra_children {
+            visit_raw_xml_node(ns_uri, node, visitor)?;
+        }
+
+        visitor.end_element("application", app_has_children)?;
+
+        for node in &self.extra_children {
+            visit_raw_xml_node(ns_uri, node, visitor)?;
+        }
+
+        visitor.end_element("manifest", true)
+    }
+
+    /// Serializes the manifest to XML via the canonical DOM visitor.
+    pub fn to_xml_string(&self) -> Result<String> {
+        let mut visitor = XmlWriterVisitor::new();
+        self.visit_dom(ManifestDomOptions::xml(), &mut visitor)?;
+        visitor.into_string()
+    }
+
     /// Overlays `other` on top of `self` using exhaustive struct destructuring so any
     /// newly added field triggers a compile-time error until its merge semantics are defined.
     pub fn merge(&mut self, other: Self) {
@@ -125,8 +1359,10 @@ impl AndroidXmlManifestDescriptor {
             permission,
             uses_feature,
             uses_permission,
+            uses_permission_sdk_23,
             queries,
             application,
+            extra_children,
         } = other;
 
         if !ns_android.is_empty() && ns_android != android_manifest_default_namespace() {
@@ -171,9 +1407,23 @@ impl AndroidXmlManifestDescriptor {
                 self.uses_permission.push(perm);
             }
         }
+        for perm in uses_permission_sdk_23 {
+            if !self
+                .uses_permission_sdk_23
+                .iter()
+                .any(|p| p.name == perm.name)
+            {
+                self.uses_permission_sdk_23.push(perm);
+            }
+        }
         for q in queries {
             if !self.queries.contains(&q) {
                 self.queries.push(q);
+            }
+        }
+        for node in extra_children {
+            if !self.extra_children.contains(&node) {
+                self.extra_children.push(node);
             }
         }
 
@@ -352,6 +1602,11 @@ pub struct AndroidApplicationDescriptor {
     )]
     pub uses_cleartext_traffic: Option<bool>,
     #[serde(
+        rename(serialize = "@android:networkSecurityConfig"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub network_security_config: Option<String>,
+    #[serde(
         rename(serialize = "uses-library"),
         default,
         skip_serializing_if = "Vec::is_empty"
@@ -376,6 +1631,12 @@ pub struct AndroidApplicationDescriptor {
     )]
     pub activities: Vec<ActivityComponentDescriptor>,
     #[serde(
+        rename(serialize = "activity-alias"),
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub activity_aliases: Vec<ActivityAliasDescriptor>,
+    #[serde(
         rename(serialize = "service"),
         default,
         skip_serializing_if = "Vec::is_empty"
@@ -387,6 +1648,10 @@ pub struct AndroidApplicationDescriptor {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub receivers: Vec<AndroidReceiverDescriptor>,
+    #[serde(skip)]
+    pub extra_children: Vec<RawXmlNode>,
+    #[serde(skip)]
+    pub extra_attrs: Vec<(String, String)>,
 }
 
 impl AndroidApplicationDescriptor {
@@ -400,12 +1665,16 @@ impl AndroidApplicationDescriptor {
             app_component_factory,
             extract_native_libs,
             uses_cleartext_traffic,
+            network_security_config,
             uses_library,
             meta_data,
             providers,
             activities,
+            activity_aliases,
             services,
             receivers,
+            extra_children,
+            extra_attrs,
         } = other;
 
         if debuggable.is_some() {
@@ -432,6 +1701,9 @@ impl AndroidApplicationDescriptor {
         if uses_cleartext_traffic.is_some() {
             self.uses_cleartext_traffic = uses_cleartext_traffic;
         }
+        if network_security_config.is_some() {
+            self.network_security_config = network_security_config;
+        }
 
         for lib in uses_library {
             if let Some(existing) = lib.name.as_ref().and_then(|name| {
@@ -453,6 +1725,17 @@ impl AndroidApplicationDescriptor {
                 *existing = act;
             } else {
                 self.activities.push(act);
+            }
+        }
+        for alias in activity_aliases {
+            if let Some(existing) = self
+                .activity_aliases
+                .iter_mut()
+                .find(|a| a.name == alias.name)
+            {
+                *existing = alias;
+            } else {
+                self.activity_aliases.push(alias);
             }
         }
         for prov in providers {
@@ -489,6 +1772,16 @@ impl AndroidApplicationDescriptor {
                 *existing = rcv;
             } else {
                 self.receivers.push(rcv);
+            }
+        }
+        for node in extra_children {
+            if !self.extra_children.contains(&node) {
+                self.extra_children.push(node);
+            }
+        }
+        for (k, v) in extra_attrs {
+            if !self.extra_attrs.iter().any(|(ek, _)| ek == &k) {
+                self.extra_attrs.push((k, v));
             }
         }
     }
@@ -547,6 +1840,16 @@ pub struct ActivityComponentDescriptor {
         skip_serializing_if = "Option::is_none"
     )]
     pub color_mode: Option<String>,
+    #[serde(
+        rename(serialize = "@android:process"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub process: Option<String>,
+    #[serde(
+        rename(serialize = "@android:taskAffinity"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub task_affinity: Option<String>,
     #[serde(
         rename(serialize = "meta-data"),
         default,
@@ -714,6 +2017,16 @@ pub struct AndroidProviderDescriptor {
     )]
     pub grant_uri_permissions: Option<bool>,
     #[serde(
+        rename(serialize = "@android:enabled"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enabled: Option<bool>,
+    #[serde(
+        rename(serialize = "@android:permission"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub permission: Option<String>,
+    #[serde(
         rename(serialize = "meta-data"),
         default,
         skip_serializing_if = "Vec::is_empty"
@@ -868,4 +2181,124 @@ where
         seq_ser.serialize_element(&QueryProviderItem { authorities: item })?;
     }
     seq_ser.end()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_visit_dom_feeds_axml_and_aab_proto_consistently() {
+        let mut manifest = AndroidXmlManifestDescriptor {
+            package: Some("com.example.shared_dom".to_string()),
+            version_code: Some(7),
+            version_name: Some("1.0.7".to_string()),
+            sdk: AndroidSdkDescriptor {
+                min_sdk_version: Some(24),
+                target_sdk_version: Some(35),
+                max_sdk_version: None,
+            },
+            uses_permission_sdk_23: vec![UsesPermissionSdk23Descriptor {
+                name: "android.permission.CAMERA".to_string(),
+                max_sdk_version: Some(34),
+            }],
+            queries: vec![AndroidQueriesDescriptor {
+                packages: vec!["com.example.helper".to_string()],
+                intents: vec![AndroidIntentFilterDescriptor::launcher()],
+                providers: vec!["com.example.helper.provider".to_string()],
+            }],
+            extra_children: vec![RawXmlNode {
+                tag: "supports-screens".to_string(),
+                attrs: vec![("android:anyDensity".to_string(), "true".to_string())],
+                children: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        manifest.application.label = Some("SharedDom".to_string());
+        manifest
+            .application
+            .extra_attrs
+            .push(("android:allowBackup".to_string(), "false".to_string()));
+        manifest
+            .application
+            .activities
+            .push(ActivityComponentDescriptor {
+                name: Some(".MainActivity".to_string()),
+                exported: Some(true),
+                intent_filters: vec![AndroidIntentFilterDescriptor::launcher()],
+                ..Default::default()
+            });
+        manifest
+            .application
+            .activity_aliases
+            .push(ActivityAliasDescriptor {
+                name: ".AliasActivity".to_string(),
+                target_activity: ".MainActivity".to_string(),
+                exported: Some(false),
+                ..Default::default()
+            });
+        manifest
+            .application
+            .services
+            .push(AndroidServiceDescriptor {
+                name: ".BgService".to_string(),
+                exported: Some(false),
+                foreground_service_type: Some("dataSync".to_string()),
+                ..Default::default()
+            });
+        manifest
+            .application
+            .receivers
+            .push(AndroidReceiverDescriptor {
+                name: ".BootReceiver".to_string(),
+                exported: Some(false),
+                ..Default::default()
+            });
+
+        // Verify balanced DOM traversal
+        struct TagRecorder(Vec<String>);
+        impl ManifestDomVisitor for TagRecorder {
+            type Error = std::convert::Infallible;
+            fn start_element(
+                &mut self,
+                tag: &str,
+                _namespaces: &[(&str, &str)],
+                _attrs: &[ManifestDomAttr<'_>],
+                _has_children: bool,
+            ) -> std::result::Result<(), Self::Error> {
+                self.0.push(format!("+{tag}"));
+                Ok(())
+            }
+            fn end_element(
+                &mut self,
+                tag: &str,
+                _has_children: bool,
+            ) -> std::result::Result<(), Self::Error> {
+                self.0.push(format!("-{tag}"));
+                Ok(())
+            }
+        }
+        let mut recorder = TagRecorder(Vec::new());
+        manifest
+            .visit_dom(ManifestDomOptions::xml(), &mut recorder)
+            .expect("visit_dom succeeds");
+        assert!(recorder.0.contains(&"+uses-permission-sdk-23".to_string()));
+        assert!(recorder.0.contains(&"+activity-alias".to_string()));
+        assert!(recorder.0.contains(&"+supports-screens".to_string()));
+        assert_eq!(recorder.0.first().map(String::as_str), Some("+manifest"));
+        assert_eq!(recorder.0.last().map(String::as_str), Some("-manifest"));
+
+        let axml = crate::manifest::synthesize_binary_manifest(&manifest)
+            .expect("synthesize_binary_manifest succeeds");
+        assert_eq!(&axml[0..2], &[0x03, 0x00]);
+
+        let proto = crate::aab::proto::encode_manifest_xml_with_symbols(&manifest, None)
+            .expect("encode_manifest_xml_with_symbols succeeds");
+        let proto_text = String::from_utf8_lossy(&proto);
+        assert!(proto_text.contains("com.example.shared_dom"));
+        assert!(proto_text.contains("uses-permission-sdk-23"));
+        assert!(proto_text.contains("activity-alias"));
+        assert!(proto_text.contains("supports-screens"));
+        assert!(proto_text.contains("allowBackup"));
+    }
 }

@@ -1,15 +1,20 @@
-use crate::crypto::identity_keypair::{split_next_der_tlv, IdentityKeypair, SigningKeyAlgorithm};
+use crate::crypto::identity_keypair::{
+    format_x509_name_rfc4514, parse_x509_time_unix, split_next_der_tlv, IdentityKeypair,
+    SigningKeyAlgorithm,
+};
 use crate::crypto::tsa::{
     encode_oid_der, request_timestamp_token, TimestampAttrOid, OID_SHA256, OID_SHA384, OID_SHA512,
 };
 use anyhow::{bail, Context, Result};
-use rasn_pkix::Certificate;
+use rasn_pkix::{Certificate, Time};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::collections::HashSet;
 
+pub const OID_ID_DATA: &[u32] = &[1, 2, 840, 113549, 1, 7, 1];
 pub const OID_SIGNED_DATA: &[u32] = &[1, 2, 840, 113549, 1, 7, 2];
 pub const OID_CONTENT_TYPE_ATTR: &[u32] = &[1, 2, 840, 113549, 1, 9, 3];
 pub const OID_MESSAGE_DIGEST_ATTR: &[u32] = &[1, 2, 840, 113549, 1, 9, 4];
+pub const OID_SIGNING_TIME_ATTR: &[u32] = &[1, 2, 840, 113549, 1, 9, 5];
 
 const OID_SHA1: &[u32] = &[1, 3, 14, 3, 2, 26];
 const OID_RSA_ENCRYPTION: &[u32] = &[1, 2, 840, 113549, 1, 1, 1];
@@ -194,7 +199,13 @@ impl<'a> CmsSignedDataBuilder<'a> {
 
         // 9. Assemble SignedData:
         let mut sd_body = Vec::new();
-        sd_body.extend_from_slice(&[0x02, 0x01, 0x01]); // version = 1
+        // RFC 5652 §5.1: SignedData.version MUST be 3 when eContentType != id-data
+        let version_byte: u8 = if self.content_type_oid == OID_ID_DATA {
+            1
+        } else {
+            3
+        };
+        sd_body.extend_from_slice(&[0x02, 0x01, version_byte]);
         sd_body.extend_from_slice(&encode_der_tlv(0x31, &digest_alg_id)); // digestAlgorithms SET
         sd_body.extend_from_slice(&encap_ci_der);
         sd_body.extend_from_slice(&certs_implicit_0);
@@ -208,9 +219,33 @@ impl<'a> CmsSignedDataBuilder<'a> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct VerifiedCmsSigner {
+    pub cert_der: Vec<u8>,
+    pub chain_der: Vec<Vec<u8>>,
+    pub subject_dn: String,
+    pub signing_time: Option<i64>,
+    pub content_type_oid: Vec<u32>,
+    pub signature_bytes: Vec<u8>,
+    pub timestamp_token_der: Option<Vec<u8>>,
+    pub signed_attrs_der: Option<Vec<u8>>,
+}
+
+/// Verifies a DER-encoded CMS / PKCS#7 `SignedData` envelope and returns detailed signer metadata,
+/// including `signing_time`, `content_type_oid`, `signature_bytes`, `signed_attrs_der`, and any
+/// RFC 3161 `timestamp_token_der` embedded in `unsignedAttrs`.
+pub fn verify_cms_signed_data_detailed(
+    cms_der: &[u8],
+    detached_data: Option<&[u8]>,
+    allow_legacy_sha1: bool,
+) -> Result<VerifiedCmsSigner> {
+    let (_, detailed) = verify_cms_signed_data_inner(cms_der, detached_data, allow_legacy_sha1)?;
+    Ok(detailed)
+}
+
 /// Verifies a DER-encoded CMS / PKCS#7 `SignedData` envelope (detached, RFC 5652 attached, or
-/// PKCS#7 v1.5 RawAny), checking `messageDigest`, signer certificate lookup, and cryptographic
-/// signature over the canonicalized `signedAttrs` (`0xA0 -> 0x31`).
+/// PKCS#7 v1.5 RawAny), checking `messageDigest`, `contentType`, signer certificate lookup, and
+/// cryptographic signature over the canonicalized `signedAttrs` (`0xA0 -> 0x31`).
 pub fn verify_cms_signed_data(cms_der: &[u8], detached_data: Option<&[u8]>) -> Result<()> {
     verify_cms_signed_data_inner(cms_der, detached_data, false)?;
     Ok(())
@@ -241,14 +276,15 @@ pub fn verify_cms_signed_data_returning_signer(
     cms_der: &[u8],
     detached_data: Option<&[u8]>,
 ) -> Result<(Certificate, Vec<u8>)> {
-    verify_cms_signed_data_inner(cms_der, detached_data, false)
+    let (cert, detailed) = verify_cms_signed_data_inner(cms_der, detached_data, false)?;
+    Ok((cert, detailed.cert_der))
 }
 
 fn verify_cms_signed_data_inner(
     cms_der: &[u8],
     detached_data: Option<&[u8]>,
     allow_legacy_sha1: bool,
-) -> Result<(Certificate, Vec<u8>)> {
+) -> Result<(Certificate, VerifiedCmsSigner)> {
     anyhow::ensure!(
         cms_der.first() == Some(&0x30),
         "CMS ContentInfo must be a DER SEQUENCE"
@@ -268,12 +304,30 @@ fn verify_cms_signed_data_inner(
     let sd_body = strip_der_tlv_header(signed_data_tlv)?;
 
     let (_version, sd_rest) = split_next_der_tlv(sd_body)?;
-    let (_digest_algs, sd_rest) = split_next_der_tlv(sd_rest)?;
+    let (digest_algs_tlv, sd_rest) = split_next_der_tlv(sd_rest)?;
+    anyhow::ensure!(
+        digest_algs_tlv.first() == Some(&0x31),
+        "CMS SignedData.digestAlgorithms must be a DER SET"
+    );
+    let mut signed_data_digest_algs: HashSet<Vec<u32>> = HashSet::new();
+    let mut da_cursor = strip_der_tlv_header(digest_algs_tlv)?;
+    while !da_cursor.is_empty() {
+        let (alg_tlv, next) = split_next_der_tlv(da_cursor)?;
+        da_cursor = next;
+        signed_data_digest_algs.insert(decode_alg_id_oid(alg_tlv)?);
+    }
+
     let (encap_ci_tlv, mut sd_rest) = split_next_der_tlv(sd_rest)?;
 
-    // Parse encapContentInfo to determine the digest input if attached.
+    // Parse encapContentInfo to decode eContentType OID and determine the digest input if attached.
     let encap_body = strip_der_tlv_header(encap_ci_tlv)?;
-    let (_encap_oid, encap_rest) = split_next_der_tlv(encap_body)?;
+    let (encap_oid_tlv, encap_rest) = split_next_der_tlv(encap_body)?;
+    let encap_oid_parsed = rasn::der::decode::<rasn::types::ObjectIdentifier>(encap_oid_tlv)
+        .map_err(|err| {
+            anyhow::anyhow!("Failed decoding encapContentInfo.eContentType OID: {err}")
+        })?;
+    let encap_oid: Vec<u32> = encap_oid_parsed.as_ref().to_vec();
+
     let attached_payload: Option<&[u8]> = if encap_rest.is_empty() {
         None
     } else {
@@ -328,24 +382,55 @@ fn verify_cms_signed_data_inner(
     anyhow::ensure!(!si_cursor.is_empty(), "CMS SignedData has zero SignerInfos");
 
     let digest_input = match (detached_data, attached_payload) {
-        (Some(ext), _) => ext,
+        (Some(_), Some(_)) => {
+            bail!("Detached verification received unexpected attached eContent")
+        }
+        (Some(ext), None) => ext,
         (None, Some(att)) => att,
         (None, None) => bail!("Detached CMS SignedData requires detached_data for verification"),
     };
 
-    let mut matched_signer: Option<(Certificate, Vec<u8>)> = None;
+    let chain_der: Vec<Vec<u8>> = certs.iter().map(|(_, der)| der.clone()).collect();
+    let mut matched: Option<(Certificate, VerifiedCmsSigner)> = None;
     while !si_cursor.is_empty() {
         let (si_tlv, next) = split_next_der_tlv(si_cursor)?;
         si_cursor = next;
-        let signer_index =
-            verify_single_signer_info(si_tlv, &certs, digest_input, allow_legacy_sha1)?;
-        if matched_signer.is_none() {
-            let (cert, cert_der) = &certs[signer_index];
-            matched_signer = Some((cert.clone(), cert_der.clone()));
+        let outcome = verify_single_signer_info(
+            si_tlv,
+            &certs,
+            &signed_data_digest_algs,
+            &encap_oid,
+            digest_input,
+            allow_legacy_sha1,
+        )?;
+        if matched.is_none() {
+            let (cert, cert_der) = &certs[outcome.signer_index];
+            let subject_dn = format_x509_name_rfc4514(&cert.tbs_certificate.subject);
+            matched = Some((
+                cert.clone(),
+                VerifiedCmsSigner {
+                    cert_der: cert_der.clone(),
+                    chain_der: chain_der.clone(),
+                    subject_dn,
+                    signing_time: outcome.signing_time,
+                    content_type_oid: encap_oid.clone(),
+                    signature_bytes: outcome.signature_bytes,
+                    timestamp_token_der: outcome.timestamp_token_der,
+                    signed_attrs_der: outcome.signed_attrs_der,
+                },
+            ));
         }
     }
 
-    matched_signer.context("CMS SignedData has zero SignerInfos")
+    matched.context("CMS SignedData has zero SignerInfos")
+}
+
+struct SignerVerifyOutcome {
+    signer_index: usize,
+    signing_time: Option<i64>,
+    signature_bytes: Vec<u8>,
+    timestamp_token_der: Option<Vec<u8>>,
+    signed_attrs_der: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,9 +442,11 @@ enum CmsVerifyAlgorithm {
 fn verify_single_signer_info(
     si_tlv: &[u8],
     certs: &[(Certificate, Vec<u8>)],
+    signed_data_digest_algs: &HashSet<Vec<u32>>,
+    encap_oid: &[u32],
     digest_input: &[u8],
     allow_legacy_sha1: bool,
-) -> Result<usize> {
+) -> Result<SignerVerifyOutcome> {
     let si_body = strip_der_tlv_header(si_tlv)?;
     let (_version, rest) = split_next_der_tlv(si_body)?;
     let (sid_tlv, rest) = split_next_der_tlv(rest)?;
@@ -375,12 +462,21 @@ fn verify_single_signer_info(
     rest = rest_after_sa;
 
     let (sig_alg_tlv, rest) = split_next_der_tlv(rest)?;
-    let (sig_octet_tlv, _) = split_next_der_tlv(rest)?;
+    let (sig_octet_tlv, rest_after_sig) = split_next_der_tlv(rest)?;
     anyhow::ensure!(
         sig_octet_tlv.first() == Some(&0x04),
         "SignerInfo.signature must be an OCTET STRING"
     );
     let signature = strip_der_tlv_header(sig_octet_tlv)?;
+
+    // Optional [1] IMPLICIT unsignedAttrs (RFC 3161 timestamp tokens)
+    let timestamp_token_der = if !rest_after_sig.is_empty() && rest_after_sig.first() == Some(&0xA1)
+    {
+        let (ua_tlv, _) = split_next_der_tlv(rest_after_sig)?;
+        extract_timestamp_token_from_unsigned_attrs(strip_der_tlv_header(ua_tlv)?)?
+    } else {
+        None
+    };
 
     // Locate the matching certificate via IssuerAndSerialNumber or SubjectKeyIdentifier.
     let signer_index = find_signer_cert_index(sid_tlv, certs)
@@ -390,19 +486,26 @@ fn verify_single_signer_info(
         .map_err(|err| anyhow::anyhow!("Failed encoding signer SPKI DER: {err}"))?;
 
     let digest_oid = decode_alg_id_oid(digest_alg_tlv)?;
+    anyhow::ensure!(
+        signed_data_digest_algs.contains(&digest_oid),
+        "SignerInfo.digestAlgorithm {digest_oid:?} is not listed in SignedData.digestAlgorithms"
+    );
     let sig_oid = decode_alg_id_oid(sig_alg_tlv)?;
     let verify_alg = map_cms_oids_to_verify_algorithm(&digest_oid, &sig_oid, allow_legacy_sha1)?;
 
+    // RFC 5652 §5.3: signedAttrs is mandatory whenever eContentType != id-data.
+    if encap_oid != OID_ID_DATA {
+        anyhow::ensure!(
+            signed_attrs_tlv.is_some(),
+            "CMS signedAttrs is mandatory when eContentType != id-data"
+        );
+    }
+
+    let mut signing_time: Option<i64> = None;
     let signed_payload = if let Some(sa_tlv) = signed_attrs_tlv {
         let sa_body = strip_der_tlv_header(sa_tlv)?;
-        // Verify messageDigest attribute inside signedAttrs
-        let actual_md = extract_message_digest_attr(sa_body)
-            .context("CMS signedAttrs missing messageDigest attribute")?;
         let expected_md = compute_verify_digest(verify_alg, digest_input);
-        anyhow::ensure!(
-            actual_md == expected_md.as_slice(),
-            "CMS signedAttrs messageDigest mismatch"
-        );
+        signing_time = validate_signed_attrs(sa_body, encap_oid, &expected_md)?;
 
         // RFC 5652 §5.4: re-tag 0xA0 -> 0x31 for signature verification
         Some(encode_der_tlv(0x31, sa_body))
@@ -431,7 +534,13 @@ fn verify_single_signer_info(
             })?;
         }
     }
-    Ok(signer_index)
+    Ok(SignerVerifyOutcome {
+        signer_index,
+        signing_time,
+        signature_bytes: signature.to_vec(),
+        timestamp_token_der,
+        signed_attrs_der: signed_attrs_tlv.map(|sa| sa.to_vec()),
+    })
 }
 
 fn cert_matches_signer_id(sid_tlv: &[u8], cert: &Certificate) -> bool {
@@ -494,25 +603,138 @@ fn find_signer_cert_index(sid_tlv: &[u8], certs: &[(Certificate, Vec<u8>)]) -> O
         .position(|(cert, _)| cert_matches_signer_id(sid_tlv, cert))
 }
 
-fn extract_message_digest_attr(mut attrs_body: &[u8]) -> Result<Vec<u8>> {
-    let md_oid = encode_oid_der(OID_MESSAGE_DIGEST_ATTR)?;
+/// Extracts all raw DER attribute value TLVs for `oid` from a `signedAttrs` TLV (`0xA0` or `0x31`).
+pub fn extract_signed_attr_values(signed_attrs_der: &[u8], oid: &[u32]) -> Result<Vec<Vec<u8>>> {
+    let target_oid_der = encode_oid_der(oid)?;
+    let mut attrs_body = strip_der_tlv_header(signed_attrs_der)?;
+    let mut values = Vec::new();
     while !attrs_body.is_empty() {
         let (attr_tlv, next) = split_next_der_tlv(attrs_body)?;
         attrs_body = next;
         let attr_body = strip_der_tlv_header(attr_tlv)?;
         let (oid_tlv, val_rest) = split_next_der_tlv(attr_body)?;
-        if oid_tlv == md_oid {
+        if oid_tlv == target_oid_der {
             let (set_tlv, _) = split_next_der_tlv(val_rest)?;
-            let set_body = strip_der_tlv_header(set_tlv)?;
-            let (octet_tlv, _) = split_next_der_tlv(set_body)?;
+            anyhow::ensure!(
+                set_tlv.first() == Some(&0x31),
+                "CMS Attribute.attrValues must be a DER SET"
+            );
+            let mut set_body = strip_der_tlv_header(set_tlv)?;
+            while !set_body.is_empty() {
+                let (val_tlv, s_next) = split_next_der_tlv(set_body)?;
+                set_body = s_next;
+                values.push(val_tlv.to_vec());
+            }
+        }
+    }
+    Ok(values)
+}
+
+fn validate_signed_attrs(
+    mut attrs_body: &[u8],
+    encap_oid: &[u32],
+    expected_md: &[u8],
+) -> Result<Option<i64>> {
+    let ct_oid = encode_oid_der(OID_CONTENT_TYPE_ATTR)?;
+    let md_oid = encode_oid_der(OID_MESSAGE_DIGEST_ATTR)?;
+    let st_oid = encode_oid_der(OID_SIGNING_TIME_ATTR)?;
+
+    let mut ct_count = 0usize;
+    let mut md_count = 0usize;
+    let mut signing_time: Option<i64> = None;
+
+    while !attrs_body.is_empty() {
+        let (attr_tlv, next) = split_next_der_tlv(attrs_body)?;
+        attrs_body = next;
+        let attr_body = strip_der_tlv_header(attr_tlv)?;
+        let (oid_tlv, val_rest) = split_next_der_tlv(attr_body)?;
+        let (set_tlv, _) = split_next_der_tlv(val_rest)?;
+        anyhow::ensure!(
+            set_tlv.first() == Some(&0x31),
+            "CMS Attribute.attrValues must be a DER SET"
+        );
+        let mut set_body = strip_der_tlv_header(set_tlv)?;
+
+        if oid_tlv == ct_oid {
+            ct_count += 1;
+            anyhow::ensure!(
+                ct_count == 1,
+                "Duplicate contentType attribute in CMS signedAttrs"
+            );
+            let (val_tlv, rem) = split_next_der_tlv(set_body)?;
+            anyhow::ensure!(
+                rem.is_empty(),
+                "CMS contentType signed attribute must contain exactly one value"
+            );
+            let parsed_ct =
+                rasn::der::decode::<rasn::types::ObjectIdentifier>(val_tlv).map_err(|err| {
+                    anyhow::anyhow!("Failed decoding contentType attribute OID: {err}")
+                })?;
+            anyhow::ensure!(
+                parsed_ct.as_ref() == encap_oid,
+                "CMS signedAttrs contentType {:?} does not match encapContentInfo.eContentType {:?}",
+                parsed_ct.as_ref(),
+                encap_oid
+            );
+        } else if oid_tlv == md_oid {
+            md_count += 1;
+            anyhow::ensure!(
+                md_count == 1,
+                "Duplicate messageDigest attribute in CMS signedAttrs"
+            );
+            let (octet_tlv, rem) = split_next_der_tlv(set_body)?;
+            anyhow::ensure!(
+                rem.is_empty(),
+                "CMS messageDigest signed attribute must contain exactly one value"
+            );
             anyhow::ensure!(
                 octet_tlv.first() == Some(&0x04),
                 "messageDigest attribute value must be an OCTET STRING"
             );
-            return Ok(strip_der_tlv_header(octet_tlv)?.to_vec());
+            let actual_md = strip_der_tlv_header(octet_tlv)?;
+            anyhow::ensure!(
+                actual_md == expected_md,
+                "CMS signedAttrs messageDigest mismatch"
+            );
+        } else if oid_tlv == st_oid && !set_body.is_empty() {
+            let (time_tlv, _) = split_next_der_tlv(set_body)?;
+            set_body = &[];
+            let _ = set_body;
+            if let Ok(t) = rasn::der::decode::<Time>(time_tlv) {
+                signing_time = parse_x509_time_unix(&t).ok();
+            }
         }
     }
-    bail!("messageDigest attribute not found in signedAttrs")
+
+    anyhow::ensure!(
+        ct_count == 1,
+        "CMS signedAttrs missing required contentType attribute"
+    );
+    anyhow::ensure!(
+        md_count == 1,
+        "CMS signedAttrs missing required messageDigest attribute"
+    );
+    Ok(signing_time)
+}
+
+fn extract_timestamp_token_from_unsigned_attrs(mut ua_body: &[u8]) -> Result<Option<Vec<u8>>> {
+    let ms_oid = encode_oid_der(TimestampAttrOid::MicrosoftRfc3161CounterSign.oid())?;
+    let rfc_oid = encode_oid_der(TimestampAttrOid::Rfc3161SignatureTimeStampToken.oid())?;
+    while !ua_body.is_empty() {
+        let (attr_tlv, next) = split_next_der_tlv(ua_body)?;
+        ua_body = next;
+        let attr_body = strip_der_tlv_header(attr_tlv)?;
+        let (oid_tlv, val_rest) = split_next_der_tlv(attr_body)?;
+        if oid_tlv == ms_oid || oid_tlv == rfc_oid {
+            let (set_tlv, _) = split_next_der_tlv(val_rest)?;
+            let set_body = strip_der_tlv_header(set_tlv)?;
+            if !set_body.is_empty() {
+                let (token_tlv, _) = split_next_der_tlv(set_body)?;
+                return Ok(Some(token_tlv.to_vec()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn decode_alg_id_oid(alg_id_tlv: &[u8]) -> Result<Vec<u32>> {
@@ -1197,6 +1419,190 @@ mod tests {
             digest,
             ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, b"apple-tsa").as_ref()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_cr39_rejects_missing_signed_attrs_when_econtent_type_not_id_data() -> Result<()> {
+        let signer = IdentityKeypair::debug_identity();
+        let payload = b"non-data payload";
+        let payload_digest = Sha256::digest(payload);
+
+        // Build a SignedData with eContentType != id-data and NO signedAttrs (raw signature over payload).
+        let sig = signer.sign_with_algorithm(SigningKeyAlgorithm::RsaPkcs1v15Sha256, payload)?;
+        let digest_alg_id = encode_algorithm_identifier(OID_SHA256, false)?;
+        let sig_alg_id = encode_signature_algorithm_identifier(
+            SigningKeyAlgorithm::RsaPkcs1v15Sha256,
+            RsaCmsSigOidMode::Sha256WithRsa,
+        )?;
+        let leaf_cert = signer.x509_certificate();
+        let issuer_der = rasn::der::encode(&leaf_cert.tbs_certificate.issuer).unwrap();
+        let serial_der = rasn::der::encode(&leaf_cert.tbs_certificate.serial_number).unwrap();
+        let mut ias_body = Vec::new();
+        ias_body.extend_from_slice(&issuer_der);
+        ias_body.extend_from_slice(&serial_der);
+        let sid_der = encode_der_tlv(0x30, &ias_body);
+
+        let mut si_body = Vec::new();
+        si_body.extend_from_slice(&[0x02, 0x01, 0x01]);
+        si_body.extend_from_slice(&sid_der);
+        si_body.extend_from_slice(&digest_alg_id);
+        // signedAttrs intentionally omitted!
+        si_body.extend_from_slice(&sig_alg_id);
+        si_body.extend_from_slice(&encode_der_tlv(0x04, &sig));
+        let si_der = encode_der_tlv(0x30, &si_body);
+
+        let mut eci_body = encode_oid_der(OID_TST_INFO)?;
+        eci_body.extend_from_slice(&encode_der_tlv(0xA0, &encode_der_tlv(0x04, payload)));
+        let eci_der = encode_der_tlv(0x30, &eci_body);
+
+        let mut sd_body = Vec::new();
+        sd_body.extend_from_slice(&[0x02, 0x01, 0x03]);
+        sd_body.extend_from_slice(&encode_der_tlv(0x31, &digest_alg_id));
+        sd_body.extend_from_slice(&eci_der);
+        sd_body.extend_from_slice(&encode_der_tlv(0xA0, signer.leaf_certificate_der()));
+        sd_body.extend_from_slice(&encode_der_tlv(0x31, &si_der));
+        let sd_der = encode_der_tlv(0x30, &sd_body);
+
+        let mut ci_body = encode_oid_der(OID_SIGNED_DATA)?;
+        ci_body.extend_from_slice(&encode_der_tlv(0xA0, &sd_der));
+        let cms_der = encode_der_tlv(0x30, &ci_body);
+
+        let _ = payload_digest;
+        let err = verify_cms_signed_data_detailed(&cms_der, None, false)
+            .expect_err("must reject missing signedAttrs when eContentType != id-data");
+        assert!(err.to_string().contains("signedAttrs is mandatory"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_cr39_rejects_duplicate_and_multivalued_signed_attrs() -> Result<()> {
+        let signer = IdentityKeypair::debug_identity();
+        let payload = b"attr uniqueness test";
+        let md_val = encode_der_tlv(0x04, &Sha256::digest(payload));
+        let dup_md_attr = encode_cms_attribute(OID_MESSAGE_DIGEST_ATTR, &md_val)?;
+
+        let mut dup_bytes = Vec::new();
+        let err_dup = CmsSignedDataBuilder {
+            signer,
+            algorithm: SigningKeyAlgorithm::RsaPkcs1v15Sha256,
+            content_type_oid: OID_DATA,
+            content_mode: CmsContentMode::Detached {
+                external_data: payload,
+            },
+            rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
+            extra_signed_attrs: Vec::new(),
+            timestamp_attr_oid: None,
+        }
+        .build_der_with_extras(None, &[dup_md_attr], &[])?;
+        let res = verify_cms_signed_data_detailed(&err_dup, Some(payload), false)
+            .expect_err("duplicate messageDigest signedAttr must be rejected");
+        assert!(res.to_string().contains("Duplicate messageDigest"));
+
+        // Multi-valued contentType SET
+        let ct_oid_val = encode_oid_der(OID_DATA)?;
+        let mut two_vals = Vec::new();
+        two_vals.extend_from_slice(&ct_oid_val);
+        two_vals.extend_from_slice(&ct_oid_val);
+        let multi_ct_attr = encode_der_tlv(
+            0x30,
+            &[
+                encode_oid_der(OID_CONTENT_TYPE_ATTR)?,
+                encode_der_tlv(0x31, &two_vals),
+            ]
+            .concat(),
+        );
+        dup_bytes.extend_from_slice(&multi_ct_attr);
+        dup_bytes.extend_from_slice(&encode_cms_attribute(OID_MESSAGE_DIGEST_ATTR, &md_val)?);
+        let res_multi = validate_signed_attrs(&dup_bytes, OID_DATA, &Sha256::digest(payload))
+            .expect_err("multi-valued contentType SET must be rejected");
+        assert!(res_multi.to_string().contains("exactly one value"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_cr39_rejects_digest_alg_missing_from_signed_data_and_dual_attached_detached(
+    ) -> Result<()> {
+        let signer = IdentityKeypair::debug_identity();
+        let payload = b"attached payload";
+
+        // 1. Dual attached + detached rejection
+        let attached_cms = CmsSignedDataBuilder {
+            signer,
+            algorithm: SigningKeyAlgorithm::RsaPkcs1v15Sha256,
+            content_type_oid: OID_TST_INFO,
+            content_mode: CmsContentMode::AttachedRfc5652OctetString { data: payload },
+            rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
+            extra_signed_attrs: Vec::new(),
+            timestamp_attr_oid: None,
+        }
+        .build_der(None)?;
+        // Verify SignedData.version == 3 for eContentType != id-data
+        let ci_body = strip_der_tlv_header(&attached_cms)?;
+        let (_, ci_rest) = split_next_der_tlv(ci_body)?;
+        let (exp0, _) = split_next_der_tlv(ci_rest)?;
+        let sd_tlv = strip_der_tlv_header(exp0)?;
+        let sd_body = strip_der_tlv_header(sd_tlv)?;
+        let (ver_tlv, _) = split_next_der_tlv(sd_body)?;
+        assert_eq!(ver_tlv, &[0x02, 0x01, 0x03]);
+
+        let err_dual = verify_cms_signed_data_detailed(&attached_cms, Some(payload), false)
+            .expect_err("must reject detached_data when attached eContent is present");
+        assert!(err_dual
+            .to_string()
+            .contains("unexpected attached eContent"));
+
+        // 2. Digest algorithm mismatch: SignedData.digestAlgorithms lists SHA-384 only, SignerInfo uses SHA-256
+        let sha384_alg_id = encode_algorithm_identifier(OID_SHA384, false)?;
+        let sha256_alg_id = encode_algorithm_identifier(OID_SHA256, false)?;
+        let swapped = attached_cms
+            .windows(sha256_alg_id.len())
+            .position(|w| w == sha256_alg_id.as_slice())
+            .map(|pos| {
+                let mut mutated = attached_cms.clone();
+                mutated[pos..pos + sha256_alg_id.len()].copy_from_slice(&sha384_alg_id);
+                mutated
+            })
+            .expect("sha256 alg id present in SignedData.digestAlgorithms");
+        let err_da = verify_cms_signed_data_detailed(&swapped, None, false).expect_err(
+            "must reject SignerInfo.digestAlgorithm missing from SignedData.digestAlgorithms",
+        );
+        assert!(err_da
+            .to_string()
+            .contains("not listed in SignedData.digestAlgorithms"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_cr39_unsigned_attrs_extracts_timestamp_token_and_signature_bytes() -> Result<()> {
+        let signer = IdentityKeypair::debug_identity();
+        let payload = b"timestamped payload";
+        let mut tsa_cb = |req: &[u8]| build_mock_tsa_response(req, None);
+        let cms_der = CmsSignedDataBuilder {
+            signer,
+            algorithm: SigningKeyAlgorithm::RsaPkcs1v15Sha256,
+            content_type_oid: OID_DATA,
+            content_mode: CmsContentMode::Detached {
+                external_data: payload,
+            },
+            rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
+            extra_signed_attrs: Vec::new(),
+            timestamp_attr_oid: Some(TimestampAttrOid::Rfc3161SignatureTimeStampToken),
+        }
+        .build_der(Some(&mut tsa_cb))?;
+
+        let verified = verify_cms_signed_data_detailed(&cms_der, Some(payload), false)?;
+        assert_eq!(verified.content_type_oid, OID_DATA);
+        assert!(!verified.signature_bytes.is_empty());
+        let tst_der = verified
+            .timestamp_token_der
+            .expect("unsignedAttrs timestamp token must be extracted");
+        assert_eq!(tst_der.first(), Some(&0x30));
+        let sa_der = verified
+            .signed_attrs_der
+            .expect("signedAttrs DER must be captured");
+        let md_vals = extract_signed_attr_values(&sa_der, OID_MESSAGE_DIGEST_ATTR)?;
+        assert_eq!(md_vals.len(), 1);
         Ok(())
     }
 }

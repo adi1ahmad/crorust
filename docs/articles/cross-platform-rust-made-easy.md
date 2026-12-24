@@ -14,7 +14,7 @@ crorust is a [build, packaging, and signing engine](https://crorust.com) for Rus
 
 In this guide, we’ll take a Rust app from `cargo run` to six targets, look at where cross-platform builds usually break, and see exactly which parts crorust removes from your plate. We will also be clear about what it does not do. Cross-platform Rust should be practical, not magical.
 
-*This walkthrough uses crorust 0.0.3 and the default minimal template on stable Rust. Pin the version in your own CI.*
+*This walkthrough uses crorust 0.0.4 and the default minimal template on stable Rust. Pin the version in your own CI.*
 
 ## Why cross-platform Rust gets hard
 
@@ -123,7 +123,7 @@ cd pulse
 crorust i --fix
 ```
 
-When the scaffold finishes, it has renamed the project to Pulse, generated `manifest.toml`, `Cargo.toml`, an icon, and the source files. The default template is called `minimal`. If you want the larger `egui` + `wgpu` showcase instead, choose it up front:
+When the scaffold finishes, it has renamed the project to Pulse, generated `manifest.toml`, `Cargo.toml`, an icon, and the source files. The default template is called `minimal` (one of 7 built-in templates: `minimal`, `showcase`, `bevy`, `dioxus`, `gpui`, `iced`, and `slint` — inspect all of them with `crorust template list`). If you want the larger `egui` + `wgpu` showcase instead, choose it up front:
 
 ```sh
 crorust template init pulse --template showcase
@@ -370,10 +370,10 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ${{ env.CRORUST_CACHE_DIR }}
-          key: crorust-0.0.3-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('manifest.toml', 'Cargo.lock') }}
+          key: crorust-0.0.4-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('manifest.toml', 'Cargo.lock') }}
 
       - name: Install crorust
-        run: cargo install crorust --version 0.0.3 --locked
+        run: cargo install crorust --version 0.0.4 --locked
 
       - name: Stage target toolchains
         run: crorust i --fix
@@ -449,7 +449,7 @@ There is no single best choice. crorust is independent of the UI framework. The 
 
 ### Is crorust ready for production?
 
-The honest answer is “it depends, and you should verify it for your target.” crorust 0.0.3 is pre-1.0 and moving quickly. It already implements substantial packaging and signing logic, has release guards, and tests a 3 × 6 host-to-target matrix in its own CI. For your app, pin the version, build with real signing identities, test the artifacts on physical devices, and validate your store’s requirements. A build tool’s green CI is evidence, not a substitute for testing your product.
+The honest answer is “it depends, and you should verify it for your target.” crorust 0.0.4 is pre-1.0 and moving quickly. It already implements substantial packaging and signing logic, has release guards, and tests a 3 × 6 host-to-target matrix in its own CI. For your app, pin the version, build with real signing identities, test the artifacts on physical devices, and validate your store’s requirements. A build tool’s green CI is evidence, not a substitute for testing your product.
 
 ### Is crorust free and open source?
 

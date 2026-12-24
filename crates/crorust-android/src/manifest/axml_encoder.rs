@@ -267,7 +267,7 @@ impl XmlElement {
 pub fn compile_manifest(
     manifest: &super::manifest_dom::AndroidXmlManifestDescriptor,
 ) -> Result<Vec<u8>> {
-    let xml = quick_xml::se::to_string(manifest)?;
+    let xml = manifest.to_xml_string()?;
     let mut table = ResourceCatalogTable::default();
     let pkg = manifest.package.as_deref().unwrap_or("app");
     let icon_name = manifest

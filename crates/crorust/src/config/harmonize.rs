@@ -141,6 +141,13 @@ impl ManifestConfig {
             .unwrap_or_else(|| manifest_package.name.clone());
         let effective_version = self.version.clone().unwrap_or_else(|| pkg_version.clone());
 
+        if opt == TargetOpt::Release && self.webview.local_networking == Some(true) {
+            tracing::warn!(
+                "webview.local_networking = true is enabled on a Release build; \
+                 this allows unencrypted loopback HTTP/WS traffic."
+            );
+        }
+
         self.harmonize_android_manifest(
             manifest_package,
             custom_lib_name,
@@ -185,6 +192,10 @@ impl ManifestConfig {
     ) {
         let configured_activity_name = self.android.activity.as_ref().and_then(|a| a.name.clone());
         let is_webview = self.android.is_webview_activity();
+        let allow_local_networking = self
+            .webview
+            .local_networking
+            .unwrap_or(is_webview && opt == TargetOpt::Debug);
         let root_version_code = self.version_code;
         let root_package = self.package.clone();
         let sdk_levels = self.android.resolved_sdk_levels();
@@ -241,8 +252,11 @@ impl ManifestConfig {
             app.theme
                 .get_or_insert_with(|| "@style/Theme.AppCompat.NoActionBar".into());
         }
-        if is_webview && opt == TargetOpt::Debug {
-            app.uses_cleartext_traffic.get_or_insert(true);
+        if allow_local_networking
+            && app.uses_cleartext_traffic.is_none()
+            && app.network_security_config.is_none()
+        {
+            app.network_security_config = Some("@xml/network_security_config".to_string());
         }
         if opt == TargetOpt::Release && app.uses_cleartext_traffic == Some(true) {
             tracing::warn!(
@@ -317,8 +331,12 @@ impl ManifestConfig {
         };
 
         let min_ver = self.ios.minimum_os_version().to_string();
+        let allow_local_networking = self
+            .webview
+            .local_networking
+            .unwrap_or(opt == TargetOpt::Debug);
         let info = &mut self.ios.info;
-        if opt == TargetOpt::Debug {
+        if allow_local_networking {
             info.ensure_local_networking_ats();
         }
         if info.bundle_identifier.is_none() {
@@ -439,9 +457,9 @@ impl ManifestConfig {
         description: &str,
     ) {
         let default_identity_name = sanitize_msix_identity_name(
-            self.macos
-                .bundle_identifier
+            self.package
                 .as_deref()
+                .or(self.macos.bundle_identifier.as_deref())
                 .or(self.ios.bundle_identifier.as_deref())
                 .or(self.android.manifest.package.as_deref())
                 .unwrap_or(&pkg.name),
@@ -793,7 +811,16 @@ target_sdk_version = 34
             assert_eq!(cfg.android.manifest.application.has_code, Some(true));
             assert_eq!(
                 cfg.android.manifest.application.uses_cleartext_traffic,
-                Some(true)
+                None,
+                "Debug webview builds should use loopback network_security_config instead of global uses_cleartext_traffic"
+            );
+            assert_eq!(
+                cfg.android
+                    .manifest
+                    .application
+                    .network_security_config
+                    .as_deref(),
+                Some("@xml/network_security_config")
             );
             assert!(cfg
                 .ios

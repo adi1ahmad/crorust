@@ -10,15 +10,25 @@
 use crate::package::block_map::MsixDigestAlgorithm;
 use anyhow::{bail, ensure, Context, Result};
 use crorust_common::crypto::cms::{
-    strip_der_tlv_header as cms_strip_der_tlv_header, verify_cms_signed_data, CmsContentMode,
-    CmsSignedDataBuilder, RsaCmsSigOidMode, TsaTransportCallback,
+    strip_der_tlv_header as cms_strip_der_tlv_header, verify_cms_signed_data,
+    verify_cms_signed_data_detailed, CmsContentMode, CmsSignedDataBuilder, RsaCmsSigOidMode,
+    TsaTransportCallback,
 };
-use crorust_common::crypto::identity_keypair::IdentityKeypair;
-use crorust_common::crypto::tsa::TimestampAttrOid;
+use crorust_common::crypto::identity_keypair::{
+    extract_x509_name_rdns, parse_rfc4514_dn_to_rdns, IdentityKeypair,
+};
+use crorust_common::crypto::trust::{
+    is_default_debug_cert_der, verify_x509_chain, TrustPolicy, TrustStatus, VerificationReport,
+    VerifiedSigner, OID_EKU_CODE_SIGNING,
+};
+use crorust_common::crypto::tsa::{verify_tsa_token, TimestampAttrOid};
 use rasn::prelude::*;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::time::{Duration, UNIX_EPOCH};
 use zip::ZipArchive;
 
 pub const P7X_MAGIC_HEADER: u32 = 0x504b4358;
@@ -386,6 +396,10 @@ pub fn parse_authenticode_signature(signature_data: &[u8]) -> Result<Authenticod
     verify_cms_signed_data(cms_der, None)
         .context("AppxSignature.p7x CMS signature verification failed")?;
 
+    parse_authenticode_digests_from_cms(cms_der)
+}
+
+fn parse_authenticode_digests_from_cms(cms_der: &[u8]) -> Result<AuthenticodeDigests> {
     let encap_bytes = extract_spc_indirect_data_der(cms_der)?;
     let payload: MsixIndirectDataEnvelope = rasn::der::decode(encap_bytes)
         .map_err(|e| anyhow::anyhow!("Failed decoding SpcIndirectDataContent: {e}"))?;
@@ -503,6 +517,12 @@ pub fn verify_authenticode_digests_against_archive(
             actual_axbm == digests.axbm,
             "MSIX AXBM digest mismatch: AppxBlockMap.xml does not match AppxSignature.p7x"
         );
+        let blockmap_hash_method = parse_block_map_hash_method(&bm_bytes)?;
+        ensure!(
+            blockmap_hash_method == alg.hash_method_uri(),
+            "MSIX AppxBlockMap.xml HashMethod `{blockmap_hash_method}` does not match AppxSignature.p7x algorithm `{}`",
+            alg.hash_method_uri()
+        );
         drop(bm_entry);
 
         let mut ct_entry = zip
@@ -560,6 +580,7 @@ pub fn verify_authenticode_digests_against_archive(
     let mut last_name = String::new();
     let mut last_lfh_offset = 0u64;
     let mut seen_entries = 0u64;
+    let mut seen_names = HashSet::new();
     while pos < cd_bytes.len() {
         ensure!(
             pos + 46 <= cd_bytes.len() && &cd_bytes[pos..pos + 4] == b"PK\x01\x02",
@@ -579,8 +600,14 @@ pub fn verify_authenticode_digests_against_archive(
             "Central Directory Header extends past Central Directory end"
         );
         let lfh_offset = resolve_cdh_lfh_offset(&cd_bytes, pos, name_len, extra_len)?;
+        let entry_name =
+            String::from_utf8_lossy(&cd_bytes[pos + 46..pos + 46 + name_len]).into_owned();
+        ensure!(
+            seen_names.insert(entry_name.clone()),
+            "MSIX archive contains duplicate ZIP entry `{entry_name}`"
+        );
         last_rec_start = pos;
-        last_name = String::from_utf8_lossy(&cd_bytes[pos + 46..pos + 46 + name_len]).into_owned();
+        last_name = entry_name;
         last_lfh_offset = lfh_offset;
         seen_entries = seen_entries
             .checked_add(1)
@@ -725,9 +752,141 @@ pub fn verify_authenticode_digests_against_archive(
 /// cross-checks the declared digests against the package contents.
 ///
 /// This validates **structural integrity and embedded-signer self-consistency** only; it does
-/// not prove the embedded certificate is trusted or belongs to the expected publisher (X.509
-/// trust-store / publisher DN authenticity verification is planned for `v0.0.4`).
+/// not prove the embedded certificate is trusted or belongs to the expected publisher. Use
+/// [`verify_msix_authenticity`] for full X.509 trust-store and publisher DN verification.
+pub fn verify_msix_integrity(path: &Path) -> Result<AuthenticodeDigests> {
+    let bytes = read_p7x_bytes_from_archive(path)?;
+    let digests = parse_authenticode_signature(&bytes)?;
+    verify_authenticode_digests_against_archive(path, &digests)?;
+    Ok(digests)
+}
+
+/// Alias for [`verify_msix_integrity`].
 pub fn read_p7x_from_archive(path: &Path) -> Result<AuthenticodeDigests> {
+    verify_msix_integrity(path)
+}
+
+/// Verifies an MSIX package's structural integrity, embedded Authenticode CMS signature,
+/// optional RFC 3161 timestamp token, X.509 certificate chain (`id-kp-codeSigning` EKU), and
+/// `AppxManifest.xml` `Identity/@Publisher` DN against `policy`.
+pub fn verify_msix_authenticity(path: &Path, policy: &TrustPolicy) -> Result<VerificationReport> {
+    let p7x_bytes = read_p7x_bytes_from_archive(path)?;
+    ensure!(
+        p7x_bytes.len() > 4 && p7x_bytes[..4] == P7X_MAGIC_HEADER.to_be_bytes(),
+        "Invalid AppxSignature.p7x magic header"
+    );
+    let cms_der = &p7x_bytes[4..];
+    let signer = verify_cms_signed_data_detailed(cms_der, None, false)
+        .context("AppxSignature.p7x CMS signature verification failed")?;
+
+    let digests = parse_authenticode_digests_from_cms(cms_der)?;
+    verify_authenticode_digests_against_archive(path, &digests)?;
+
+    let timestamp = if let Some(ts_der) = signer.timestamp_token_der.as_deref() {
+        Some(
+            verify_tsa_token(ts_der, &signer.signature_bytes, None, policy)
+                .context("MSIX Authenticode RFC 3161 timestamp verification failed")?,
+        )
+    } else {
+        None
+    };
+
+    let leaf_cert = rasn::der::decode::<rasn_pkix::Certificate>(&signer.cert_der)
+        .map_err(|e| anyhow::anyhow!("Failed decoding MSIX signer X.509 certificate: {e}"))?;
+    let leaf_fp = sha256_lower_hex(&signer.cert_der);
+    let key_algorithm = format_spki_key_algorithm(
+        leaf_cert
+            .tbs_certificate
+            .subject_public_key_info
+            .algorithm
+            .algorithm
+            .as_ref(),
+    );
+
+    let trust_status = match policy {
+        TrustPolicy::IntegrityOnly => {
+            if is_default_debug_cert_der(&signer.cert_der) {
+                TrustStatus::DebugKey
+            } else {
+                TrustStatus::IntegrityOnly
+            }
+        }
+        TrustPolicy::PinnedFingerprints(allowed) => {
+            ensure!(
+                allowed.iter().any(|fp| fp.eq_ignore_ascii_case(&leaf_fp)),
+                "MSIX signer certificate fingerprint `{leaf_fp}` is not in PinnedFingerprints"
+            );
+            TrustStatus::Trusted
+        }
+        TrustPolicy::X509TrustStore {
+            roots_pem,
+            check_time,
+            clock_skew,
+            require_publisher_match,
+        } => {
+            let intermediates: Vec<Vec<u8>> = signer
+                .chain_der
+                .iter()
+                .filter(|c| c.as_slice() != signer.cert_der.as_slice())
+                .cloned()
+                .collect();
+            let effective_check_time = match &timestamp {
+                Some(ts) => {
+                    let secs = u64::try_from(ts.gen_time_unix)
+                        .context("MSIX timestamp gen_time_unix is negative")?;
+                    Some(UNIX_EPOCH + Duration::from_secs(secs))
+                }
+                None => *check_time,
+            };
+            verify_x509_chain(
+                &signer.cert_der,
+                &intermediates,
+                roots_pem,
+                Some(OID_EKU_CODE_SIGNING),
+                effective_check_time,
+                *clock_skew,
+                false,
+            )
+            .context("MSIX signer X.509 chain verification failed")?;
+
+            if *require_publisher_match {
+                let publisher_dn = read_appx_manifest_publisher(path)?;
+                let publisher_rdns = parse_rfc4514_dn_to_rdns(&publisher_dn).with_context(|| {
+                    format!("Failed parsing AppxManifest.xml Identity/@Publisher DN `{publisher_dn}`")
+                })?;
+                let leaf_rdns = extract_x509_name_rdns(&leaf_cert.tbs_certificate.subject);
+                ensure!(
+                    leaf_rdns == publisher_rdns,
+                    "MSIX publisher mismatch: AppxManifest.xml Identity/@Publisher is `{publisher_dn}`, \
+                     but signing certificate Subject DN is `{}`",
+                    signer.subject_dn
+                );
+            }
+
+            TrustStatus::Trusted
+        }
+        TrustPolicy::PinnedOpenPgpKeys { .. } => {
+            bail!(
+                "PinnedOpenPgpKeys trust policy is not applicable to MSIX Authenticode signatures"
+            )
+        }
+    };
+
+    Ok(VerificationReport {
+        artifact_path: path.to_path_buf(),
+        verified_integrity: true,
+        trust_status,
+        signer: Some(VerifiedSigner {
+            subject_dn: signer.subject_dn,
+            fingerprint_sha256: leaf_fp,
+            key_algorithm,
+        }),
+        timestamp,
+        diagnostics: Vec::new(),
+    })
+}
+
+fn read_p7x_bytes_from_archive(path: &Path) -> Result<Vec<u8>> {
     let f = File::open(path)?;
     let mut zip = ZipArchive::new(f)?;
     let mut r = zip.by_name("AppxSignature.p7x")?;
@@ -737,12 +896,108 @@ pub fn read_p7x_from_archive(path: &Path) -> Result<AuthenticodeDigests> {
         bytes.len() as u64 <= MAX_P7X_BYTES,
         "AppxSignature.p7x exceeds maximum allowed size ({MAX_P7X_BYTES} bytes)"
     );
-    drop(r);
-    drop(zip);
+    Ok(bytes)
+}
 
-    let digests = parse_authenticode_signature(&bytes)?;
-    verify_authenticode_digests_against_archive(path, &digests)?;
-    Ok(digests)
+fn parse_block_map_hash_method(bm_bytes: &[u8]) -> Result<String> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_reader(bm_bytes);
+    let mut buf = Vec::new();
+    loop {
+        match reader
+            .read_event_into(&mut buf)
+            .context("Failed parsing AppxBlockMap.xml")?
+        {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "BlockMap" => {
+                for attr in e.attributes() {
+                    let attr = attr.context("Malformed attribute in AppxBlockMap.xml BlockMap")?;
+                    if attr.key.local_name().as_ref() == "HashMethod" {
+                        let hash_method = attr
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            .context("Failed decoding BlockMap/@HashMethod in AppxBlockMap.xml")?;
+                        return Ok(hash_method.into_owned());
+                    }
+                }
+                bail!("AppxBlockMap.xml BlockMap element is missing required HashMethod attribute");
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    bail!("AppxBlockMap.xml is missing required BlockMap element")
+}
+
+fn read_appx_manifest_publisher(path: &Path) -> Result<String> {
+    use quick_xml::events::Event;
+
+    let f = File::open(path)?;
+    let mut zip = ZipArchive::new(f)?;
+    let mut entry = zip
+        .by_name("AppxManifest.xml")
+        .context("MSIX archive missing AppxManifest.xml")?;
+    let mut bytes = Vec::new();
+    (&mut entry)
+        .take(MAX_XML_PART_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_XML_PART_BYTES,
+        "AppxManifest.xml exceeds maximum allowed size ({MAX_XML_PART_BYTES} bytes)"
+    );
+
+    let mut reader = quick_xml::Reader::from_reader(bytes.as_slice());
+    let mut buf = Vec::new();
+    loop {
+        match reader
+            .read_event_into(&mut buf)
+            .context("Failed parsing AppxManifest.xml")?
+        {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "Identity" => {
+                for attr in e.attributes() {
+                    let attr = attr.context("Malformed attribute in AppxManifest.xml Identity")?;
+                    if attr.key.local_name().as_ref() == "Publisher" {
+                        let publisher = attr
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            .context(
+                            "Failed decoding Identity/@Publisher in AppxManifest.xml",
+                        )?;
+                        return Ok(publisher.into_owned());
+                    }
+                }
+                bail!("AppxManifest.xml Identity element is missing required Publisher attribute");
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    bail!("AppxManifest.xml is missing required Identity element")
+}
+
+fn sha256_lower_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn format_spki_key_algorithm(oid: &[u32]) -> String {
+    const OID_RSA_ENCRYPTION: &[u32] = &[1, 2, 840, 113549, 1, 1, 1];
+    const OID_EC_PUBLIC_KEY: &[u32] = &[1, 2, 840, 10045, 2, 1];
+    if oid == OID_RSA_ENCRYPTION {
+        "RSA".to_string()
+    } else if oid == OID_EC_PUBLIC_KEY {
+        "ECDSA".to_string()
+    } else {
+        oid.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(".")
+    }
 }
 
 /// Encodes the standard Authenticode `SPC_STATEMENT_TYPE_OBJID` signed attribute:
@@ -766,4 +1021,413 @@ fn encode_spc_statement_type_attr() -> Result<Vec<u8>> {
     attr_tlv.extend_from_slice(&attr_oid);
     attr_tlv.extend_from_slice(&set_tlv);
     Ok(attr_tlv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine;
+    use crorust_common::crypto::cms::encode_der_tlv;
+    use crorust_common::crypto::identity_keypair::SigningKeyAlgorithm;
+    use rasn_pkix::{
+        AlgorithmIdentifier, AttributeTypeAndValue, Certificate, Extension, Name,
+        RelativeDistinguishedName, SubjectPublicKeyInfo, TbsCertificate, Time, Validity, Version,
+    };
+    use std::io::{Cursor, Seek, SeekFrom, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    fn pem_block(label: &str, der: &[u8]) -> String {
+        let b64 = BASE64_STANDARD.encode(der);
+        let mut out = format!("-----BEGIN {label}-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            out.push_str(std::str::from_utf8(chunk).expect("base64 ascii"));
+            out.push('\n');
+        }
+        out.push_str(&format!("-----END {label}-----\n"));
+        out
+    }
+
+    fn build_x509_name(attrs: &[(&[u32], &str)]) -> Result<Name> {
+        let mut rdns = Vec::with_capacity(attrs.len());
+        for (oid, val) in attrs {
+            let oid_obj = ObjectIdentifier::from(
+                Oid::new(oid).ok_or_else(|| anyhow::anyhow!("Invalid OID"))?,
+            );
+            let val_der = rasn::der::encode(&rasn::types::Utf8String::from(*val))
+                .map_err(|e| anyhow::anyhow!("Failed encoding X.509 RDN value: {e}"))?;
+            let atv = AttributeTypeAndValue {
+                r#type: oid_obj,
+                value: Any::new(val_der),
+            };
+            let mut set = rasn::types::SetOf::new();
+            set.insert(atv);
+            rdns.push(RelativeDistinguishedName::from(set));
+        }
+        Ok(Name::RdnSequence(rdns))
+    }
+
+    fn build_utc_time(yy_mm_dd_hh_mm_ss_z: &[u8]) -> Result<Time> {
+        let s = std::str::from_utf8(yy_mm_dd_hh_mm_ss_z)?;
+        let der = encode_der_tlv(0x17, s.as_bytes());
+        rasn::der::decode::<Time>(&der)
+            .map_err(|e| anyhow::anyhow!("Failed decoding UTCTime `{s}`: {e}"))
+    }
+
+    fn build_ext(oid: &[u32], critical: bool, value_der: &[u8]) -> Result<Extension> {
+        Ok(Extension {
+            extn_id: ObjectIdentifier::from(
+                Oid::new(oid).ok_or_else(|| anyhow::anyhow!("Invalid ext OID"))?,
+            ),
+            critical,
+            extn_value: OctetString::from(value_der.to_vec()),
+        })
+    }
+
+    fn sign_cert_with_rsa_ca(
+        serial: u64,
+        issuer: &Name,
+        subject: &Name,
+        spki_der: &[u8],
+        extensions: Vec<Extension>,
+        ca_kp: &IdentityKeypair,
+    ) -> Result<Vec<u8>> {
+        let sha256_rsa_alg = AlgorithmIdentifier {
+            algorithm: ObjectIdentifier::from(Oid::const_new(&[1, 2, 840, 113549, 1, 1, 11])),
+            parameters: Some(Any::new(vec![0x05, 0x00])),
+        };
+        let spki: SubjectPublicKeyInfo = rasn::der::decode(spki_der)
+            .map_err(|e| anyhow::anyhow!("Failed decoding SPKI: {e}"))?;
+        let tbs = TbsCertificate {
+            version: Version::V3,
+            serial_number: rasn::types::Integer::from(serial),
+            signature: sha256_rsa_alg.clone(),
+            issuer: issuer.clone(),
+            validity: Validity {
+                not_before: build_utc_time(b"240101000000Z")?,
+                not_after: build_utc_time(b"350101000000Z")?,
+            },
+            subject: subject.clone(),
+            subject_public_key_info: spki,
+            issuer_unique_id: None,
+            subject_unique_id: None,
+            extensions: Some(extensions.into()),
+        };
+        let tbs_der =
+            rasn::der::encode(&tbs).map_err(|e| anyhow::anyhow!("Failed encoding TBS: {e}"))?;
+        let sig = ca_kp.sign_with_algorithm(SigningKeyAlgorithm::RsaPkcs1v15Sha256, &tbs_der)?;
+        let cert = Certificate {
+            tbs_certificate: tbs,
+            signature_algorithm: sha256_rsa_alg,
+            signature_value: rasn::types::BitString::from_slice(&sig),
+        };
+        rasn::der::encode(&cert).map_err(|e| anyhow::anyhow!("Failed encoding Certificate: {e}"))
+    }
+
+    fn build_ca_and_code_signing_leaf(
+        leaf_attrs: &[(&[u32], &str)],
+    ) -> Result<(Vec<u8>, IdentityKeypair)> {
+        let ca_kp = IdentityKeypair::debug_identity();
+        let leaf_base = IdentityKeypair::test_ecdsa_p256_identity();
+
+        let ca_name =
+            build_x509_name(&[(&[2, 5, 4, 6], "US"), (&[2, 5, 4, 3], "CroRust Test CA")])?;
+        let leaf_name = build_x509_name(leaf_attrs)?;
+
+        let ca_exts = vec![
+            build_ext(&[2, 5, 29, 19], true, &[0x30, 0x03, 0x01, 0x01, 0xFF])?,
+            build_ext(&[2, 5, 29, 15], true, &[0x03, 0x02, 0x02, 0x04])?,
+        ];
+        let ca_der =
+            sign_cert_with_rsa_ca(1, &ca_name, &ca_name, ca_kp.spki_der(), ca_exts, ca_kp)?;
+        let ca_pem = pem_block("CERTIFICATE", &ca_der).into_bytes();
+
+        let eku_oid = rasn::der::encode(&ObjectIdentifier::from(
+            Oid::new(OID_EKU_CODE_SIGNING).expect("codeSigning OID"),
+        ))
+        .map_err(|e| anyhow::anyhow!("Failed encoding EKU OID: {e}"))?;
+        let eku_seq = encode_der_tlv(0x30, &eku_oid);
+        let leaf_exts = vec![
+            build_ext(&[2, 5, 29, 15], true, &[0x03, 0x02, 0x07, 0x80])?,
+            build_ext(&[2, 5, 29, 37], false, &eku_seq)?,
+        ];
+        let leaf_der = sign_cert_with_rsa_ca(
+            2,
+            &ca_name,
+            &leaf_name,
+            leaf_base.spki_der(),
+            leaf_exts,
+            ca_kp,
+        )?;
+
+        let bundle = format!(
+            "{}{}",
+            pem_block("CERTIFICATE", &leaf_der),
+            pem_block("PRIVATE KEY", leaf_base.private_key_pkcs8_der()),
+        );
+        let leaf_kp = IdentityKeypair::new(&bundle)?;
+        Ok((ca_pem, leaf_kp))
+    }
+
+    fn build_signed_fixture_msix(
+        path: &Path,
+        manifest_publisher: &str,
+        blockmap_hash_method: &str,
+        signer: &IdentityKeypair,
+    ) -> Result<()> {
+        let escaped_publisher = manifest_publisher
+            .replace('&', "&amp;")
+            .replace('"', "&quot;");
+        let manifest_xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+  <Identity Name="CroRust.TestApp" Publisher="{escaped_publisher}" Version="1.0.0.0" ProcessorArchitecture="x64" />
+  <Properties><DisplayName>TestApp</DisplayName><PublisherDisplayName>Acme</PublisherDisplayName><Logo>Assets\StoreLogo.png</Logo></Properties>
+</Package>"#
+        );
+        let ct_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="xml" ContentType="application/xml" />
+  <Override PartName="/AppxManifest.xml" ContentType="application/vnd.ms-appx.manifest+xml" />
+  <Override PartName="/AppxBlockMap.xml" ContentType="application/vnd.ms-appx.blockmap+xml" />
+</Types>"#;
+        let bm_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<BlockMap xmlns="http://schemas.microsoft.com/appx/2010/blockmap" HashMethod="{blockmap_hash_method}"></BlockMap>"#
+        );
+
+        let alg = MsixDigestAlgorithm::Sha256;
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let mut buf = Cursor::new(Vec::<u8>::new());
+        {
+            let mut zw = ZipWriter::new(&mut buf);
+            zw.start_file("AppxManifest.xml", opts)?;
+            zw.write_all(manifest_xml.as_bytes())?;
+            zw.start_file("payload_1234.bin", opts)?;
+            zw.write_all(b"hello-msix")?;
+            zw.start_file("AppxBlockMap.xml", opts)?;
+            zw.write_all(bm_xml.as_bytes())?;
+            zw.start_file("[Content_Types].xml", opts)?;
+            zw.write_all(ct_xml.as_bytes())?;
+            zw.finish()?;
+        }
+
+        buf.seek(SeekFrom::Start(0))?;
+        let loc = crorust_common::CentralDirectoryLocator::new(&mut buf)?;
+        let raw_pre_sig = buf.into_inner();
+        let cd_start = loc.cd_start as usize;
+
+        let digests = AuthenticodeDigests {
+            algorithm: alg,
+            axci: None,
+            axbm: alg.hash_bytes(bm_xml.as_bytes()),
+            axct: alg.hash_bytes(ct_xml.as_bytes()),
+            axcd: alg.hash_bytes(&raw_pre_sig[cd_start..]),
+            axpc: alg.hash_bytes(&raw_pre_sig[..cd_start]),
+        };
+        let p7x = compute_authenticode_envelope(signer, &digests)?;
+
+        let mut out_cursor = Cursor::new(raw_pre_sig);
+        {
+            let mut zw = ZipWriter::new_append(&mut out_cursor)?;
+            zw.start_file("AppxSignature.p7x", opts)?;
+            zw.write_all(&p7x)?;
+            zw.finish()?;
+        }
+        std::fs::write(path, out_cursor.into_inner())?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_msix_authenticity_valid_publisher_and_ca() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let msix_path = dir.path().join("valid.msix");
+        let publisher = r#"CN=Test, O="Acme, Inc.", ST=WA, C=US"#;
+        let (ca_pem, leaf_kp) = build_ca_and_code_signing_leaf(&[
+            (&[2, 5, 4, 6], "US"),
+            (&[2, 5, 4, 8], "WA"),
+            (&[2, 5, 4, 10], "Acme, Inc."),
+            (&[2, 5, 4, 3], "Test"),
+        ])?;
+
+        build_signed_fixture_msix(
+            &msix_path,
+            publisher,
+            MsixDigestAlgorithm::Sha256.hash_method_uri(),
+            &leaf_kp,
+        )?;
+
+        let digests = verify_msix_integrity(&msix_path)?;
+        assert_eq!(digests.algorithm, MsixDigestAlgorithm::Sha256);
+
+        let policy = TrustPolicy::X509TrustStore {
+            roots_pem: vec![ca_pem],
+            check_time: Some(UNIX_EPOCH + Duration::from_secs(1_767_225_600)),
+            clock_skew: Duration::from_secs(60),
+            require_publisher_match: true,
+        };
+        let report = verify_msix_authenticity(&msix_path, &policy)?;
+        assert!(report.verified_integrity);
+        assert_eq!(report.trust_status, TrustStatus::Trusted);
+        assert_eq!(
+            report.signer.as_ref().map(|s| s.key_algorithm.as_str()),
+            Some("ECDSA")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_msix_authenticity_rejects_mismatched_publisher() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let msix_path = dir.path().join("mismatch_pub.msix");
+        let (ca_pem, leaf_kp) = build_ca_and_code_signing_leaf(&[
+            (&[2, 5, 4, 6], "US"),
+            (&[2, 5, 4, 8], "WA"),
+            (&[2, 5, 4, 10], "Acme, Inc."),
+            (&[2, 5, 4, 3], "Test"),
+        ])?;
+
+        build_signed_fixture_msix(
+            &msix_path,
+            r#"CN=Evil, O="Other Corp", ST=CA, C=US"#,
+            MsixDigestAlgorithm::Sha256.hash_method_uri(),
+            &leaf_kp,
+        )?;
+
+        let policy = TrustPolicy::X509TrustStore {
+            roots_pem: vec![ca_pem],
+            check_time: Some(UNIX_EPOCH + Duration::from_secs(1_767_225_600)),
+            clock_skew: Duration::from_secs(60),
+            require_publisher_match: true,
+        };
+        let err = verify_msix_authenticity(&msix_path, &policy).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("publisher mismatch"),
+            "unexpected error: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_msix_authenticity_rejects_untrusted_ca() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let msix_path = dir.path().join("untrusted_ca.msix");
+        let publisher = r#"CN=Test, O="Acme, Inc.", ST=WA, C=US"#;
+        let (_ca_pem, leaf_kp) = build_ca_and_code_signing_leaf(&[
+            (&[2, 5, 4, 6], "US"),
+            (&[2, 5, 4, 8], "WA"),
+            (&[2, 5, 4, 10], "Acme, Inc."),
+            (&[2, 5, 4, 3], "Test"),
+        ])?;
+
+        build_signed_fixture_msix(
+            &msix_path,
+            publisher,
+            MsixDigestAlgorithm::Sha256.hash_method_uri(),
+            &leaf_kp,
+        )?;
+
+        // Trust store contains an unrelated cert, not the signing CA.
+        let unrelated_root = pem_block(
+            "CERTIFICATE",
+            IdentityKeypair::test_ecdsa_p384_identity().leaf_certificate_der(),
+        )
+        .into_bytes();
+        let policy = TrustPolicy::X509TrustStore {
+            roots_pem: vec![unrelated_root],
+            check_time: Some(UNIX_EPOCH + Duration::from_secs(1_767_225_600)),
+            clock_skew: Duration::from_secs(60),
+            require_publisher_match: true,
+        };
+        assert!(verify_msix_authenticity(&msix_path, &policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_msix_integrity_rejects_duplicate_zip_entry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let msix_path = dir.path().join("dup_entry.msix");
+        let publisher = r#"CN=Test, O="Acme, Inc.", ST=WA, C=US"#;
+        let (ca_pem, leaf_kp) = build_ca_and_code_signing_leaf(&[
+            (&[2, 5, 4, 6], "US"),
+            (&[2, 5, 4, 8], "WA"),
+            (&[2, 5, 4, 10], "Acme, Inc."),
+            (&[2, 5, 4, 3], "Test"),
+        ])?;
+
+        build_signed_fixture_msix(
+            &msix_path,
+            publisher,
+            MsixDigestAlgorithm::Sha256.hash_method_uri(),
+            &leaf_kp,
+        )?;
+
+        // Rename `payload_1234.bin` (16 bytes) in the Central Directory to `AppxManifest.xml` (16 bytes)
+        // so the Central Directory contains a duplicate entry name.
+        let mut raw = std::fs::read(&msix_path)?;
+        let mut cursor = Cursor::new(&raw);
+        let loc = crorust_common::CentralDirectoryLocator::new(&mut cursor)?;
+        let cd_start = loc.cd_start as usize;
+        let cd_end = cd_start + loc.cd_size as usize;
+        let needle = b"payload_1234.bin";
+        let rel_idx = raw[cd_start..cd_end]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("payload_1234.bin in Central Directory");
+        raw[cd_start + rel_idx..cd_start + rel_idx + needle.len()]
+            .copy_from_slice(b"AppxManifest.xml");
+        std::fs::write(&msix_path, &raw)?;
+
+        let err = verify_msix_integrity(&msix_path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("duplicate ZIP entry"),
+            "unexpected error: {err:#}"
+        );
+
+        let policy = TrustPolicy::X509TrustStore {
+            roots_pem: vec![ca_pem],
+            check_time: Some(UNIX_EPOCH + Duration::from_secs(1_767_225_600)),
+            clock_skew: Duration::from_secs(60),
+            require_publisher_match: true,
+        };
+        assert!(verify_msix_authenticity(&msix_path, &policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_msix_integrity_rejects_blockmap_hash_method_mismatch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let msix_path = dir.path().join("hash_method_mismatch.msix");
+        let publisher = r#"CN=Test, O="Acme, Inc.", ST=WA, C=US"#;
+        let (ca_pem, leaf_kp) = build_ca_and_code_signing_leaf(&[
+            (&[2, 5, 4, 6], "US"),
+            (&[2, 5, 4, 8], "WA"),
+            (&[2, 5, 4, 10], "Acme, Inc."),
+            (&[2, 5, 4, 3], "Test"),
+        ])?;
+
+        // Sign with SHA-256 while AppxBlockMap.xml declares SHA-384 HashMethod.
+        build_signed_fixture_msix(
+            &msix_path,
+            publisher,
+            MsixDigestAlgorithm::Sha384.hash_method_uri(),
+            &leaf_kp,
+        )?;
+
+        let err = verify_msix_integrity(&msix_path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("HashMethod"),
+            "unexpected error: {err:#}"
+        );
+
+        let policy = TrustPolicy::X509TrustStore {
+            roots_pem: vec![ca_pem],
+            check_time: Some(UNIX_EPOCH + Duration::from_secs(1_767_225_600)),
+            clock_skew: Duration::from_secs(60),
+            require_publisher_match: true,
+        };
+        assert!(verify_msix_authenticity(&msix_path, &policy).is_err());
+        Ok(())
+    }
 }

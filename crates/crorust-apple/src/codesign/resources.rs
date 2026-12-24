@@ -10,6 +10,7 @@
 //!   (never `hash2`).
 
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 use std::collections::BTreeMap;
@@ -22,7 +23,7 @@ const RESOURCE_HASH_BUF_SIZE: usize = 64 * 1024;
 
 /// Streams `path` in 64 KiB chunks, updating both SHA-1 and SHA-256 in a single pass
 /// so peak RAM stays flat even for multi-hundred-MiB bundle assets.
-fn hash_file_sha1_and_sha256(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn hash_file_sha1_and_sha256(path: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut file = File::open(path)
         .with_context(|| format!("Failed opening bundle resource {}", path.display()))?;
     let mut sha1 = Sha1::new();
@@ -130,6 +131,21 @@ pub fn build_code_resources_xml(
 
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
+    // Hash all regular resource files in parallel into a deterministic BTreeMap before
+    // assembling the plist dictionaries in sorted `entries` order.
+    let mut file_hashes: BTreeMap<String, (Vec<u8>, Vec<u8>)> = entries
+        .par_iter()
+        .filter(|(rel, _, file_type)| {
+            !nested_by_path.contains_key(rel.as_str())
+                && !file_type.is_symlink()
+                && file_type.is_file()
+        })
+        .map(|(rel, path, _)| {
+            let hashes = hash_file_sha1_and_sha256(path)?;
+            Ok((rel.clone(), hashes))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+
     for (rel, path, file_type) in entries {
         // 1. Nested signed code (directory bundle or standalone Mach-O dylib/helper)
         if let Some(seal) = nested_by_path.get(rel.as_str()) {
@@ -158,9 +174,11 @@ pub fn build_code_resources_xml(
             continue;
         }
 
-        // 3. Regular files -> hash SHA-1 + SHA-256.
+        // 3. Regular files -> consume precomputed SHA-1 + SHA-256 digests in sorted order.
         if file_type.is_file() {
-            let (sha1_hash, sha256_hash) = hash_file_sha1_and_sha256(&path)?;
+            let (sha1_hash, sha256_hash) = file_hashes
+                .remove(&rel)
+                .with_context(|| format!("Missing precomputed hash for `{rel}`"))?;
 
             // v1 `files` records Resources/ entries (and version.plist) with SHA-1 when
             // the bundle has a Resources/ directory, matching canonical_rules_v1_for_bundle.

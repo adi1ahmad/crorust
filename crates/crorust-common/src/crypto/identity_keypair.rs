@@ -794,7 +794,7 @@ impl std::fmt::Debug for IdentityKeypair {
     }
 }
 
-pub(crate) fn format_x509_name_rfc4514(name: &rasn_pkix::Name) -> String {
+pub fn format_x509_name_rfc4514(name: &rasn_pkix::Name) -> String {
     let rasn_pkix::Name::RdnSequence(rdns) = name;
     let mut parts = Vec::new();
     // RFC 4514 & Windows CertNameToStr list RDNs from most-specific (CN) to least-specific (C).
@@ -809,6 +809,10 @@ pub(crate) fn format_x509_name_rfc4514(name: &rasn_pkix::Name) -> String {
                 [2, 5, 4, 7] => "L".to_string(),
                 [2, 5, 4, 8] => "S".to_string(),
                 [2, 5, 4, 6] => "C".to_string(),
+                [2, 5, 4, 5] => "SERIALNUMBER".to_string(),
+                [2, 5, 4, 9] => "STREET".to_string(),
+                [0, 9, 2342, 19200300, 100, 1, 25] => "DC".to_string(),
+                [1, 2, 840, 113549, 1, 9, 1] => "E".to_string(),
                 other => other
                     .iter()
                     .map(ToString::to_string)
@@ -816,13 +820,176 @@ pub(crate) fn format_x509_name_rfc4514(name: &rasn_pkix::Name) -> String {
                     .join("."),
             };
             let attr_val = decode_x509_directory_string(atv.value.as_bytes());
-            rdn_attrs.push(format!("{attr_key}={attr_val}"));
+            let escaped_val = escape_rfc4514_value(&attr_val);
+            rdn_attrs.push(format!("{attr_key}={escaped_val}"));
         }
         if !rdn_attrs.is_empty() {
             parts.push(rdn_attrs.join("+"));
         }
     }
     parts.join(", ")
+}
+
+fn escape_rfc4514_value(val: &str) -> String {
+    let chars: Vec<char> = val.chars().collect();
+    let len = chars.len();
+    let mut out = String::with_capacity(val.len());
+    for (i, &c) in chars.iter().enumerate() {
+        let is_leading_special = i == 0 && (c == ' ' || c == '#');
+        let is_trailing_space = i + 1 == len && c == ' ';
+        let is_always_escaped = matches!(c, ',' | '+' | '"' | '\\' | '<' | '>' | ';');
+        if is_leading_special || is_trailing_space || is_always_escaped {
+            out.push('\\');
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub fn extract_x509_name_rdns(name: &rasn_pkix::Name) -> Vec<Vec<(Vec<u32>, String)>> {
+    let rasn_pkix::Name::RdnSequence(rdns) = name;
+    let mut out = Vec::new();
+    for rdn in rdns.iter().rev() {
+        let mut attrs = Vec::new();
+        for atv in rdn.to_vec() {
+            let oid = atv.r#type.as_ref().to_vec();
+            let val = decode_x509_directory_string(atv.value.as_bytes());
+            attrs.push((oid, val));
+        }
+        if !attrs.is_empty() {
+            out.push(attrs);
+        }
+    }
+    out
+}
+
+pub type X509RdnSequence = Vec<Vec<(Vec<u32>, String)>>;
+
+#[allow(clippy::type_complexity)]
+pub fn parse_rfc4514_dn_to_rdns(dn: &str) -> Result<X509RdnSequence> {
+    let trimmed = dn.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rdn_strs = split_rfc4514_unescaped(trimmed, ',')?;
+    let mut rdns = Vec::with_capacity(rdn_strs.len());
+    for rdn_str in rdn_strs {
+        let atv_strs = split_rfc4514_unescaped(rdn_str.trim(), '+')?;
+        let mut attrs = Vec::with_capacity(atv_strs.len());
+        for atv_str in atv_strs {
+            let (raw_key, raw_val) = atv_str.split_once('=').with_context(|| {
+                format!("Invalid RFC 4514 RDN attribute (missing '='): {atv_str}")
+            })?;
+            let oid = rfc4514_attr_name_to_oid(raw_key.trim())?;
+            let val = unescape_rfc4514_value(raw_val.trim())?;
+            attrs.push((oid, val));
+        }
+        rdns.push(attrs);
+    }
+    Ok(rdns)
+}
+
+fn split_rfc4514_unescaped(input: &str, delim: char) -> Result<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && ch == delim {
+            parts.push(&input[start..idx]);
+            start = idx + ch.len_utf8();
+        }
+    }
+    anyhow::ensure!(!escaped, "Trailing backslash in RFC 4514 DN: {input}");
+    anyhow::ensure!(!in_quotes, "Unterminated quote in RFC 4514 DN: {input}");
+    parts.push(&input[start..]);
+    Ok(parts)
+}
+
+fn rfc4514_attr_name_to_oid(name: &str) -> Result<Vec<u32>> {
+    match name.to_ascii_uppercase().as_str() {
+        "CN" => Ok(vec![2, 5, 4, 3]),
+        "O" => Ok(vec![2, 5, 4, 10]),
+        "OU" => Ok(vec![2, 5, 4, 11]),
+        "L" => Ok(vec![2, 5, 4, 7]),
+        "ST" | "S" => Ok(vec![2, 5, 4, 8]),
+        "C" => Ok(vec![2, 5, 4, 6]),
+        "SERIALNUMBER" => Ok(vec![2, 5, 4, 5]),
+        "STREET" => Ok(vec![2, 5, 4, 9]),
+        "DC" => Ok(vec![0, 9, 2342, 19200300, 100, 1, 25]),
+        "E" | "EMAILADDRESS" => Ok(vec![1, 2, 840, 113549, 1, 9, 1]),
+        other => {
+            let mut arcs = Vec::new();
+            for part in other.split('.') {
+                let arc: u32 = part.parse().with_context(|| {
+                    format!("Unsupported RFC 4514 attribute name or OID: {name}")
+                })?;
+                arcs.push(arc);
+            }
+            anyhow::ensure!(arcs.len() >= 2, "Invalid OID in RFC 4514 DN: {name}");
+            Ok(arcs)
+        }
+    }
+}
+
+fn unescape_rfc4514_value(raw: &str) -> Result<String> {
+    let inner = if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let next = chars
+                .next()
+                .context("Trailing backslash in RFC 4514 attribute value")?;
+            if next.is_ascii_hexdigit() {
+                if let Some(&second) = chars.peek() {
+                    if second.is_ascii_hexdigit() {
+                        let mut hex_bytes =
+                            vec![u8::from_str_radix(&format!("{next}{second}"), 16)?];
+                        chars.next();
+                        while chars.peek() == Some(&'\\') {
+                            let mut lookahead = chars.clone();
+                            lookahead.next();
+                            if let (Some(h1), Some(h2)) = (lookahead.next(), lookahead.next()) {
+                                if h1.is_ascii_hexdigit() && h2.is_ascii_hexdigit() {
+                                    chars.next();
+                                    chars.next();
+                                    chars.next();
+                                    hex_bytes.push(u8::from_str_radix(&format!("{h1}{h2}"), 16)?);
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        out.push_str(&String::from_utf8_lossy(&hex_bytes));
+                        continue;
+                    }
+                }
+            }
+            out.push(next);
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
 }
 
 fn decode_x509_directory_string(der: &[u8]) -> String {
@@ -837,6 +1004,12 @@ fn decode_x509_directory_string(der: &[u8]) -> String {
     }
     if let Ok(s) = rasn::der::decode::<rasn::types::BmpString>(der) {
         return String::from_utf16_lossy(&s);
+    }
+    // TeletexString (T61String, tag 0x14)
+    if der.first() == Some(&0x14) {
+        if let Ok(inner) = strip_der_tlv_header(der) {
+            return String::from_utf8_lossy(inner).into_owned();
+        }
     }
     if der.len() >= 2 && (der[1] as usize) + 2 == der.len() {
         return String::from_utf8_lossy(&der[2..]).into_owned();
@@ -1066,6 +1239,38 @@ mod tests {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_rfc4514_dn_parsing_and_escaping_matches_x509_name_rdns() -> Result<()> {
+        use crate::crypto::tsa::encode_oid_der;
+
+        let build_atv = |oid: &[u32], val: &str| -> Result<Vec<u8>> {
+            let mut body = encode_oid_der(oid)?;
+            body.extend_from_slice(&encode_der_tlv(0x0C, val.as_bytes()));
+            Ok(encode_der_tlv(0x31, &encode_der_tlv(0x30, &body)))
+        };
+
+        let mut seq_body = Vec::new();
+        // Least-specific to most-specific in X.509 DER: C=US, S=WA, O=Acme, Inc., CN=App
+        seq_body.extend_from_slice(&build_atv(&[2, 5, 4, 6], "US")?);
+        seq_body.extend_from_slice(&build_atv(&[2, 5, 4, 8], "WA")?);
+        seq_body.extend_from_slice(&build_atv(&[2, 5, 4, 10], "Acme, Inc.")?);
+        seq_body.extend_from_slice(&build_atv(&[2, 5, 4, 3], "App")?);
+        let name_der = encode_der_tlv(0x30, &seq_body);
+
+        let name: rasn_pkix::Name = rasn::der::decode(&name_der)
+            .map_err(|err| anyhow::anyhow!("Failed decoding test X.509 Name: {err}"))?;
+
+        let formatted = format_x509_name_rfc4514(&name);
+        assert_eq!(formatted, "CN=App, O=Acme\\, Inc., S=WA, C=US");
+
+        let extracted = extract_x509_name_rdns(&name);
+        let parsed_quoted = parse_rfc4514_dn_to_rdns("CN=App, O=\"Acme, Inc.\", ST=WA, C=US")?;
+        let parsed_escaped = parse_rfc4514_dn_to_rdns(&formatted)?;
+        assert_eq!(parsed_quoted, extracted);
+        assert_eq!(parsed_escaped, extracted);
         Ok(())
     }
 }

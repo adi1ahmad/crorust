@@ -1,12 +1,23 @@
-use crate::crypto::cms::{encode_der_tlv, strip_der_tlv_header};
-use crate::crypto::identity_keypair::split_next_der_tlv;
+use crate::crypto::cms::{
+    encode_der_tlv, extract_signed_attr_values, strip_der_tlv_header,
+    verify_cms_signed_data_detailed,
+};
+use crate::crypto::identity_keypair::{parse_x509_time_unix, split_next_der_tlv};
+use crate::crypto::trust::{
+    parse_extended_key_usage, verify_x509_chain, TrustPolicy, VerifiedTimestamp,
+};
 use anyhow::{bail, Context, Result};
+use rasn_pkix::Certificate;
 use ring::rand::{SecureRandom, SystemRandom};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 pub const OID_SHA256: &[u32] = &[2, 16, 840, 1, 101, 3, 4, 2, 1];
 pub const OID_SHA384: &[u32] = &[2, 16, 840, 1, 101, 3, 4, 2, 2];
 pub const OID_SHA512: &[u32] = &[2, 16, 840, 1, 101, 3, 4, 2, 3];
+pub const OID_ID_CT_TST_INFO: &[u32] = &[1, 2, 840, 113549, 1, 9, 16, 1, 4];
+pub const OID_EKU_TIME_STAMPING: &[u32] = &[1, 3, 6, 1, 5, 5, 7, 3, 8];
+pub const OID_ESS_SIGNING_CERT: &[u32] = &[1, 2, 840, 113549, 1, 9, 16, 2, 12];
+pub const OID_ESS_SIGNING_CERT_V2: &[u32] = &[1, 2, 840, 113549, 1, 9, 16, 2, 47];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimestampAttrOid {
@@ -172,7 +183,7 @@ pub fn parse_and_verify_timestamp_response(
 
     // Extract TSTInfo from ContentInfo -> SignedData -> encapContentInfo -> eContent (OCTET STRING)
     let tst_info_der = extract_tst_info_from_token(tst_content_info_tlv)?;
-    verify_tst_info(&tst_info_der, expected_digest, safe_nonce)?;
+    let _ = verify_tst_info(&tst_info_der, expected_digest, safe_nonce)?;
 
     Ok(tst_content_info_tlv.to_vec())
 }
@@ -192,7 +203,14 @@ fn extract_tst_info_from_token(content_info_der: &[u8]) -> Result<Vec<u8>> {
     let (_digest_algs, sd_rest) = split_next_der_tlv(sd_rest)?;
     let (encap_ci_tlv, _) = split_next_der_tlv(sd_rest)?;
     let encap_body = strip_der_tlv_header(encap_ci_tlv)?;
-    let (_econtent_type, encap_rest) = split_next_der_tlv(encap_body)?;
+    let (econtent_type_tlv, encap_rest) = split_next_der_tlv(encap_body)?;
+    let econtent_type = rasn::der::decode::<rasn::types::ObjectIdentifier>(econtent_type_tlv)
+        .map_err(|err| anyhow::anyhow!("Failed decoding TimeStampToken eContentType OID: {err}"))?;
+    anyhow::ensure!(
+        econtent_type.as_ref() == OID_ID_CT_TST_INFO,
+        "TimeStampToken eContentType {:?} is not id-ct-TSTInfo",
+        econtent_type.as_ref()
+    );
     anyhow::ensure!(
         !encap_rest.is_empty(),
         "TimeStampToken SignedData.encapContentInfo missing eContent"
@@ -211,7 +229,25 @@ fn extract_tst_info_from_token(content_info_der: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-fn verify_tst_info(tst_info_der: &[u8], expected_digest: &[u8], expected_nonce: u64) -> Result<()> {
+fn verify_tst_info(
+    tst_info_der: &[u8],
+    expected_digest: &[u8],
+    expected_nonce: u64,
+) -> Result<(String, i64)> {
+    verify_tst_info_inner(
+        tst_info_der,
+        Some(expected_digest),
+        None,
+        Some(expected_nonce),
+    )
+}
+
+fn verify_tst_info_inner(
+    tst_info_der: &[u8],
+    expected_digest: Option<&[u8]>,
+    expected_signature_bytes: Option<&[u8]>,
+    expected_nonce: Option<u64>,
+) -> Result<(String, i64)> {
     anyhow::ensure!(
         tst_info_der.first() == Some(&0x30),
         "TSTInfo must be a DER SEQUENCE"
@@ -223,13 +259,26 @@ fn verify_tst_info(tst_info_der: &[u8], expected_digest: &[u8], expected_nonce: 
     //   messageImprint MessageImprint (SEQUENCE),
     //   serialNumber INTEGER,
     //   genTime GeneralizedTime,
-    //   accuracy Accuracy OPTIONAL (SEQUENCE),
-    //   ordering BOOLEAN DEFAULT FALSE,
-    //   nonce INTEGER OPTIONAL,
-    //   ...
+    //   accuracy Accuracy OPTIONAL (SEQUENCE 0x30),
+    //   ordering BOOLEAN DEFAULT FALSE (0x01),
+    //   nonce INTEGER OPTIONAL (0x02),
+    //   tsa [0] GeneralName OPTIONAL (0xA0),
+    //   extensions [1] IMPLICIT Extensions OPTIONAL (0xA1)
     // }
-    let (_version, rest) = split_next_der_tlv(body)?;
-    let (_policy, rest) = split_next_der_tlv(rest)?;
+    let (version_tlv, rest) = split_next_der_tlv(body)?;
+    let version = decode_u64_integer_der(version_tlv)?;
+    anyhow::ensure!(version == 1, "TSTInfo.version must be 1, got {version}");
+
+    let (policy_tlv, rest) = split_next_der_tlv(rest)?;
+    let policy_parsed = rasn::der::decode::<rasn::types::ObjectIdentifier>(policy_tlv)
+        .map_err(|err| anyhow::anyhow!("Failed decoding TSTInfo.policy OID: {err}"))?;
+    let policy_oid = policy_parsed
+        .as_ref()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(".");
+
     let (imprint_tlv, rest) = split_next_der_tlv(rest)?;
 
     // Verify messageImprint.hashAlgorithm OID and messageImprint.hashedMessage
@@ -241,18 +290,8 @@ fn verify_tst_info(tst_info_der: &[u8], expected_digest: &[u8], expected_nonce: 
     );
     let hash_alg_body = strip_der_tlv_header(hash_alg_tlv)?;
     let (hash_oid_tlv, _) = split_next_der_tlv(hash_alg_body)?;
-    let expected_oid = match expected_digest.len() {
-        32 => OID_SHA256,
-        48 => OID_SHA384,
-        64 => OID_SHA512,
-        len => bail!("Unsupported expected TSA digest length: {len} bytes"),
-    };
-    let expected_oid_der = encode_oid_der(expected_oid)?;
-    anyhow::ensure!(
-        hash_oid_tlv == expected_oid_der.as_slice(),
-        "TSTInfo.messageImprint.hashAlgorithm OID mismatch for {}-byte digest",
-        expected_digest.len()
-    );
+    let hash_oid = rasn::der::decode::<rasn::types::ObjectIdentifier>(hash_oid_tlv)
+        .map_err(|err| anyhow::anyhow!("Failed decoding TSTInfo hashAlgorithm OID: {err}"))?;
 
     let (hashed_msg_tlv, _) = split_next_der_tlv(imprint_rest)?;
     anyhow::ensure!(
@@ -260,33 +299,243 @@ fn verify_tst_info(tst_info_der: &[u8], expected_digest: &[u8], expected_nonce: 
         "TSTInfo.messageImprint.hashedMessage must be an OCTET STRING"
     );
     let actual_digest = strip_der_tlv_header(hashed_msg_tlv)?;
-    anyhow::ensure!(
-        actual_digest == expected_digest,
-        "TSTInfo.messageImprint digest mismatch (replay or corrupted TSA response)"
-    );
 
-    // Skip serialNumber (INTEGER) and genTime (GeneralizedTime)
+    if let Some(exp_digest) = expected_digest {
+        let expected_oid = match exp_digest.len() {
+            32 => OID_SHA256,
+            48 => OID_SHA384,
+            64 => OID_SHA512,
+            len => bail!("Unsupported expected TSA digest length: {len} bytes"),
+        };
+        let expected_oid_der = encode_oid_der(expected_oid)?;
+        anyhow::ensure!(
+            hash_oid_tlv == expected_oid_der.as_slice(),
+            "TSTInfo.messageImprint.hashAlgorithm OID mismatch for {}-byte digest",
+            exp_digest.len()
+        );
+        anyhow::ensure!(
+            actual_digest == exp_digest,
+            "TSTInfo.messageImprint digest mismatch (replay or corrupted TSA response)"
+        );
+    } else if let Some(sig_bytes) = expected_signature_bytes {
+        let computed = match hash_oid.as_ref() {
+            OID_SHA256 => Sha256::digest(sig_bytes).to_vec(),
+            OID_SHA384 => Sha384::digest(sig_bytes).to_vec(),
+            OID_SHA512 => Sha512::digest(sig_bytes).to_vec(),
+            other => bail!("Unsupported TSTInfo.messageImprint.hashAlgorithm OID: {other:?}"),
+        };
+        anyhow::ensure!(
+            actual_digest == computed.as_slice(),
+            "TSTInfo.messageImprint digest mismatch against signer signature"
+        );
+    }
+
+    // serialNumber (INTEGER) and genTime (GeneralizedTime)
     let (_serial, rest) = split_next_der_tlv(rest)?;
-    let (_gen_time, mut rest) = split_next_der_tlv(rest)?;
+    let (gen_time_tlv, mut rest) = split_next_der_tlv(rest)?;
+    anyhow::ensure!(
+        gen_time_tlv.first() == Some(&0x18),
+        "TSTInfo.genTime must be GeneralizedTime (tag 0x18)"
+    );
+    let gen_time = rasn::der::decode::<rasn::types::GeneralizedTime>(gen_time_tlv)
+        .map_err(|err| anyhow::anyhow!("Failed decoding TSTInfo.genTime: {err}"))?;
+    let gen_time_unix = gen_time.timestamp();
 
-    // Scan remaining optional fields for INTEGER (nonce)
+    // Strict RFC 3161 §2.4.2 optional field order:
+    // accuracy (0x30) -> ordering (0x01) -> nonce (0x02) -> tsa (0xA0) -> extensions (0xA1)
     let mut found_nonce: Option<u64> = None;
+    let mut min_stage = 0u8;
     while !rest.is_empty() {
         let (tlv, next) = split_next_der_tlv(rest)?;
         rest = next;
-        if tlv.first() == Some(&0x02) {
-            found_nonce = Some(decode_u64_integer_der(tlv)?);
-            break;
-        }
+        let tag = tlv[0];
+        let stage = match tag {
+            0x30 => 1, // accuracy
+            0x01 => 2, // ordering
+            0x02 => {
+                found_nonce = Some(decode_u64_integer_der(tlv)?);
+                3 // nonce
+            }
+            0xA0 => 4, // tsa
+            0xA1 => 5, // extensions
+            other => bail!("Unexpected tag 0x{other:02x} in TSTInfo optional fields"),
+        };
+        anyhow::ensure!(
+            stage > min_stage,
+            "Out-of-order or duplicate optional field (tag 0x{tag:02x}) in TSTInfo"
+        );
+        min_stage = stage;
     }
 
-    let actual_nonce =
-        found_nonce.context("TSTInfo missing required nonce for replay protection")?;
+    if let Some(exp_nonce) = expected_nonce {
+        let actual_nonce =
+            found_nonce.context("TSTInfo missing required nonce for replay protection")?;
+        anyhow::ensure!(
+            actual_nonce == exp_nonce,
+            "TSTInfo nonce mismatch: expected {exp_nonce}, got {actual_nonce}"
+        );
+    }
+
+    Ok((policy_oid, gen_time_unix))
+}
+
+/// Cryptographically verifies an RFC 3161 `TimeStampToken` (`ContentInfo` DER) against the
+/// outer signature bytes, ESS `SigningCertificate` / `SigningCertificateV2` binding, TSA
+/// `id-kp-timeStamping` EKU, `genTime` within the TSA leaf certificate validity window, and
+/// the caller's [`TrustPolicy`].
+pub fn verify_tsa_token(
+    token_der: &[u8],
+    expected_signature_bytes: &[u8],
+    expected_nonce: Option<u64>,
+    policy: &TrustPolicy,
+) -> Result<VerifiedTimestamp> {
+    let verified_cms = match verify_cms_signed_data_detailed(token_der, None, false) {
+        Ok(v) => v,
+        Err(strict_err) => verify_cms_signed_data_detailed(token_der, None, true)
+            .map_err(|_| strict_err.context("TimeStampToken CMS signature verification failed"))?,
+    };
+
+    let tst_info_der = extract_tst_info_from_token(token_der)?;
+    let (policy_oid, gen_time_unix) = verify_tst_info_inner(
+        &tst_info_der,
+        None,
+        Some(expected_signature_bytes),
+        expected_nonce,
+    )?;
+
+    // Validate ESS SigningCertificate / SigningCertificateV2 binding in signedAttrs
+    let signed_attrs_der = verified_cms
+        .signed_attrs_der
+        .as_deref()
+        .context("TimeStampToken SignerInfo missing signedAttrs for ESS certificate binding")?;
+    verify_ess_signing_cert_binding(signed_attrs_der, &verified_cms.cert_der)?;
+
+    // Validate TSA certificate EKU (id-kp-timeStamping, critical per RFC 3161 §2.3) and genTime window
+    let tsa_cert = rasn::der::decode::<Certificate>(&verified_cms.cert_der)
+        .map_err(|err| anyhow::anyhow!("Failed decoding TSA leaf certificate: {err}"))?;
+    let (ekus, is_critical) = parse_extended_key_usage(&tsa_cert)?
+        .context("TSA certificate missing required ExtendedKeyUsage extension")?;
     anyhow::ensure!(
-        actual_nonce == expected_nonce,
-        "TSTInfo nonce mismatch: expected {expected_nonce}, got {actual_nonce}"
+        is_critical,
+        "TSA certificate ExtendedKeyUsage extension must be marked critical per RFC 3161 §2.3"
     );
-    Ok(())
+    anyhow::ensure!(
+        ekus.iter()
+            .any(|oid| oid.as_slice() == OID_EKU_TIME_STAMPING),
+        "TSA certificate ExtendedKeyUsage does not include id-kp-timeStamping (1.3.6.1.5.5.7.3.8)"
+    );
+
+    let not_before = parse_x509_time_unix(&tsa_cert.tbs_certificate.validity.not_before)?;
+    let not_after = parse_x509_time_unix(&tsa_cert.tbs_certificate.validity.not_after)?;
+    anyhow::ensure!(
+        gen_time_unix >= not_before && gen_time_unix <= not_after,
+        "TSTInfo.genTime ({gen_time_unix}) is outside TSA certificate validity window ({not_before}..={not_after})"
+    );
+
+    let tsa_trusted = match policy {
+        TrustPolicy::X509TrustStore {
+            roots_pem,
+            check_time,
+            clock_skew,
+            ..
+        } => {
+            let intermediates: Vec<Vec<u8>> = verified_cms
+                .chain_der
+                .iter()
+                .filter(|c| c.as_slice() != verified_cms.cert_der.as_slice())
+                .cloned()
+                .collect();
+            verify_x509_chain(
+                &verified_cms.cert_der,
+                &intermediates,
+                roots_pem,
+                Some(OID_EKU_TIME_STAMPING),
+                *check_time,
+                *clock_skew,
+                true,
+            )?;
+            true
+        }
+        TrustPolicy::PinnedFingerprints(fps) => {
+            let leaf_fp = hex::encode(Sha256::digest(&verified_cms.cert_der));
+            fps.iter().any(|fp| fp.eq_ignore_ascii_case(&leaf_fp))
+        }
+        TrustPolicy::IntegrityOnly | TrustPolicy::PinnedOpenPgpKeys { .. } => false,
+    };
+
+    Ok(VerifiedTimestamp {
+        gen_time_unix,
+        policy_oid,
+        tsa_subject: verified_cms.subject_dn,
+        tsa_trusted,
+    })
+}
+
+fn verify_ess_signing_cert_binding(signed_attrs_der: &[u8], cert_der: &[u8]) -> Result<()> {
+    let v2_vals = extract_signed_attr_values(signed_attrs_der, OID_ESS_SIGNING_CERT_V2)?;
+    if let Some(sc_v2_tlv) = v2_vals.first() {
+        // SigningCertificateV2 ::= SEQUENCE { certs SEQUENCE OF ESSCertIDv2, ... }
+        let sc_body = strip_der_tlv_header(sc_v2_tlv)?;
+        let (certs_seq_tlv, _) = split_next_der_tlv(sc_body)?;
+        let certs_body = strip_der_tlv_header(certs_seq_tlv)?;
+        let (ess_id_tlv, _) = split_next_der_tlv(certs_body)?;
+        let ess_id_body = strip_der_tlv_header(ess_id_tlv)?;
+        let (first_tlv, rest) = split_next_der_tlv(ess_id_body)?;
+        let (hash_oid, cert_hash_tlv) = if first_tlv.first() == Some(&0x30) {
+            let alg_body = strip_der_tlv_header(first_tlv)?;
+            let (oid_tlv, _) = split_next_der_tlv(alg_body)?;
+            let oid =
+                rasn::der::decode::<rasn::types::ObjectIdentifier>(oid_tlv).map_err(|err| {
+                    anyhow::anyhow!("Failed decoding ESSCertIDv2 hashAlgorithm: {err}")
+                })?;
+            let (hash_tlv, _) = split_next_der_tlv(rest)?;
+            (oid.as_ref().to_vec(), hash_tlv)
+        } else {
+            (OID_SHA256.to_vec(), first_tlv)
+        };
+        anyhow::ensure!(
+            cert_hash_tlv.first() == Some(&0x04),
+            "ESSCertIDv2.certHash must be OCTET STRING"
+        );
+        let expected_hash = strip_der_tlv_header(cert_hash_tlv)?;
+        let actual_hash = match hash_oid.as_slice() {
+            OID_SHA256 => Sha256::digest(cert_der).to_vec(),
+            OID_SHA384 => Sha384::digest(cert_der).to_vec(),
+            OID_SHA512 => Sha512::digest(cert_der).to_vec(),
+            other => bail!("Unsupported ESSCertIDv2 hashAlgorithm OID: {other:?}"),
+        };
+        anyhow::ensure!(
+            actual_hash.as_slice() == expected_hash,
+            "ESS SigningCertificateV2 certHash mismatch against TSA leaf certificate"
+        );
+        return Ok(());
+    }
+
+    let v1_vals = extract_signed_attr_values(signed_attrs_der, OID_ESS_SIGNING_CERT)?;
+    if let Some(sc_v1_tlv) = v1_vals.first() {
+        // SigningCertificate ::= SEQUENCE { certs SEQUENCE OF ESSCertID, ... }
+        let sc_body = strip_der_tlv_header(sc_v1_tlv)?;
+        let (certs_seq_tlv, _) = split_next_der_tlv(sc_body)?;
+        let certs_body = strip_der_tlv_header(certs_seq_tlv)?;
+        let (ess_id_tlv, _) = split_next_der_tlv(certs_body)?;
+        let ess_id_body = strip_der_tlv_header(ess_id_tlv)?;
+        let (cert_hash_tlv, _) = split_next_der_tlv(ess_id_body)?;
+        anyhow::ensure!(
+            cert_hash_tlv.first() == Some(&0x04),
+            "ESSCertID.certHash must be OCTET STRING"
+        );
+        let expected_hash = strip_der_tlv_header(cert_hash_tlv)?;
+        let actual_sha1 = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, cert_der);
+        anyhow::ensure!(
+            actual_sha1.as_ref() == expected_hash,
+            "ESS SigningCertificate (SHA-1) certHash mismatch against TSA leaf certificate"
+        );
+        return Ok(());
+    }
+
+    bail!(
+        "TimeStampToken signedAttrs missing required ESS SigningCertificate / SigningCertificateV2"
+    )
 }
 
 /// Generates a random positive 63-bit nonce, builds a SHA-256 `TimeStampReq` over
@@ -600,6 +849,205 @@ mod tests {
             err.to_string().contains("hashAlgorithm OID mismatch"),
             "unexpected error: {err:#}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_cr06_verify_tsa_token_chain_eku_ess_gentime_and_tst_order() -> Result<()> {
+        use crate::crypto::cms::{
+            encode_cms_attribute, CmsContentMode, CmsSignedDataBuilder, RsaCmsSigOidMode,
+        };
+        use crate::crypto::identity_keypair::{IdentityKeypair, SigningKeyAlgorithm};
+        use crate::crypto::trust::test_pki::{
+            build_signed_x509_cert, encode_extension, encode_x509_name_cn,
+            generate_p256_pkcs8_and_spki,
+        };
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let (ca_key, ca_spki) = generate_p256_pkcs8_and_spki()?;
+        let (tsa_key, tsa_spki) = generate_p256_pkcs8_and_spki()?;
+        let ca_name = encode_x509_name_cn("CroRust Test TSA Root")?;
+        let tsa_name = encode_x509_name_cn("CroRust Test TSA")?;
+
+        let bc_ca = encode_extension(
+            &[2, 5, 29, 19],
+            true,
+            &encode_der_tlv(0x30, &[0x01, 0x01, 0xFF]),
+        )?;
+        let ku_ca = encode_extension(&[2, 5, 29, 15], true, &encode_der_tlv(0x03, &[0x02, 0x04]))?;
+        let ca_der = build_signed_x509_cert(
+            1,
+            &ca_name,
+            &ca_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &ca_spki,
+            &[bc_ca, ku_ca],
+            &ca_key,
+        )?;
+        let ca_pem = pem::encode(&pem::Pem::new("CERTIFICATE", ca_der)).into_bytes();
+
+        let build_tsa_id = |with_eku: bool, eku_crit: bool| -> Result<IdentityKeypair> {
+            let mut exts = vec![encode_extension(
+                &[2, 5, 29, 15],
+                true,
+                &encode_der_tlv(0x03, &[0x07, 0x80]),
+            )?];
+            if with_eku {
+                exts.push(encode_extension(
+                    &[2, 5, 29, 37],
+                    eku_crit,
+                    &encode_der_tlv(0x30, &encode_oid_der(OID_EKU_TIME_STAMPING)?),
+                )?);
+            }
+            let tsa_der = build_signed_x509_cert(
+                2,
+                &ca_name,
+                &tsa_name,
+                b"250101000000Z",
+                b"270101000000Z",
+                &tsa_spki,
+                &exts,
+                &ca_key,
+            )?;
+            let bundle = format!(
+                "{}\n{}",
+                pem::encode(&pem::Pem::new("CERTIFICATE", tsa_der)),
+                pem::encode(&pem::Pem::new("PRIVATE KEY", tsa_key.clone()))
+            );
+            IdentityKeypair::new(&bundle)
+        };
+
+        let tsa_kp = build_tsa_id(true, true)?;
+        let sig_bytes = b"outer-cms-signature-bytes";
+        let digest = Sha256::digest(sig_bytes).to_vec();
+        let nonce = 4242u64;
+        let tst_info = build_tst_info_der(OID_SHA256, &digest, nonce)?;
+
+        let ess_v2_attr = |cert_hash: &[u8]| -> Result<Vec<u8>> {
+            let ess_id = encode_der_tlv(0x30, &encode_der_tlv(0x04, cert_hash));
+            let certs_seq = encode_der_tlv(0x30, &ess_id);
+            let sc_v2 = encode_der_tlv(0x30, &certs_seq);
+            encode_cms_attribute(OID_ESS_SIGNING_CERT_V2, &sc_v2)
+        };
+
+        let valid_ess = ess_v2_attr(&Sha256::digest(tsa_kp.leaf_certificate_der()))?;
+        let valid_token = CmsSignedDataBuilder {
+            signer: &tsa_kp,
+            algorithm: SigningKeyAlgorithm::EcdsaP256Sha256,
+            content_type_oid: OID_ID_CT_TST_INFO,
+            content_mode: CmsContentMode::AttachedRfc5652OctetString { data: &tst_info },
+            rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
+            extra_signed_attrs: Vec::new(),
+            timestamp_attr_oid: None,
+        }
+        .build_der_with_extras(None, std::slice::from_ref(&valid_ess), &[])?;
+
+        let check_time = UNIX_EPOCH + Duration::from_secs(1_767_225_600); // 2026-01-01
+        let policy = TrustPolicy::X509TrustStore {
+            roots_pem: vec![ca_pem],
+            check_time: Some(check_time),
+            clock_skew: Duration::from_secs(60),
+            require_publisher_match: false,
+        };
+
+        let verified = verify_tsa_token(&valid_token, sig_bytes, Some(nonce), &policy)?;
+        assert!(verified.tsa_trusted);
+        assert_eq!(verified.policy_oid, "1.2.3.4");
+        assert_eq!(verified.gen_time_unix, 1_767_225_600);
+
+        // 1. Tampered messageImprint (wrong signature bytes)
+        assert!(verify_tsa_token(&valid_token, b"wrong-sig", Some(nonce), &policy).is_err());
+
+        // 2. Missing ESS SigningCertificateV2
+        let no_ess_token = CmsSignedDataBuilder {
+            signer: &tsa_kp,
+            algorithm: SigningKeyAlgorithm::EcdsaP256Sha256,
+            content_type_oid: OID_ID_CT_TST_INFO,
+            content_mode: CmsContentMode::AttachedRfc5652OctetString { data: &tst_info },
+            rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
+            extra_signed_attrs: Vec::new(),
+            timestamp_attr_oid: None,
+        }
+        .build_der(None)?;
+        assert!(verify_tsa_token(&no_ess_token, sig_bytes, Some(nonce), &policy).is_err());
+
+        // 3. Mismatched ESS SigningCertificateV2
+        let wrong_ess = ess_v2_attr(&[0xABu8; 32])?;
+        let wrong_ess_token = CmsSignedDataBuilder {
+            signer: &tsa_kp,
+            algorithm: SigningKeyAlgorithm::EcdsaP256Sha256,
+            content_type_oid: OID_ID_CT_TST_INFO,
+            content_mode: CmsContentMode::AttachedRfc5652OctetString { data: &tst_info },
+            rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
+            extra_signed_attrs: Vec::new(),
+            timestamp_attr_oid: None,
+        }
+        .build_der_with_extras(None, &[wrong_ess], &[])?;
+        assert!(verify_tsa_token(&wrong_ess_token, sig_bytes, Some(nonce), &policy).is_err());
+
+        // 4. Missing id-kp-timeStamping EKU
+        let no_eku_kp = build_tsa_id(false, false)?;
+        let no_eku_ess = ess_v2_attr(&Sha256::digest(no_eku_kp.leaf_certificate_der()))?;
+        let no_eku_token = CmsSignedDataBuilder {
+            signer: &no_eku_kp,
+            algorithm: SigningKeyAlgorithm::EcdsaP256Sha256,
+            content_type_oid: OID_ID_CT_TST_INFO,
+            content_mode: CmsContentMode::AttachedRfc5652OctetString { data: &tst_info },
+            rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
+            extra_signed_attrs: Vec::new(),
+            timestamp_attr_oid: None,
+        }
+        .build_der_with_extras(None, &[no_eku_ess], &[])?;
+        assert!(verify_tsa_token(&no_eku_token, sig_bytes, Some(nonce), &policy).is_err());
+
+        // 5. Out-of-order TSTInfo optional fields (ordering 0x01 after nonce 0x02)
+        let mut bad_tst_body = Vec::new();
+        bad_tst_body.extend_from_slice(&[0x02, 0x01, 0x01]);
+        bad_tst_body.extend_from_slice(&encode_oid_der(&[1, 2, 3, 4])?);
+        let hash_alg = encode_der_tlv(0x30, &encode_oid_der(OID_SHA256)?);
+        let hashed_msg = encode_der_tlv(0x04, &digest);
+        bad_tst_body.extend_from_slice(&encode_der_tlv(0x30, &[hash_alg, hashed_msg].concat()));
+        bad_tst_body.extend_from_slice(&[0x02, 0x01, 0x2A]);
+        bad_tst_body.extend_from_slice(&encode_der_tlv(0x18, b"20260101000000Z"));
+        bad_tst_body.extend_from_slice(&encode_u64_integer_der(nonce));
+        bad_tst_body.extend_from_slice(&[0x01, 0x01, 0xFF]); // ordering AFTER nonce -> invalid!
+        let bad_tst = encode_der_tlv(0x30, &bad_tst_body);
+        let bad_order_token = CmsSignedDataBuilder {
+            signer: &tsa_kp,
+            algorithm: SigningKeyAlgorithm::EcdsaP256Sha256,
+            content_type_oid: OID_ID_CT_TST_INFO,
+            content_mode: CmsContentMode::AttachedRfc5652OctetString { data: &bad_tst },
+            rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
+            extra_signed_attrs: Vec::new(),
+            timestamp_attr_oid: None,
+        }
+        .build_der_with_extras(None, std::slice::from_ref(&valid_ess), &[])?;
+        assert!(verify_tsa_token(&bad_order_token, sig_bytes, Some(nonce), &policy).is_err());
+
+        // 6. genTime outside TSA cert validity window (2030 > 2027)
+        let mut oob_tst_body = Vec::new();
+        oob_tst_body.extend_from_slice(&[0x02, 0x01, 0x01]);
+        oob_tst_body.extend_from_slice(&encode_oid_der(&[1, 2, 3, 4])?);
+        let hash_alg2 = encode_der_tlv(0x30, &encode_oid_der(OID_SHA256)?);
+        let hashed_msg2 = encode_der_tlv(0x04, &digest);
+        oob_tst_body.extend_from_slice(&encode_der_tlv(0x30, &[hash_alg2, hashed_msg2].concat()));
+        oob_tst_body.extend_from_slice(&[0x02, 0x01, 0x2A]);
+        oob_tst_body.extend_from_slice(&encode_der_tlv(0x18, b"20300101000000Z"));
+        oob_tst_body.extend_from_slice(&encode_u64_integer_der(nonce));
+        let oob_tst = encode_der_tlv(0x30, &oob_tst_body);
+        let oob_token = CmsSignedDataBuilder {
+            signer: &tsa_kp,
+            algorithm: SigningKeyAlgorithm::EcdsaP256Sha256,
+            content_type_oid: OID_ID_CT_TST_INFO,
+            content_mode: CmsContentMode::AttachedRfc5652OctetString { data: &oob_tst },
+            rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
+            extra_signed_attrs: Vec::new(),
+            timestamp_attr_oid: None,
+        }
+        .build_der_with_extras(None, &[valid_ess], &[])?;
+        assert!(verify_tsa_token(&oob_token, sig_bytes, Some(nonce), &policy).is_err());
 
         Ok(())
     }

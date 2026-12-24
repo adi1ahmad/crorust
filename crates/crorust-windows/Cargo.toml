@@ -17,6 +17,9 @@ categories = ["development-tools::build-utils", "os::windows-apis"]
 all-features = true
 rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 
+[lints]
+workspace = true
+
 [features]
 default = []
 # Opt-in experimental pure-Rust MRM PRI v2 serializer (`crorust_windows::mrm`).
@@ -39,6 +42,7 @@ tracing.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 rasn-cms.workspace = true
 tempfile.workspace = true
 toml.workspace = true
@@ -46,3 +50,7 @@ toml.workspace = true
 [[test]]
 name = "mrm_tests"
 required-features = ["experimental-mrm"]
+
+[[bench]]
+name = "msix_perf"
+harness = false

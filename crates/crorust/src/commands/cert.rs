@@ -221,7 +221,7 @@ pub fn generate_signing_certificate(
     let csr_pem = encode_pem_block("CERTIFICATE REQUEST", &csr_der);
 
     let jwt = mint_es256_jwt(&api_key)?;
-    let client = crate::download::http::create_http_client_with_timeout(Duration::from_secs(60))?;
+    let client = crate::core::services::BuildServices::shared_http_client()?;
     let payload = serde_json::json!({
         "data": {
             "type": "certificates",
@@ -234,6 +234,7 @@ pub fn generate_signing_certificate(
 
     let resp = client
         .post(APP_STORE_CONNECT_CERTS_URL)
+        .timeout(Duration::from_secs(60))
         .bearer_auth(jwt.token.as_str())
         .header("content-type", "application/json")
         .body(serde_json::to_vec(&payload)?)

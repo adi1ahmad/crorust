@@ -1,21 +1,9 @@
 use crate::manifest::typed_values::{compile_attr_value, CompiledAttrValue, Strictness};
 use crate::manifest::{
-    ActivityComponentDescriptor, AndroidIntentFilterDescriptor, AndroidMetaDataDescriptor,
-    AndroidProviderDescriptor, AndroidQueriesDescriptor, AndroidReceiverDescriptor,
-    AndroidServiceDescriptor, AndroidXmlManifestDescriptor,
+    AndroidXmlManifestDescriptor, ManifestDomAttr, ManifestDomOptions, ManifestDomVisitor,
 };
 use crate::resources::attribute_index::{
-    ATTR_APP_COMPONENT_FACTORY, ATTR_AUTHORITIES, ATTR_COLOR_MODE, ATTR_COMPILE_SDK_VERSION,
-    ATTR_COMPILE_SDK_VERSION_CODENAME, ATTR_CONFIG_CHANGES, ATTR_DEBUGGABLE,
-    ATTR_DIRECT_BOOT_AWARE, ATTR_ENABLED, ATTR_EXPORTED, ATTR_EXTRACT_NATIVE_LIBS,
-    ATTR_FOREGROUND_SERVICE_TYPE, ATTR_GLES_VERSION, ATTR_GRANT_URI_PERMISSIONS,
-    ATTR_HARDWARE_ACCELERATED, ATTR_HAS_CODE, ATTR_HOST, ATTR_ICON, ATTR_LABEL, ATTR_LAUNCH_MODE,
-    ATTR_MAX_SDK_VERSION, ATTR_MIME_TYPE, ATTR_MIN_SDK_VERSION, ATTR_NAME, ATTR_PATH,
-    ATTR_PATH_PATTERN, ATTR_PATH_PREFIX, ATTR_PERMISSION, ATTR_PORT, ATTR_PROTECTION_LEVEL,
-    ATTR_REQUIRED, ATTR_RESOURCE, ATTR_SCHEME, ATTR_SCREEN_ORIENTATION, ATTR_TARGET_SDK_VERSION,
-    ATTR_THEME, ATTR_USES_CLEARTEXT_TRAFFIC, ATTR_VALUE, ATTR_VERSION, ATTR_VERSION_CODE,
-    ATTR_VERSION_NAME, ATTR_WINDOW_ACTION_BAR, ATTR_WINDOW_ACTION_BAR_OVERLAY,
-    ATTR_WINDOW_NO_TITLE, ATTR_WINDOW_SOFT_INPUT_MODE,
+    ATTR_WINDOW_ACTION_BAR, ATTR_WINDOW_ACTION_BAR_OVERLAY, ATTR_WINDOW_NO_TITLE,
 };
 use crate::resources::config_qualifier::ResourceConfig;
 use crate::resources::table_compiler::{
@@ -238,258 +226,10 @@ fn build_compiled_item_for_attr(
     compiled_attr_to_proto_item(value, compiled, symbols)
 }
 
-fn write_android_attr(
-    elem: &mut ProtoWriter,
-    name: &str,
-    value: &str,
-    resource_id: u32,
-    symbols: Option<&ResourceSymbols>,
-) {
-    let mut attr = ProtoWriter::new();
-    attr.write_string(1, ANDROID_NS_URI);
-    attr.write_string(2, name);
-    attr.write_string(3, value);
-    attr.write_uint32(5, resource_id);
-    if let Some(compiled) = build_compiled_item_for_attr(name, value, symbols) {
-        // aapt.pb.XmlAttribute.compiled_item = 6
-        attr.write_message(6, &compiled);
-    }
-    elem.write_message(XML_ELEMENT_ATTRIBUTE, &attr);
-}
-
 fn wrap_element_as_child(parent_elem: &mut ProtoWriter, child_elem: &ProtoWriter) {
     let mut child_node = ProtoWriter::new();
     child_node.write_message(1, child_elem);
     parent_elem.write_message(XML_ELEMENT_CHILD, &child_node);
-}
-
-fn encode_meta_data_node(
-    parent_elem: &mut ProtoWriter,
-    md: &AndroidMetaDataDescriptor,
-    symbols: Option<&ResourceSymbols>,
-) {
-    let mut md_elem = ProtoWriter::new();
-    md_elem.write_string(XML_ELEMENT_NAME, "meta-data");
-    if let Some(ref name) = md.name {
-        write_android_attr(&mut md_elem, "name", name, ATTR_NAME, symbols);
-    }
-    if let Some(ref value) = md.value {
-        write_android_attr(&mut md_elem, "value", value, ATTR_VALUE, symbols);
-    }
-    if let Some(ref resource) = md.resource {
-        write_android_attr(&mut md_elem, "resource", resource, ATTR_RESOURCE, symbols);
-    }
-    wrap_element_as_child(parent_elem, &md_elem);
-}
-
-fn encode_provider_node(
-    parent_elem: &mut ProtoWriter,
-    prov: &AndroidProviderDescriptor,
-    symbols: Option<&ResourceSymbols>,
-) {
-    let mut prov_elem = ProtoWriter::new();
-    prov_elem.write_string(XML_ELEMENT_NAME, "provider");
-    if let Some(ref name) = prov.name {
-        write_android_attr(&mut prov_elem, "name", name, ATTR_NAME, symbols);
-    }
-    if let Some(ref auth) = prov.authorities {
-        write_android_attr(
-            &mut prov_elem,
-            "authorities",
-            auth,
-            ATTR_AUTHORITIES,
-            symbols,
-        );
-    }
-    if let Some(exported) = prov.exported {
-        write_android_attr(
-            &mut prov_elem,
-            "exported",
-            if exported { "true" } else { "false" },
-            ATTR_EXPORTED,
-            symbols,
-        );
-    }
-    if let Some(grant) = prov.grant_uri_permissions {
-        write_android_attr(
-            &mut prov_elem,
-            "grantUriPermissions",
-            if grant { "true" } else { "false" },
-            ATTR_GRANT_URI_PERMISSIONS,
-            symbols,
-        );
-    }
-    for md in &prov.meta_data {
-        encode_meta_data_node(&mut prov_elem, md, symbols);
-    }
-    wrap_element_as_child(parent_elem, &prov_elem);
-}
-
-fn encode_intent_filter_node(
-    parent_elem: &mut ProtoWriter,
-    filter: &AndroidIntentFilterDescriptor,
-    symbols: Option<&ResourceSymbols>,
-) {
-    let mut filter_elem = ProtoWriter::new();
-    filter_elem.write_string(XML_ELEMENT_NAME, "intent-filter");
-
-    for action in &filter.actions {
-        let mut action_elem = ProtoWriter::new();
-        action_elem.write_string(XML_ELEMENT_NAME, "action");
-        write_android_attr(&mut action_elem, "name", action, ATTR_NAME, symbols);
-        wrap_element_as_child(&mut filter_elem, &action_elem);
-    }
-
-    for category in &filter.categories {
-        let mut cat_elem = ProtoWriter::new();
-        cat_elem.write_string(XML_ELEMENT_NAME, "category");
-        write_android_attr(&mut cat_elem, "name", category, ATTR_NAME, symbols);
-        wrap_element_as_child(&mut filter_elem, &cat_elem);
-    }
-
-    for data in &filter.data {
-        let mut data_elem = ProtoWriter::new();
-        data_elem.write_string(XML_ELEMENT_NAME, "data");
-        if let Some(ref scheme) = data.scheme {
-            write_android_attr(&mut data_elem, "scheme", scheme, ATTR_SCHEME, symbols);
-        }
-        if let Some(ref host) = data.host {
-            write_android_attr(&mut data_elem, "host", host, ATTR_HOST, symbols);
-        }
-        if let Some(ref port) = data.port {
-            write_android_attr(&mut data_elem, "port", port, ATTR_PORT, symbols);
-        }
-        if let Some(ref path) = data.path {
-            write_android_attr(&mut data_elem, "path", path, ATTR_PATH, symbols);
-        }
-        if let Some(ref prefix) = data.path_prefix {
-            write_android_attr(
-                &mut data_elem,
-                "pathPrefix",
-                prefix,
-                ATTR_PATH_PREFIX,
-                symbols,
-            );
-        }
-        if let Some(ref pattern) = data.path_pattern {
-            write_android_attr(
-                &mut data_elem,
-                "pathPattern",
-                pattern,
-                ATTR_PATH_PATTERN,
-                symbols,
-            );
-        }
-        if let Some(ref mime) = data.mime_type {
-            write_android_attr(&mut data_elem, "mimeType", mime, ATTR_MIME_TYPE, symbols);
-        }
-        wrap_element_as_child(&mut filter_elem, &data_elem);
-    }
-
-    wrap_element_as_child(parent_elem, &filter_elem);
-}
-
-fn encode_activity_node(
-    parent_elem: &mut ProtoWriter,
-    act: &ActivityComponentDescriptor,
-    default_act_name: &str,
-    synthesize_default_launcher: bool,
-    symbols: Option<&ResourceSymbols>,
-) {
-    let mut act_elem = ProtoWriter::new();
-    act_elem.write_string(XML_ELEMENT_NAME, "activity");
-
-    let act_name = act.name.as_deref().unwrap_or(default_act_name);
-    write_android_attr(&mut act_elem, "name", act_name, ATTR_NAME, symbols);
-
-    if let Some(ref label) = act.label {
-        write_android_attr(&mut act_elem, "label", label, ATTR_LABEL, symbols);
-    }
-    if let Some(ref config_changes) = act.config_changes {
-        write_android_attr(
-            &mut act_elem,
-            "configChanges",
-            config_changes,
-            ATTR_CONFIG_CHANGES,
-            symbols,
-        );
-    }
-    if let Some(ref launch_mode) = act.launch_mode {
-        write_android_attr(
-            &mut act_elem,
-            "launchMode",
-            launch_mode,
-            ATTR_LAUNCH_MODE,
-            symbols,
-        );
-    }
-    if let Some(ref orientation) = act.orientation {
-        write_android_attr(
-            &mut act_elem,
-            "screenOrientation",
-            orientation,
-            ATTR_SCREEN_ORIENTATION,
-            symbols,
-        );
-    }
-    if let Some(ref soft_input) = act.window_soft_input_mode {
-        write_android_attr(
-            &mut act_elem,
-            "windowSoftInputMode",
-            soft_input,
-            ATTR_WINDOW_SOFT_INPUT_MODE,
-            symbols,
-        );
-    }
-    if let Some(exported) = act.exported {
-        write_android_attr(
-            &mut act_elem,
-            "exported",
-            if exported { "true" } else { "false" },
-            ATTR_EXPORTED,
-            symbols,
-        );
-    }
-    if let Some(hw_accel) = act.hardware_accelerated {
-        write_android_attr(
-            &mut act_elem,
-            "hardwareAccelerated",
-            if hw_accel { "true" } else { "false" },
-            ATTR_HARDWARE_ACCELERATED,
-            symbols,
-        );
-    }
-    if let Some(ref color_mode) = act.color_mode {
-        write_android_attr(
-            &mut act_elem,
-            "colorMode",
-            color_mode,
-            ATTR_COLOR_MODE,
-            symbols,
-        );
-    }
-    if let Some(ref theme) = act.theme {
-        write_android_attr(&mut act_elem, "theme", theme, ATTR_THEME, symbols);
-    }
-
-    for md in &act.meta_data {
-        encode_meta_data_node(&mut act_elem, md, symbols);
-    }
-
-    if act.intent_filters.is_empty() && synthesize_default_launcher {
-        let default_filter = AndroidIntentFilterDescriptor {
-            actions: vec!["android.intent.action.MAIN".to_string()],
-            categories: vec!["android.intent.category.LAUNCHER".to_string()],
-            data: Vec::new(),
-        };
-        encode_intent_filter_node(&mut act_elem, &default_filter, symbols);
-    } else {
-        for filter in &act.intent_filters {
-            encode_intent_filter_node(&mut act_elem, filter, symbols);
-        }
-    }
-
-    wrap_element_as_child(parent_elem, &act_elem);
 }
 
 pub fn encode_bundle_config() -> Result<Vec<u8>> {
@@ -524,299 +264,92 @@ pub fn encode_manifest_xml(manifest: &AndroidXmlManifestDescriptor) -> Result<Ve
     encode_manifest_xml_with_symbols(manifest, None)
 }
 
+struct ProtoManifestVisitor<'a> {
+    symbols: Option<&'a ResourceSymbols>,
+    stack: Vec<ProtoWriter>,
+    root: Option<ProtoWriter>,
+}
+
+impl<'a> ProtoManifestVisitor<'a> {
+    fn new(symbols: Option<&'a ResourceSymbols>) -> Self {
+        Self {
+            symbols,
+            stack: Vec::new(),
+            root: None,
+        }
+    }
+}
+
+impl ManifestDomVisitor for ProtoManifestVisitor<'_> {
+    type Error = anyhow::Error;
+
+    fn start_element(
+        &mut self,
+        tag: &str,
+        namespaces: &[(&str, &str)],
+        attrs: &[ManifestDomAttr<'_>],
+        _has_children: bool,
+    ) -> Result<()> {
+        let mut elem = ProtoWriter::new();
+        elem.write_string(XML_ELEMENT_NAME, tag);
+
+        for &(prefix, uri) in namespaces {
+            let mut ns = ProtoWriter::new();
+            ns.write_string(1, prefix);
+            ns.write_string(2, uri);
+            elem.write_message(XML_ELEMENT_NAMESPACE_DECLARATION, &ns);
+        }
+
+        for attr in attrs {
+            if let Some(ns_uri) = attr.namespace {
+                let mut proto_attr = ProtoWriter::new();
+                proto_attr.write_string(1, ns_uri);
+                proto_attr.write_string(2, attr.name);
+                proto_attr.write_string(3, attr.value.as_ref());
+                if let Some(res_id) = attr.resource_id {
+                    proto_attr.write_uint32(5, res_id);
+                }
+                if let Some(compiled) =
+                    build_compiled_item_for_attr(attr.name, attr.value.as_ref(), self.symbols)
+                {
+                    // aapt.pb.XmlAttribute.compiled_item = 6
+                    proto_attr.write_message(6, &compiled);
+                }
+                elem.write_message(XML_ELEMENT_ATTRIBUTE, &proto_attr);
+            } else {
+                write_plain_attr(&mut elem, attr.name, attr.value.as_ref());
+            }
+        }
+
+        self.stack.push(elem);
+        Ok(())
+    }
+
+    fn end_element(&mut self, _tag: &str, _has_children: bool) -> Result<()> {
+        let elem = self
+            .stack
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("unbalanced manifest DOM element stack"))?;
+        if let Some(parent) = self.stack.last_mut() {
+            wrap_element_as_child(parent, &elem);
+        } else {
+            self.root = Some(elem);
+        }
+        Ok(())
+    }
+}
+
 pub fn encode_manifest_xml_with_symbols(
     manifest: &AndroidXmlManifestDescriptor,
     symbols: Option<&ResourceSymbols>,
 ) -> Result<Vec<u8>> {
+    let mut visitor = ProtoManifestVisitor::new(symbols);
+    manifest.visit_dom(ManifestDomOptions::aab_proto(), &mut visitor)?;
+    let root_elem = visitor
+        .root
+        .ok_or_else(|| anyhow::anyhow!("manifest DOM visitor produced no root element"))?;
     let mut root_node = ProtoWriter::new();
-    let mut root_elem = ProtoWriter::new();
-
-    root_elem.write_string(XML_ELEMENT_NAME, "manifest");
-
-    let mut ns = ProtoWriter::new();
-    ns.write_string(1, "android");
-    ns.write_string(2, ANDROID_NS_URI);
-    root_elem.write_message(XML_ELEMENT_NAMESPACE_DECLARATION, &ns);
-
-    let pkg_name = manifest.package.as_deref().unwrap_or("app");
-    if let Some(ref pkg) = manifest.package {
-        write_plain_attr(&mut root_elem, "package", pkg);
-    }
-
-    if let Some(vc) = manifest.version_code {
-        write_android_attr(
-            &mut root_elem,
-            "versionCode",
-            &vc.to_string(),
-            ATTR_VERSION_CODE,
-            symbols,
-        );
-    }
-
-    if let Some(ref vn) = manifest.version_name {
-        write_android_attr(
-            &mut root_elem,
-            "versionName",
-            vn,
-            ATTR_VERSION_NAME,
-            symbols,
-        );
-    }
-
-    if let Some(compile_sdk) = manifest.compile_sdk_version {
-        write_android_attr(
-            &mut root_elem,
-            "compileSdkVersion",
-            &compile_sdk.to_string(),
-            ATTR_COMPILE_SDK_VERSION,
-            symbols,
-        );
-    }
-    if let Some(ref codename) = manifest.compile_sdk_version_codename {
-        write_android_attr(
-            &mut root_elem,
-            "compileSdkVersionCodename",
-            codename,
-            ATTR_COMPILE_SDK_VERSION_CODENAME,
-            symbols,
-        );
-    }
-    if let Some(pb_code) = manifest.platform_build_version_code {
-        write_plain_attr(
-            &mut root_elem,
-            "platformBuildVersionCode",
-            &pb_code.to_string(),
-        );
-    }
-    if let Some(ref pb_name) = manifest.platform_build_version_name {
-        write_plain_attr(&mut root_elem, "platformBuildVersionName", pb_name);
-    }
-
-    let mut uses_sdk_elem = ProtoWriter::new();
-    uses_sdk_elem.write_string(XML_ELEMENT_NAME, "uses-sdk");
-
-    if let Some(min_sdk) = manifest.sdk.min_sdk_version {
-        write_android_attr(
-            &mut uses_sdk_elem,
-            "minSdkVersion",
-            &min_sdk.to_string(),
-            ATTR_MIN_SDK_VERSION,
-            symbols,
-        );
-    }
-    if let Some(target_sdk) = manifest.sdk.target_sdk_version {
-        write_android_attr(
-            &mut uses_sdk_elem,
-            "targetSdkVersion",
-            &target_sdk.to_string(),
-            ATTR_TARGET_SDK_VERSION,
-            symbols,
-        );
-    }
-    if let Some(max_sdk) = manifest.sdk.max_sdk_version {
-        write_android_attr(
-            &mut uses_sdk_elem,
-            "maxSdkVersion",
-            &max_sdk.to_string(),
-            ATTR_MAX_SDK_VERSION,
-            symbols,
-        );
-    }
-    wrap_element_as_child(&mut root_elem, &uses_sdk_elem);
-
-    for feat in &manifest.uses_feature {
-        let mut feat_elem = ProtoWriter::new();
-        feat_elem.write_string(XML_ELEMENT_NAME, "uses-feature");
-        if let Some(ref name) = feat.name {
-            write_android_attr(&mut feat_elem, "name", name, ATTR_NAME, symbols);
-        }
-        if let Some(req) = feat.required {
-            write_android_attr(
-                &mut feat_elem,
-                "required",
-                if req { "true" } else { "false" },
-                ATTR_REQUIRED,
-                symbols,
-            );
-        }
-        if let Some(ver) = feat.version {
-            write_android_attr(
-                &mut feat_elem,
-                "version",
-                &ver.to_string(),
-                ATTR_VERSION,
-                symbols,
-            );
-        }
-        if let Some((maj, min)) = feat.opengles_version {
-            let gles = format!("0x{:04x}{:04x}", maj, min);
-            write_android_attr(
-                &mut feat_elem,
-                "glEsVersion",
-                &gles,
-                ATTR_GLES_VERSION,
-                symbols,
-            );
-        }
-        wrap_element_as_child(&mut root_elem, &feat_elem);
-    }
-
-    for perm in &manifest.permission {
-        let mut perm_elem = ProtoWriter::new();
-        perm_elem.write_string(XML_ELEMENT_NAME, "permission");
-        if let Some(ref name) = perm.name {
-            write_android_attr(&mut perm_elem, "name", name, ATTR_NAME, symbols);
-        }
-        if let Some(ref level) = perm.protection_level {
-            write_android_attr(
-                &mut perm_elem,
-                "protectionLevel",
-                level,
-                ATTR_PROTECTION_LEVEL,
-                symbols,
-            );
-        }
-        wrap_element_as_child(&mut root_elem, &perm_elem);
-    }
-
-    for perm in &manifest.uses_permission {
-        let mut perm_elem = ProtoWriter::new();
-        perm_elem.write_string(XML_ELEMENT_NAME, "uses-permission");
-        if let Some(ref name) = perm.name {
-            write_android_attr(&mut perm_elem, "name", name, ATTR_NAME, symbols);
-        }
-        if let Some(max_sdk) = perm.max_sdk_version {
-            write_android_attr(
-                &mut perm_elem,
-                "maxSdkVersion",
-                &max_sdk.to_string(),
-                ATTR_MAX_SDK_VERSION,
-                symbols,
-            );
-        }
-        wrap_element_as_child(&mut root_elem, &perm_elem);
-    }
-
-    for q in &manifest.queries {
-        encode_queries_node(&mut root_elem, q, symbols);
-    }
-
-    let mut app_elem = ProtoWriter::new();
-    app_elem.write_string(XML_ELEMENT_NAME, "application");
-
-    if let Some(ref label) = manifest.application.label {
-        write_android_attr(&mut app_elem, "label", label, ATTR_LABEL, symbols);
-    }
-    if let Some(ref icon) = manifest.application.icon {
-        write_android_attr(&mut app_elem, "icon", icon, ATTR_ICON, symbols);
-    }
-    if let Some(ref theme) = manifest.application.theme {
-        write_android_attr(&mut app_elem, "theme", theme, ATTR_THEME, symbols);
-    }
-    if let Some(debuggable) = manifest.application.debuggable {
-        write_android_attr(
-            &mut app_elem,
-            "debuggable",
-            if debuggable { "true" } else { "false" },
-            ATTR_DEBUGGABLE,
-            symbols,
-        );
-    }
-    if let Some(ref factory) = manifest.application.app_component_factory {
-        write_android_attr(
-            &mut app_elem,
-            "appComponentFactory",
-            factory,
-            ATTR_APP_COMPONENT_FACTORY,
-            symbols,
-        );
-    }
-
-    let has_code = manifest.application.has_code.unwrap_or(true);
-    write_android_attr(
-        &mut app_elem,
-        "hasCode",
-        if has_code { "true" } else { "false" },
-        ATTR_HAS_CODE,
-        symbols,
-    );
-
-    let extract_native_libs = manifest.application.extract_native_libs.unwrap_or(false);
-    write_android_attr(
-        &mut app_elem,
-        "extractNativeLibs",
-        if extract_native_libs { "true" } else { "false" },
-        ATTR_EXTRACT_NATIVE_LIBS,
-        symbols,
-    );
-
-    if let Some(cleartext) = manifest.application.uses_cleartext_traffic {
-        write_android_attr(
-            &mut app_elem,
-            "usesCleartextTraffic",
-            if cleartext { "true" } else { "false" },
-            ATTR_USES_CLEARTEXT_TRAFFIC,
-            symbols,
-        );
-    }
-
-    for lib in &manifest.application.uses_library {
-        let mut lib_elem = ProtoWriter::new();
-        lib_elem.write_string(XML_ELEMENT_NAME, "uses-library");
-        if let Some(ref name) = lib.name {
-            write_android_attr(&mut lib_elem, "name", name, ATTR_NAME, symbols);
-        }
-        if let Some(req) = lib.required {
-            write_android_attr(
-                &mut lib_elem,
-                "required",
-                if req { "true" } else { "false" },
-                ATTR_REQUIRED,
-                symbols,
-            );
-        }
-        wrap_element_as_child(&mut app_elem, &lib_elem);
-    }
-
-    for md in &manifest.application.meta_data {
-        encode_meta_data_node(&mut app_elem, md, symbols);
-    }
-
-    for prov in &manifest.application.providers {
-        encode_provider_node(&mut app_elem, prov, symbols);
-    }
-
-    let fallback_act_name = format!("{}.MainActivity", pkg_name);
-    if manifest.application.activities.is_empty() {
-        let default_act = ActivityComponentDescriptor {
-            name: Some(fallback_act_name.clone()),
-            exported: Some(true),
-            ..Default::default()
-        };
-        encode_activity_node(
-            &mut app_elem,
-            &default_act,
-            &fallback_act_name,
-            true,
-            symbols,
-        );
-    } else {
-        for act in &manifest.application.activities {
-            encode_activity_node(&mut app_elem, act, &fallback_act_name, false, symbols);
-        }
-    }
-
-    for svc in &manifest.application.services {
-        encode_service_node(&mut app_elem, svc, symbols);
-    }
-
-    for rcv in &manifest.application.receivers {
-        encode_receiver_node(&mut app_elem, rcv, symbols);
-    }
-
-    wrap_element_as_child(&mut root_elem, &app_elem);
     root_node.write_message(1, &root_elem);
-
     Ok(root_node.into_bytes())
 }
 
@@ -1749,192 +1282,6 @@ fn write_theme_style_entry(
     // aapt.pb.Entry.config_value = 6
     entry.write_message(6, &config_val);
     type_msg.write_message(3, &entry);
-}
-
-fn encode_service_node(
-    parent_elem: &mut ProtoWriter,
-    svc: &AndroidServiceDescriptor,
-    symbols: Option<&ResourceSymbols>,
-) {
-    let mut elem = ProtoWriter::new();
-    elem.write_string(XML_ELEMENT_NAME, "service");
-    write_android_attr(&mut elem, "name", &svc.name, ATTR_NAME, symbols);
-    if let Some(exported) = svc.exported {
-        write_android_attr(
-            &mut elem,
-            "exported",
-            if exported { "true" } else { "false" },
-            ATTR_EXPORTED,
-            symbols,
-        );
-    }
-    if let Some(ref perm) = svc.permission {
-        write_android_attr(&mut elem, "permission", perm, ATTR_PERMISSION, symbols);
-    }
-    if let Some(ref fst) = svc.foreground_service_type {
-        write_android_attr(
-            &mut elem,
-            "foregroundServiceType",
-            fst,
-            ATTR_FOREGROUND_SERVICE_TYPE,
-            symbols,
-        );
-    }
-    if let Some(enabled) = svc.enabled {
-        write_android_attr(
-            &mut elem,
-            "enabled",
-            if enabled { "true" } else { "false" },
-            ATTR_ENABLED,
-            symbols,
-        );
-    }
-    if let Some(dba) = svc.direct_boot_aware {
-        write_android_attr(
-            &mut elem,
-            "directBootAware",
-            if dba { "true" } else { "false" },
-            ATTR_DIRECT_BOOT_AWARE,
-            symbols,
-        );
-    }
-    for md in &svc.meta_data {
-        encode_meta_data_node(&mut elem, md, symbols);
-    }
-    for filter in &svc.intent_filters {
-        encode_intent_filter_node(&mut elem, filter, symbols);
-    }
-    wrap_element_as_child(parent_elem, &elem);
-}
-
-fn encode_receiver_node(
-    parent_elem: &mut ProtoWriter,
-    rcv: &AndroidReceiverDescriptor,
-    symbols: Option<&ResourceSymbols>,
-) {
-    let mut elem = ProtoWriter::new();
-    elem.write_string(XML_ELEMENT_NAME, "receiver");
-    write_android_attr(&mut elem, "name", &rcv.name, ATTR_NAME, symbols);
-    if let Some(exported) = rcv.exported {
-        write_android_attr(
-            &mut elem,
-            "exported",
-            if exported { "true" } else { "false" },
-            ATTR_EXPORTED,
-            symbols,
-        );
-    }
-    if let Some(ref perm) = rcv.permission {
-        write_android_attr(&mut elem, "permission", perm, ATTR_PERMISSION, symbols);
-    }
-    if let Some(enabled) = rcv.enabled {
-        write_android_attr(
-            &mut elem,
-            "enabled",
-            if enabled { "true" } else { "false" },
-            ATTR_ENABLED,
-            symbols,
-        );
-    }
-    if let Some(dba) = rcv.direct_boot_aware {
-        write_android_attr(
-            &mut elem,
-            "directBootAware",
-            if dba { "true" } else { "false" },
-            ATTR_DIRECT_BOOT_AWARE,
-            symbols,
-        );
-    }
-    for md in &rcv.meta_data {
-        encode_meta_data_node(&mut elem, md, symbols);
-    }
-    for filter in &rcv.intent_filters {
-        encode_intent_filter_node(&mut elem, filter, symbols);
-    }
-    wrap_element_as_child(parent_elem, &elem);
-}
-
-fn encode_queries_node(
-    parent_elem: &mut ProtoWriter,
-    q: &AndroidQueriesDescriptor,
-    symbols: Option<&ResourceSymbols>,
-) {
-    let mut elem = ProtoWriter::new();
-    elem.write_string(XML_ELEMENT_NAME, "queries");
-    for pkg in &q.packages {
-        let mut p = ProtoWriter::new();
-        p.write_string(XML_ELEMENT_NAME, "package");
-        write_android_attr(&mut p, "name", pkg, ATTR_NAME, symbols);
-        wrap_element_as_child(&mut elem, &p);
-    }
-    for intent in &q.intents {
-        let mut intent_elem = ProtoWriter::new();
-        intent_elem.write_string(XML_ELEMENT_NAME, "intent");
-        for action in &intent.actions {
-            let mut act_elem = ProtoWriter::new();
-            act_elem.write_string(XML_ELEMENT_NAME, "action");
-            write_android_attr(&mut act_elem, "name", action, ATTR_NAME, symbols);
-            wrap_element_as_child(&mut intent_elem, &act_elem);
-        }
-        for category in &intent.categories {
-            let mut cat_elem = ProtoWriter::new();
-            cat_elem.write_string(XML_ELEMENT_NAME, "category");
-            write_android_attr(&mut cat_elem, "name", category, ATTR_NAME, symbols);
-            wrap_element_as_child(&mut intent_elem, &cat_elem);
-        }
-        for data in &intent.data {
-            let mut data_elem = ProtoWriter::new();
-            data_elem.write_string(XML_ELEMENT_NAME, "data");
-            if let Some(ref scheme) = data.scheme {
-                write_android_attr(&mut data_elem, "scheme", scheme, ATTR_SCHEME, symbols);
-            }
-            if let Some(ref host) = data.host {
-                write_android_attr(&mut data_elem, "host", host, ATTR_HOST, symbols);
-            }
-            if let Some(ref port) = data.port {
-                write_android_attr(&mut data_elem, "port", port, ATTR_PORT, symbols);
-            }
-            if let Some(ref path) = data.path {
-                write_android_attr(&mut data_elem, "path", path, ATTR_PATH, symbols);
-            }
-            if let Some(ref path_prefix) = data.path_prefix {
-                write_android_attr(
-                    &mut data_elem,
-                    "pathPrefix",
-                    path_prefix,
-                    ATTR_PATH_PREFIX,
-                    symbols,
-                );
-            }
-            if let Some(ref path_pattern) = data.path_pattern {
-                write_android_attr(
-                    &mut data_elem,
-                    "pathPattern",
-                    path_pattern,
-                    ATTR_PATH_PATTERN,
-                    symbols,
-                );
-            }
-            if let Some(ref mime_type) = data.mime_type {
-                write_android_attr(
-                    &mut data_elem,
-                    "mimeType",
-                    mime_type,
-                    ATTR_MIME_TYPE,
-                    symbols,
-                );
-            }
-            wrap_element_as_child(&mut intent_elem, &data_elem);
-        }
-        wrap_element_as_child(&mut elem, &intent_elem);
-    }
-    for auth in &q.providers {
-        let mut prov = ProtoWriter::new();
-        prov.write_string(XML_ELEMENT_NAME, "provider");
-        write_android_attr(&mut prov, "authorities", auth, ATTR_AUTHORITIES, symbols);
-        wrap_element_as_child(&mut elem, &prov);
-    }
-    wrap_element_as_child(parent_elem, &elem);
 }
 
 #[cfg(test)]

@@ -486,9 +486,10 @@ pub(super) fn provision_managed_tools(
                 report.skipped.push(("Windows SDK".to_string(), why));
             }
         } else {
-            let xwin_mgr = crate::toolchain::xwin::XWinManager::with_cache_dir(
+            let xwin_mgr = crate::toolchain::xwin::XWinManager::with_cache_dir_and_arch(
                 cache_root,
                 windows_sdk_version,
+                crate::toolchain::xwin::default_host_xwin_arch(),
                 false,
             );
             print!("  [i --fix] Provisioning Windows SDK (v{windows_sdk_version})... ");

@@ -28,7 +28,7 @@ pub struct ToolManager {
 impl ToolManager {
     /// Creates a new `ToolManager` configured from the active execution session context.
     pub fn new(env: &SessionExecutionContext) -> Result<Self> {
-        let client = crate::download::create_hardened_http_client()?;
+        let client = crate::core::services::BuildServices::shared_http_client()?;
         Self::new_with_client(env, client)
     }
 
@@ -57,7 +57,7 @@ impl ToolManager {
         mirror_url: Option<String>,
         is_offline: bool,
     ) -> Result<Self> {
-        let client = crate::download::create_hardened_http_client()?;
+        let client = crate::core::services::BuildServices::shared_http_client()?;
         Self::with_cache_dir_and_client(cache_dir, host_triple, mirror_url, is_offline, client)
     }
 
@@ -87,6 +87,10 @@ impl ToolManager {
             cache_sysroots_dir,
             cache_download_dir,
         })
+    }
+
+    pub(crate) fn set_skip_artifact_verification(&mut self, skip: bool) {
+        self.skip_artifact_verification = skip;
     }
 
     /// Computes the canonical installation directory for a catalog artifact under `cache_root`.
@@ -135,6 +139,34 @@ impl ToolManager {
                 .join(artifact.name.as_ref())
                 .join(artifact.version.as_ref()),
         }
+    }
+
+    /// Pure disk lookup for an installed catalog artifact without creating directories or HTTP clients.
+    pub fn find_installed_in(
+        cache_dir: &Path,
+        host_triple: &str,
+        artifact: &ToolArtifact,
+    ) -> Option<PathBuf> {
+        let canonical = Self::canonical_install_dir_for_root(cache_dir, host_triple, artifact);
+        if canonical.join(".complete").exists() {
+            return Some(canonical);
+        }
+
+        if artifact.category == ToolCategory::Sysroot {
+            let cache_sysroots_dir = cache_dir.join("sysroots");
+            let unversioned = cache_sysroots_dir.join(artifact.name.as_ref());
+            if unversioned.join(".complete").exists() {
+                return Some(unversioned);
+            }
+            if artifact.name.starts_with("Linux.sysroot-") {
+                let generic_sysroot = cache_sysroots_dir.join("Linux.sysroot");
+                if generic_sysroot.join(".complete").exists() {
+                    return Some(generic_sysroot);
+                }
+            }
+        }
+
+        None
     }
 
     pub fn find_installed(&self, artifact: &ToolArtifact) -> Option<PathBuf> {

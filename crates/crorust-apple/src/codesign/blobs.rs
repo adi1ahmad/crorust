@@ -795,28 +795,43 @@ pub fn ensure_sha256_deployment_floor(
     min_ios_version: Option<&str>,
 ) -> Result<()> {
     if let Some(ver) = min_macos_version {
-        if let Some((major, minor)) = parse_major_minor(ver) {
-            anyhow::ensure!(
-                (major, minor) >= (10, 15),
-                "macOS deployment target {ver} is below the minimum supported 10.15 for SHA-256-only code signatures"
-            );
-        }
+        let (major, minor) = parse_major_minor(ver).with_context(|| {
+            format!("Invalid macOS deployment target version '{ver}': expected numeric MAJOR or MAJOR.MINOR")
+        })?;
+        anyhow::ensure!(
+            (major, minor) >= (10, 15),
+            "macOS deployment target {ver} is below the minimum supported 10.15 for SHA-256-only code signatures"
+        );
     }
     if let Some(ver) = min_ios_version {
-        if let Some((major, minor)) = parse_major_minor(ver) {
-            anyhow::ensure!(
-                (major, minor) >= (11, 0),
-                "iOS deployment target {ver} is below the minimum supported 11.0 for SHA-256-only code signatures"
-            );
-        }
+        let (major, minor) = parse_major_minor(ver).with_context(|| {
+            format!("Invalid iOS deployment target version '{ver}': expected numeric MAJOR or MAJOR.MINOR")
+        })?;
+        anyhow::ensure!(
+            (major, minor) >= (11, 0),
+            "iOS deployment target {ver} is below the minimum supported 11.0 for SHA-256-only code signatures"
+        );
     }
     Ok(())
 }
 
 fn parse_major_minor(ver: &str) -> Option<(u32, u32)> {
-    let mut parts = ver.trim().split('.');
+    let trimmed = ver.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('.');
     let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor: u32 = match parts.next() {
+        Some(s) => s.parse().ok()?,
+        None => 0,
+    };
+    if let Some(patch) = parts.next() {
+        let _: u32 = patch.parse().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
     Some((major, minor))
 }
 
@@ -942,5 +957,9 @@ mod tests {
         assert!(ensure_sha256_deployment_floor(Some("10.14"), None).is_err());
         assert!(ensure_sha256_deployment_floor(None, Some("11.0")).is_ok());
         assert!(ensure_sha256_deployment_floor(None, Some("10.3")).is_err());
+        assert!(ensure_sha256_deployment_floor(Some("10.foo"), None).is_err());
+        assert!(ensure_sha256_deployment_floor(Some("abc"), None).is_err());
+        assert!(ensure_sha256_deployment_floor(Some(""), None).is_err());
+        assert!(ensure_sha256_deployment_floor(None, Some("11.bar")).is_err());
     }
 }

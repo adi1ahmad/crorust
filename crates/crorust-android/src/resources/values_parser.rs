@@ -2,7 +2,7 @@ use crate::manifest::typed_values::{
     parse_color_typed, parse_dimension, parse_fraction, CompiledAttrValue,
 };
 use crate::resources::config_qualifier::ResourceConfig;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use std::collections::BTreeMap;
@@ -110,81 +110,8 @@ impl ResourceTableIr {
     /// roots in strict overlay precedence order (topological AAR leaves first, direct AARs next,
     /// application `res/` last so later entries win on identical `(type, name, ResourceConfig)`).
     pub fn parse_res_dirs<P: AsRef<Path>>(pkg_res_dirs: &[(String, P)]) -> Result<Self> {
-        let mut xml_inputs: Vec<(String, ResourceConfig, String)> = Vec::new();
-        let mut ir = Self::default();
-
-        for (pkg_name, res_dir_ref) in pkg_res_dirs {
-            let res_dir = res_dir_ref.as_ref();
-            if !res_dir.is_dir() {
-                continue;
-            }
-            let mut subdirs: Vec<_> = std::fs::read_dir(res_dir)
-                .with_context(|| format!("Failed reading res dir `{}`", res_dir.display()))?
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().is_dir())
-                .collect();
-            subdirs.sort_by_key(|e| e.file_name());
-
-            for subdir_entry in subdirs {
-                let subdir_path = subdir_entry.path();
-                let folder_name = subdir_entry.file_name().to_string_lossy().into_owned();
-                let (res_type, qualifier) = match folder_name.split_once('-') {
-                    Some((t, q)) => (t.to_string(), q.to_string()),
-                    None => (folder_name.clone(), String::new()),
-                };
-
-                let config = match ResourceConfig::parse_qualifier(&qualifier) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::debug!(
-                            "Skipping unsupported qualifier `{qualifier}` in `{}`: {e}",
-                            subdir_path.display()
-                        );
-                        continue;
-                    }
-                };
-
-                let mut files: Vec<_> = std::fs::read_dir(&subdir_path)
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.path().is_file())
-                    .collect();
-                files.sort_by_key(|e| e.file_name());
-
-                if res_type == "values" {
-                    for file_entry in files {
-                        let path = file_entry.path();
-                        if path.extension().is_some_and(|ext| ext == "xml") {
-                            let content = std::fs::read_to_string(&path).with_context(|| {
-                                format!("Failed reading values XML `{}`", path.display())
-                            })?;
-                            xml_inputs.push((pkg_name.clone(), config.clone(), content));
-                        }
-                    }
-                } else {
-                    for file_entry in files {
-                        let file_name = file_entry.file_name().to_string_lossy().into_owned();
-                        let base_name = strip_android_resource_extension(&file_name);
-                        let rel_path = format!("res/{folder_name}/{file_name}");
-                        let is_proto_xml = res_type != "raw" && file_name.ends_with(".xml");
-                        ir.insert_entry(
-                            res_type.clone(),
-                            base_name,
-                            config.clone(),
-                            ResourceValueIr::FileRef {
-                                relative_path: rel_path,
-                                is_proto_xml,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
-        ir.parse_values_xml_batch(&xml_inputs)?;
-        Ok(ir)
+        crate::resources::tree_ir::ResourceTreeIr::collect_pkg_res_dirs(pkg_res_dirs)?
+            .to_resource_table_ir()
     }
 
     /// Two-pass parser for a batch of `(package_name, ResourceConfig, xml_content)` inputs.

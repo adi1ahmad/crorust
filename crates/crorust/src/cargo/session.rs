@@ -1,10 +1,11 @@
 use super::artifact::{CompilationArtifact, CompilationCrateKind};
-use super::config::CargoWorkspaceConfig;
+use super::config::{CargoEnvEntry, CargoWorkspaceConfig};
 use super::env_builder::CargoCompilationEnvironment;
 use super::manifest::CargoPackageManifest;
 use super::utils;
 use crate::TargetCompilationUnit;
 use anyhow::{bail, ensure, Context, Result};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -47,6 +48,8 @@ pub struct CargoWorkspaceSession {
     package_source_root: PathBuf,
     build_target_directory: PathBuf,
     offline_mode_enabled: bool,
+    cargo_config_env: BTreeMap<String, CargoEnvEntry>,
+    merged_manifest_config: crate::config::ManifestConfig,
 }
 
 impl CargoWorkspaceSession {
@@ -106,12 +109,28 @@ impl CargoWorkspaceSession {
             })
             .transpose()?;
 
+        // Single-pass cache so `manifest.toml` / `[package.metadata.crorust]` is parsed at most
+        // once per directory across package selection, bin selection, and project resolution.
+        let mut manifest_cache: std::collections::HashMap<
+            PathBuf,
+            Option<crate::config::ManifestConfig>,
+        > = std::collections::HashMap::new();
+        let mut load_cached_manifest =
+            |dir: &Path| -> Result<Option<crate::config::ManifestConfig>> {
+                if let Some(cached) = manifest_cache.get(dir) {
+                    return Ok(cached.clone());
+                }
+                let parsed = load_optional_manifest_config(dir)?;
+                manifest_cache.insert(dir.to_path_buf(), parsed.clone());
+                Ok(parsed)
+            };
+
         // Resolve the selected package first: CLI `-p`, then the manifest in the discovery
         // directory, then the workspace-root manifest. Parse errors are propagated rather
         // than silently downgraded to "no override".
         let mut manifest_package_override = None;
         if requested_package.is_none() {
-            let discovery_config = load_optional_manifest_config(&discovery_dir)?;
+            let discovery_config = load_cached_manifest(&discovery_dir)?;
             manifest_package_override = discovery_config
                 .as_ref()
                 .and_then(|cfg| cfg.package_id())
@@ -119,7 +138,7 @@ impl CargoWorkspaceSession {
 
             if manifest_package_override.is_none() {
                 if let Some(workspace_root) = detected_workspace_root.as_ref() {
-                    let workspace_config = load_optional_manifest_config(workspace_root)?;
+                    let workspace_config = load_cached_manifest(workspace_root)?;
                     manifest_package_override = workspace_config
                         .as_ref()
                         .and_then(|cfg| cfg.package_id())
@@ -155,23 +174,22 @@ impl CargoWorkspaceSession {
             .parent()
             .context("Manifest path has no parent")?;
 
-        // Resolve any `bin` override from the selected member's manifest merged over the
-        // workspace-root manifest. This happens after member selection so a member-level
-        // `manifest.toml` is honored whether invoked from the workspace root (`-p member`)
-        // or from inside the member directory.
+        // Resolve the merged workspace + member manifest config once, and reuse it for `bin`
+        // selection and downstream `ResolvedProject` / `SessionExecutionContext` harmonization.
+        let mut merged_manifest_config = match detected_workspace_root.as_ref() {
+            Some(workspace_root) => load_cached_manifest(workspace_root)?.unwrap_or_default(),
+            None => crate::config::ManifestConfig::default(),
+        };
+        if detected_workspace_root.as_deref() != Some(package_root_dir) {
+            if let Some(member_config) = load_cached_manifest(package_root_dir)? {
+                merged_manifest_config.merge(member_config);
+            }
+        }
+
         let effective_binary_name = if let Some(req_bin) = requested_bin {
             Some(req_bin.to_string())
         } else {
-            let workspace_manifest_config = match detected_workspace_root.as_ref() {
-                Some(workspace_root) => load_optional_manifest_config(workspace_root)?,
-                None => None,
-            };
-            let member_manifest_config = load_optional_manifest_config(package_root_dir)?;
-            let mut merged_config = workspace_manifest_config.unwrap_or_default();
-            if let Some(member_config) = member_manifest_config {
-                merged_config.merge(member_config);
-            }
-            merged_config.bin().map(str::to_string)
+            merged_manifest_config.bin().map(str::to_string)
         };
 
         let resolved_binary_target = if let Some(ref req_bin) = effective_binary_name {
@@ -210,16 +228,25 @@ impl CargoWorkspaceSession {
         };
 
         let cargo_cfg = CargoWorkspaceConfig::locate_workspace_cargo_config(package_root_dir)?;
-        if let Some(ref c) = cargo_cfg {
-            c.apply_cargo_environment_overrides()?;
-        }
+        let cargo_config_env = match cargo_cfg.as_ref() {
+            Some(c) => c.resolve_cargo_environment_overrides()?,
+            None => BTreeMap::new(),
+        };
+
+        let env_target_dir_var = |key: &str| -> Option<PathBuf> {
+            let host_val = std::env::var_os(key);
+            if let Some(entry) = cargo_config_env.get(key) {
+                if entry.force || host_val.is_none() {
+                    return Some(PathBuf::from(&entry.value));
+                }
+            }
+            host_val.map(PathBuf::from)
+        };
 
         let explicit_or_env_target_dir = explicit_target_dir
             .or_else(|| {
-                let env_var = std::env::var_os("CARGO_BUILD_TARGET_DIR");
-                env_var
-                    .or_else(|| std::env::var_os("CARGO_TARGET_DIR"))
-                    .map(PathBuf::from)
+                env_target_dir_var("CARGO_BUILD_TARGET_DIR")
+                    .or_else(|| env_target_dir_var("CARGO_TARGET_DIR"))
             })
             .map(|td| -> Result<PathBuf> {
                 if td.is_relative() {
@@ -262,7 +289,19 @@ impl CargoWorkspaceSession {
             package_source_root: package_root_dir.to_path_buf(),
             build_target_directory: resolved_target_dir,
             offline_mode_enabled: offline_mode,
+            cargo_config_env,
+            merged_manifest_config,
         })
+    }
+
+    #[inline]
+    pub fn merged_manifest_config(&self) -> &crate::config::ManifestConfig {
+        &self.merged_manifest_config
+    }
+
+    #[inline]
+    pub fn resolved_cargo_config_env(&self) -> &BTreeMap<String, CargoEnvEntry> {
+        &self.cargo_config_env
     }
 
     #[inline]
@@ -372,7 +411,7 @@ impl CargoWorkspaceSession {
         target_spec: TargetCompilationUnit,
         destination_dir: &Path,
     ) -> Result<CargoCompilationEnvironment> {
-        CargoCompilationEnvironment::new(
+        Ok(CargoCompilationEnvironment::new(
             target_spec,
             &self.active_cargo_features,
             self.disable_default_features,
@@ -381,7 +420,8 @@ impl CargoWorkspaceSession {
             self.offline_mode_enabled,
             Some(&self.selected_package_name),
             self.selected_binary_target.as_deref(),
-        )
+        )?
+        .with_cargo_config_env(&self.cargo_config_env))
     }
 
     pub fn resolve_compiled_artifact_path(

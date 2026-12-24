@@ -12,8 +12,14 @@ pub static RUNTIME_AARCH64: &[u8] = include_bytes!("../../assets/runtime-aarch64
 
 pub mod openpgp;
 pub mod pipeline;
-pub use openpgp::verify_appimage_signature;
-pub use pipeline::{assemble_linux_package, LinuxPackageSpec, PackageOutputDescriptor};
+pub use openpgp::{
+    appimage_has_embedded_signature, verify_appimage_authenticity, verify_appimage_integrity,
+    verify_appimage_signature, VerifiedAppImageSignature,
+};
+pub use pipeline::{
+    assemble_linux_package, assemble_linux_package_with_options, LinuxPackageOptions,
+    LinuxPackageSpec, PackageOutputDescriptor,
+};
 
 /// Verifies that `path` is a structurally valid AppImage assembled by concatenating an ELF64
 /// runtime stub with a SquashFS v4 payload:
@@ -373,9 +379,20 @@ impl DesktopEntrySpec {
 }
 
 pub struct AppImageContainerBuilder {
+    build_root: PathBuf,
     bundle_directory: PathBuf,
+    final_appdir: PathBuf,
+    is_staged: bool,
     app_identifier: String,
     architecture_target: String,
+}
+
+impl Drop for AppImageContainerBuilder {
+    fn drop(&mut self) {
+        if self.is_staged {
+            let _ = std::fs::remove_dir_all(&self.bundle_directory);
+        }
+    }
 }
 
 fn validate_single_identifier(name: &str) -> Result<()> {
@@ -454,12 +471,25 @@ impl Read for LazyFile {
 impl AppImageContainerBuilder {
     pub fn new(build_root: &Path, name: String, arch: String) -> Result<Self> {
         validate_single_identifier(&name)?;
-        let appdir = build_root.join(format!("{name}.AppDir"));
-        let _ = std::fs::remove_dir_all(&appdir);
-        std::fs::create_dir_all(&appdir)
-            .with_context(|| format!("Failed creating AppDir directory at {}", appdir.display()))?;
+        std::fs::create_dir_all(build_root).with_context(|| {
+            format!(
+                "Failed creating AppImage build root at {}",
+                build_root.display()
+            )
+        })?;
+        let final_appdir = build_root.join(format!("{name}.AppDir"));
+        let staging_dir = crorust_common::unique_temp_path(build_root, ".appdir-stage");
+        std::fs::create_dir_all(&staging_dir).with_context(|| {
+            format!(
+                "Failed creating AppDir staging directory at {}",
+                staging_dir.display()
+            )
+        })?;
         Ok(Self {
-            bundle_directory: appdir,
+            build_root: build_root.to_path_buf(),
+            bundle_directory: staging_dir,
+            final_appdir,
+            is_staged: true,
             app_identifier: name,
             architecture_target: arch,
         })
@@ -472,10 +502,73 @@ impl AppImageContainerBuilder {
             format!("Failed creating or opening AppDir at {}", appdir.display())
         })?;
         Ok(Self {
-            bundle_directory: appdir,
+            build_root: build_root.to_path_buf(),
+            bundle_directory: appdir.clone(),
+            final_appdir: appdir,
+            is_staged: false,
             app_identifier: name,
             architecture_target: arch,
         })
+    }
+
+    /// Atomically swaps the staged AppDir into `<build_root>/<name>.AppDir` under an in-process
+    /// per-path mutex so concurrent builders never observe or overwrite a half-populated AppDir.
+    /// Cross-process callers should also wrap this in `crorust_common::with_file_lock`.
+    pub fn commit_staged(&mut self) -> Result<()> {
+        if !self.is_staged {
+            return Ok(());
+        }
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, OnceLock};
+
+        static APPDIR_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+        let lock_map = APPDIR_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let per_path_lock = {
+            let mut map = lock_map.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(self.final_appdir.clone())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            )
+        };
+        let _guard = per_path_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let staged_dir = &self.bundle_directory;
+        let final_appdir = &self.final_appdir;
+        let build_root = &self.build_root;
+
+        if final_appdir.exists() {
+            let backup = crorust_common::unique_temp_path(build_root, ".appdir-old");
+            std::fs::rename(final_appdir, &backup).with_context(|| {
+                format!(
+                    "Failed moving existing AppDir `{}` to backup `{}`",
+                    final_appdir.display(),
+                    backup.display()
+                )
+            })?;
+            if let Err(err) = std::fs::rename(staged_dir, final_appdir) {
+                let _ = std::fs::rename(&backup, final_appdir);
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed renaming staged AppDir `{}` into `{}`",
+                        staged_dir.display(),
+                        final_appdir.display()
+                    )
+                });
+            }
+            let _ = std::fs::remove_dir_all(&backup);
+        } else {
+            std::fs::rename(staged_dir, final_appdir).with_context(|| {
+                format!(
+                    "Failed renaming staged AppDir `{}` into `{}`",
+                    staged_dir.display(),
+                    final_appdir.display()
+                )
+            })?;
+        }
+
+        self.bundle_directory = self.final_appdir.clone();
+        self.is_staged = false;
+        Ok(())
     }
 
     #[inline]
@@ -1054,7 +1147,7 @@ mod tests {
         }
 
         let temp_dir = tempfile::tempdir()?;
-        let app = AppImageContainerBuilder::new(
+        let mut app = AppImageContainerBuilder::new(
             temp_dir.path(),
             "ReproApp".to_string(),
             "x86_64".to_string(),
@@ -1062,6 +1155,7 @@ mod tests {
         let dummy_bin = temp_dir.path().join("repro_bin");
         std::fs::write(&dummy_bin, b"#!/bin/sh\necho reproducible\n")?;
         app.install_file(&dummy_bin, Path::new("ReproApp"))?;
+        app.commit_staged()?;
 
         let first_out = temp_dir.path().join("first.AppImage");
         app.build_with_options(
@@ -1102,6 +1196,50 @@ mod tests {
             first_hash, second_hash,
             "System mksquashfs backend output must be reproducible across file mtimes"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parallel_appdir_staging_is_atomic_and_race_free() -> Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let build_root = temp_dir.path().to_path_buf();
+        let bin_path = build_root.join("SharedAppBin");
+        std::fs::write(&bin_path, b"#!/bin/sh\necho ok\n")?;
+
+        let mut handles = Vec::new();
+        for idx in 0..2 {
+            let root = build_root.clone();
+            let bin = bin_path.clone();
+            handles.push(std::thread::spawn(move || -> Result<()> {
+                let mut builder = AppImageContainerBuilder::new(
+                    &root,
+                    "ParallelApp".to_string(),
+                    "x86_64".to_string(),
+                )?;
+                builder.configure_apprun_entrypoint()?;
+                builder.generate_desktop_file()?;
+                builder.install_file(&bin, Path::new("ParallelApp"))?;
+                let marker = format!("thread-{idx}");
+                std::fs::write(
+                    builder.bundle_appdir().join("marker.txt"),
+                    marker.as_bytes(),
+                )?;
+                builder.commit_staged()?;
+                Ok(())
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("thread must not panic")?;
+        }
+
+        let final_appdir = build_root.join("ParallelApp.AppDir");
+        assert!(final_appdir.is_dir());
+        assert!(final_appdir.join("AppRun").exists());
+        assert!(final_appdir.join("ParallelApp.desktop").is_file());
+        assert!(final_appdir.join("ParallelApp").is_file());
+        let marker = std::fs::read_to_string(final_appdir.join("marker.txt"))?;
+        assert!(marker == "thread-0" || marker == "thread-1");
         Ok(())
     }
 }

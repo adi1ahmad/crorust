@@ -108,6 +108,60 @@ impl AppleSimulator {
         anyhow::ensure!(status.success(), "Failed to launch bundle {}", bundle_id);
         Ok(())
     }
+
+    pub fn lldb(&self, app_bundle_path: &Path) -> Result<()> {
+        self.install(app_bundle_path)?;
+        let bundle_id = crorust_apple::extract_bundle_identifier_from_package(app_bundle_path)?;
+
+        let output = Command::new("xcrun")
+            .args([
+                "simctl",
+                "launch",
+                "--wait-for-debugger",
+                &self.udid,
+                &bundle_id,
+            ])
+            .output()
+            .context("Failed to run `xcrun simctl launch --wait-for-debugger`")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "xcrun simctl launch --wait-for-debugger failed for {}: {}",
+            bundle_id,
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let pid = parse_simctl_launch_pid(&stdout, &bundle_id)?;
+
+        let status = Command::new("xcrun")
+            .args(["lldb", "--attach-pid", &pid])
+            .status()
+            .context("Failed to spawn `xcrun lldb --attach-pid`")?;
+        anyhow::ensure!(
+            status.success(),
+            "xcrun lldb --attach-pid {} exited with {}",
+            pid,
+            status
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn parse_simctl_launch_pid(stdout: &str, bundle_id: &str) -> Result<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some((_, pid_part)) = trimmed.split_once(':') {
+            let pid = pid_part.trim();
+            if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
+                return Ok(pid.to_string());
+            }
+        }
+    }
+    anyhow::bail!(
+        "Failed to parse PID for '{}' from `xcrun simctl launch --wait-for-debugger` output: {:?}",
+        bundle_id,
+        stdout.trim()
+    )
 }
 
 /// Returns true only for iOS simulator runtimes (excluding watchOS, tvOS, and xrOS/visionOS).
@@ -148,6 +202,14 @@ mod tests {
         assert_eq!(sims.len(), 1);
         assert_eq!(sims[0].udid, "IOS-BOOTED-1");
         assert_eq!(sims[0].name, "iPhone 16 Pro");
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_simctl_launch_pid() -> Result<()> {
+        let pid = parse_simctl_launch_pid("com.example.app: 42195\n", "com.example.app")?;
+        assert_eq!(pid, "42195");
+        assert!(parse_simctl_launch_pid("unexpected output", "com.example.app").is_err());
         Ok(())
     }
 }

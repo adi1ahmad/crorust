@@ -27,6 +27,10 @@ pub const MSIX_ZIP32_MAX_BYTES: u64 = u32::MAX as u64;
 /// Maximum entry count enforced before emitting the archive.
 pub const MSIX_ZIP32_MAX_ENTRIES: usize = u16::MAX as usize;
 
+/// Threshold above which `write_streamed_entry_with_len` spills to disk and
+/// falls back to the buffered AXPC re-read instead of buffering in RAM.
+const SMALL_STREAMED_ENTRY_THRESHOLD: usize = 4 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 struct CentralDirRecord {
     name: String,
@@ -48,10 +52,15 @@ pub struct MsixZipWriter {
     seen_names_lower: HashSet<String>,
     max_zip32_bytes: u64,
     max_zip32_entries: usize,
+    axpc_sha256: sha2::Sha256,
+    axpc_sha384: sha2::Sha384,
+    axpc_dirty: bool,
 }
 
 impl MsixZipWriter {
     pub fn create(path: &Path) -> Result<Self> {
+        use sha2::Digest;
+
         let file = File::options()
             .read(true)
             .write(true)
@@ -65,7 +74,19 @@ impl MsixZipWriter {
             seen_names_lower: HashSet::new(),
             max_zip32_bytes: MSIX_ZIP32_MAX_BYTES,
             max_zip32_entries: MSIX_ZIP32_MAX_ENTRIES,
+            axpc_sha256: sha2::Sha256::new(),
+            axpc_sha384: sha2::Sha384::new(),
+            axpc_dirty: false,
         })
+    }
+
+    #[inline]
+    fn update_axpc_hashers(&mut self, data: &[u8]) {
+        if !self.axpc_dirty {
+            use sha2::Digest;
+            self.axpc_sha256.update(data);
+            self.axpc_sha384.update(data);
+        }
     }
 
     #[cfg(test)]
@@ -138,17 +159,18 @@ impl MsixZipWriter {
             u32::try_from(payload.len()).context("MSIX entry payload exceeds ZIP32 limits")?;
 
         // Local File Header (30 bytes + filename, 0 extra bytes)
-        self.file.write_u32::<LittleEndian>(LFH_SIGNATURE)?;
-        self.file.write_u16::<LittleEndian>(20)?; // version needed: 2.0
-        self.file.write_u16::<LittleEndian>(0x0800)?; // UTF-8 filename flag
-        self.file.write_u16::<LittleEndian>(method)?;
-        self.file.write_u16::<LittleEndian>(0)?;
-        self.file.write_u16::<LittleEndian>(0x0021)?; // 1980-01-01
-        self.file.write_u32::<LittleEndian>(crc32)?;
-        self.file.write_u32::<LittleEndian>(compressed_size)?;
-        self.file.write_u32::<LittleEndian>(uncompressed_size)?;
-        self.file.write_u16::<LittleEndian>(name_len)?;
-        self.file.write_u16::<LittleEndian>(0)?;
+        let lfh = serialize_local_file_header(
+            method,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            name_len,
+        )?;
+        self.update_axpc_hashers(&lfh);
+        self.update_axpc_hashers(name_bytes);
+        self.update_axpc_hashers(payload);
+
+        self.file.write_all(&lfh)?;
         self.file.write_all(name_bytes)?;
         self.file.write_all(payload)?;
 
@@ -165,6 +187,43 @@ impl MsixZipWriter {
         Ok(30 + u32::from(name_len))
     }
 
+    fn ensure_zip32_bounds_for_limit(
+        max_zip32_bytes: u64,
+        name: &str,
+        archive_pos: u64,
+        total_uncompressed: u64,
+    ) -> Result<()> {
+        ensure!(
+            archive_pos <= max_zip32_bytes,
+            "MSIX ZIP32 4 GiB limit ({} bytes) exceeded while writing `{name}` (archive offset {} bytes). \
+             Split large media/assets into external MSIX asset bundles or optional packages.",
+            max_zip32_bytes,
+            archive_pos
+        );
+        ensure!(
+            total_uncompressed <= max_zip32_bytes,
+            "MSIX ZIP32 4 GiB limit ({} bytes) exceeded by entry `{name}` ({} uncompressed bytes). \
+             Split large media/assets into external MSIX asset bundles or optional packages.",
+            max_zip32_bytes,
+            total_uncompressed
+        );
+        Ok(())
+    }
+
+    fn ensure_zip32_bounds(
+        &self,
+        name: &str,
+        archive_pos: u64,
+        total_uncompressed: u64,
+    ) -> Result<()> {
+        Self::ensure_zip32_bounds_for_limit(
+            self.max_zip32_bytes,
+            name,
+            archive_pos,
+            total_uncompressed,
+        )
+    }
+
     /// Streams an entry directly from `reader` into the MSIX ZIP in 64 KiB chunks,
     /// computing CRC32, block hashes, and optional `Z_SYNC_FLUSH` deflation on the fly
     /// without buffering the entire file in RAM. Patches the Local File Header in place
@@ -177,11 +236,24 @@ impl MsixZipWriter {
         algorithm: super::block_map::MsixDigestAlgorithm,
         record_blocks: bool,
     ) -> Result<(u64, u32, Vec<super::block_map::BlockRecord>)> {
+        self.write_streamed_entry_with_len(name, reader, None, compress, algorithm, record_blocks)
+    }
+
+    /// Like [`Self::write_streamed_entry`], but accepts an optional `known_len` so
+    /// [`Self::preflight_zip32_entry`] can reject oversized inputs before streaming begins.
+    pub fn write_streamed_entry_with_len<R: std::io::Read>(
+        &mut self,
+        name: &str,
+        reader: &mut R,
+        known_len: Option<u64>,
+        compress: bool,
+        algorithm: super::block_map::MsixDigestAlgorithm,
+        record_blocks: bool,
+    ) -> Result<(u64, u32, Vec<super::block_map::BlockRecord>)> {
         use base64::prelude::*;
-        use flate2::{Compress, Compression, FlushCompress, Status};
         use std::io::SeekFrom;
 
-        self.preflight_zip32_entry(name, None)?;
+        self.preflight_zip32_entry(name, known_len)?;
         let entry_key = self.check_unique_entry_key(name)?;
         let local_header_offset_u64 = self.file.stream_position()?;
         let local_header_offset = u32::try_from(local_header_offset_u64)
@@ -195,126 +267,84 @@ impl MsixZipWriter {
             ZIP_METHOD_STORED
         };
 
-        // Write placeholder Local File Header (30 bytes + filename, 0 extra bytes)
-        self.file.write_u32::<LittleEndian>(LFH_SIGNATURE)?;
-        self.file.write_u16::<LittleEndian>(20)?;
-        self.file.write_u16::<LittleEndian>(0x0800)?;
-        self.file.write_u16::<LittleEndian>(method)?;
-        self.file.write_u16::<LittleEndian>(0)?;
-        self.file.write_u16::<LittleEndian>(0x0021)?;
-        self.file.write_u32::<LittleEndian>(0)?; // crc32 (patched below)
-        self.file.write_u32::<LittleEndian>(0)?; // compressed_size (patched below)
-        self.file.write_u32::<LittleEndian>(0)?; // uncompressed_size (patched below)
-        self.file.write_u16::<LittleEndian>(name_len)?;
-        self.file.write_u16::<LittleEndian>(0)?;
-        self.file.write_all(name_bytes)?;
+        let lfh_total_len = 30u64 + name_bytes.len() as u64;
+        let max_zip32_bytes = self.max_zip32_bytes;
+        let mut small_buf: Vec<u8> = Vec::new();
+        let mut spilled_to_disk = false;
 
-        let data_start = self.file.stream_position()?;
-        let mut crc_hasher = flate2::Crc::new();
-        let mut total_uncompressed: u64 = 0;
-        let mut blocks = Vec::new();
-        let mut read_buf = vec![0u8; super::block_map::BLOCK_SIZE];
-
-        if compress {
-            let mut compressor = Compress::new(Compression::default(), false);
-            let mut scratch = vec![0u8; super::block_map::BLOCK_SIZE + 1024];
-
-            // Read one block ahead so we know whether the current chunk is the final block
-            // (which needs `FlushCompress::Finish`) vs an intermediate block (`FlushCompress::Sync`).
-            let read_full_chunk = |r: &mut R, buf: &mut [u8]| -> Result<usize> {
-                let mut filled = 0;
-                while filled < buf.len() {
-                    let n = r.read(&mut buf[filled..])?;
-                    if n == 0 {
-                        break;
-                    }
-                    filled += n;
+        let mut emit_chunk = |slice: &[u8], total_uncompressed_so_far: u64| -> Result<()> {
+            if !spilled_to_disk {
+                let projected_pos = local_header_offset_u64
+                    + lfh_total_len
+                    + (small_buf.len() + slice.len()) as u64;
+                Self::ensure_zip32_bounds_for_limit(
+                    max_zip32_bytes,
+                    name,
+                    projected_pos,
+                    total_uncompressed_so_far,
+                )?;
+                if small_buf.len() + slice.len() <= SMALL_STREAMED_ENTRY_THRESHOLD {
+                    small_buf.extend_from_slice(slice);
+                    return Ok(());
                 }
-                Ok(filled)
-            };
 
-            let mut curr_len = read_full_chunk(reader, &mut read_buf)?;
-            if curr_len == 0 {
+                // Entry exceeded 4 MiB: flush placeholder LFH + buffered bytes to disk,
+                // free the buffer, and stream remaining chunks directly.
+                spilled_to_disk = true;
+                let placeholder_lfh = serialize_local_file_header(method, 0, 0, 0, name_len)?;
+                self.file.write_all(&placeholder_lfh)?;
+                self.file.write_all(name_bytes)?;
+                self.file.write_all(&small_buf)?;
+                small_buf.clear();
+                small_buf.shrink_to_fit();
+            }
+
+            let pos = self.file.stream_position()?;
+            Self::ensure_zip32_bounds_for_limit(
+                max_zip32_bytes,
+                name,
+                pos,
+                total_uncompressed_so_far,
+            )?;
+            self.file.write_all(slice)?;
+            let pos = self.file.stream_position()?;
+            Self::ensure_zip32_bounds_for_limit(
+                max_zip32_bytes,
+                name,
+                pos,
+                total_uncompressed_so_far,
+            )
+        };
+
+        let (crc32, total_uncompressed, blocks) = if compress {
+            let (crc32, total_uncompressed, blocks) =
+                super::block_map::stream_deflate_blocks_sync_flush(
+                    reader,
+                    algorithm,
+                    record_blocks,
+                    emit_chunk,
+                )?;
+            if total_uncompressed == 0 {
                 // Per Microsoft MakeAppx/MSIX rules, 0-byte files must be STORED (comp=0)
                 // rather than deflated (comp=2) so AppxBlockMap.xml's 0-block entry matches.
                 method = ZIP_METHOD_STORED;
-                self.file
-                    .seek(SeekFrom::Start(local_header_offset_u64 + 8))?;
-                self.file.write_u16::<LittleEndian>(ZIP_METHOD_STORED)?;
-                self.file.seek(SeekFrom::Start(data_start))?;
-            } else {
-                let mut next_buf = vec![0u8; super::block_map::BLOCK_SIZE];
-                loop {
-                    let next_len = read_full_chunk(reader, &mut next_buf)?;
-                    let is_last = next_len == 0;
-                    let chunk = &read_buf[..curr_len];
-                    crc_hasher.update(chunk);
-                    total_uncompressed += curr_len as u64;
-
-                    let block_start_pos = self.file.stream_position()?;
-                    let flush = if is_last {
-                        FlushCompress::Finish
-                    } else {
-                        FlushCompress::Sync
-                    };
-                    let mut consumed = 0usize;
-                    loop {
-                        let before_in = compressor.total_in();
-                        let before_out = compressor.total_out();
-                        let status =
-                            compressor.compress(&chunk[consumed..], &mut scratch, flush)?;
-                        consumed += (compressor.total_in() - before_in) as usize;
-                        let produced = (compressor.total_out() - before_out) as usize;
-                        self.file.write_all(&scratch[..produced])?;
-
-                        match flush {
-                            FlushCompress::Sync => {
-                                if consumed == chunk.len() && produced < scratch.len() {
-                                    break;
-                                }
-                            }
-                            FlushCompress::Finish => {
-                                if status == Status::StreamEnd {
-                                    break;
-                                }
-                            }
-                            _ => unreachable!(),
-                        }
-                    }
-
-                    if record_blocks {
-                        let block_end_pos = self.file.stream_position()?;
-                        let hash_b64 = BASE64_STANDARD.encode(algorithm.hash_bytes(chunk));
-                        blocks.push(super::block_map::BlockRecord {
-                            hash: hash_b64,
-                            size: Some(block_end_pos - block_start_pos),
-                        });
-                    }
-
-                    if is_last {
-                        break;
-                    }
-                    std::mem::swap(&mut read_buf, &mut next_buf);
-                    curr_len = next_len;
-                }
+                small_buf.clear();
             }
+            (crc32, total_uncompressed, blocks)
         } else {
+            let mut crc_hasher = flate2::Crc::new();
+            let mut total_uncompressed: u64 = 0;
+            let mut blocks = Vec::new();
+            let mut read_buf = vec![0u8; super::block_map::BLOCK_SIZE];
             loop {
-                let mut filled = 0;
-                while filled < read_buf.len() {
-                    let n = reader.read(&mut read_buf[filled..])?;
-                    if n == 0 {
-                        break;
-                    }
-                    filled += n;
-                }
+                let filled = super::block_map::read_full_chunk(reader, &mut read_buf)?;
                 if filled == 0 {
                     break;
                 }
                 let chunk = &read_buf[..filled];
                 crc_hasher.update(chunk);
                 total_uncompressed += filled as u64;
-                self.file.write_all(chunk)?;
+                emit_chunk(chunk, total_uncompressed)?;
                 if record_blocks {
                     let hash_b64 = BASE64_STANDARD.encode(algorithm.hash_bytes(chunk));
                     blocks.push(super::block_map::BlockRecord {
@@ -323,36 +353,51 @@ impl MsixZipWriter {
                     });
                 }
             }
-        }
+            (crc_hasher.sum(), total_uncompressed, blocks)
+        };
 
-        let data_end = self.file.stream_position()?;
-        ensure!(
-            data_end <= self.max_zip32_bytes,
-            "MSIX ZIP32 4 GiB limit ({} bytes) exceeded while writing `{name}` (archive offset {} bytes). \
-             Split large media/assets into external MSIX asset bundles or optional packages.",
-            self.max_zip32_bytes,
-            data_end
-        );
-        ensure!(
-            total_uncompressed <= self.max_zip32_bytes,
-            "MSIX ZIP32 4 GiB limit ({} bytes) exceeded by entry `{name}` ({} uncompressed bytes). \
-             Split large media/assets into external MSIX asset bundles or optional packages.",
-            self.max_zip32_bytes,
-            total_uncompressed
-        );
-        let crc32 = crc_hasher.sum();
-        let compressed_size = u32::try_from(data_end - data_start)
-            .context("MSIX entry compressed payload exceeds ZIP32 limits")?;
-        let uncompressed_size = u32::try_from(total_uncompressed)
-            .context("MSIX entry uncompressed size exceeds ZIP32 limits")?;
+        let (compressed_size, uncompressed_size) = if !spilled_to_disk {
+            let compressed_size = u32::try_from(small_buf.len())
+                .context("MSIX entry compressed payload exceeds ZIP32 limits")?;
+            let uncompressed_size = u32::try_from(total_uncompressed)
+                .context("MSIX entry uncompressed size exceeds ZIP32 limits")?;
+            let final_end = local_header_offset_u64 + lfh_total_len + small_buf.len() as u64;
+            self.ensure_zip32_bounds(name, final_end, total_uncompressed)?;
 
-        // Patch CRC32, compressed_size, and uncompressed_size in the Local File Header (offset +14)
-        self.file
-            .seek(SeekFrom::Start(local_header_offset_u64 + 14))?;
-        self.file.write_u32::<LittleEndian>(crc32)?;
-        self.file.write_u32::<LittleEndian>(compressed_size)?;
-        self.file.write_u32::<LittleEndian>(uncompressed_size)?;
-        self.file.seek(SeekFrom::Start(data_end))?;
+            let lfh = serialize_local_file_header(
+                method,
+                crc32,
+                compressed_size,
+                uncompressed_size,
+                name_len,
+            )?;
+            self.update_axpc_hashers(&lfh);
+            self.update_axpc_hashers(name_bytes);
+            self.update_axpc_hashers(&small_buf);
+
+            self.file.write_all(&lfh)?;
+            self.file.write_all(name_bytes)?;
+            self.file.write_all(&small_buf)?;
+            (compressed_size, uncompressed_size)
+        } else {
+            self.axpc_dirty = true;
+            let data_start = local_header_offset_u64 + lfh_total_len;
+            let data_end = self.file.stream_position()?;
+            self.ensure_zip32_bounds(name, data_end, total_uncompressed)?;
+            let compressed_size = u32::try_from(data_end - data_start)
+                .context("MSIX entry compressed payload exceeds ZIP32 limits")?;
+            let uncompressed_size = u32::try_from(total_uncompressed)
+                .context("MSIX entry uncompressed size exceeds ZIP32 limits")?;
+
+            // Patch CRC32, compressed_size, and uncompressed_size in the Local File Header (offset +14)
+            self.file
+                .seek(SeekFrom::Start(local_header_offset_u64 + 14))?;
+            self.file.write_u32::<LittleEndian>(crc32)?;
+            self.file.write_u32::<LittleEndian>(compressed_size)?;
+            self.file.write_u32::<LittleEndian>(uncompressed_size)?;
+            self.file.seek(SeekFrom::Start(data_end))?;
+            (compressed_size, uncompressed_size)
+        };
 
         self.seen_names_lower.insert(entry_key);
         self.records.push(CentralDirRecord {
@@ -423,51 +468,74 @@ impl MsixZipWriter {
         algorithm: super::block_map::MsixDigestAlgorithm,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         use sha2::{Digest, Sha256, Sha384};
-        use std::io::{Read, SeekFrom};
+        use std::io::{BufReader, Read, SeekFrom};
 
-        // Flush buffered writes before reading back the underlying File directly.
-        self.file.flush()?;
         let cd_bytes = self.serialize_central_directory()?;
-        let inner = self.file.get_mut();
-        let payload_end = inner.stream_position()?;
-
-        inner.seek(SeekFrom::Start(0))?;
         let cd_size = cd_bytes.len() as u64;
         let entry_count = self.records.len() as u64;
-        let pre_sig_tail = serialize_zip64_eocd_tail(entry_count, cd_size, payload_end)?;
 
-        let (axpc, axcd) = match algorithm {
+        let axpc = if !self.axpc_dirty {
+            match algorithm {
+                super::block_map::MsixDigestAlgorithm::Sha256 => {
+                    self.axpc_sha256.clone().finalize().to_vec()
+                }
+                super::block_map::MsixDigestAlgorithm::Sha384 => {
+                    self.axpc_sha384.clone().finalize().to_vec()
+                }
+            }
+        } else {
+            // Flush buffered writes before reading back the underlying File directly.
+            self.file.flush()?;
+            let inner = self.file.get_mut();
+            let payload_end = inner.stream_position()?;
+            inner.seek(SeekFrom::Start(0))?;
+            let mut reader = BufReader::with_capacity(128 * 1024, (&mut *inner).take(payload_end));
+            let axpc = match algorithm {
+                super::block_map::MsixDigestAlgorithm::Sha256 => {
+                    let mut hasher = Sha256::new();
+                    std::io::copy(&mut reader, &mut hasher)?;
+                    hasher.finalize().to_vec()
+                }
+                super::block_map::MsixDigestAlgorithm::Sha384 => {
+                    let mut hasher = Sha384::new();
+                    std::io::copy(&mut reader, &mut hasher)?;
+                    hasher.finalize().to_vec()
+                }
+            };
+            inner.seek(SeekFrom::Start(payload_end))?;
+            axpc
+        };
+
+        let payload_end = self.file.stream_position()?;
+        let pre_sig_tail = serialize_zip64_eocd_tail(entry_count, cd_size, payload_end)?;
+        let axcd = match algorithm {
             super::block_map::MsixDigestAlgorithm::Sha256 => {
                 let mut hasher = Sha256::new();
-                let mut reader = (&mut *inner).take(payload_end);
-                std::io::copy(&mut reader, &mut hasher)?;
-                let axpc = hasher.finalize_reset().to_vec();
                 hasher.update(&cd_bytes);
                 hasher.update(pre_sig_tail);
-                let axcd = hasher.finalize().to_vec();
-                (axpc, axcd)
+                hasher.finalize().to_vec()
             }
             super::block_map::MsixDigestAlgorithm::Sha384 => {
                 let mut hasher = Sha384::new();
-                let mut reader = (&mut *inner).take(payload_end);
-                std::io::copy(&mut reader, &mut hasher)?;
-                let axpc = hasher.finalize_reset().to_vec();
                 hasher.update(&cd_bytes);
                 hasher.update(pre_sig_tail);
-                let axcd = hasher.finalize().to_vec();
-                (axpc, axcd)
+                hasher.finalize().to_vec()
             }
         };
 
-        inner.seek(SeekFrom::Start(payload_end))?;
         Ok((axpc, axcd))
     }
 
-    /// Writes the Central Directory and 98-byte ZIP64 EOCD tail, returning the underlying `File`.
-    pub fn finish_into_file(mut self) -> Result<File> {
+    /// Writes the Central Directory and 98-byte ZIP64 EOCD tail, returning
+    /// `(file, sha256_hex, file_size_bytes)`.
+    pub fn finish_into_file_with_digest(mut self) -> Result<(File, String, u64)> {
+        use sha2::Digest;
+        use std::io::{BufReader, SeekFrom};
+
         let cd_start = self.file.stream_position()?;
 
         let cd_bytes = self.serialize_central_directory()?;
+        self.update_axpc_hashers(&cd_bytes);
         self.file.write_all(&cd_bytes)?;
 
         let cd_end = self.file.stream_position()?;
@@ -477,14 +545,71 @@ impl MsixZipWriter {
         let entry_count = self.records.len() as u64;
 
         let tail = serialize_zip64_eocd_tail(entry_count, cd_size, cd_start)?;
+        self.update_axpc_hashers(&tail);
         self.file.write_all(&tail)?;
         self.file.flush()?;
 
-        self.file
+        let file_size_bytes = cd_end
+            .checked_add(tail.len() as u64)
+            .context("MSIX archive size overflow")?;
+
+        let mut file = self
+            .file
             .into_inner()
             .map_err(|err| err.into_error())
-            .context("Failed finalizing buffered MSIX ZIP writer")
+            .context("Failed finalizing buffered MSIX ZIP writer")?;
+
+        let sha256_hex = if !self.axpc_dirty {
+            encode_hex_lower(&self.axpc_sha256.finalize())
+        } else {
+            file.seek(SeekFrom::Start(0))?;
+            let mut reader = BufReader::with_capacity(128 * 1024, &mut file);
+            let mut hasher = sha2::Sha256::new();
+            std::io::copy(&mut reader, &mut hasher)?;
+            encode_hex_lower(&hasher.finalize())
+        };
+
+        Ok((file, sha256_hex, file_size_bytes))
     }
+
+    /// Writes the Central Directory and 98-byte ZIP64 EOCD tail, returning the underlying `File`.
+    #[allow(dead_code)]
+    pub fn finish_into_file(self) -> Result<File> {
+        let (file, _, _) = self.finish_into_file_with_digest()?;
+        Ok(file)
+    }
+}
+
+fn serialize_local_file_header(
+    method: u16,
+    crc32: u32,
+    compressed_size: u32,
+    uncompressed_size: u32,
+    name_len: u16,
+) -> Result<[u8; 30]> {
+    let mut lfh = [0u8; 30];
+    let mut cursor = std::io::Cursor::new(&mut lfh[..]);
+    cursor.write_u32::<LittleEndian>(LFH_SIGNATURE)?;
+    cursor.write_u16::<LittleEndian>(20)?; // version needed: 2.0
+    cursor.write_u16::<LittleEndian>(0x0800)?; // UTF-8 filename flag
+    cursor.write_u16::<LittleEndian>(method)?;
+    cursor.write_u16::<LittleEndian>(0)?;
+    cursor.write_u16::<LittleEndian>(0x0021)?; // 1980-01-01
+    cursor.write_u32::<LittleEndian>(crc32)?;
+    cursor.write_u32::<LittleEndian>(compressed_size)?;
+    cursor.write_u32::<LittleEndian>(uncompressed_size)?;
+    cursor.write_u16::<LittleEndian>(name_len)?;
+    cursor.write_u16::<LittleEndian>(0)?;
+    Ok(lfh)
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 /// Serializes the 98-byte ZIP64 End of Central Directory tail required by Microsoft
@@ -781,5 +906,213 @@ mod tests {
             err.to_string().contains("MSIX ZIP32 4 GiB limit"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn test_write_streamed_entry_aborts_mid_stream_on_zip32_limit() {
+        struct CountingReader {
+            remaining: usize,
+            bytes_read: usize,
+        }
+
+        impl std::io::Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.remaining);
+                // Mix bytes so deflate doesn't shrink 1 MiB to a few bytes.
+                for (i, b) in buf[..n].iter_mut().enumerate() {
+                    *b = ((self.bytes_read + i).wrapping_mul(31) ^ (i >> 3)) as u8;
+                }
+                self.remaining -= n;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let limit = 256 * 1024u64;
+        let total_stream = 1024 * 1024usize;
+
+        for compress in [false, true] {
+            let path = dir.path().join(format!("mid_abort_{compress}.zip"));
+            let mut writer = MsixZipWriter::create(&path).expect("create writer");
+            writer.set_zip32_limits_for_test(limit, 128);
+
+            let mut reader = CountingReader {
+                remaining: total_stream,
+                bytes_read: 0,
+            };
+            let err = writer
+                .write_streamed_entry_with_len(
+                    "large.bin",
+                    &mut reader,
+                    None,
+                    compress,
+                    MsixDigestAlgorithm::Sha256,
+                    true,
+                )
+                .expect_err("stream exceeding 256 KiB limit must fail");
+            assert!(
+                err.to_string().contains("MSIX ZIP32 4 GiB limit"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                reader.bytes_read < total_stream,
+                "expected mid-stream abort before consuming all {total_stream} bytes, but read {} bytes (compress={compress})",
+                reader.bytes_read
+            );
+        }
+
+        // Verify known_len triggers immediate preflight failure without reading any bytes.
+        let path = dir.path().join("preflight_known_len.zip");
+        let mut writer = MsixZipWriter::create(&path).expect("create writer");
+        writer.set_zip32_limits_for_test(limit, 128);
+        let mut reader = CountingReader {
+            remaining: total_stream,
+            bytes_read: 0,
+        };
+        let err = writer
+            .write_streamed_entry_with_len(
+                "known_large.bin",
+                &mut reader,
+                Some(limit + 1),
+                false,
+                MsixDigestAlgorithm::Sha256,
+                false,
+            )
+            .expect_err("known_len exceeding limit must fail in preflight");
+        assert!(err.to_string().contains("MSIX ZIP32 4 GiB limit"));
+        assert_eq!(reader.bytes_read, 0);
+    }
+
+    #[test]
+    fn rolling_axpc_and_final_digest_match_streaming_file_hash() {
+        use sha2::Digest;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for alg in [MsixDigestAlgorithm::Sha256, MsixDigestAlgorithm::Sha384] {
+            let zip_path = dir.path().join(format!("rolling_{alg:?}.zip"));
+            let mut writer = MsixZipWriter::create(&zip_path).expect("create writer");
+
+            let raw_payload = b"raw-entry-payload";
+            let mut crc = flate2::Crc::new();
+            crc.update(raw_payload);
+            writer
+                .write_raw_entry(
+                    "AppxManifest.xml",
+                    ZIP_METHOD_STORED,
+                    crc.sum(),
+                    raw_payload.len() as u32,
+                    raw_payload,
+                )
+                .expect("write raw");
+
+            let mut empty = Cursor::new(&[][..]);
+            writer
+                .write_streamed_entry("empty.bin", &mut empty, true, alg, true)
+                .expect("write 0-byte compressed");
+
+            let mut stored_small = Cursor::new(vec![0x33u8; 128 * 1024]);
+            writer
+                .write_streamed_entry("small_stored.bin", &mut stored_small, false, alg, true)
+                .expect("write small stored");
+
+            let mut deflated_small = Cursor::new(vec![0x44u8; 256 * 1024]);
+            writer
+                .write_streamed_entry("small_deflated.bin", &mut deflated_small, true, alg, true)
+                .expect("write small deflated");
+
+            assert!(
+                !writer.axpc_dirty,
+                "entries <= 4 MiB must keep rolling AXPC clean"
+            );
+
+            let (axpc, axcd) = writer
+                .compute_axpc_axcd_with_algorithm(alg)
+                .expect("compute axpc/axcd");
+            let payload_end = writer.file.stream_position().expect("payload_end");
+
+            // Append a trailing raw signature-like entry, just like AppxSignature.p7x.
+            let sig_payload = b"synthetic-p7x";
+            let mut sig_crc = flate2::Crc::new();
+            sig_crc.update(sig_payload);
+            writer
+                .write_raw_entry(
+                    "AppxSignature.p7x",
+                    ZIP_METHOD_STORED,
+                    sig_crc.sum(),
+                    sig_payload.len() as u32,
+                    sig_payload,
+                )
+                .expect("write sig");
+
+            let (_file, digest_hex, file_size) = writer
+                .finish_into_file_with_digest()
+                .expect("finish with digest");
+
+            let (expected_hex, expected_size) =
+                crorust_common::hash_file_streaming(&zip_path).expect("hash_file_streaming");
+            assert_eq!(digest_hex, expected_hex);
+            assert_eq!(file_size, expected_size);
+
+            let raw_bytes = std::fs::read(&zip_path).expect("read zip");
+            let expected_axpc = match alg {
+                MsixDigestAlgorithm::Sha256 => {
+                    sha2::Sha256::digest(&raw_bytes[..payload_end as usize]).to_vec()
+                }
+                MsixDigestAlgorithm::Sha384 => {
+                    sha2::Sha384::digest(&raw_bytes[..payload_end as usize]).to_vec()
+                }
+            };
+            assert_eq!(axpc, expected_axpc);
+            assert!(!axcd.is_empty());
+        }
+    }
+
+    #[test]
+    fn large_streamed_entry_spills_to_disk_and_matches_buffered_axpc_and_digest() {
+        use sha2::Digest;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zip_path = dir.path().join("spilled.zip");
+        let mut writer = MsixZipWriter::create(&zip_path).expect("create writer");
+
+        // > 4 MiB stored entry triggers disk spill and sets axpc_dirty = true.
+        let large_len = SMALL_STREAMED_ENTRY_THRESHOLD + 64 * 1024;
+        let mut large_reader = Cursor::new(vec![0x7Au8; large_len]);
+        writer
+            .write_streamed_entry(
+                "Assets/huge.bin",
+                &mut large_reader,
+                false,
+                MsixDigestAlgorithm::Sha256,
+                true,
+            )
+            .expect("write large stored");
+
+        assert!(
+            writer.axpc_dirty,
+            "entry > 4 MiB must set axpc_dirty for buffered re-read"
+        );
+
+        let (axpc, _axcd) = writer
+            .compute_axpc_axcd_with_algorithm(MsixDigestAlgorithm::Sha256)
+            .expect("compute axpc/axcd");
+        let payload_end = writer.file.stream_position().expect("payload_end");
+
+        let (_file, digest_hex, file_size) = writer
+            .finish_into_file_with_digest()
+            .expect("finish with digest");
+
+        let (expected_hex, expected_size) =
+            crorust_common::hash_file_streaming(&zip_path).expect("hash_file_streaming");
+        assert_eq!(digest_hex, expected_hex);
+        assert_eq!(file_size, expected_size);
+
+        let raw_bytes = std::fs::read(&zip_path).expect("read zip");
+        let expected_axpc = sha2::Sha256::digest(&raw_bytes[..payload_end as usize]).to_vec();
+        assert_eq!(axpc, expected_axpc);
     }
 }

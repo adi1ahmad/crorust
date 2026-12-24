@@ -22,7 +22,7 @@ flowchart TB
 
     subgraph Security["Cryptography & Signing Primitives"]
         Key["crypto::IdentityKeypair<br/><i>RSA / ECDSA (P-256/P-384, SEC1) & X.509</i>"]
-        CMS["crypto::cms / tsa / csr<br/><i>Canonical DER CMS, RFC 3161 TSA, PKCS#10 CSR</i>"]
+        CMS["crypto::cms / pki / trust / tsa<br/><i>Canonical DER CMS, X.509/PKI, TrustStore, RFC 3161 TSA</i>"]
     end
 
     Archives & ELF & VFS & Security --> CrorustEngine["crorust & Platform Bundlers"]

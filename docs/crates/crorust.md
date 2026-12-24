@@ -24,7 +24,6 @@ flowchart TB
         Ctx --> CMD{"Subcommand"}
         CMD -->|build| C_Bld["commands::build"]
         CMD -->|run| C_Run["commands::run"]
-        CMD -->|deploy| C_Dep["commands::deploy"]
         CMD -->|debug| C_Dbg["commands::debug"]
         CMD -->|devices| C_Dev["commands::devices"]
         CMD -->|i / info| C_I["commands::i"]
@@ -33,9 +32,9 @@ flowchart TB
     end
 
     subgraph Drivers["Engine Drivers"]
-        C_Bld & C_Run & C_Dep --> ToolMgr["toolchain::ToolManager"]
-        C_Bld & C_Run & C_Dep --> Synth["cargo::CargoCompilationEnvironment"]
-        C_Bld & C_Run & C_Dep --> Exec["cargo::CargoWorkspaceSession"]
+        C_Bld & C_Run --> ToolMgr["toolchain::ToolManager"]
+        C_Bld & C_Run --> Synth["cargo::CargoCompilationEnvironment"]
+        C_Bld & C_Run --> Exec["cargo::CargoWorkspaceSession"]
         C_Run & C_Dbg --> DevBridge["devices::TargetDevice"]
     end
 
@@ -46,7 +45,7 @@ flowchart TB
 
     %% Class Assignments
     class Args,Man,Ctx cli
-    class CMD,C_Bld,C_Run,C_Dep,C_Dbg,C_Dev,C_I,C_Cch,C_Tmp cmd
+    class CMD,C_Bld,C_Run,C_Dbg,C_Dev,C_I,C_Cch,C_Tmp cmd
     class ToolMgr,Synth,Exec,DevBridge driver
 ```
 
@@ -57,8 +56,7 @@ flowchart TB
 ### 1. `cli.rs` & `commands/`
 `crorust` uses `clap` with derive macros to parse user input. Subcommands are cleanly separated into dedicated modules:
 - `commands::build`: Coordinates compilation and packaging without running the artifact.
-- `commands::run`: Builds, installs to target device, launches the process, and streams stdout/logcat logs.
-- `commands::deploy`: Release-mode equivalent of `run`.
+- `commands::run`: Builds, installs to target device, launches the process, and streams stdout/logcat logs (supports `--release` for release runs).
 - `commands::debug`: Builds a debug artifact and opens an interactive LLDB debugging session via port forwarding for Android devices, physical iOS devices, and host targets (iOS Simulator LLDB is not yet supported).
 - `commands::devices`: Discovers and displays connected physical and virtual devices.
 - `commands::i`: Audits compilers, linkers, and SDKs. With `--fix`, provisions all missing components automatically.

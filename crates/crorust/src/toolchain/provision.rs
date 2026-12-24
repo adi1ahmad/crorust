@@ -5,31 +5,64 @@
 //! marker publication, and strict offline enforcement.
 
 use super::catalog::ToolArtifact;
+use crate::config::ToolchainConfig;
 use crate::core::env::SessionExecutionContext;
 use crate::core::target::TargetPlatform;
 use crate::download::fetcher::SdkToolchainFetcher;
 use crate::download::manager::ToolManager;
 use anyhow::Result;
+use reqwest::blocking::Client;
 use std::path::PathBuf;
 
 /// Provisions pinned tools and cross-compilation SDKs into the active cache.
-pub struct ToolchainProvisioner<'a> {
-    env: &'a SessionExecutionContext,
+#[derive(Clone, Debug)]
+pub struct ToolchainProvisioner {
+    cache_dir: PathBuf,
+    host_triple: String,
+    offline: bool,
+    skip_artifact_verification: bool,
+    toolchain_config: ToolchainConfig,
+    http: Client,
 }
 
-impl<'a> ToolchainProvisioner<'a> {
-    pub fn new(env: &'a SessionExecutionContext) -> Self {
-        Self { env }
+impl ToolchainProvisioner {
+    pub fn new(
+        cache_dir: PathBuf,
+        host_triple: String,
+        offline: bool,
+        skip_artifact_verification: bool,
+        toolchain_config: ToolchainConfig,
+        http: Client,
+    ) -> Self {
+        Self {
+            cache_dir,
+            host_triple,
+            offline,
+            skip_artifact_verification,
+            toolchain_config,
+            http,
+        }
     }
 
-    /// Constructs the underlying `ToolManager` bound to this session.
+    /// Constructs the underlying `ToolManager` bound to this toolchain configuration.
     pub fn tool_manager(&self) -> Result<ToolManager> {
-        ToolManager::new(self.env)
+        let mut mgr = ToolManager::with_cache_dir_and_client(
+            self.cache_dir.clone(),
+            &self.host_triple,
+            self.toolchain_config.mirror_url.clone(),
+            self.offline,
+            self.http.clone(),
+        )?;
+        mgr.set_skip_artifact_verification(self.skip_artifact_verification);
+        Ok(mgr)
     }
 
-    /// Constructs the underlying `SdkToolchainFetcher` bound to this session.
-    pub fn sdk_fetcher(&self) -> Result<SdkToolchainFetcher<'a>> {
-        SdkToolchainFetcher::new(self.env)
+    /// Constructs the underlying `SdkToolchainFetcher` bound to `env` and sharing `self.http`.
+    pub fn sdk_fetcher<'a>(
+        &self,
+        env: &'a SessionExecutionContext,
+    ) -> Result<SdkToolchainFetcher<'a>> {
+        SdkToolchainFetcher::new_with_client(env, self.http.clone())
     }
 
     /// Ensures a single pinned catalog artifact is downloaded, verified, and extracted.
@@ -48,8 +81,12 @@ impl<'a> ToolchainProvisioner<'a> {
     }
 
     /// Ensures the platform SDK/sysroot required for `platform` is installed.
-    pub fn ensure_platform_sdk(&self, platform: TargetPlatform) -> Result<()> {
-        let fetcher = self.sdk_fetcher()?;
+    pub fn ensure_platform_sdk(
+        &self,
+        env: &SessionExecutionContext,
+        platform: TargetPlatform,
+    ) -> Result<()> {
+        let fetcher = self.sdk_fetcher(env)?;
         match platform {
             TargetPlatform::Android => {
                 fetcher.fetch_android_ndk()?;

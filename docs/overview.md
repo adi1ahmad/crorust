@@ -1,6 +1,6 @@
 # croRust High-Level Architecture Overview
 
-> **Ecosystem Links:** [Official Website (crorust.com)](https://crorust.com) | [Crates.io Package](https://crates.io/crates/crorust) | [Docs.rs API Reference (v0.0.3)](https://docs.rs/crorust/latest/crorust/) | [GitHub Repository](https://github.com/adi1ahmad/crorust)
+> **Ecosystem Links:** [Official Website (crorust.com)](https://crorust.com) | [Crates.io Package](https://crates.io/crates/crorust) | [Docs.rs API Reference (v0.0.4)](https://docs.rs/crorust/latest/crorust/) | [GitHub Repository](https://github.com/adi1ahmad/crorust)
 
 ## 1. The Core Problem: The Cross-Compilation Wall
 

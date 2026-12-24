@@ -12,7 +12,6 @@ use anyhow::{bail, Context, Result};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Typed security error for Apple `.pkg` / `.xip` / CPIO / YAA1 extraction boundaries so
 /// `ApplePkgExtractor::is_security_error` never falls through to external `bsdtar`/`cpio`
@@ -29,6 +28,20 @@ impl std::fmt::Display for PkgSecurityError {
 impl std::error::Error for PkgSecurityError {}
 
 pub struct ApplePkgExtractor;
+
+pub(crate) fn copy_exact<R: std::io::Read, W: std::io::Write>(
+    reader: &mut R,
+    writer: &mut W,
+    expected: u64,
+    label: &str,
+) -> Result<()> {
+    let copied = std::io::copy(&mut reader.take(expected), writer)?;
+    anyhow::ensure!(
+        copied == expected,
+        "Truncated archive entry '{label}': expected {expected} bytes, got {copied}"
+    );
+    Ok(())
+}
 
 impl ApplePkgExtractor {
     /// Extracts an Apple .pkg into the target destination directory.
@@ -104,6 +117,7 @@ impl ApplePkgExtractor {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn is_security_error(err: &anyhow::Error) -> bool {
         err.chain().any(|c| {
             c.downcast_ref::<PkgSecurityError>().is_some()
@@ -113,52 +127,9 @@ impl ApplePkgExtractor {
     }
 
     fn extract_pkg_internal(pkg_path: &Path, staging: &Path) -> Result<()> {
-        // Primary cross-platform path: Parse XAR TOC, decompress pbzx payload chunks via xz2,
+        // Pure-Rust cross-platform path: parse XAR TOC, decompress pbzx payload chunks via xz2,
         // and inflate via in-tree Pure-Rust CpioExtractor or YaaExtractor.
-        let primary_err = match xar_pbzx::extract_xar_pbzx(pkg_path, staging) {
-            Ok(()) => return Ok(()),
-            Err(e) if Self::is_security_error(&e) => return Err(e),
-            Err(e) => e,
-        };
-
-        // Fallback: bsdtar (supports XAR and CPIO out-of-the-box on macOS / some Linux distros)
-        if which::which("bsdtar").is_ok() {
-            let xar_dir = staging.join("xar");
-            let _ = std::fs::create_dir_all(&xar_dir);
-
-            if let Ok(status) = Command::new("bsdtar")
-                .arg("-xf")
-                .arg(pkg_path)
-                .arg("-C")
-                .arg(&xar_dir)
-                .status()
-            {
-                if status.success() {
-                    let payload = if xar_dir.join("Payload").exists() {
-                        xar_dir.join("Payload")
-                    } else {
-                        xar_dir.join("Content")
-                    };
-                    if payload.exists() {
-                        let unpacked = staging.join("unpacked");
-                        let _ = std::fs::create_dir_all(&unpacked);
-                        if let Ok(status2) = Command::new("bsdtar")
-                            .arg("-xf")
-                            .arg(&payload)
-                            .arg("-C")
-                            .arg(&unpacked)
-                            .status()
-                        {
-                            if status2.success() {
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Err(primary_err)
+        xar_pbzx::extract_xar_pbzx(pkg_path, staging)
     }
 
     pub(crate) fn unpack_payload_archive(payload_path: &Path, destination: &Path) -> Result<()> {
@@ -171,96 +142,20 @@ impl ApplePkgExtractor {
         Self::unpack_cpio_archive(payload_path, destination)
     }
 
-    /// Extracts Apple Archive (`YAA1` / `AA01`) payloads found inside modern Xcode `.xip` files.
-    /// Prefers macOS `/usr/bin/aa` when present, with a cross-platform pure-Rust `YAA1` reader
-    /// fallback that extracts SDK entries safely on Linux and Windows.
+    /// Extracts Apple Archive (`YAA1` / `AA01`) payloads using the pure-Rust `YaaExtractor`.
     fn unpack_yaa_archive(yaa_path: &Path, destination: &Path) -> Result<()> {
         std::fs::create_dir_all(destination)?;
-        #[cfg(target_os = "macos")]
-        if let Ok(aa_bin) = which::which("aa") {
-            if let Ok(status) = Command::new(aa_bin)
-                .args([
-                    "extract",
-                    "-i",
-                    &yaa_path.to_string_lossy(),
-                    "-d",
-                    &destination.to_string_lossy(),
-                ])
-                .status()
-            {
-                if status.success() {
-                    return Ok(());
-                }
-            }
-        }
         YaaExtractor::extract(yaa_path, destination)
     }
 
     fn unpack_cpio_archive(cpio_path: &Path, destination: &Path) -> Result<()> {
-        // Fast primary path: Pure-Rust in-tree CPIO extraction with Windows symlink resolution
-        if let Ok(file) = File::open(cpio_path) {
-            let reader = std::io::BufReader::new(file);
-            match CpioExtractor::extract(reader, destination) {
-                Ok(()) => {
-                    if let Ok(mut entries) = std::fs::read_dir(destination) {
-                        if entries.next().is_some() {
-                            return Ok(());
-                        }
-                    }
-                }
-                Err(e) if Self::is_security_error(&e) => {
-                    let _ = std::fs::remove_dir_all(destination);
-                    return Err(e);
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[crorust] Pure-Rust CpioExtractor failed: {e:#}; attempting system toolchain fallbacks"
-                    );
-                    let _ = std::fs::remove_dir_all(destination);
-                    let _ = std::fs::create_dir_all(destination);
-                }
-            }
+        let file = File::open(cpio_path)?;
+        let reader = std::io::BufReader::new(file);
+        if let Err(e) = CpioExtractor::extract(reader, destination) {
+            let _ = std::fs::remove_dir_all(destination);
+            return Err(e);
         }
-
-        // Secondary fallback 1: system bsdtar
-        if which::which("bsdtar").is_ok() {
-            let status = Command::new("bsdtar")
-                .arg("-xf")
-                .arg(cpio_path)
-                .arg("-C")
-                .arg(destination)
-                .status();
-            if let Ok(s) = status {
-                if s.success() {
-                    return Ok(());
-                }
-            }
-        }
-
-        // Secondary fallback 2: system cpio
-        if which::which("cpio").is_ok() {
-            let cpio_file = File::open(cpio_path)?;
-            let mut child = Command::new("cpio")
-                .arg("-idm")
-                .current_dir(destination)
-                .stdin(cpio_file)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .context("Failed to spawn cpio")?;
-
-            let status = child.wait()?;
-            if status.success() {
-                return Ok(());
-            }
-        }
-
-        // Note: 7-Zip is intentionally excluded as a CPIO fallback because 7-Zip on Windows
-        // does not handle POSIX symlinks and writes symlink targets as raw text files,
-        // which corrupts .tbd library stubs for the linker.
-        bail!(
-            "Could not extract CPIO payload archive. In-tree CPIO extractor failed and system `bsdtar` or `cpio` were unavailable."
-        );
+        Ok(())
     }
 
     fn find_sdk_directory(root: &Path) -> Option<PathBuf> {
@@ -690,24 +585,26 @@ mod tests {
             b"<?xml version=\"1.0\"?><plist><dict><key>Version</key><string>16.0</string></dict></plist>";
 
         let toc_xml = format!(
-            r#"<xar><toc><file id="1"><name>Content</name><data><offset>0</offset><length>{}</length></data></file><file id="2"><name>Metadata</name><data><offset>{}</offset><length>{}</length></data></file></toc></xar>"#,
+            r#"<xar><toc><checksum style="sha256"><offset>0</offset><size>32</size></checksum><file id="1"><name>Content</name><data><offset>32</offset><length>{}</length></data></file><file id="2"><name>Metadata</name><data><offset>{}</offset><length>{}</length></data></file></toc></xar>"#,
             pbzx.len(),
-            pbzx.len(),
+            32 + pbzx.len(),
             trailing_metadata.len()
         );
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
         enc.write_all(toc_xml.as_bytes())?;
         let toc_compressed = enc.finish()?;
+        let toc_digest = <sha2::Sha256 as sha2::Digest>::digest(&toc_compressed);
 
-        // Assemble minimal 28-byte XAR header + compressed TOC + heap (pbzx + trailing metadata)
+        // Assemble minimal 28-byte XAR header + compressed TOC + heap (toc_digest + pbzx + trailing metadata)
         let mut xar = Vec::new();
         xar.extend_from_slice(b"xar!");
         xar.extend_from_slice(&28u16.to_be_bytes()); // header_size
         xar.extend_from_slice(&1u16.to_be_bytes()); // version
         xar.extend_from_slice(&(toc_compressed.len() as u64).to_be_bytes()); // toc_compressed_len
         xar.extend_from_slice(&(toc_xml.len() as u64).to_be_bytes()); // toc_uncompressed_len
-        xar.extend_from_slice(&0u32.to_be_bytes()); // checksum algo
+        xar.extend_from_slice(&3u32.to_be_bytes()); // SHA-256 checksum algo
         xar.extend_from_slice(&toc_compressed);
+        xar.extend_from_slice(&toc_digest);
         xar.extend_from_slice(&pbzx);
         xar.extend_from_slice(trailing_metadata);
 

@@ -1,11 +1,14 @@
-use super::{PackagingContext, PackagingOutput, PlatformPackager};
+use super::{Deliverable, DeliverableKind, PackagingContext, PackagingOutput, PlatformPackager};
 use crate::cargo::CompilationCrateKind;
 use crate::core::env::SessionExecutionContext;
 use crate::core::target::{PackageFormat, TargetPlatform};
 use crate::packaging_cache::{IncrementalDecision, PackagingStamp};
 use anyhow::{Context, Result};
-use crorust_linux::{AppImageContainerBuilder, AppImageOptions};
-use std::path::Path;
+use crorust_linux::{
+    assemble_linux_package_with_options, AppImageContainerBuilder, AppImageOptions,
+    LinuxPackageOptions, LinuxPackageSpec,
+};
+use std::path::{Path, PathBuf};
 
 /// Marker written into a fully populated `.AppDir` so incremental builds can trust the
 /// directory layout without re-deriving it from individual files.
@@ -132,43 +135,8 @@ impl PlatformPackager for LinuxPackager {
             None
         };
 
-        let appimage = if decision == IncrementalDecision::FastPathBinaryOnly {
-            AppImageContainerBuilder::open_or_new(
-                &arch_dir,
-                env.app_name().to_string(),
-                target.target_arch().to_string(),
-            )?
-        } else {
-            let app = AppImageContainerBuilder::new(
-                &arch_dir,
-                env.app_name().to_string(),
-                target.target_arch().to_string(),
-            )?;
-            app.configure_apprun_entrypoint()?;
-            app.generate_desktop_file()?;
-            if let Some(icon) = env.app_icon_path() {
-                app.install_icon(icon)?;
-            }
-            let project_assets = env.project_root_dir().join("assets");
-            if project_assets.is_dir() {
-                app.install_directory(&project_assets, Path::new("assets"))?;
-            }
-            app
-        };
-
-        appimage.install_file(&main, Path::new(env.app_name()))?;
-
-        let mut bundled_shared_libs = false;
-        if let Some(lib) = &cdylib {
-            let lib_name = lib
-                .file_name()
-                .context("Resolved Linux cdylib path has no file name")?;
-            appimage.install_file(lib, &Path::new("usr").join("lib").join(lib_name))?;
-            bundled_shared_libs = true;
-        }
-
         // Resolve transitive local shared libraries built alongside the binary
-        let search_dirs: Vec<std::path::PathBuf> = [
+        let search_dirs: Vec<PathBuf> = [
             main.parent().map(|p| p.to_path_buf()),
             main.parent().map(|p| p.join("deps")),
         ]
@@ -192,19 +160,17 @@ impl PlatformPackager for LinuxPackager {
         .map(std::ffi::OsString::from)
         .collect();
 
+        let mut shared_lib_paths: Vec<PathBuf> = Vec::new();
+        if let Some(ref lib) = cdylib {
+            shared_lib_paths.push(lib.clone());
+        }
         match crorust_common::elf_resolver::trace_dynamic_dependencies(
             &main,
             &search_refs,
             &system_libs,
         ) {
             Ok(resolved) => {
-                for so_path in resolved.resolved_paths {
-                    if let Some(fname) = so_path.file_name() {
-                        appimage
-                            .install_file(&so_path, &Path::new("usr").join("lib").join(fname))?;
-                        bundled_shared_libs = true;
-                    }
-                }
+                shared_lib_paths.extend(resolved.resolved_paths);
             }
             Err(err) => {
                 tracing::warn!(
@@ -212,6 +178,85 @@ impl PlatformPackager for LinuxPackager {
                     main.display()
                 );
             }
+        }
+
+        let project_assets = env.project_root_dir().join("assets");
+        if env.build_target().package_format() == PackageFormat::Appimage
+            && decision == IncrementalDecision::FullRebuild
+        {
+            let out = arch_dir.join(format!("{}.AppImage", env.app_name()));
+            let backend = env
+                .build_target()
+                .target_squashfs_backend()
+                .or(env
+                    .manifest_config()
+                    .linux_platform_config()
+                    .squashfs_backend)
+                .unwrap_or_default();
+            let compression = env
+                .manifest_config()
+                .linux_platform_config()
+                .compression
+                .unwrap_or_default();
+            let options = AppImageOptions {
+                backend,
+                compression,
+            };
+            let shared_refs: Vec<&Path> = shared_lib_paths.iter().map(|p| p.as_path()).collect();
+            let target_arch_str = target.target_arch().to_string();
+            let spec = LinuxPackageSpec {
+                application_name: env.app_name(),
+                target_arch: &target_arch_str,
+                binary_path: &main,
+                icon_path: env.app_icon_path(),
+                shared_libraries: &shared_refs,
+                desktop_file_content: None,
+                output_path: &out,
+                options: Some(options),
+                signing_identity: env.build_target().target_signer(),
+            };
+            let pkg_opts = LinuxPackageOptions {
+                assets_dir: project_assets.is_dir().then_some(project_assets.as_path()),
+            };
+            let descriptor = assemble_linux_package_with_options(&spec, &pkg_opts)?;
+            stamp.save(&stamp_path)?;
+            let deliverable =
+                Deliverable::from_descriptor(&descriptor, DeliverableKind::PrimaryPackage, true);
+            return Ok(PackagingOutput::single(descriptor.path).with_deliverable(deliverable));
+        }
+
+        let mut appimage = if decision == IncrementalDecision::FastPathBinaryOnly {
+            AppImageContainerBuilder::open_or_new(
+                &arch_dir,
+                env.app_name().to_string(),
+                target.target_arch().to_string(),
+            )?
+        } else {
+            let app = AppImageContainerBuilder::new(
+                &arch_dir,
+                env.app_name().to_string(),
+                target.target_arch().to_string(),
+            )?;
+            app.configure_apprun_entrypoint()?;
+            app.generate_desktop_file()?;
+            if let Some(icon) = env.app_icon_path() {
+                app.install_icon(icon)?;
+            }
+            if project_assets.is_dir() {
+                app.install_directory(&project_assets, Path::new("assets"))?;
+            }
+            app
+        };
+
+        appimage.install_file(&main, Path::new(env.app_name()))?;
+
+        let mut bundled_shared_libs = false;
+        for so_path in &shared_lib_paths {
+            let fname = so_path
+                .file_name()
+                .context("Resolved Linux shared library path has no file name")?;
+            appimage.install_file(so_path, &Path::new("usr").join("lib").join(fname))?;
+            bundled_shared_libs = true;
         }
 
         if bundled_shared_libs {
@@ -232,6 +277,8 @@ impl PlatformPackager for LinuxPackager {
                     appdir.display()
                 )
             })?;
+            let lock_name = format!("appdir-{}", env.app_name());
+            crorust_common::with_file_lock(&arch_dir, &lock_name, || appimage.commit_staged())?;
         }
 
         let primary_artifact = if env.build_target().package_format() == PackageFormat::Appimage {
@@ -265,7 +312,12 @@ impl PlatformPackager for LinuxPackager {
 
         stamp.save(&stamp_path)?;
 
-        Ok(PackagingOutput::single(primary_artifact))
+        let deliverable = Deliverable::from_path(
+            primary_artifact.clone(),
+            DeliverableKind::PrimaryPackage,
+            true,
+        );
+        Ok(PackagingOutput::single(primary_artifact).with_deliverable(deliverable))
     }
 
     fn verify(&self, artifact: &Path) -> Result<()> {
@@ -324,6 +376,9 @@ impl PlatformPackager for LinuxPackager {
                 artifact.display()
             );
             crorust_linux::appimage::verify_appimage_structure(artifact)?;
+            if crorust_linux::appimage::appimage_has_embedded_signature(artifact)? {
+                crorust_linux::appimage::verify_appimage_integrity(artifact)?;
+            }
         }
         Ok(())
     }
@@ -517,6 +572,34 @@ mod tests {
             .expect_err("tampered cached AppImage must be rejected on the skipped-build path");
         assert!(
             err.to_string().contains("hsqs") || err.to_string().contains("SquashFS"),
+            "unexpected error: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_linux_packager_verify_checks_embedded_openpgp_signature() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let packager = LinuxPackager::new();
+        let signed = temp.path().join("signed.AppImage");
+        let bytes = synthetic_appimage_bytes();
+        std::fs::write(&signed, &bytes)?;
+        crorust_linux::appimage::openpgp::sign_appimage_in_place(
+            &signed,
+            &crorust_common::IdentityKeypair::test_ecdsa_p256_identity(),
+        )?;
+        packager.verify(&signed)?;
+
+        // Tamper 1 byte in the SquashFS payload (keeping the `hsqs` superblock magic intact)
+        let mut tampered = std::fs::read(&signed)?;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        std::fs::write(&signed, &tampered)?;
+        let err = packager
+            .verify(&signed)
+            .expect_err("tampered signed AppImage must fail LinuxPackager::verify");
+        assert!(
+            err.to_string().contains("left16") || err.to_string().contains("signature"),
             "unexpected error: {err:#}"
         );
         Ok(())

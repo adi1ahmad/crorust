@@ -29,3 +29,11 @@ jobs:
           [[ -n "$XWIN_VER" ]] || { echo "FAIL: could not parse XWIN_VERSION_REQ from crates/crorust/src/download/xwin.rs" >&2; exit 1; }
           curl -sSf -A "crorust-ci-health" "https://crates.io/api/v1/crates/xwin/${XWIN_VER}" \
             | python3 -c "import json,sys; v=json.load(sys.stdin)['version']; assert not v['yanked'], f'xwin {v[\"num\"]} is yanked!'; print('OK: xwin', v['num'], 'active')"
+
+      - name: Supply-chain license & advisory check (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+
+      - name: Security advisory audit (cargo-audit)
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

@@ -6,7 +6,6 @@ pub use crate::codesign::blobs::{
     CSSLOT_ALTERNATE_CODEDIRECTORIES_END, CSSLOT_ALTERNATE_CODEDIRECTORIES_START,
     CSSLOT_CODEDIRECTORY, CSSLOT_TICKETSLOT,
 };
-use crate::codesign::macho::MachFile;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -25,6 +24,27 @@ const MAX_DMG_SUPERBLOB_SIZE: u64 = 64 * 1024 * 1024;
 /// returned by Apple CloudKit (`com.apple.gk.ticket-delivery`) with non-empty
 /// encapsulated ticket content.
 pub fn validate_cloudkit_cms_ticket(ticket_bytes: &[u8]) -> Result<()> {
+    let _ = extract_and_verify_cloudkit_ticket_payload(ticket_bytes)?;
+    Ok(())
+}
+
+/// Validates a CloudKit CMS notarization ticket and asserts that the artifact's 20-byte
+/// `CS_CodeDirectory` CDHash is present in the encapsulated `s8ch` ticket payload.
+pub fn validate_cloudkit_cms_ticket_for_cdhash(
+    ticket_bytes: &[u8],
+    expected_cdhash_20: &[u8; 20],
+) -> Result<()> {
+    let inner = extract_and_verify_cloudkit_ticket_payload(ticket_bytes)?;
+    anyhow::ensure!(
+        inner
+            .windows(20)
+            .any(|w| w == expected_cdhash_20.as_slice()),
+        "CloudKit s8ch ticket payload does not contain artifact 20-byte CDHash"
+    );
+    Ok(())
+}
+
+fn extract_and_verify_cloudkit_ticket_payload(ticket_bytes: &[u8]) -> Result<Vec<u8>> {
     anyhow::ensure!(
         ticket_bytes.first() == Some(&0x30),
         "CloudKit ticket must begin with ASN.1 DER/BER SEQUENCE (0x30)"
@@ -35,7 +55,9 @@ pub fn validate_cloudkit_cms_ticket(ticket_bytes: &[u8]) -> Result<()> {
         !inner.is_empty(),
         "CloudKit CMS ticket encapsulated content is empty"
     );
-    Ok(())
+    crorust_common::crypto::cms::verify_cms_signed_data(ticket_bytes, None)
+        .context("CloudKit CMS ticket signature verification failed")?;
+    Ok(inner)
 }
 
 /// Staples a validated CloudKit notarization ticket to a macOS `.app` bundle at
@@ -160,13 +182,12 @@ pub fn staple_ticket_to_dmg(dmg_path: &Path, ticket_bytes: &[u8]) -> Result<()> 
 pub fn extract_cdhash_20_hex(artifact_path: &Path) -> Result<String> {
     let superblob = if artifact_path.is_dir() {
         let exe_path = resolve_bundle_main_executable(artifact_path)?;
-        let exe_bytes = std::fs::read(&exe_path).with_context(|| {
+        crate::codesign::extract_superblob_from_macho_file(&exe_path).with_context(|| {
             format!(
-                "Failed reading main bundle executable for CDHash extraction: {}",
+                "Failed extracting superblob from main bundle executable: {}",
                 exe_path.display()
             )
-        })?;
-        extract_superblob_from_macho(&exe_bytes)?
+        })?
     } else {
         extract_superblob_from_file(artifact_path)?
     };
@@ -290,21 +311,7 @@ fn extract_superblob_from_file(path: &Path) -> Result<Vec<u8>> {
         }
     }
 
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("Failed reading Mach-O artifact: {}", path.display()))?;
-    extract_superblob_from_macho(&bytes)
-}
-
-fn extract_superblob_from_macho(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mach = MachFile::parse(bytes)?;
-    let slice = mach
-        .slices()
-        .first()
-        .context("Mach-O binary contains no architecture slices")?;
-    let sig = slice
-        .code_signature_bytes()?
-        .context("Mach-O binary has no LC_CODE_SIGNATURE load command")?;
-    Ok(sig.to_vec())
+    crate::codesign::extract_superblob_from_macho_file(path)
 }
 
 #[cfg(test)]
@@ -389,6 +396,26 @@ mod tests {
         .build_der(None)
         .unwrap();
         assert!(validate_cloudkit_cms_ticket(&detached).is_err());
+
+        // Ticket with matching 20-byte CDHash passes validate_cloudkit_cms_ticket_for_cdhash,
+        // while a mismatched CDHash or tampered CMS byte fails.
+        let cdhash = [0x42u8; 20];
+        let mut s8ch_payload = b"s8ch-header-".to_vec();
+        s8ch_payload.extend_from_slice(&cdhash);
+        let cdhash_ticket = make_mock_cloudkit_cms_ticket(&s8ch_payload);
+        validate_cloudkit_cms_ticket_for_cdhash(&cdhash_ticket, &cdhash)
+            .expect("ticket containing matching 20-byte CDHash must pass");
+        assert!(
+            validate_cloudkit_cms_ticket_for_cdhash(&cdhash_ticket, &[0x99u8; 20]).is_err(),
+            "mismatched CDHash must fail"
+        );
+        let mut tampered = cdhash_ticket.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(
+            validate_cloudkit_cms_ticket(&tampered).is_err(),
+            "tampered CMS signature must fail"
+        );
     }
 
     #[test]

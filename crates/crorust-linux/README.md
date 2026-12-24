@@ -61,7 +61,7 @@ Add `crorust-linux` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crorust-linux = "0.0.3"
+crorust-linux = "0.0.4"
 ```
 
 ### Programmatic AppImage Creation Example

@@ -13,20 +13,21 @@ use gpui::{
     WindowControlArea, WindowParams, WindowVisibility,
 };
 use gpui_renderer_wgpu::{wgpu, CosmicTextSystem, GpuContext, WgpuRenderer, WgpuSurfaceConfig};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use raw_window_handle::{
     AndroidDisplayHandle, AndroidNdkWindowHandle, DisplayHandle, HandleError, HasDisplayHandle,
     HasWindowHandle, RawDisplayHandle, RawWindowHandle, WindowHandle,
 };
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BinaryHeap, VecDeque};
 use std::ffi::{c_void, OsString};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub fn run(app: AndroidApp, on_open: fn(&mut App)) {
@@ -61,18 +62,142 @@ impl HasDisplayHandle for AndroidRawWindow {
     }
 }
 
+struct TimerEntry {
+    deadline: Instant,
+    seq: u64,
+    runnable: RunnableVariant,
+}
+
+impl PartialEq for TimerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+
+impl Eq for TimerEntry {}
+
+impl PartialOrd for TimerEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TimerEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Reverse order so BinaryHeap acts as a min-heap by earliest deadline.
+        other
+            .deadline
+            .cmp(&self.deadline)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct WorkerPool {
+    queue: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
+    cvar: Condvar,
+}
+
+impl WorkerPool {
+    fn new(num_workers: usize) -> Arc<Self> {
+        let pool = Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+            cvar: Condvar::new(),
+        });
+        for idx in 0..num_workers {
+            let worker_pool = Arc::clone(&pool);
+            let _ = std::thread::Builder::new()
+                .name(format!("gpui-android-worker-{idx}"))
+                .spawn(move || loop {
+                    let task = {
+                        let mut queue = worker_pool.queue.lock();
+                        while queue.is_empty() {
+                            worker_pool.cvar.wait(&mut queue);
+                        }
+                        queue.pop_front()
+                    };
+                    if let Some(task) = task {
+                        task();
+                    }
+                });
+        }
+        pool
+    }
+
+    fn spawn(&self, task: Box<dyn FnOnce() + Send>) {
+        self.queue.lock().push_back(task);
+        self.cvar.notify_one();
+    }
+}
+
+struct TimerWheel {
+    heap: Mutex<BinaryHeap<TimerEntry>>,
+    cvar: Condvar,
+    seq: AtomicU64,
+}
+
+impl TimerWheel {
+    fn new(pool: Arc<WorkerPool>) -> Arc<Self> {
+        let wheel = Arc::new(Self {
+            heap: Mutex::new(BinaryHeap::new()),
+            cvar: Condvar::new(),
+            seq: AtomicU64::new(0),
+        });
+        let timer_wheel = Arc::clone(&wheel);
+        let _ = std::thread::Builder::new()
+            .name("gpui-android-timer".to_string())
+            .spawn(move || loop {
+                let mut heap = timer_wheel.heap.lock();
+                let Some(next) = heap.peek() else {
+                    timer_wheel.cvar.wait(&mut heap);
+                    continue;
+                };
+                let now = Instant::now();
+                if now >= next.deadline {
+                    let entry = heap.pop().expect("peeked entry must exist");
+                    drop(heap);
+                    pool.spawn(Box::new(move || entry.runnable.run()));
+                } else {
+                    timer_wheel.cvar.wait_until(&mut heap, next.deadline);
+                }
+            });
+        wheel
+    }
+
+    fn schedule(&self, duration: Duration, runnable: RunnableVariant) {
+        let deadline = Instant::now() + duration;
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        let mut heap = self.heap.lock();
+        heap.push(TimerEntry {
+            deadline,
+            seq,
+            runnable,
+        });
+        self.cvar.notify_one();
+    }
+}
+
 struct AndroidDispatcher {
     main_thread_id: ThreadId,
     main_queue: Mutex<VecDeque<RunnableVariant>>,
     waker: AndroidAppWaker,
+    worker_pool: Arc<WorkerPool>,
+    timer_wheel: Arc<TimerWheel>,
 }
 
 impl AndroidDispatcher {
     fn new(waker: AndroidAppWaker) -> Self {
+        let num_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
+        let worker_pool = WorkerPool::new(num_workers);
+        let timer_wheel = TimerWheel::new(Arc::clone(&worker_pool));
         Self {
             main_thread_id: std::thread::current().id(),
             main_queue: Mutex::new(VecDeque::new()),
             waker,
+            worker_pool,
+            timer_wheel,
         }
     }
 
@@ -88,9 +213,7 @@ impl gpui::PlatformDispatcher for AndroidDispatcher {
     }
 
     fn dispatch(&self, runnable: RunnableVariant, _priority: Priority) {
-        std::thread::spawn(move || {
-            runnable.run();
-        });
+        self.worker_pool.spawn(Box::new(move || runnable.run()));
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
@@ -99,14 +222,11 @@ impl gpui::PlatformDispatcher for AndroidDispatcher {
     }
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
-        std::thread::spawn(move || {
-            std::thread::sleep(duration);
-            runnable.run();
-        });
+        self.timer_wheel.schedule(duration, runnable);
     }
 
     fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        std::thread::spawn(f);
+        self.worker_pool.spawn(f);
     }
 }
 
@@ -137,6 +257,7 @@ type ResizeCallback = Box<dyn FnMut(Size<Pixels>, f32)>;
 
 struct AndroidWindowState {
     renderer: Option<WgpuRenderer>,
+    fallback_atlas: Arc<dyn PlatformAtlas>,
     native_window: Option<AndroidRawWindow>,
     size_px: Size<DevicePixels>,
     scale_factor: f32,
@@ -423,13 +544,12 @@ impl PlatformWindow for AndroidWindowHandle {
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
-        self.state
-            .borrow()
+        let state = self.state.borrow();
+        state
             .renderer
             .as_ref()
-            .expect("sprite_atlas queried before renderer initialized")
-            .sprite_atlas()
-            .clone()
+            .map(|r| r.sprite_atlas().clone())
+            .unwrap_or_else(|| Arc::clone(&state.fallback_atlas))
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
@@ -695,6 +815,7 @@ impl Platform for AndroidPlatform {
         let win = AndroidWindowHandle {
             state: Rc::new(RefCell::new(AndroidWindowState {
                 renderer: None,
+                fallback_atlas: Arc::new(gpui::HeadlessAtlas::default()),
                 native_window: None,
                 size_px: size(DevicePixels(width.max(1)), DevicePixels(height.max(1))),
                 scale_factor: scale,

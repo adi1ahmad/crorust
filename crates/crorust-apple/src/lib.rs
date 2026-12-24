@@ -1,7 +1,8 @@
 //! # crorust-apple: Pure-Rust macOS & iOS Packaging and Codesigning Engine
 //!
 //! Assembles application bundles (`.app`), converts ICNS icons, signs Mach-O binaries,
-//! submits packages for Apple Notarization, and builds DMGs/IPAs without Xcode.
+//! performs offline CloudKit ticket stapling (network Notary v2 submission lives in `crorust`),
+//! and builds DMGs/IPAs without Xcode.
 //!
 //! ```mermaid
 //! flowchart LR
@@ -34,6 +35,8 @@
 //!
 //! Official Website: [crorust.com](https://crorust.com)
 
+#![forbid(unsafe_code)]
+
 pub mod bundle;
 pub mod codesign;
 pub mod dmg;
@@ -47,14 +50,19 @@ mod readme_doctests {}
 pub mod plist;
 
 pub use bundle::{
-    assemble_darwin_package, AppBundleDirector, AppleBundleContainer, DarwinPackageSpec,
-    DarwinPlatform, PackageOutputDescriptor, IOS_ICON_SIZES, MACOS_ICON_SIZES,
+    assemble_darwin_package, assemble_darwin_package_with_options, AppBundleDirector,
+    AppleBundleContainer, DarwinPackageOptions, DarwinPackageSpec, DarwinPlatform,
+    PackageOutputDescriptor, IOS_ICON_SIZES, MACOS_ICON_SIZES,
 };
 pub use codesign::{
     extract_bundle_identifier_from_package, extract_cdhash_20_hex, staple_ticket_to_app,
-    staple_ticket_to_dmg, validate_cloudkit_cms_ticket,
+    staple_ticket_to_dmg, validate_cloudkit_cms_ticket, validate_cloudkit_cms_ticket_for_cdhash,
+    verify_bundle, verify_macho_authenticity,
 };
-pub use dmg::{create_disk_image, sign_disk_image, sign_disk_image_with_tsa};
+pub use dmg::{
+    create_disk_image, sign_disk_image, sign_disk_image_with_tsa, verify_dmg_archive,
+    verify_dmg_authenticity,
+};
 pub use ipa::create_ipa;
 pub use plist::DarwinPropertyList;
 

@@ -17,6 +17,9 @@ categories = ["development-tools::build-utils", "os::linux-apis"]
 all-features = true
 rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
 backhand.workspace = true
@@ -28,4 +31,9 @@ walkdir.workspace = true
 which.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 tempfile.workspace = true
+
+[[bench]]
+name = "stub_perf"
+harness = false

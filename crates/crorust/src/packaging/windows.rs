@@ -1,11 +1,14 @@
-use super::{PackagingContext, PackagingOutput, PlatformPackager};
+use super::{Deliverable, DeliverableKind, PackagingContext, PackagingOutput, PlatformPackager};
 use crate::cargo::CompilationCrateKind;
 use crate::core::env::SessionExecutionContext;
 use crate::core::target::{PackageFormat, TargetOpt, TargetPlatform};
 use crate::packaging_cache::{IncrementalDecision, PackagingStamp};
 use anyhow::{Context, Result};
-use crorust_common::ArchiveEntryOptions;
-use crorust_windows::{MsixDigestAlgorithm, WindowsPackageContainer};
+use crorust_common::IdentityKeypair;
+use crorust_windows::{
+    assemble_windows_package_with_options, WindowsPackageContainer, WindowsPackageOptions,
+    WindowsPackageSpec,
+};
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,12 +20,13 @@ fn build_tsa_transport(url: &str, offline: bool) -> Result<BoxedTsaTransport> {
         "Offline mode enabled: cannot contact RFC 3161 timestamp authority `{url}`"
     );
     let url = url.to_string();
-    let client = crate::toolchain::create_http_client_with_timeout(Duration::from_secs(30))?;
+    let client = crate::core::services::BuildServices::shared_http_client()?;
     Ok(Box::new(move |req_der: &[u8]| -> Result<Vec<u8>> {
         let mut last_err = None;
         for attempt in 1..=3 {
             match client
                 .post(&url)
+                .timeout(Duration::from_secs(30))
                 .header("Content-Type", "application/timestamp-query")
                 .body(req_der.to_vec())
                 .send()
@@ -214,59 +218,65 @@ impl PlatformPackager for WindowsPackager {
                         app_entry.executable.get_or_insert_with(|| exe_name.clone());
                     }
 
-                    let digest_alg = env
-                        .build_target()
-                        .target_signer()
-                        .map(MsixDigestAlgorithm::from_signer)
-                        .unwrap_or(MsixDigestAlgorithm::Sha256);
-                    let mut msix = WindowsPackageContainer::new_with_algorithm(
-                        out.clone(),
-                        manifest,
-                        target.optimization_profile() != TargetOpt::Debug,
-                        digest_alg,
-                    )?;
-                    msix.set_icon_cache_dir(env.icon_cache_dir());
-                    if let Some(icon) = env.app_icon_path() {
-                        msix.embed_application_icon(icon)?;
-                    }
-
-                    for asset_dir in &asset_roots {
-                        if asset_dir.is_dir() {
-                            msix.add_assets_dir(asset_dir, Path::new("assets"))?;
-                        }
-                    }
-
-                    msix.embed_file(
-                        &main,
-                        format!("{}.exe", env.app_name()).as_ref(),
-                        ArchiveEntryOptions::Compressed,
-                    )?;
-
-                    if let Some(lib) = cdylib {
+                    let icon_cache_dir = env.icon_cache_dir();
+                    let mut streaming_files =
+                        vec![(main.as_path(), format!("{}.exe", env.app_name()))];
+                    if let Some(ref lib) = cdylib {
                         let lib_file_name = lib.file_name().with_context(|| {
                             format!(
                                 "Dynamic library path `{}` is missing a filename component",
                                 lib.display()
                             )
                         })?;
-                        msix.embed_file(
-                            &lib,
-                            Path::new(lib_file_name),
-                            ArchiveEntryOptions::Compressed,
-                        )?;
+                        streaming_files
+                            .push((lib.as_path(), lib_file_name.to_string_lossy().to_string()));
                     }
+                    let asset_dir_refs: Vec<&Path> =
+                        asset_roots.iter().map(|p| p.as_path()).collect();
+
+                    let debug_signer;
+                    let signer_ref = match env.build_target().target_signer() {
+                        Some(s) => s,
+                        None => {
+                            debug_signer = IdentityKeypair::new(crorust_windows::DEBUG_PEM)?;
+                            &debug_signer
+                        }
+                    };
 
                     let mut tsa_cb = match env.build_target().windows_timestamp_url() {
                         Some(url) => Some(build_tsa_transport(url, env.is_offline())?),
                         None => None,
                     };
-                    msix.finalize_package_with_tsa(
-                        env.build_target().target_signer().cloned(),
+                    let spec = WindowsPackageSpec {
+                        manifest: &manifest,
+                        payload_files: &[],
+                        resource_index: None,
+                        signing_identity: signer_ref,
+                        output_path: &out,
+                    };
+                    let opts = WindowsPackageOptions {
+                        streaming_files: &streaming_files,
+                        assets_dirs: &asset_dir_refs,
+                        icon_path: env.app_icon_path(),
+                        icon_cache_dir: Some(&icon_cache_dir),
+                        release_mode: Some(target.optimization_profile() != TargetOpt::Debug),
+                    };
+                    let descriptor = assemble_windows_package_with_options(
+                        &spec,
+                        &opts,
                         tsa_cb
                             .as_mut()
                             .map(|b| &mut **b as &mut dyn FnMut(&[u8]) -> Result<Vec<u8>>),
                     )?;
                     stamp.save(&stamp_path)?;
+                    let deliverable = Deliverable::from_descriptor(
+                        &descriptor,
+                        DeliverableKind::PrimaryPackage,
+                        true,
+                    );
+                    return Ok(
+                        PackagingOutput::single(descriptor.path).with_deliverable(deliverable)
+                    );
                 }
             },
             _ => {
@@ -277,7 +287,9 @@ impl PlatformPackager for WindowsPackager {
             }
         }
 
-        Ok(PackagingOutput::single(out))
+        let deliverable =
+            Deliverable::from_path(out.clone(), DeliverableKind::PrimaryPackage, true);
+        Ok(PackagingOutput::single(out).with_deliverable(deliverable))
     }
 
     fn verify(&self, artifact: &Path) -> Result<()> {

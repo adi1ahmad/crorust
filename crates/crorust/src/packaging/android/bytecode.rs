@@ -76,8 +76,9 @@ pub(crate) fn prepare_bytecode_and_resources(
         all_res_dirs.push(app_res_dir);
     }
 
-    let aar_strings = crorust_android::manifest::collect_aar_strings(&all_res_dirs)?;
-    let aar_files = crorust_android::manifest::collect_aar_file_resources(&all_res_dirs)?;
+    let res_tree = crorust_android::ResourceTreeIr::collect_res_dirs(&all_res_dirs)?;
+    let aar_strings = res_tree.string_values;
+    let aar_files = res_tree.file_resources;
 
     let mut file_res_paths = BTreeMap::new();
     for (key, (_src, rel)) in &aar_files {
@@ -103,6 +104,18 @@ pub(crate) fn prepare_bytecode_and_resources(
     if !resolved_deps.manifest_files.is_empty() {
         crorust_android::manifest::merge_manifests(&mut manifest, &resolved_deps.manifest_files)?;
     }
+
+    let mut aar_files = aar_files;
+    let gen_res_dir = env
+        .cargo_session()
+        .target_directory()
+        .join("crorust-android-gen");
+    inject_loopback_network_security_config(
+        &manifest,
+        &gen_res_dir,
+        &mut aar_files,
+        &mut resource_symbols,
+    )?;
 
     // Pre-flight GameActivity JNI ABI parity check:
     // Ensure compiled native .so matches bytecode in DEX/AARs before packaging.
@@ -137,6 +150,79 @@ pub(crate) fn prepare_bytecode_and_resources(
     })
 }
 
+fn inject_loopback_network_security_config(
+    manifest: &AndroidXmlManifestDescriptor,
+    gen_root_dir: &std::path::Path,
+    aar_files: &mut BTreeMap<(String, String, String), (PathBuf, String)>,
+    resource_symbols: &mut Option<ResourceSymbols>,
+) -> Result<()> {
+    if manifest.application.network_security_config.as_deref()
+        != Some("@xml/network_security_config")
+    {
+        return Ok(());
+    }
+    let has_existing = aar_files
+        .keys()
+        .any(|(res_type, _qual, name)| res_type == "xml" && name == "network_security_config");
+    if has_existing {
+        return Ok(());
+    }
+
+    let rel_path = "res/xml/network_security_config.xml".to_string();
+    let dest_path = gen_root_dir.join(&rel_path);
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(
+        &dest_path,
+        crorust_android::manifest::manifest_dom::NetworkSecurityConfig::loopback_only(),
+    )?;
+
+    let key = (
+        "xml".to_string(),
+        String::new(),
+        "network_security_config".to_string(),
+    );
+    aar_files.insert(key.clone(), (dest_path, rel_path.clone()));
+
+    let symbols = resource_symbols.get_or_insert_with(ResourceSymbols::default);
+    symbols.file_resources.insert(key, rel_path);
+    if symbols
+        .get_resource_id("xml", "network_security_config")
+        .is_none()
+    {
+        let existing_xml_type_id = symbols
+            .id_map
+            .iter()
+            .find(|((t, _), _)| t == "xml")
+            .map(|(_, &id)| (id >> 16) & 0xff);
+        let (type_id, entry_id) = if let Some(tid) = existing_xml_type_id {
+            let max_entry = symbols
+                .id_map
+                .iter()
+                .filter(|((t, _), _)| t == "xml")
+                .map(|(_, &id)| id & 0xffff)
+                .max()
+                .map(|m| m + 1)
+                .unwrap_or(0);
+            (tid, max_entry)
+        } else {
+            let next_tid = symbols
+                .id_map
+                .values()
+                .map(|&id| (id >> 16) & 0xff)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            (next_tid, 0)
+        };
+        let res_id = 0x7f00_0000 | (type_id << 16) | entry_id;
+        symbols.add_symbol("xml", "network_security_config", res_id);
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +242,61 @@ mod tests {
 
         std::fs::write(kotlin_dir.join("Main.kt"), b"fun main() {}").unwrap();
         assert!(project_has_kotlin_sources(tmp.path()));
+    }
+
+    #[test]
+    fn test_loopback_network_security_config_registered_when_missing() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut manifest = AndroidXmlManifestDescriptor::default();
+        manifest.application.network_security_config =
+            Some("@xml/network_security_config".to_string());
+
+        let mut aar_files = BTreeMap::new();
+        let mut resource_symbols = None;
+
+        inject_loopback_network_security_config(
+            &manifest,
+            tmp.path(),
+            &mut aar_files,
+            &mut resource_symbols,
+        )?;
+
+        let key = (
+            "xml".to_string(),
+            String::new(),
+            "network_security_config".to_string(),
+        );
+        let (src_path, rel_path) = aar_files
+            .get(&key)
+            .expect("loopback NSC should be in aar_files");
+        assert_eq!(rel_path, "res/xml/network_security_config.xml");
+        let content = std::fs::read_to_string(src_path)?;
+        assert!(content.contains("cleartextTrafficPermitted=\"false\""));
+        assert!(content.contains("wry.localhost"));
+
+        let symbols = resource_symbols
+            .as_ref()
+            .expect("resource_symbols should be initialized");
+        assert_eq!(
+            symbols.file_resources.get(&key).map(String::as_str),
+            Some("res/xml/network_security_config.xml")
+        );
+        assert!(symbols
+            .get_resource_id("xml", "network_security_config")
+            .is_some());
+
+        // Verify user-provided network_security_config is never overwritten.
+        let user_path = tmp.path().join("user_nsc.xml");
+        std::fs::write(&user_path, "<network-security-config/>")?;
+        aar_files.insert(key.clone(), (user_path.clone(), rel_path.clone()));
+        inject_loopback_network_security_config(
+            &manifest,
+            tmp.path(),
+            &mut aar_files,
+            &mut resource_symbols,
+        )?;
+        assert_eq!(aar_files.get(&key).unwrap().0, user_path);
+
+        Ok(())
     }
 }

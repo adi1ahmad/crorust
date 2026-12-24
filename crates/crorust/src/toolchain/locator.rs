@@ -4,25 +4,48 @@
 //! (`project` vs `global`) -> `.complete` marker verification.
 
 use super::catalog::ToolArtifact;
-use crate::core::env::SessionExecutionContext;
 use crate::core::target::TargetArch;
 use crate::download::manager::ToolManager;
 use std::path::{Path, PathBuf};
 
-/// Resolves installed tools, SDKs, and sysroots across configured cache roots
-/// and host system paths.
-pub struct ToolchainLocator<'a> {
-    env: &'a SessionExecutionContext,
+/// Pre-resolved platform SDK and sysroot paths captured at `ToolchainManager` construction.
+#[derive(Clone, Debug)]
+pub struct ResolvedToolchainSdkPaths {
+    pub android_sdk: PathBuf,
+    pub android_ndk: PathBuf,
+    pub windows_sdk: PathBuf,
+    pub macos_sdk: PathBuf,
+    pub ios_device_sdk: PathBuf,
+    pub ios_simulator_sdk: PathBuf,
+    pub linux_sysroot_x64: PathBuf,
+    pub linux_sysroot_arm64: PathBuf,
 }
 
-impl<'a> ToolchainLocator<'a> {
-    pub fn new(env: &'a SessionExecutionContext) -> Self {
-        Self { env }
+/// Resolves installed tools, SDKs, and sysroots across configured cache roots
+/// and host system paths.
+#[derive(Clone, Debug)]
+pub struct ToolchainLocator {
+    cache_dir: PathBuf,
+    host_triple: String,
+    sdk_paths: ResolvedToolchainSdkPaths,
+}
+
+impl ToolchainLocator {
+    pub fn new(
+        cache_dir: PathBuf,
+        host_triple: String,
+        sdk_paths: ResolvedToolchainSdkPaths,
+    ) -> Self {
+        Self {
+            cache_dir,
+            host_triple,
+            sdk_paths,
+        }
     }
 
     /// Returns the active cache root directory for this session.
     pub fn cache_root(&self) -> &Path {
-        self.env.cache_directory()
+        &self.cache_dir
     }
 
     /// Computes the canonical install directory for `artifact` under a cache root.
@@ -35,36 +58,39 @@ impl<'a> ToolchainLocator<'a> {
     }
 
     /// Returns the installed directory for `artifact` if its `.complete` marker exists.
+    /// Performs a pure disk lookup without constructing an HTTP client or creating directories.
     pub fn find_installed(&self, artifact: &ToolArtifact) -> Option<PathBuf> {
-        let mgr = ToolManager::new(self.env).ok()?;
-        mgr.find_installed(artifact)
+        ToolManager::find_installed_in(&self.cache_dir, &self.host_triple, artifact)
     }
 
     pub fn android_sdk(&self) -> PathBuf {
-        self.env.resolve_android_sdk()
+        self.sdk_paths.android_sdk.clone()
     }
 
     pub fn android_ndk(&self) -> PathBuf {
-        self.env.resolve_android_ndk()
+        self.sdk_paths.android_ndk.clone()
     }
 
     pub fn windows_sdk(&self) -> PathBuf {
-        self.env.resolve_windows_sdk()
+        self.sdk_paths.windows_sdk.clone()
     }
 
     pub fn macos_sdk(&self) -> PathBuf {
-        self.env.resolve_macos_sdk()
+        self.sdk_paths.macos_sdk.clone()
     }
 
     pub fn ios_device_sdk(&self) -> PathBuf {
-        self.env.resolve_ios_sdk()
+        self.sdk_paths.ios_device_sdk.clone()
     }
 
     pub fn ios_simulator_sdk(&self) -> PathBuf {
-        self.env.resolve_ios_simulator_sdk()
+        self.sdk_paths.ios_simulator_sdk.clone()
     }
 
     pub fn linux_sysroot(&self, arch: TargetArch) -> PathBuf {
-        self.env.linux_sysroot_for(arch)
+        match arch {
+            TargetArch::X64 => self.sdk_paths.linux_sysroot_x64.clone(),
+            TargetArch::Arm64 => self.sdk_paths.linux_sysroot_arm64.clone(),
+        }
     }
 }

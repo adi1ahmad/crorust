@@ -210,66 +210,103 @@ impl MsixBlockMapBuilder {
     }
 }
 
-/// Compresses `data` into a raw Deflate stream with `Z_SYNC_FLUSH` boundaries every 64 KiB
-/// (`BLOCK_SIZE`), returning `(deflated_bytes, crc32, blocks)` where each `BlockRecord` holds
-/// the SHA-256 of the uncompressed chunk and the exact compressed byte size of that block.
-pub fn deflate_blocks_sync_flush(data: &[u8]) -> Result<(Vec<u8>, u32, Vec<BlockRecord>)> {
-    deflate_blocks_sync_flush_with_algorithm(data, MsixDigestAlgorithm::Sha256)
+/// Reads up to `buf.len()` bytes from `reader`, returning `0` only on EOF.
+pub(crate) fn read_full_chunk<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
 }
 
-pub fn deflate_blocks_sync_flush_with_algorithm(
-    data: &[u8],
+/// Streaming 64 KiB `Z_SYNC_FLUSH` raw-Deflate + `BlockRecord` encoder shared by
+/// in-memory block-map generation and streaming MSIX ZIP emission.
+pub(crate) struct SyncFlushBlockDeflator {
+    compressor: flate2::Compress,
+    scratch: Vec<u8>,
+    crc_hasher: flate2::Crc,
+    total_uncompressed: u64,
     algorithm: MsixDigestAlgorithm,
-) -> Result<(Vec<u8>, u32, Vec<BlockRecord>)> {
-    use flate2::{Compress, Compression, FlushCompress, Status};
+    record_blocks: bool,
+    blocks: Vec<BlockRecord>,
+}
 
-    let mut crc_hasher = flate2::Crc::new();
-    crc_hasher.update(data);
-    let crc32 = crc_hasher.sum();
+impl SyncFlushBlockDeflator {
+    pub(crate) fn new(algorithm: MsixDigestAlgorithm, record_blocks: bool) -> Self {
+        Self {
+            compressor: flate2::Compress::new(flate2::Compression::default(), false),
+            scratch: vec![0u8; BLOCK_SIZE + 1024],
+            crc_hasher: flate2::Crc::new(),
+            total_uncompressed: 0,
+            algorithm,
+            record_blocks,
+            blocks: Vec::new(),
+        }
+    }
 
-    let mut compressor = Compress::new(Compression::default(), false);
-    let mut compressed_out = Vec::with_capacity(data.len() / 2 + 64);
+    /// Emits a raw empty Deflate stream (`FlushCompress::Finish` on `&[]`) with no block records.
+    pub(crate) fn finish_empty(mut self) -> Result<(Vec<u8>, u32, Vec<BlockRecord>)> {
+        use flate2::{FlushCompress, Status};
 
-    if data.is_empty() {
+        let mut compressed_out = Vec::with_capacity(16);
         let mut buf = [0u8; 64];
         loop {
-            let before_out = compressor.total_out();
-            let status = compressor.compress(&[], &mut buf, FlushCompress::Finish)?;
-            let produced = (compressor.total_out() - before_out) as usize;
+            let before_out = self.compressor.total_out();
+            let status = self
+                .compressor
+                .compress(&[], &mut buf, FlushCompress::Finish)?;
+            let produced = (self.compressor.total_out() - before_out) as usize;
             compressed_out.extend_from_slice(&buf[..produced]);
             if status == Status::StreamEnd {
                 break;
             }
         }
-        return Ok((compressed_out, crc32, Vec::new()));
+        Ok((compressed_out, self.crc_hasher.sum(), Vec::new()))
     }
 
-    let chunks: Vec<&[u8]> = data.chunks(BLOCK_SIZE).collect();
-    let total_chunks = chunks.len();
-    let mut records = Vec::with_capacity(total_chunks);
-    let mut scratch = vec![0u8; BLOCK_SIZE + 1024];
+    /// Compresses a single block (`<= BLOCK_SIZE` bytes), flushing with `FlushCompress::Finish`
+    /// on the final block and `FlushCompress::Sync` on intermediate blocks, and forwards each
+    /// produced compressed slice alongside the running uncompressed byte count.
+    pub(crate) fn push_block<F>(
+        &mut self,
+        chunk: &[u8],
+        is_last: bool,
+        mut on_compressed: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[u8], u64) -> Result<()>,
+    {
+        use flate2::{FlushCompress, Status};
 
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let hash_b64 = BASE64_STANDARD.encode(algorithm.hash_bytes(chunk));
-        let start_out = compressed_out.len();
-        let flush = if idx + 1 == total_chunks {
+        self.crc_hasher.update(chunk);
+        self.total_uncompressed += chunk.len() as u64;
+
+        let flush = if is_last {
             FlushCompress::Finish
         } else {
             FlushCompress::Sync
         };
 
         let mut consumed = 0usize;
+        let mut block_compressed_len = 0u64;
         loop {
-            let before_in = compressor.total_in();
-            let before_out = compressor.total_out();
-            let status = compressor.compress(&chunk[consumed..], &mut scratch, flush)?;
-            consumed += (compressor.total_in() - before_in) as usize;
-            let produced = (compressor.total_out() - before_out) as usize;
-            compressed_out.extend_from_slice(&scratch[..produced]);
+            let before_in = self.compressor.total_in();
+            let before_out = self.compressor.total_out();
+            let status = self
+                .compressor
+                .compress(&chunk[consumed..], &mut self.scratch, flush)?;
+            consumed += (self.compressor.total_in() - before_in) as usize;
+            let produced = (self.compressor.total_out() - before_out) as usize;
+            block_compressed_len += produced as u64;
+            on_compressed(&self.scratch[..produced], self.total_uncompressed)?;
 
             match flush {
                 FlushCompress::Sync => {
-                    if consumed == chunk.len() && produced < scratch.len() {
+                    if consumed == chunk.len() && produced < self.scratch.len() {
                         break;
                     }
                 }
@@ -282,12 +319,80 @@ pub fn deflate_blocks_sync_flush_with_algorithm(
             }
         }
 
-        let block_compressed_len = (compressed_out.len() - start_out) as u64;
-        records.push(BlockRecord {
-            hash: hash_b64,
-            size: Some(block_compressed_len),
-        });
+        if self.record_blocks {
+            let hash = BASE64_STANDARD.encode(self.algorithm.hash_bytes(chunk));
+            self.blocks.push(BlockRecord {
+                hash,
+                size: Some(block_compressed_len),
+            });
+        }
+
+        Ok(())
     }
+
+    pub(crate) fn finish(self) -> (u32, u64, Vec<BlockRecord>) {
+        (self.crc_hasher.sum(), self.total_uncompressed, self.blocks)
+    }
+}
+
+/// Streams `reader` in 64 KiB (`BLOCK_SIZE`) chunks through `SyncFlushBlockDeflator`,
+/// double-buffering one block ahead to distinguish intermediate `Z_SYNC_FLUSH` blocks from
+/// the final `Z_FINISH` block. Returns `(0, 0, Vec::new())` without calling `on_compressed`
+/// when `reader` yields 0 bytes.
+pub(crate) fn stream_deflate_blocks_sync_flush<R, F>(
+    reader: &mut R,
+    algorithm: MsixDigestAlgorithm,
+    record_blocks: bool,
+    mut on_compressed: F,
+) -> Result<(u32, u64, Vec<BlockRecord>)>
+where
+    R: std::io::Read,
+    F: FnMut(&[u8], u64) -> Result<()>,
+{
+    let mut read_buf = vec![0u8; BLOCK_SIZE];
+    let mut curr_len = read_full_chunk(reader, &mut read_buf)?;
+    if curr_len == 0 {
+        return Ok((0, 0, Vec::new()));
+    }
+
+    let mut deflator = SyncFlushBlockDeflator::new(algorithm, record_blocks);
+    let mut next_buf = vec![0u8; BLOCK_SIZE];
+    loop {
+        let next_len = read_full_chunk(reader, &mut next_buf)?;
+        let is_last = next_len == 0;
+        deflator.push_block(&read_buf[..curr_len], is_last, &mut on_compressed)?;
+        if is_last {
+            break;
+        }
+        std::mem::swap(&mut read_buf, &mut next_buf);
+        curr_len = next_len;
+    }
+
+    Ok(deflator.finish())
+}
+
+/// Compresses `data` into a raw Deflate stream with `Z_SYNC_FLUSH` boundaries every 64 KiB
+/// (`BLOCK_SIZE`), returning `(deflated_bytes, crc32, blocks)` where each `BlockRecord` holds
+/// the SHA-256 of the uncompressed chunk and the exact compressed byte size of that block.
+pub fn deflate_blocks_sync_flush(data: &[u8]) -> Result<(Vec<u8>, u32, Vec<BlockRecord>)> {
+    deflate_blocks_sync_flush_with_algorithm(data, MsixDigestAlgorithm::Sha256)
+}
+
+pub fn deflate_blocks_sync_flush_with_algorithm(
+    data: &[u8],
+    algorithm: MsixDigestAlgorithm,
+) -> Result<(Vec<u8>, u32, Vec<BlockRecord>)> {
+    if data.is_empty() {
+        return SyncFlushBlockDeflator::new(algorithm, true).finish_empty();
+    }
+
+    let mut compressed_out = Vec::with_capacity(data.len() / 2 + 64);
+    let mut cursor = std::io::Cursor::new(data);
+    let (crc32, _total_uncompressed, records) =
+        stream_deflate_blocks_sync_flush(&mut cursor, algorithm, true, |slice, _| {
+            compressed_out.extend_from_slice(slice);
+            Ok(())
+        })?;
 
     Ok((compressed_out, crc32, records))
 }

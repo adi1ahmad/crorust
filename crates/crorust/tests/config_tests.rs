@@ -1549,3 +1549,172 @@ type = "wry"
         .iter()
         .any(|d| d == "androidx.webkit:webkit:1.13.0"));
 }
+
+#[test]
+fn test_webview_config_serde_deny_unknown_fields_and_merge() {
+    let mut base: ManifestConfig = toml::from_str(
+        r#"
+[webview]
+local_networking = true
+"#,
+    )
+    .expect("valid [webview] config should parse");
+    assert_eq!(base.webview.local_networking, Some(true));
+
+    let overlay: ManifestConfig = toml::from_str(
+        r#"
+[webview]
+local_networking = false
+"#,
+    )
+    .unwrap();
+    base.merge(overlay);
+    assert_eq!(base.webview.local_networking, Some(false));
+
+    let empty_overlay = ManifestConfig::default();
+    base.merge(empty_overlay);
+    assert_eq!(
+        base.webview.local_networking,
+        Some(false),
+        "None in overlay must preserve existing local_networking value"
+    );
+
+    let bad_toml = r#"
+[webview]
+unknown_webview_key = true
+"#;
+    let err = toml::from_str::<ManifestConfig>(bad_toml).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unknown field `unknown_webview_key`"),
+        "Expected unknown field rejection in [webview], got: {err}"
+    );
+}
+
+#[test]
+fn test_webview_local_networking_harmonization_debug_and_release() {
+    use crorust::cargo::manifest::{CargoPackageSection, WorkspaceInheritable};
+    use crorust::core::TargetOpt;
+
+    let pkg = CargoPackageSection {
+        name: "webview-app".to_string(),
+        version: WorkspaceInheritable::Value("0.1.0".to_string()),
+        description: None,
+        default_run: None,
+    };
+
+    // Explicit local_networking = false disables loopback config even in Debug for WebView apps.
+    let mut debug_disabled: ManifestConfig = toml::from_str(
+        r#"
+package = "com.acme.webview"
+
+[android.activity]
+type = "wry"
+
+[webview]
+local_networking = false
+"#,
+    )
+    .unwrap();
+    debug_disabled
+        .harmonize_with_cargo_package(&pkg, None, TargetOpt::Debug, Path::new("."), None)
+        .unwrap();
+    assert_eq!(
+        debug_disabled
+            .android
+            .manifest
+            .application
+            .network_security_config,
+        None
+    );
+    assert!(!debug_disabled
+        .ios
+        .info
+        .custom_keys
+        .contains_key("NSAppTransportSecurity"));
+
+    // Explicit local_networking = true enables loopback config even in Release.
+    let mut release_enabled: ManifestConfig = toml::from_str(
+        r#"
+package = "com.acme.webview"
+
+[android.activity]
+type = "wry"
+
+[webview]
+local_networking = true
+"#,
+    )
+    .unwrap();
+    release_enabled
+        .harmonize_with_cargo_package(&pkg, None, TargetOpt::Release, Path::new("."), None)
+        .unwrap();
+    assert_eq!(
+        release_enabled
+            .android
+            .manifest
+            .application
+            .network_security_config
+            .as_deref(),
+        Some("@xml/network_security_config")
+    );
+    assert!(release_enabled
+        .ios
+        .info
+        .custom_keys
+        .contains_key("NSAppTransportSecurity"));
+}
+
+#[test]
+fn test_harmonize_windows_manifest_prefers_root_package_over_platform_ids() {
+    use crorust::cargo::manifest::{CargoPackageSection, WorkspaceInheritable};
+    use crorust::core::TargetOpt;
+
+    let pkg = CargoPackageSection {
+        name: "fallback-crate".to_string(),
+        version: WorkspaceInheritable::Value("0.1.0".to_string()),
+        description: None,
+        default_run: None,
+    };
+
+    let mut cfg: ManifestConfig = toml::from_str(
+        r#"
+package = "com.acme.rootpkg"
+
+[macos]
+bundle_identifier = "com.acme.mac"
+
+[ios]
+bundle_identifier = "com.acme.ios"
+
+[android.manifest]
+package = "com.acme.android"
+"#,
+    )
+    .unwrap();
+    cfg.harmonize_with_cargo_package(&pkg, None, TargetOpt::Debug, Path::new("."), None)
+        .unwrap();
+    assert_eq!(
+        cfg.windows.manifest.identity.name.as_deref(),
+        Some("com.acme.rootpkg")
+    );
+
+    // Without root `package`, falls back to macos -> ios -> android -> cargo pkg.
+    let mut fallback_cfg: ManifestConfig = toml::from_str(
+        r#"
+[macos]
+bundle_identifier = "com.acme.mac"
+
+[ios]
+bundle_identifier = "com.acme.ios"
+"#,
+    )
+    .unwrap();
+    fallback_cfg
+        .harmonize_with_cargo_package(&pkg, None, TargetOpt::Debug, Path::new("."), None)
+        .unwrap();
+    assert_eq!(
+        fallback_cfg.windows.manifest.identity.name.as_deref(),
+        Some("com.acme.mac")
+    );
+}

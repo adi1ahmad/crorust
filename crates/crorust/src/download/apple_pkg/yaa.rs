@@ -2,7 +2,7 @@
 //! Xcode `.xip` archives.
 
 use super::PkgSecurityError;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -21,25 +21,26 @@ impl YaaExtractor {
         let mut reader = std::io::BufReader::new(File::open(yaa_path)?);
         let mut hdr_prefix = [0u8; 6];
         let mut pending_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut entry_count: usize = 0;
-        let mut total_extracted: u64 = 0;
+        let mut tracker = crorust_common::ExtractionLimitTracker::new(limits);
 
         loop {
-            match reader.read_exact(&mut hdr_prefix) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            let mut first = [0u8; 1];
+            match reader.read(&mut first) {
+                Ok(0) => break,
+                Ok(_) => {
+                    hdr_prefix[0] = first[0];
+                    reader
+                        .read_exact(&mut hdr_prefix[1..])
+                        .context("Truncated YAA header")?;
+                }
                 Err(e) => return Err(e.into()),
             }
             if &hdr_prefix[0..4] != b"YAA1" && &hdr_prefix[0..4] != b"AA01" {
-                break;
+                anyhow::bail!("Invalid YAA magic bytes: {:?}", &hdr_prefix[..4]);
             }
-            entry_count += 1;
-            if entry_count > limits.max_entries {
-                return Err(anyhow::Error::new(PkgSecurityError(format!(
-                    "YAA1 archive entry count exceeded limit {}",
-                    limits.max_entries
-                ))));
-            }
+            tracker
+                .record_entry("YAA1 archive")
+                .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
             let total_hdr_len = u16::from_le_bytes([hdr_prefix[4], hdr_prefix[5]]) as usize;
             if total_hdr_len < 6 {
                 bail!("Invalid Apple Archive header length: {total_hdr_len}");
@@ -180,7 +181,7 @@ impl YaaExtractor {
                         pos += 8;
                         data_blobs.push((key, blen));
                     }
-                    b'F' | b'G' | b'H' | b'I' | b'J' => {
+                    b'F'..=b'J' => {
                         let skip = match kind {
                             b'F' => 4,
                             b'G' => 8,
@@ -253,7 +254,12 @@ impl YaaExtractor {
                         }
                         std::fs::create_dir_all(&target_path)?;
                         for (_, blen) in data_blobs {
-                            std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                            super::copy_exact(
+                                &mut reader,
+                                &mut std::io::sink(),
+                                blen,
+                                "YAA1 directory blob",
+                            )?;
                         }
                     }
                     b'F' => {
@@ -283,22 +289,16 @@ impl YaaExtractor {
                             }
                         }
                         {
-                            let mut out = File::create(&target_path)?;
+                            let mut out = crorust_common::fs::create_file_nofollow(&target_path)?;
                             let mut entry_written: u64 = 0;
                             for (blob_key, blen) in data_blobs {
                                 if blob_key == *b"DAT" {
-                                    let remaining_total = limits
-                                        .max_total_bytes
-                                        .checked_sub(total_extracted)
-                                        .ok_or_else(|| {
-                                            anyhow::Error::new(PkgSecurityError(format!(
-                                                "YAA1 archive total extracted bytes exceeded limit {}",
-                                                limits.max_total_bytes
-                                            )))
-                                        })?;
-                                    let remaining_entry =
-                                        limits.max_entry_bytes.saturating_sub(entry_written);
-                                    let effective_cap = remaining_entry.min(remaining_total);
+                                    let effective_cap = tracker
+                                        .remaining_entry_cap_with_written(
+                                            "YAA1 archive",
+                                            entry_written,
+                                        )
+                                        .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
                                     if blen > effective_cap {
                                         drop(out);
                                         let _ = std::fs::remove_file(&target_path);
@@ -309,14 +309,22 @@ impl YaaExtractor {
                                             effective_cap
                                         ))));
                                     }
-                                    let copied =
-                                        std::io::copy(&mut (&mut reader).take(blen), &mut out)?;
-                                    entry_written += copied;
-                                    total_extracted += copied;
+                                    super::copy_exact(
+                                        &mut reader,
+                                        &mut out,
+                                        blen,
+                                        &target_path.to_string_lossy(),
+                                    )?;
+                                    entry_written += blen;
+                                    tracker
+                                        .record_bytes(blen, "YAA1 archive")
+                                        .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
                                 } else {
-                                    std::io::copy(
-                                        &mut (&mut reader).take(blen),
+                                    super::copy_exact(
+                                        &mut reader,
                                         &mut std::io::sink(),
+                                        blen,
+                                        "YAA1 metadata blob",
                                     )?;
                                 }
                             }
@@ -340,18 +348,33 @@ impl YaaExtractor {
                             pending_symlinks.push((target_path, PathBuf::from(lnk)));
                         }
                         for (_, blen) in data_blobs {
-                            std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                            super::copy_exact(
+                                &mut reader,
+                                &mut std::io::sink(),
+                                blen,
+                                "YAA1 symlink blob",
+                            )?;
                         }
                     }
                     _ => {
                         for (_, blen) in data_blobs {
-                            std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                            super::copy_exact(
+                                &mut reader,
+                                &mut std::io::sink(),
+                                blen,
+                                "YAA1 other blob",
+                            )?;
                         }
                     }
                 }
             } else {
                 for (_, blen) in data_blobs {
-                    std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                    super::copy_exact(
+                        &mut reader,
+                        &mut std::io::sink(),
+                        blen,
+                        "YAA1 skipped entry blob",
+                    )?;
                 }
             }
         }

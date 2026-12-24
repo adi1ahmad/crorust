@@ -17,6 +17,9 @@ categories = ["development-tools::build-utils"]
 all-features = true
 rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 
+[lints]
+workspace = true
+
 [features]
 default = ["archive", "crypto", "imaging", "elf", "lock"]
 archive = ["dep:zip", "dep:walkdir", "lock"]
@@ -28,9 +31,12 @@ elf = []
 
 [dependencies]
 anyhow.workspace = true
+crorust-path-policy.workspace = true
 dunce.workspace = true
 hex.workspace = true
+serde.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 
 # Feature-gated optional dependencies
@@ -48,8 +54,15 @@ walkdir = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 zip = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
-tempfile.workspace = true
+proptest.workspace = true
+
+[[test]]
+name = "path_policy_proptests"
+required-features = ["archive"]
 
 [[test]]
 name = "boundary_alignment_tests"

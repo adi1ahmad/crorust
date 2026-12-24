@@ -8,7 +8,8 @@ pub use v2_v3_codec::{
     sign_apk_file, sign_apk_v2_only, sign_apk_with_options, AuxiliarySigningRecord,
     SigningEnvelopeMetadata,
 };
-pub use verify::{verify_apk_signature, verify_apk_v1_and_v2};
+pub(crate) use verify::evaluate_x509_trust_policy;
+pub use verify::{verify_apk_authenticity, verify_apk_signature, verify_apk_v1_and_v2};
 
 use crate::package::jar_sign::JarSignOptions;
 use crate::package::lineage::SigningCertificateLineage;

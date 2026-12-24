@@ -150,6 +150,20 @@ impl OpcContentTypesBuilder {
         Self::default()
     }
 
+    pub fn seed_from_manifest(&mut self, manifest: &OpcContentTypesManifest) {
+        for default in &manifest.defaults {
+            self.register_extension(&default.extension, &default.content_type);
+        }
+        for ov in &manifest.overrides {
+            let part_name = if ov.part_name.starts_with('/') {
+                ov.part_name.clone()
+            } else {
+                encode_opc_part_name(&ov.part_name)
+            };
+            self.overrides.insert(part_name, ov.content_type.clone());
+        }
+    }
+
     pub fn register_extension(&mut self, extension: &str, content_type: &str) {
         let trimmed = extension.trim_start_matches('.');
         if trimmed.is_empty() {

@@ -21,19 +21,38 @@ fn normalize_xwin_sdk_version(version: &str) -> &str {
     version.strip_suffix(".0").unwrap_or(version)
 }
 
+/// Maps a `TargetArch` to the architecture string expected by `xwin --arch` and MSVC sysroot layouts.
+pub(crate) fn xwin_arch_str(arch: crate::core::target::TargetArch) -> &'static str {
+    match arch {
+        crate::core::target::TargetArch::X64 => "x86_64",
+        crate::core::target::TargetArch::Arm64 => "aarch64",
+    }
+}
+
+/// Default `xwin` architecture derived from the host CPU when no target arch is specified.
+pub(crate) fn default_host_xwin_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "x86_64"
+    }
+}
+
 /// Builds the `xwin` invocation arguments used to splat the Windows SDK sysroot.
 ///
-/// Kept as a pure helper so unit tests can verify `--sdk-version` pinning, path wiring,
+/// Kept as a pure helper so unit tests can verify `--sdk-version`, `--arch`, path wiring,
 /// and Windows `--disable-symlinks` behavior without executing `xwin` or touching the network.
 pub(crate) fn build_xwin_splat_args(
     cache_download_dir: &Path,
     staging: &Path,
     sdk_version: &str,
+    arch: &str,
 ) -> Vec<OsString> {
     build_xwin_splat_args_for_os(
         cache_download_dir,
         staging,
         sdk_version,
+        arch,
         cfg!(target_os = "windows"),
     )
 }
@@ -42,12 +61,13 @@ pub(crate) fn build_xwin_splat_args_for_os(
     cache_download_dir: &Path,
     staging: &Path,
     sdk_version: &str,
+    arch: &str,
     is_windows_host: bool,
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "--accept-license".into(),
         "--arch".into(),
-        "x86_64,aarch64".into(),
+        arch.into(),
         "--sdk-version".into(),
         normalize_xwin_sdk_version(sdk_version).into(),
         "--cache-dir".into(),
@@ -69,6 +89,7 @@ pub struct XWinManager {
     target_dir: PathBuf,
     cache_download_dir: PathBuf,
     version: String,
+    arch: String,
     is_offline: bool,
 }
 
@@ -77,16 +98,33 @@ impl XWinManager {
         let windows_cfg = env.manifest_config().windows_platform_config();
         let version = windows_cfg.sdk_version().to_string();
         let is_offline = env.is_offline();
-        Self::with_cache_dir(env.cache_directory(), &version, is_offline)
+        let arch = env
+            .build_target()
+            .target_architectures()
+            .first()
+            .copied()
+            .map(xwin_arch_str)
+            .unwrap_or_else(default_host_xwin_arch);
+        Self::with_cache_dir_and_arch(env.cache_directory(), &version, arch, is_offline)
     }
 
     pub fn with_cache_dir(cache_dir: &Path, version: &str, is_offline: bool) -> Self {
+        Self::with_cache_dir_and_arch(cache_dir, version, default_host_xwin_arch(), is_offline)
+    }
+
+    pub fn with_cache_dir_and_arch(
+        cache_dir: &Path,
+        version: &str,
+        arch: &str,
+        is_offline: bool,
+    ) -> Self {
         let target_dir = cache_dir.join("sysroots").join("Windows.sdk").join(version);
         let cache_download_dir = cache_dir.join("download").join("xwin");
         Self {
             target_dir,
             cache_download_dir,
             version: version.to_string(),
+            arch: arch.to_string(),
             is_offline,
         }
     }
@@ -99,10 +137,25 @@ impl XWinManager {
         &self.version
     }
 
+    pub fn arch(&self) -> &str {
+        &self.arch
+    }
+
     pub fn is_installed(&self) -> bool {
-        self.target_dir.join(".complete").exists()
+        let has_marker = self
+            .target_dir
+            .join(format!(".complete.{}", self.arch))
+            .exists()
+            || self.target_dir.join(".complete").exists();
+        has_marker
             && self.target_dir.join("crt").join("include").exists()
             && self.target_dir.join("sdk").join("include").exists()
+            && self
+                .target_dir
+                .join("crt")
+                .join("lib")
+                .join(&self.arch)
+                .exists()
     }
 
     /// Ensures the Windows SDK sysroot is acquired and extracted.
@@ -149,6 +202,7 @@ impl XWinManager {
                 &self.cache_download_dir,
                 &staging,
                 &self.version,
+                &self.arch,
             ));
 
             let status = cmd.status().with_context(|| {
@@ -172,28 +226,66 @@ impl XWinManager {
                 );
             }
 
-            if self.target_dir.exists() {
-                let _ = std::fs::remove_dir_all(&self.target_dir);
-            }
-            if let Some(parent) = self.target_dir.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            super::atomic::atomic_rename_with_backoff(&staging, &self.target_dir).with_context(
-                || {
-                    format!(
-                        "Failed to move staged Windows SDK from `{}` to `{}`",
-                        staging.display(),
-                        self.target_dir.display()
-                    )
-                },
-            )?;
-            staging_guard.disarm();
+            let has_existing_headers = self.target_dir.exists()
+                && self.target_dir.join("crt").join("include").exists()
+                && self.target_dir.join("sdk").join("include").exists();
 
-            // Write `.complete` only after `target_dir` is fully populated so fallback copies
-            // cannot publish `.complete` before payload files finish copying.
-            let complete_marker = format!("sdk_version={}\n", self.version);
-            if let Err(err) = std::fs::write(self.target_dir.join(".complete"), complete_marker) {
-                let _ = std::fs::remove_dir_all(&self.target_dir);
+            if has_existing_headers {
+                // Non-destructively merge only arch-specific library subdirectories into the existing sysroot.
+                for rel_parts in [
+                    ["crt", "lib", self.arch.as_str()].as_slice(),
+                    ["sdk", "lib", "um", self.arch.as_str()].as_slice(),
+                    ["sdk", "lib", "ucrt", self.arch.as_str()].as_slice(),
+                ] {
+                    let mut src = staging.clone();
+                    let mut dst = self.target_dir.clone();
+                    for part in rel_parts {
+                        src.push(part);
+                        dst.push(part);
+                    }
+                    if src.exists() {
+                        if let Some(dst_parent) = dst.parent() {
+                            std::fs::create_dir_all(dst_parent)?;
+                        }
+                        if dst.exists() {
+                            std::fs::remove_dir_all(&dst)?;
+                        }
+                        super::atomic::atomic_rename_with_backoff(&src, &dst).with_context(
+                            || {
+                                format!(
+                                    "Failed merging Windows SDK arch directory `{}` into `{}`",
+                                    src.display(),
+                                    dst.display()
+                                )
+                            },
+                        )?;
+                    }
+                }
+            } else {
+                if self.target_dir.exists() {
+                    let _ = std::fs::remove_dir_all(&self.target_dir);
+                }
+                if let Some(parent) = self.target_dir.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                super::atomic::atomic_rename_with_backoff(&staging, &self.target_dir)
+                    .with_context(|| {
+                        format!(
+                            "Failed to move staged Windows SDK from `{}` to `{}`",
+                            staging.display(),
+                            self.target_dir.display()
+                        )
+                    })?;
+                staging_guard.disarm();
+            }
+
+            // Write `.complete.<arch>` only after `target_dir` is fully populated.
+            let complete_marker = format!("sdk_version={}\narch={}\n", self.version, self.arch);
+            let marker_path = self.target_dir.join(format!(".complete.{}", self.arch));
+            if let Err(err) = std::fs::write(&marker_path, complete_marker) {
+                if !has_existing_headers {
+                    let _ = std::fs::remove_dir_all(&self.target_dir);
+                }
                 return Err(err).context("Failed writing Windows SDK .complete marker");
             }
 
@@ -304,7 +396,7 @@ mod tests {
     fn test_build_xwin_splat_args_pins_sdk_version_and_paths() {
         let cache = Path::new("/tmp/xwin-cache");
         let staging = Path::new("/tmp/windows-sdk-staging");
-        let args = build_xwin_splat_args_for_os(cache, staging, "10.0.22621.0", false);
+        let args = build_xwin_splat_args_for_os(cache, staging, "10.0.22621.0", "x86_64", false);
         let args: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -342,7 +434,7 @@ mod tests {
     fn test_build_xwin_splat_args_windows_disables_symlinks() {
         let cache = Path::new(r"C:\cache\xwin");
         let staging = Path::new(r"C:\cache\windows-sdk");
-        let args = build_xwin_splat_args_for_os(cache, staging, "10.0.22621.0", true);
+        let args = build_xwin_splat_args_for_os(cache, staging, "10.0.22621.0", "x86_64", true);
         let args: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())

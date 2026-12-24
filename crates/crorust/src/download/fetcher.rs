@@ -1,4 +1,4 @@
-use super::http::{create_hardened_http_client, VerifiableDownload};
+use super::http::VerifiableDownload;
 use super::ToolManager;
 use crate::{task, SessionExecutionContext};
 use anyhow::{Context, Result};
@@ -189,7 +189,11 @@ impl<'a> Download for &'a SdkToolchainFetcher<'a> {
 
 impl<'a> SdkToolchainFetcher<'a> {
     pub fn new(env: &'a SessionExecutionContext) -> Result<Self> {
-        let client = create_hardened_http_client()?;
+        let client = crate::core::services::BuildServices::shared_http_client()?;
+        Self::new_with_client(env, client)
+    }
+
+    pub fn new_with_client(env: &'a SessionExecutionContext, client: Client) -> Result<Self> {
         let tool_manager = ToolManager::new_with_client(env, client.clone())?;
         Ok(Self {
             client,

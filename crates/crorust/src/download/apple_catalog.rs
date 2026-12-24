@@ -59,6 +59,17 @@ pub struct ResolvedApplePackage {
 pub struct AppleCdnResolver;
 
 impl AppleCdnResolver {
+    /// Enforces `https` and an `apple.com` or `*.apple.com` hostname on resolved catalog URLs.
+    pub fn is_trusted_apple_cdn_url(url: &str) -> bool {
+        let Ok(parsed) = reqwest::Url::parse(url) else {
+            return false;
+        };
+        parsed.scheme() == "https"
+            && parsed
+                .host_str()
+                .is_some_and(|h| h == "apple.com" || h.ends_with(".apple.com"))
+    }
+
     /// Validates whether a candidate package URL represents a genuine, complete macOS SDK package
     /// and not a removal stub, clean-up script, or empty receipt metapackage.
     pub fn is_genuine_sdk_package(url: &str, size: Option<u64>) -> bool {
@@ -178,21 +189,25 @@ impl AppleCdnResolver {
     /// Resolves the latest macOS SDK package URL and optional digest from Apple's public catalog.
     /// Exits early upon finding candidates in the latest catalog, sorting deterministically.
     pub fn resolve_clt_sdk_package() -> Result<ResolvedApplePackage> {
-        let client = crate::download::http::create_http_client_with_timeout(
-            std::time::Duration::from_secs(15),
-        )?;
+        let client = crate::core::services::BuildServices::shared_http_client()?;
 
         for catalog_url in APPLE_SUCATALOG_URLS {
             let mut candidates: Vec<(u64, String, Option<u64>)> = Vec::new();
 
-            if let Ok(resp) = client.get(*catalog_url).send() {
+            if let Ok(resp) = client
+                .get(*catalog_url)
+                .timeout(std::time::Duration::from_secs(15))
+                .send()
+            {
                 if resp.status().is_success() {
                     if let Ok(bytes) = resp.bytes() {
                         if let Ok(catalog) = plist::from_bytes::<SucatalogRoot>(&bytes) {
                             for (_prod_id, prod) in catalog.products {
                                 if let Some(packages) = prod.packages {
                                     for pkg in packages {
-                                        if Self::is_genuine_sdk_package(&pkg.url, pkg.size) {
+                                        if Self::is_trusted_apple_cdn_url(&pkg.url)
+                                            && Self::is_genuine_sdk_package(&pkg.url, pkg.size)
+                                        {
                                             let sz = pkg
                                                 .size
                                                 .unwrap_or(MINIMUM_MACOS_SDK_PKG_SIZE_BYTES);

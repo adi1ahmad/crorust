@@ -12,7 +12,8 @@ pub use android::{
 };
 pub use platforms::{
     ContainerEntryAlignment, IosPlatformConfig, LinuxLibcVariant, LinuxPlatformConfig,
-    MacosPlatformConfig, PackagingAssetMapping, SquashfsBackend, SquashfsCompression,
+    MacosEntitlementsConfig, MacosPlatformConfig, PackagingAssetMapping, SquashfsBackend,
+    SquashfsCompression,
     StorageCompressionMode, WebPlatformConfig, WindowsPlatformConfig,
 };
 pub use toolchain::{
@@ -78,6 +79,15 @@ pub struct ManifestConfig {
 
     #[serde(default)]
     pub web: WebPlatformConfig,
+
+    #[serde(default)]
+    pub webview: WebviewConfig,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebviewConfig {
+    pub local_networking: Option<bool>,
 }
 
 impl ManifestConfig {
@@ -217,6 +227,10 @@ impl ManifestConfig {
 
     pub fn web_platform_config(&self) -> &WebPlatformConfig {
         &self.web
+    }
+
+    pub fn webview(&self) -> &WebviewConfig {
+        &self.webview
     }
 }
 

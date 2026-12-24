@@ -5,7 +5,6 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Typed download errors so callers (e.g. pinned Android platform fallback) can distinguish
@@ -50,17 +49,18 @@ impl std::error::Error for DownloadError {}
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
-static PART_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// Generates a process-unique, thread-unique temporary part file path.
 pub fn generate_unique_part_path(dest_file: &Path) -> PathBuf {
-    let pid = std::process::id();
-    let counter = PART_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let ext = dest_file
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("bin");
-    dest_file.with_extension(format!("{ext}.part-{pid}-{counter}"))
+    let dir = dest_file.parent().unwrap_or_else(|| Path::new("."));
+    let stem = dest_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    crorust_common::unique_temp_path(dir, &format!("{stem}.{ext}.part"))
 }
 
 /// Installs the `ring` crypto provider for `rustls` once per process.
@@ -220,9 +220,14 @@ impl<'a> VerifiableDownload<'a> {
             pb.set_length(len);
         }
 
-        let part_file = generate_unique_part_path(dest_file);
+        let stem = dest_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download");
+        let (part_handle, part_file) =
+            crorust_common::fs::create_temp_file_nofollow(parent, &format!(".{stem}.part-"))?;
 
-        let mut writer = BufWriter::new(File::create(&part_file)?);
+        let mut writer = BufWriter::new(part_handle);
         let mut sha256_hasher = Sha256::new();
         let mut sha1_hasher = sha1::Sha1::new();
         let mut buffer = [0u8; 64 * 1024];

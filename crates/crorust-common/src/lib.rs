@@ -1,3 +1,5 @@
+#![allow(missing_docs)]
+
 //! # crorust-common: Cross-Cutting Primitives & Systems Utilities
 //!
 //! Provides memory-alignment ZIP archiving, pure-Rust ELF inspection, Clang VFS overlay
@@ -7,7 +9,7 @@
 //! flowchart TB
 //!     subgraph Archives["Archive & Alignment"]
 //!         Align["AlignedArchiveSink<br/><i>Dynamic page-boundary padding</i>"]
-//!         Zip["BoundaryZipArchive<br/><i>Memory-mapped safe ZIP stream</i>"]
+//!         Zip["BoundaryZipArchive<br/><i>Streaming aligned ZIP archive</i>"]
 //!     end
 //!
 //!     subgraph Systems["Systems & Compiler Utilities"]
@@ -48,7 +50,7 @@ pub mod fs;
 #[cfg(feature = "crypto")]
 pub use crypto::identity_keypair;
 #[cfg(feature = "crypto")]
-pub use crypto::{cms, pki, tsa};
+pub use crypto::{cms, pki, trust, tsa};
 #[cfg(feature = "lock")]
 pub mod lock;
 pub mod manual {
@@ -82,12 +84,17 @@ pub use boundary_archive::{
     normalize_zip_entry_path, unpack_archive_stream, unpack_archive_stream_with_limits,
     unpack_archive_stream_with_strip, unpack_single_entry_secure, AlignedArchiveSink,
     ArchiveEntryOptions, ArchiveExtractionLimits, ArchiveSecurityError, BoundaryZipArchive,
-    EntryCompressionStrategy,
+    EntryCompressionStrategy, ExtractionLimitTracker,
 };
 #[cfg(feature = "crypto")]
 pub use crypto::identity_keypair::{
-    verify_rsa_pkcs1_sha256, IdentityKeypair, RawPublicKeyComponents, SigningKeyAlgorithm,
-    DEFAULT_DEBUG_PEM,
+    extract_x509_name_rdns, parse_rfc4514_dn_to_rdns, verify_rsa_pkcs1_sha256, IdentityKeypair,
+    RawPublicKeyComponents, SigningKeyAlgorithm, DEFAULT_DEBUG_PEM,
+};
+#[cfg(feature = "crypto")]
+pub use crypto::trust::{
+    is_default_debug_cert_der, verify_x509_chain, TrustPolicy, TrustStatus, VerificationReport,
+    VerifiedSigner, VerifiedTimestamp,
 };
 #[cfg(feature = "elf")]
 pub use elf_resolver::{
@@ -95,8 +102,9 @@ pub use elf_resolver::{
     scan_directory_for_libraries, trace_dynamic_dependencies, DynamicLibraryResolution,
 };
 pub use fs::{
-    atomic_replace_file, case_fold_lookup, generate_clang_vfs_overlay, hash_file_streaming,
-    hash_file_streaming_zeroing_ranges, unique_temp_path, write_secret_file, CaseFoldCache,
+    atomic_replace_file, case_fold_lookup, create_file_nofollow, create_temp_file_nofollow,
+    generate_clang_vfs_overlay, hash_file_streaming, hash_file_streaming_zeroing_ranges,
+    unique_temp_path, write_secret_file, CaseFoldCache,
 };
 #[cfg(feature = "imaging")]
 pub use image::imageops::FilterType;

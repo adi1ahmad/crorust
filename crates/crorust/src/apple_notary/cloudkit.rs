@@ -85,13 +85,18 @@ pub(crate) fn fetch_cloudkit_ticket_at(
         let resp = send_with_retry(retry_policy, "CloudKit ticket lookup", || {
             client
                 .post(lookup_url)
+                .timeout(crate::apple_notary::MAX_SINGLE_API_CALL_TIMEOUT)
                 .header("content-type", "application/json")
                 .body(payload.clone())
                 .send()
         })
         .with_context(|| format!("CloudKit ticket lookup failed for {record_name}"))?;
         let status = resp.status();
-        let text = resp.text().unwrap_or_default();
+        let text = crate::apple_notary::read_response_text_limited(
+            resp,
+            crate::apple_notary::MAX_NOTARY_API_BODY_BYTES,
+            "CloudKit ticket lookup",
+        )?;
         anyhow::ensure!(
             status.is_success(),
             "CloudKit ticket lookup returned HTTP {status} for {record_name}:\n{text}"

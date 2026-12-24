@@ -293,7 +293,16 @@ impl<D: Download> RepositoryClient<D> {
         credentials: RepositoryHttpCredentials,
     ) {
         let repo = RemoteArtifactRepository::with_auth(endpoint, credentials);
-        if !repo.url.is_empty() && !self.registered_urls.iter().any(|u| u == &repo.url) {
+        if repo.url.is_empty() {
+            return;
+        }
+        if let Some(existing) = self
+            .active_repositories
+            .iter_mut()
+            .find(|r| r.url == repo.url)
+        {
+            existing.auth = repo.auth;
+        } else {
             self.registered_urls.push(repo.url.clone());
             self.active_repositories.push(repo);
         }
@@ -1072,5 +1081,38 @@ mod tests {
         let lock = MavenLockfile::from_resolved("fp".to_string(), &ordered);
         let locked_names: Vec<&str> = lock.artifacts.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(locked_names, vec!["core", "appcompat", "material"]);
+    }
+
+    #[test]
+    fn test_add_repository_with_auth_updates_existing_credentials() {
+        struct NoopDownload;
+        impl super::Download for NoopDownload {
+            fn download(&self, _url: &str, _dest: &std::path::Path) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut client =
+            super::RepositoryClient::new(dir.path().to_path_buf(), NoopDownload).unwrap();
+        let url = "https://maven.example.com/releases";
+        client.add_repository(url);
+        let initial_len = client.active_repositories.len();
+        assert!(client
+            .active_repositories
+            .iter()
+            .any(|r| r.url == url && r.auth.is_none()));
+
+        let creds = super::RepositoryHttpCredentials::Bearer {
+            token: zeroize::Zeroizing::new("secret-token".to_string()),
+        };
+        client.add_repository_with_auth(url, creds.clone());
+
+        assert_eq!(client.active_repositories.len(), initial_len);
+        let updated = client
+            .active_repositories
+            .iter()
+            .find(|r| r.url == url)
+            .expect("repository must remain registered");
+        assert_eq!(updated.auth.as_ref(), Some(&creds));
     }
 }

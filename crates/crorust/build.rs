@@ -1,3 +1,5 @@
+#![allow(missing_docs)]
+
 use anyhow::{Context, Result};
 use std::env;
 use std::fs::{self, File};
@@ -81,62 +83,150 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-const TEMPLATE_MANIFEST_SOURCES: &[(&str, &str)] = &[
-    ("minimal", "../../templates/minimal/template.toml"),
-    ("showcase", "../../templates/crorust.ruxt/template.toml"),
-    ("bevy", "../../templates/bevy/template.toml"),
-    ("slint", "../../templates/slint/template.toml"),
-    ("gpui", "../../templates/gpui/template.toml"),
-    ("iced", "../../templates/iced/template.toml"),
-    ("dioxus", "../../templates/dioxus/template.toml"),
-];
+fn parse_template_id(raw: &str, path: &Path) -> Result<String> {
+    let mut in_template_section = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_template_section = trimmed == "[template]";
+            continue;
+        }
+        if in_template_section {
+            if let Some(rest) = trimmed.strip_prefix("id") {
+                let rest = rest.trim_start();
+                if let Some(val) = rest.strip_prefix('=') {
+                    let val = val.trim();
+                    if let Some(stripped) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                    {
+                        if !stripped.is_empty() {
+                            return Ok(stripped.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    anyhow::bail!("Failed to parse `[template].id` from '{}'", path.display())
+}
+
+fn to_pascal_case(id: &str) -> String {
+    id.split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect()
+}
 
 fn stage_template_manifests(manifest_dir: &Path, out_dir: &Path) -> Result<()> {
     let out_manifests_dir = out_dir.join("template_manifests");
     let bundled_manifests_dir = manifest_dir.join("assets/template_manifests");
+    let templates_dir = manifest_dir.join("../../templates");
     fs::create_dir_all(&out_manifests_dir)?;
 
     let refresh = env::var("CRORUST_REFRESH_TEMPLATE_ARCHIVE").as_deref() == Ok("1");
+    let mut discovered: Vec<(String, String, PathBuf, bool)> = Vec::new();
 
-    for (id, rel_src) in TEMPLATE_MANIFEST_SOURCES {
-        let live_path = manifest_dir.join(rel_src);
-        let bundled_path = bundled_manifests_dir.join(format!("{id}.toml"));
-        let out_path = out_manifests_dir.join(format!("{id}.toml"));
-
-        if live_path.is_file() {
-            println!("cargo:rerun-if-changed={}", live_path.display());
-            fs::copy(&live_path, &out_path).with_context(|| {
+    if templates_dir.is_dir() {
+        println!("cargo:rerun-if-changed={}", templates_dir.display());
+        for entry in fs::read_dir(&templates_dir)? {
+            let entry = entry?;
+            let dir_path = entry.path();
+            if !dir_path.is_dir() {
+                continue;
+            }
+            let manifest_path = dir_path.join("template.toml");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let raw = fs::read_to_string(&manifest_path).with_context(|| {
                 format!(
-                    "Failed to copy live template manifest '{}'",
-                    live_path.display()
+                    "Failed to read template manifest '{}'",
+                    manifest_path.display()
                 )
             })?;
-            if refresh {
-                fs::create_dir_all(&bundled_manifests_dir)?;
-                fs::copy(&live_path, &bundled_path).with_context(|| {
-                    format!(
-                        "Failed to refresh bundled template manifest '{}'",
-                        bundled_path.display()
-                    )
-                })?;
+            let id = parse_template_id(&raw, &manifest_path)?;
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            let rel_dir = format!("templates/{dir_name}");
+            discovered.push((id, rel_dir, manifest_path, true));
+        }
+    } else if bundled_manifests_dir.is_dir() {
+        println!("cargo:rerun-if-changed={}", bundled_manifests_dir.display());
+        for entry in fs::read_dir(&bundled_manifests_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
             }
-        } else if bundled_path.is_file() {
-            println!("cargo:rerun-if-changed={}", bundled_path.display());
-            fs::copy(&bundled_path, &out_path).with_context(|| {
+            let raw = fs::read_to_string(&path).with_context(|| {
                 format!(
-                    "Failed to copy bundled template manifest '{}'",
+                    "Failed to read bundled template manifest '{}'",
+                    path.display()
+                )
+            })?;
+            let id = parse_template_id(&raw, &path)?;
+            let rel_dir = format!("templates/{id}");
+            discovered.push((id, rel_dir, path, false));
+        }
+    }
+
+    if discovered.is_empty() {
+        anyhow::bail!(
+            "No template manifests found in '{}' or '{}'. \
+             Run `CRORUST_REFRESH_TEMPLATE_ARCHIVE=1 cargo build -p crorust --lib` inside the workspace.",
+            templates_dir.display(),
+            bundled_manifests_dir.display()
+        );
+    }
+
+    discovered.sort_by(|a, b| {
+        let key_a = (a.0 != "minimal", a.0 != "showcase", a.0.as_str());
+        let key_b = (b.0 != "minimal", b.0 != "showcase", b.0.as_str());
+        key_a.cmp(&key_b)
+    });
+
+    let mut generated = String::from("&[\n");
+    for (id, rel_dir, src_path, is_live) in &discovered {
+        println!("cargo:rerun-if-changed={}", src_path.display());
+        let out_path = out_manifests_dir.join(format!("{id}.toml"));
+        fs::copy(src_path, &out_path).with_context(|| {
+            format!(
+                "Failed to copy template manifest '{}' to '{}'",
+                src_path.display(),
+                out_path.display()
+            )
+        })?;
+
+        if *is_live && refresh {
+            fs::create_dir_all(&bundled_manifests_dir)?;
+            let bundled_path = bundled_manifests_dir.join(format!("{id}.toml"));
+            fs::copy(src_path, &bundled_path).with_context(|| {
+                format!(
+                    "Failed to refresh bundled template manifest '{}'",
                     bundled_path.display()
                 )
             })?;
-        } else {
-            anyhow::bail!(
-                "Template manifest for '{id}' not found at '{}' or '{}'. \
-                 Run `CRORUST_REFRESH_TEMPLATE_ARCHIVE=1 cargo build -p crorust --lib` inside the workspace.",
-                live_path.display(),
-                bundled_path.display()
-            );
         }
+
+        let variant = to_pascal_case(id);
+        generated.push_str(&format!(
+            "    (\n        TemplateVariant::{variant},\n        \"{rel_dir}\",\n        include_str!(concat!(env!(\"OUT_DIR\"), \"/template_manifests/{id}.toml\")),\n    ),\n"
+        ));
     }
+    generated.push_str("]\n");
+
+    let generated_path = out_dir.join("template_registry_generated.rs");
+    fs::write(&generated_path, generated).with_context(|| {
+        format!(
+            "Failed to write generated template registry at '{}'",
+            generated_path.display()
+        )
+    })?;
+
     Ok(())
 }
 

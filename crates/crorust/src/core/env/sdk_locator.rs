@@ -480,6 +480,24 @@ impl SessionExecutionContext {
             structured
         }
     }
+
+    pub fn linux_musl_sysroot_for(&self, arch: TargetArch) -> Option<PathBuf> {
+        let arch_name = match arch {
+            TargetArch::X64 => "Linux.musl-sysroot-x86_64",
+            TargetArch::Arm64 => "Linux.musl-sysroot-aarch64",
+        };
+        let artifact = crate::toolchain::catalog::ToolCatalog::get_sysroot(arch_name)?;
+        let catalog_path = self
+            .cache_directory()
+            .join("sysroots")
+            .join(artifact.name.as_ref())
+            .join(artifact.version.as_ref());
+        if catalog_path.join(".complete").exists() {
+            Some(catalog_path)
+        } else {
+            None
+        }
+    }
 }
 
 fn resolve_cached_apple_sysroot_in(

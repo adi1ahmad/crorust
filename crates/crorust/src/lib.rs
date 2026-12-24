@@ -1,3 +1,5 @@
+#![allow(missing_docs)]
+
 //! # crorust: Universal Cross-Compilation & Packaging Orchestrator
 //!
 //! [![Crates.io](https://img.shields.io/crates/v/crorust.svg)](https://crates.io/crates/crorust)
@@ -11,7 +13,7 @@
 //! ## Official Ecosystem Links
 //! - **Website & Interactive Guide:** <https://crorust.com>
 //! - **Crates.io Package:** <https://crates.io/crates/crorust>
-//! - **API Documentation (v0.0.3):** <https://docs.rs/crorust/latest/crorust/>
+//! - **API Documentation (v0.0.4):** <https://docs.rs/crorust/latest/crorust/>
 //! - **Canonical API Docs:** <https://docs.rs/crorust>
 //! - **GitHub Repository:** <https://github.com/adi1ahmad/crorust>
 //!
@@ -35,36 +37,63 @@
 //! - [`task`]: Terminal progress bars and spinners powered by `indicatif`.
 //! - [`docs`]: Comprehensive architectural guides and operational manuals.
 
-pub mod android;
-pub mod apple_notary;
-pub mod cargo;
+macro_rules! internal_mod {
+    ($name:ident) => {
+        #[cfg(feature = "unstable-internals")]
+        pub mod $name;
+        #[cfg(not(feature = "unstable-internals"))]
+        pub(crate) mod $name;
+    };
+}
+
+internal_mod!(android);
+internal_mod!(apple_notary);
+internal_mod!(cargo);
 pub mod cli;
-pub mod commands;
-pub mod config;
-pub mod core;
-pub mod devices;
+internal_mod!(commands);
+internal_mod!(config);
+internal_mod!(core);
+internal_mod!(devices);
 pub mod docs;
 pub(crate) mod download;
-pub mod packaging;
-pub mod packaging_cache;
-pub mod task;
-pub mod toolchain;
+internal_mod!(packaging);
+internal_mod!(packaging_cache);
+internal_mod!(task);
+internal_mod!(toolchain);
 
-pub use cargo::{
-    CargoCompilationEnvironment, CargoWorkspaceSession, CompilationArtifact, CompilationCrateKind,
-};
-pub use commands::i::{run_system_i_check, IArgs, SystemIEngine};
-pub use core::args::{
-    BuildMode, CargoPipelineArguments, PlatformTargetArguments, ProjectBuildArguments,
-};
-pub use core::env::{
-    resolve_ndk_sysroot, sanitize_path, AndroidNdkRoot, AndroidSdkRoot, AppleSdkSysroot,
-    SessionExecutionContext, WindowsSdkDirectory,
-};
-pub use core::target::{
-    AppStore, AppleTargetEnv, LinuxLibcVariant, PackageFormat, SessionBuildTarget, TargetArch,
-    TargetCompilationUnit, TargetOpt, TargetPlatform,
-};
-pub use devices::{AndroidDebugBridgeController, DeviceBackend, TargetDevice};
-pub use task::{CliTaskReporter, ProgressIndicator};
-pub use toolchain::{ToolManager, ToolchainManager};
+macro_rules! internal_reexports {
+    ($vis:vis) => {
+        #[allow(unused_imports)]
+        $vis use crate::cargo::{
+            CargoCompilationEnvironment, CargoWorkspaceSession, CompilationArtifact,
+            CompilationCrateKind,
+        };
+        #[allow(unused_imports)]
+        $vis use crate::commands::i::{run_system_i_check, IArgs, SystemIEngine};
+        #[allow(unused_imports)]
+        $vis use crate::core::args::{
+            BuildMode, CargoPipelineArguments, PlatformTargetArguments, ProjectBuildArguments,
+        };
+        #[allow(unused_imports)]
+        $vis use crate::core::env::{
+            resolve_ndk_sysroot, sanitize_path, AndroidNdkRoot, AndroidSdkRoot, AppleSdkSysroot,
+            SessionExecutionContext, WindowsSdkDirectory,
+        };
+        #[allow(unused_imports)]
+        $vis use crate::core::target::{
+            AppStore, AppleTargetEnv, LinuxLibcVariant, PackageFormat, SessionBuildTarget,
+            TargetArch, TargetCompilationUnit, TargetOpt, TargetPlatform,
+        };
+        #[allow(unused_imports)]
+        $vis use crate::devices::{AndroidDebugBridgeController, DeviceBackend, TargetDevice};
+        #[allow(unused_imports)]
+        $vis use crate::task::{CliTaskReporter, ProgressIndicator};
+        #[allow(unused_imports)]
+        $vis use crate::toolchain::{ToolManager, ToolchainManager};
+    };
+}
+
+#[cfg(feature = "unstable-internals")]
+internal_reexports!(pub);
+#[cfg(not(feature = "unstable-internals"))]
+internal_reexports!(pub(crate));

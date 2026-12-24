@@ -15,7 +15,7 @@ bin = "crorust-minimal-app"       # Target executable binary produced by Cargo.
 version = "0.1.0"                 # Semantic version string (MAJOR.MINOR.PATCH).
 version_code = 1                  # Monotonically increasing integer version code for app stores.
 
-# Path to the master application icon: PNG or WebP, square, at least 512x512 pixels.
+# Path to the master application icon: PNG or WebP, square, at least 512x512 pixels (scaled via `RasterResizer`).
 # Automatically scaled and formatted for Android mipmaps, Apple ICNS/assets, Windows MSIX visual assets, and the Linux AppDir .DirIcon.
 icon = "assets/icon.png"
 
@@ -94,8 +94,8 @@ jvm_target = "17"           # Java Virtual Machine bytecode compatibility level 
 
 # Optional pre-installed host toolchain path overrides (bypasses automatic hermetic toolchain downloads):
 # sdk = "/opt/android-sdk"
-# ndk = "/opt/android-ndk-r27b"
-# ndk_version = "27.2.12479018"
+# ndk = "/opt/android-ndk-r30"
+# ndk_version = "30.0.16248370"
 
 # ── Android Activity & GameActivity Configurations ─────────────────────────────
 # crorust supports multiple flexible syntaxes to configure your Android Activity lifecycle:
@@ -228,6 +228,11 @@ target_sdk_version = 34
 name = "android.permission.INTERNET"
 # max_sdk_version = 34      # Optional maximum SDK level for which this permission is granted.
 
+# Optional API 23+ runtime-only permissions (`<uses-permission-sdk-23>`):
+# [[android.manifest.uses_permission_sdk_23]]
+# name = "android.permission.CAMERA"
+# max_sdk_version = 34      # Optional maximum SDK level for which this permission is granted.
+
 # Optional Android 11+ (API 30+) package visibility queries (`<queries>`):
 # [[android.manifest.queries]]
 # packages = ["com.example.partner"]        # Array of package names this app queries.
@@ -246,7 +251,13 @@ theme = "@style/Theme.AppCompat.NoActionBar" # Application style theme.
 # icon = "@mipmap/ic_launcher"
 # app_component_factory = "androidx.core.app.CoreComponentFactory"
 # extract_native_libs = false # false enables 16KB/4KB page-aligned zero-copy mmap of .so libraries.
-# uses_cleartext_traffic = false # Allow HTTP/WS cleartext (set true for local WebSocket bridges like Dioxus/Wry).
+# uses_cleartext_traffic = false # Allow HTTP/WS cleartext to all hosts (prefer network_security_config for loopback-only).
+# network_security_config = "@xml/network_security_config" # Optional XML resource ref; auto-synthesized as loopback-only for debug WebView apps when unset.
+
+# Optional shared library dependencies (`<uses-library>`):
+# [[android.manifest.application.uses_library]]
+# name = "org.apache.http.legacy" # Required library name (string).
+# required = false                # Optional boolean; whether the library is strictly required (default: true).
 
 # Optional application-level metadata entries:
 # [[android.manifest.application.meta_data]]
@@ -260,6 +271,8 @@ theme = "@style/Theme.AppCompat.NoActionBar" # Application style theme.
 # authorities = "com.example.minimal.androidx-startup"
 # exported = false
 # grant_uri_permissions = false
+# enabled = true            # Optional boolean; whether the provider can be instantiated by the system.
+# permission = "com.example.minimal.PROVIDER_PERM" # Optional permission required to read/write this provider.
 # [[android.manifest.application.providers.meta_data]]
 # name = "androidx.lifecycle.ProcessLifecycleInitializer"
 # value = "androidx.startup"
@@ -279,6 +292,8 @@ config_changes = "orientation|keyboardHidden|keyboard|screenSize|smallestScreenS
 # launch_mode = "singleTop"             # Options: "standard", "singleTop", "singleTask", "singleInstance"
 # orientation = "unspecified"           # Options: "unspecified", "portrait", "landscape", "sensor"
 # color_mode = "default"                # Options: "default", "wideColorGamut", "hdr"
+# process = ":remote"                   # Optional dedicated process name for this activity.
+# task_affinity = ""                    # Optional task affinity override (empty string isolates from default task).
 
 # Optional activity-scoped metadata entries:
 # [[android.manifest.application.activities.meta_data]]
@@ -302,6 +317,21 @@ categories = ["android.intent.category.LAUNCHER"]
 # path_prefix = "/app"
 # path_pattern = "/item/.*"
 # mime_type = "application/json"
+
+# Optional Activity Aliases (`<activity-alias>`):
+# [[android.manifest.application.activity_aliases]]
+# name = "com.example.minimal.LauncherAlias"
+# target_activity = "com.example.minimal.MainActivity"
+# enabled = true
+# exported = true
+# label = "Alias Label"
+# icon = "@mipmap/ic_launcher"
+# [[android.manifest.application.activity_aliases.intent_filters]]
+# actions = ["android.intent.action.MAIN"]
+# categories = ["android.intent.category.LAUNCHER"]
+# [[android.manifest.application.activity_aliases.meta_data]]
+# name = "android.app.shortcuts"
+# resource = "@xml/shortcuts"
 
 # Optional Android Services (`<service>`):
 # [[android.manifest.application.services]]
@@ -377,6 +407,21 @@ bundle_identifier = "com.example.minimal" # Apple reverse-DNS bundle identifier 
 # LSMinimumSystemVersion = "11.0"
 # NSHighResolutionCapable = true
 # NSCameraUsageDescription = "Camera access for desktop capture."
+
+# Optional macOS code-signing entitlements (`[macos.entitlements]`):
+# [macos.entitlements]
+# app_sandbox = false                       # Boolean: `com.apple.security.app-sandbox`
+# network_client = true                     # Boolean: `com.apple.security.network.client`
+# network_server = false                    # Boolean: `com.apple.security.network.server`
+# allow_jit = false                         # Boolean: `com.apple.security.cs.allow-jit`
+# allow_unsigned_executable_memory = false  # Boolean: `com.apple.security.cs.allow-unsigned-executable-memory`
+# disable_library_validation = false        # Boolean: `com.apple.security.cs.disable-library-validation`
+# files_user_selected_read_only = false     # Boolean: `com.apple.security.files.user-selected.read-only`
+# files_user_selected_read_write = false    # Boolean: `com.apple.security.files.user-selected.read-write`
+#
+# Custom entitlement key/value pairs (string, boolean, integer, or array):
+# [macos.entitlements.custom]
+# "com.apple.security.device.audio-input" = true
 
 
 # ── iOS Platform Configuration ─────────────────────────────────────────────────
@@ -504,3 +549,14 @@ watch_ignore = [                    # Paths and directories ignored during live-
     ".cache",
     "target",
 ]
+
+
+# ── Shared WebView Configuration ───────────────────────────────────────────────
+# Platform-neutral settings for WebView-based applications (Dioxus, Wry, Tauri) across Android and iOS.
+# [webview]
+# Allow loopback/local networking (http://127.0.0.1, ws://127.0.0.1, .local) in Android
+# (`@xml/network_security_config`) and iOS (`NSAppTransportSecurity.NSAllowsLocalNetworking`).
+# - Type: Boolean (optional)
+# - Default when omitted: true in Debug builds for WebView apps, false in Release builds.
+# - Setting `local_networking = true` on a Release build emits a security warning.
+# local_networking = false

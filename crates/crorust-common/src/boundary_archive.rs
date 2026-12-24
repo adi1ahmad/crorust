@@ -22,6 +22,12 @@ impl std::fmt::Display for ArchiveSecurityError {
 
 impl std::error::Error for ArchiveSecurityError {}
 
+impl From<crorust_path_policy::PathPolicyError> for ArchiveSecurityError {
+    fn from(err: crorust_path_policy::PathPolicyError) -> Self {
+        Self(err.to_string())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryCompressionStrategy {
     CompressedDeflate,
@@ -118,6 +124,130 @@ impl ArchiveExtractionLimits {
 impl Default for ArchiveExtractionLimits {
     fn default() -> Self {
         Self::DEFAULT
+    }
+}
+
+/// Stateful budget tracker enforcing `ArchiveExtractionLimits` (entry count, per-entry
+/// byte cap, and cumulative extracted byte cap) across ZIP, TAR, CPIO, and YAA extractors.
+#[derive(Debug, Clone)]
+pub struct ExtractionLimitTracker {
+    limits: ArchiveExtractionLimits,
+    entry_count: usize,
+    total_extracted: u64,
+}
+
+impl ExtractionLimitTracker {
+    pub const fn new(limits: ArchiveExtractionLimits) -> Self {
+        Self {
+            limits,
+            entry_count: 0,
+            total_extracted: 0,
+        }
+    }
+
+    pub const fn limits(&self) -> ArchiveExtractionLimits {
+        self.limits
+    }
+
+    pub const fn entry_count(&self) -> usize {
+        self.entry_count
+    }
+
+    pub const fn total_extracted(&self) -> u64 {
+        self.total_extracted
+    }
+
+    /// Checks a preflight total entry count (e.g. from a ZIP central directory) without
+    /// mutating the internal counter.
+    pub fn check_entry_count(
+        &self,
+        count: usize,
+        context: &str,
+    ) -> std::result::Result<(), ArchiveSecurityError> {
+        if count > self.limits.max_entries {
+            return Err(ArchiveSecurityError(format!(
+                "{context} entry count {count} exceeds limit {}",
+                self.limits.max_entries
+            )));
+        }
+        Ok(())
+    }
+
+    /// Increments the entry counter by one and returns `ArchiveSecurityError` if `max_entries`
+    /// is exceeded.
+    pub fn record_entry(&mut self, context: &str) -> std::result::Result<(), ArchiveSecurityError> {
+        let next = self.entry_count.saturating_add(1);
+        self.check_entry_count(next, context)?;
+        self.entry_count = next;
+        Ok(())
+    }
+
+    /// Returns the remaining cumulative byte budget before `max_total_bytes` is exceeded.
+    pub fn remaining_total_bytes(
+        &self,
+        context: &str,
+    ) -> std::result::Result<u64, ArchiveSecurityError> {
+        self.limits
+            .max_total_bytes
+            .checked_sub(self.total_extracted)
+            .ok_or_else(|| {
+                ArchiveSecurityError(format!(
+                    "{context} total extracted bytes exceeded limit {}",
+                    self.limits.max_total_bytes
+                ))
+            })
+    }
+
+    /// Returns the effective byte cap for a single entry (`min(max_entry_bytes, remaining_total)`).
+    pub fn remaining_entry_cap(
+        &self,
+        context: &str,
+    ) -> std::result::Result<u64, ArchiveSecurityError> {
+        self.remaining_entry_cap_with_written(context, 0)
+    }
+
+    /// Returns the effective byte cap for the next chunk of an entry that has already written
+    /// `already_written` bytes (`min(max_entry_bytes - already_written, remaining_total)`).
+    pub fn remaining_entry_cap_with_written(
+        &self,
+        context: &str,
+        already_written: u64,
+    ) -> std::result::Result<u64, ArchiveSecurityError> {
+        let remaining_total = self.remaining_total_bytes(context)?;
+        let remaining_entry = self.limits.max_entry_bytes.saturating_sub(already_written);
+        Ok(remaining_entry.min(remaining_total))
+    }
+
+    /// Verifies that adding `additional_bytes` will not overflow or exceed `max_total_bytes`,
+    /// without mutating `total_extracted` (useful before a fallible copy).
+    pub fn check_additional_total_bytes(
+        &self,
+        additional_bytes: u64,
+        context: &str,
+    ) -> std::result::Result<(), ArchiveSecurityError> {
+        let new_total = self
+            .total_extracted
+            .checked_add(additional_bytes)
+            .ok_or_else(|| ArchiveSecurityError(format!("{context} total byte count overflow")))?;
+        if new_total > self.limits.max_total_bytes {
+            return Err(ArchiveSecurityError(format!(
+                "{context} total extracted bytes exceeded limit {}",
+                self.limits.max_total_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Records `bytes` into `total_extracted`, returning `ArchiveSecurityError` on overflow
+    /// or if `max_total_bytes` is exceeded.
+    pub fn record_bytes(
+        &mut self,
+        bytes: u64,
+        context: &str,
+    ) -> std::result::Result<(), ArchiveSecurityError> {
+        self.check_additional_total_bytes(bytes, context)?;
+        self.total_extracted += bytes;
+        Ok(())
     }
 }
 
@@ -545,12 +675,8 @@ pub fn unpack_archive_stream_with_limits(
     limits: ArchiveExtractionLimits,
 ) -> Result<()> {
     let mut zip_reader = ZipArchive::new(File::open(archive_path)?)?;
-    anyhow::ensure!(
-        zip_reader.len() <= limits.max_entries,
-        "Archive entry count {} exceeds limit {}",
-        zip_reader.len(),
-        limits.max_entries
-    );
+    let mut tracker = ExtractionLimitTracker::new(limits);
+    tracker.check_entry_count(zip_reader.len(), "Archive")?;
     std::fs::create_dir_all(destination_dir).with_context(|| {
         format!(
             "Failed creating destination directory `{}`",
@@ -564,15 +690,16 @@ pub fn unpack_archive_stream_with_limits(
         )
     })?;
     let mut pending_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut total_extracted: u64 = 0;
 
     let entry_count = zip_reader.len();
     for entry_idx in 0..entry_count {
         let mut entry_file = zip_reader.by_index(entry_idx)?;
         let name_string = entry_file.name()?.into_owned();
-        let raw_enclosed = entry_file
-            .enclosed_name()
-            .context("Invalid zip entry path")?;
+        let raw_enclosed = entry_file.enclosed_name().ok_or_else(|| {
+            anyhow::Error::new(ArchiveSecurityError(format!(
+                "Invalid zip entry path '{name_string}'"
+            )))
+        })?;
 
         let stripped: PathBuf = raw_enclosed.components().skip(strip_components).collect();
         if stripped.as_os_str().is_empty() {
@@ -593,10 +720,10 @@ pub fn unpack_archive_stream_with_limits(
             }
             if let Ok(meta) = std::fs::symlink_metadata(existing) {
                 if meta.file_type().is_symlink() {
-                    anyhow::bail!(
-                        "Security violation: Zip Slip path traversal detected for '{name_string}' via pre-existing symlink ancestor `{}`",
+                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                        "Zip Slip path traversal detected for '{name_string}' via pre-existing symlink ancestor `{}`",
                         existing.display()
-                    );
+                    ))));
                 }
                 let canon_existing = dunce::canonicalize(existing).with_context(|| {
                     format!(
@@ -605,10 +732,10 @@ pub fn unpack_archive_stream_with_limits(
                     )
                 })?;
                 if !is_path_contained(&canon_existing, &canonical_dest) {
-                    anyhow::bail!(
-                        "Security violation: Zip Slip path traversal detected for '{name_string}' via pre-existing symlink ancestor `{}`",
+                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                        "Zip Slip path traversal detected for '{name_string}' via pre-existing symlink ancestor `{}`",
                         canon_existing.display()
-                    );
+                    ))));
                 }
             }
             std::fs::create_dir_all(parent)?;
@@ -619,10 +746,10 @@ pub fn unpack_archive_stream_with_limits(
                 )
             })?;
             if !is_path_contained(&canon_parent, &canonical_dest) {
-                anyhow::bail!(
-                    "Security violation: Zip Slip path traversal detected for '{name_string}' via parent directory `{}`",
+                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                    "Zip Slip path traversal detected for '{name_string}' via parent directory `{}`",
                     canon_parent.display()
-                );
+                ))));
             }
         }
 
@@ -630,18 +757,18 @@ pub fn unpack_archive_stream_with_limits(
         // cannot follow a dangling symlink outside canonical_dest.
         if let Ok(meta) = std::fs::symlink_metadata(&output_destination) {
             if meta.file_type().is_symlink() {
-                anyhow::bail!(
-                    "Security violation: destination `{}` is a pre-existing symlink",
+                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                    "destination `{}` is a pre-existing symlink",
                     output_destination.display()
-                );
+                ))));
             }
         }
         if let Ok(canon_path) = dunce::canonicalize(&output_destination) {
             if !is_path_contained(&canon_path, &canonical_dest) {
-                anyhow::bail!(
-                    "Security violation: Zip Slip path traversal detected for '{name_string}' escaping to `{}`",
+                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                    "Zip Slip path traversal detected for '{name_string}' escaping to `{}`",
                     canon_path.display()
-                );
+                ))));
             }
         }
 
@@ -658,9 +785,9 @@ pub fn unpack_archive_stream_with_limits(
                     .take(MAX_SYMLINK_TARGET_BYTES + 1)
                     .read_to_end(&mut link_target)?;
                 if link_target.len() as u64 > MAX_SYMLINK_TARGET_BYTES {
-                    anyhow::bail!(
-                        "Security violation: symlink target in '{name_string}' exceeds {MAX_SYMLINK_TARGET_BYTES} bytes"
-                    );
+                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                        "symlink target in '{name_string}' exceeds {MAX_SYMLINK_TARGET_BYTES} bytes"
+                    ))));
                 }
                 let link_str = std::str::from_utf8(&link_target)?;
                 pending_symlinks.push((PathBuf::from(link_str), output_destination));
@@ -668,31 +795,20 @@ pub fn unpack_archive_stream_with_limits(
             }
         }
 
-        let remaining_total = limits
-            .max_total_bytes
-            .checked_sub(total_extracted)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Archive total extracted bytes exceeded limit {}",
-                    limits.max_total_bytes
-                )
-            })?;
-        let effective_cap = limits.max_entry_bytes.min(remaining_total);
+        let effective_cap = tracker.remaining_entry_cap("Archive")?;
 
-        let mut out_file = File::create(&output_destination)?;
+        let mut out_file = crate::fs::create_file_nofollow(&output_destination)?;
         let mut limited_reader = (&mut entry_file).take(effective_cap.saturating_add(1));
         let copied = std::io::copy(&mut limited_reader, &mut out_file)?;
         if copied > effective_cap {
             drop(out_file);
             let _ = std::fs::remove_file(&output_destination);
-            anyhow::bail!(
+            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
                 "Archive entry '{}' exceeded extraction byte limit ({} > {} bytes)",
-                name_string,
-                copied,
-                effective_cap
-            );
+                name_string, copied, effective_cap
+            ))));
         }
-        total_extracted += copied;
+        tracker.record_bytes(copied, "Archive")?;
 
         #[cfg(unix)]
         {
@@ -714,10 +830,10 @@ pub fn unpack_archive_stream_with_limits(
     for (target_path, link_path) in &pending_symlinks {
         if let Ok(existing_meta) = std::fs::symlink_metadata(link_path) {
             if existing_meta.file_type().is_dir() {
-                anyhow::bail!(
-                    "Security violation: archive symlink '{}' conflicts with an already-extracted directory",
+                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                    "archive symlink '{}' conflicts with an already-extracted directory",
                     link_path.display()
-                );
+                ))));
             }
         }
         let resolved_src =
@@ -730,8 +846,6 @@ pub fn unpack_archive_stream_with_limits(
     Ok(())
 }
 
-const MAX_SYMLINK_HOPS: usize = 40;
-
 /// Resolves `start_dir` + `rel_target` step by step, following any existing
 /// symlinks on disk (up to `MAX_SYMLINK_HOPS`) before applying `..` so
 /// chained symlinks cannot bypass lexical containment.
@@ -741,64 +855,11 @@ fn resolve_contained_path(
     rel_target: &Path,
     hops: &mut usize,
 ) -> Result<PathBuf> {
-    use std::path::Component;
-
-    let mut current = start_dir.to_path_buf();
-    for comp in rel_target.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                current.push(seg);
-                if let Ok(meta) = std::fs::symlink_metadata(&current) {
-                    if meta.file_type().is_symlink() {
-                        *hops += 1;
-                        if *hops > MAX_SYMLINK_HOPS {
-                            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                                "symlink loop exceeded {MAX_SYMLINK_HOPS} hops at `{}`",
-                                current.display()
-                            ))));
-                        }
-                        let link_dest = std::fs::read_link(&current)?;
-                        if link_dest.is_absolute() {
-                            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                                "chained symlink `{}` points to absolute path `{}`",
-                                current.display(),
-                                link_dest.display()
-                            ))));
-                        }
-                        let parent = current.parent().unwrap_or(canonical_root).to_path_buf();
-                        current =
-                            resolve_contained_path(canonical_root, &parent, &link_dest, hops)?;
-                    }
-                }
-            }
-            Component::ParentDir => {
-                let popped = current.pop();
-                if !(popped && is_path_contained(&current, canonical_root)) {
-                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                        "link target `{}` escapes extraction root `{}`",
-                        rel_target.display(),
-                        canonical_root.display()
-                    ))));
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                    "non-relative link target `{}` is prohibited",
-                    rel_target.display()
-                ))));
-            }
-        }
-    }
-
-    if !is_path_contained(&current, canonical_root) {
-        return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-            "resolved link target `{}` escapes extraction root `{}`",
-            current.display(),
-            canonical_root.display()
-        ))));
-    }
-    Ok(current)
+    crorust_path_policy::resolve_contained_path(canonical_root, start_dir, rel_target, hops)
+        .map_err(|err| match err {
+            crorust_path_policy::PathPolicyError::Io { source, .. } => anyhow::Error::new(source),
+            other => anyhow::Error::new(ArchiveSecurityError::from(other)),
+        })
 }
 
 /// Validates that a symlink or hardlink at `link_path` pointing to `target`
@@ -908,63 +969,8 @@ pub fn unpack_single_entry_secure(archive_path: &Path, entry_name: &str) -> Resu
 }
 
 pub fn normalize_zip_entry_path(dest: &Path) -> Result<String> {
-    use std::path::Component;
-
-    let mut path_components = Vec::new();
-
-    for comp in dest.components() {
-        match comp {
-            Component::Prefix(prefix) => {
-                anyhow::bail!(
-                    "Invalid ZIP entry path `{}`: filesystem prefix `{}` is not allowed in archive entries",
-                    dest.display(),
-                    prefix.as_os_str().to_string_lossy()
-                );
-            }
-            Component::RootDir | Component::CurDir => continue,
-            Component::ParentDir => {
-                anyhow::bail!(
-                    "Security violation in ZIP entry path `{}`: parent directory traversal ('..') is strictly prohibited",
-                    dest.display()
-                );
-            }
-            Component::Normal(segment) => match segment.to_str() {
-                Some(valid_str) => path_components.push(valid_str),
-                None => {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::ffi::OsStrExt;
-                        let raw_bytes = segment.as_bytes();
-                        let hex_repr: String =
-                            raw_bytes.iter().map(|b| format!("\\x{:02x}", b)).collect();
-                        anyhow::bail!(
-                            "Invalid non-UTF-8 path segment in ZIP entry `{}`: segment contains raw bytes `{}`. \
-                             All entry paths in APK, MSIX, and IPA packages must be valid UTF-8.",
-                            dest.display(),
-                            hex_repr
-                        );
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        anyhow::bail!(
-                            "Invalid non-UTF-8 path segment in ZIP entry `{}`: `{}` contains invalid Unicode or unpaired surrogates. \
-                             All entry paths in APK, MSIX, and IPA packages must be valid UTF-8.",
-                            dest.display(),
-                            segment.to_string_lossy()
-                        );
-                    }
-                }
-            },
-        }
-    }
-
-    anyhow::ensure!(
-        !path_components.is_empty(),
-        "ZIP entry path cannot be empty: `{}`",
-        dest.display()
-    );
-
-    Ok(path_components.join("/"))
+    crorust_path_policy::normalize_zip_entry_path(dest)
+        .map_err(|err| anyhow::Error::new(ArchiveSecurityError::from(err)))
 }
 
 pub struct BoundaryZipArchive(pub AlignedArchiveSink<std::fs::File>);
@@ -1540,6 +1546,91 @@ mod security_tests {
         let mut archive = ZipArchive::new(Cursor::new(bytes1))?;
         let entry = archive.by_index(0)?;
         assert_eq!(entry.last_modified(), Some(deterministic_zip_mtime()));
+        Ok(())
+    }
+
+    #[test]
+    fn test_unpack_archive_returns_typed_archive_security_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        // 1. Zip Slip (`../evil.txt`)
+        let zip_slip_path = dir.path().join("slip.zip");
+        {
+            let f = File::create(&zip_slip_path)?;
+            let mut writer = ZipWriter::new(f);
+            writer.start_file("../evil.txt", SimpleFileOptions::default())?;
+            writer.write_all(b"pwned")?;
+            writer.finish()?;
+        }
+        let err = unpack_archive_stream_with_limits(
+            &zip_slip_path,
+            &dir.path().join("out_slip"),
+            0,
+            ArchiveExtractionLimits::DEFAULT,
+        )
+        .expect_err("Zip Slip must fail");
+        assert!(
+            err.downcast_ref::<ArchiveSecurityError>().is_some(),
+            "expected ArchiveSecurityError, got: {err:#}"
+        );
+
+        // 2. Entry byte limit violation
+        let bomb_zip_path = dir.path().join("bomb.zip");
+        {
+            let f = File::create(&bomb_zip_path)?;
+            let mut writer = ZipWriter::new(f);
+            writer.start_file("big.bin", SimpleFileOptions::default())?;
+            writer.write_all(&[0x41u8; 128])?;
+            writer.finish()?;
+        }
+        let tight_limits = ArchiveExtractionLimits {
+            max_entry_bytes: 16,
+            max_total_bytes: 64,
+            max_entries: 10,
+        };
+        let err = unpack_archive_stream_with_limits(
+            &bomb_zip_path,
+            &dir.path().join("out_bomb"),
+            0,
+            tight_limits,
+        )
+        .expect_err("oversized entry must fail");
+        assert!(
+            err.downcast_ref::<ArchiveSecurityError>().is_some(),
+            "expected ArchiveSecurityError, got: {err:#}"
+        );
+
+        // 3. Pre-existing symlink destination on Unix
+        #[cfg(unix)]
+        {
+            let normal_zip_path = dir.path().join("normal.zip");
+            {
+                let f = File::create(&normal_zip_path)?;
+                let mut writer = ZipWriter::new(f);
+                writer.start_file("payload.txt", SimpleFileOptions::default())?;
+                writer.write_all(b"data")?;
+                writer.finish()?;
+            }
+            let out_sym = dir.path().join("out_sym");
+            std::fs::create_dir_all(&out_sym)?;
+            let outside = dir.path().join("outside.txt");
+            std::fs::write(&outside, b"keep")?;
+            std::os::unix::fs::symlink(&outside, out_sym.join("payload.txt"))?;
+
+            let err = unpack_archive_stream_with_limits(
+                &normal_zip_path,
+                &out_sym,
+                0,
+                ArchiveExtractionLimits::DEFAULT,
+            )
+            .expect_err("pre-existing symlink destination must fail");
+            assert!(
+                err.downcast_ref::<ArchiveSecurityError>().is_some(),
+                "expected ArchiveSecurityError, got: {err:#}"
+            );
+            assert_eq!(std::fs::read(&outside)?, b"keep");
+        }
+
         Ok(())
     }
 }

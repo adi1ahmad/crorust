@@ -1,3 +1,5 @@
+#![allow(missing_docs)]
+
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -75,11 +77,45 @@ mod signals {
     }
 }
 
+const MAX_ENTRIES: usize = 100_000;
+const MAX_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+fn make_tree_writable_and_remove_dir_all(root: &Path) {
+    #[cfg(unix)]
+    {
+        fn make_dirs_writable(dir: &Path) {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::symlink_metadata(dir) {
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    let mode = meta.permissions().mode();
+                    let _ = fs::set_permissions(
+                        dir,
+                        fs::Permissions::from_mode((mode & 0o7777) | 0o700),
+                    );
+                    if let Ok(entries) = fs::read_dir(dir) {
+                        for entry in entries.flatten() {
+                            let p = entry.path();
+                            if let Ok(m) = fs::symlink_metadata(&p) {
+                                if m.is_dir() && !m.file_type().is_symlink() {
+                                    make_dirs_writable(&p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        make_dirs_writable(root);
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
 struct TempMountGuard(PathBuf);
 
 impl Drop for TempMountGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        make_tree_writable_and_remove_dir_all(&self.0);
     }
 }
 
@@ -91,7 +127,7 @@ struct CleanupOnDrop {
 impl Drop for CleanupOnDrop {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_dir_all(&self.path);
+            make_tree_writable_and_remove_dir_all(&self.path);
         }
     }
 }
@@ -513,28 +549,30 @@ fn locate_squashfs_offset(exe_path: &Path) -> Result<u64, Box<dyn std::error::Er
 }
 
 fn sanitize_relative_path(raw: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let mut clean = PathBuf::new();
-    for comp in raw.components() {
-        match comp {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(part) => clean.push(part),
-            Component::ParentDir | Component::Prefix(_) => {
-                return Err(format!(
-                    "Security violation: unsafe path component in SquashFS entry `{}`",
-                    raw.display()
-                )
-                .into());
-            }
-        }
-    }
-    Ok(clean)
+    crorust_path_policy::sanitize_relative_path(raw).map_err(|e| {
+        format!(
+            "Security violation: {e} (in SquashFS entry `{}`)",
+            raw.display()
+        )
+        .into()
+    })
 }
 
+#[cfg(test)]
 fn write_extracted_file<R: Read>(
     full_path: &Path,
     reader: &mut R,
-    #[allow(unused_variables)] permissions: u32,
+    permissions: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    write_extracted_file_with_limit(full_path, reader, permissions, MAX_ENTRY_BYTES).map(|_| ())
+}
+
+fn write_extracted_file_with_limit<R: Read>(
+    full_path: &Path,
+    reader: &mut R,
+    #[allow(unused_variables)] permissions: u32,
+    max_bytes: u64,
+) -> Result<u64, Box<dyn std::error::Error>> {
     if let Ok(meta) = fs::symlink_metadata(full_path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -545,11 +583,23 @@ fn write_extracted_file<R: Read>(
         }
         fs::remove_file(full_path)?;
     }
-    let mut out_file = fs::OpenOptions::new()
+    let out_file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(full_path)?;
-    io::copy(reader, &mut out_file)?;
+    let mut writer = io::BufWriter::with_capacity(64 * 1024, out_file);
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let written = io::copy(&mut limited, &mut writer)?;
+    if written > max_bytes {
+        drop(writer);
+        let _ = fs::remove_file(full_path);
+        return Err(format!(
+            "Security violation: SquashFS entry `{}` exceeds maximum allowed size ({max_bytes} bytes)",
+            full_path.display()
+        )
+        .into());
+    }
+    let out_file = writer.into_inner()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -557,7 +607,7 @@ fn write_extracted_file<R: Read>(
         // privilege escalation and path-based TOCTOU races in /tmp/.mount_*.
         let _ = out_file.set_permissions(fs::Permissions::from_mode(permissions & 0o0777));
     }
-    Ok(())
+    Ok(written)
 }
 
 fn extract_squashfs(
@@ -586,15 +636,29 @@ fn extract_squashfs(
     let canonical_out = fs::canonicalize(out_dir)?;
 
     let file = File::open(exe_path)?;
-    let reader = BufReader::new(file);
+    let reader = BufReader::with_capacity(128 * 1024, file);
     let filesystem = backhand::FilesystemReader::from_reader_with_offset(reader, offset)?;
 
+    let mut verified_parents: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    verified_parents.insert(canonical_out.clone());
     let mut pending_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut deferred_dir_perms: Vec<(PathBuf, u32)> = Vec::new();
+    let mut entry_count: usize = 0;
+    let mut total_bytes: u64 = 0;
 
     for node in filesystem.files() {
         #[cfg(unix)]
         if signals::is_interrupted() {
             return Err("AppImage extraction interrupted by signal".into());
+        }
+
+        entry_count += 1;
+        if entry_count > MAX_ENTRIES {
+            return Err(format!(
+                "Security violation: SquashFS archive exceeds maximum entry limit ({MAX_ENTRIES})"
+            )
+            .into());
         }
 
         let rel = sanitize_relative_path(&node.fullpath)?;
@@ -604,47 +668,58 @@ fn extract_squashfs(
         let full_path = canonical_out.join(&rel);
 
         if let Some(parent) = full_path.parent() {
-            // Verify the deepest existing ancestor is contained BEFORE create_dir_all
-            // so --appimage-extract into a pre-existing directory cannot follow a symlink outside root.
-            let mut existing = parent;
-            while fs::symlink_metadata(existing).is_err() {
-                match existing.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => existing = p,
-                    _ => break,
+            if !verified_parents.contains(parent) {
+                // Verify the deepest existing ancestor is contained BEFORE create_dir_all
+                // so --appimage-extract into a pre-existing directory cannot follow a symlink outside root.
+                let mut existing = parent;
+                while fs::symlink_metadata(existing).is_err() {
+                    match existing.parent() {
+                        Some(p) if !p.as_os_str().is_empty() => existing = p,
+                        _ => break,
+                    }
                 }
-            }
-            if let Ok(meta) = fs::symlink_metadata(existing) {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "Security violation: SquashFS parent traverses pre-existing symlink `{}`",
-                        existing.display()
-                    )
-                    .into());
+                if let Ok(meta) = fs::symlink_metadata(existing) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "Security violation: SquashFS parent traverses pre-existing symlink `{}`",
+                            existing.display()
+                        )
+                        .into());
+                    }
+                    let canon_existing = fs::canonicalize(existing)?;
+                    if !canon_existing.starts_with(&canonical_out) {
+                        return Err(format!(
+                            "Security violation: SquashFS entry escapes mount root via ancestor: `{}`",
+                            node.fullpath.display()
+                        )
+                        .into());
+                    }
                 }
-                let canon_existing = fs::canonicalize(existing)?;
-                if !canon_existing.starts_with(&canonical_out) {
+                fs::create_dir_all(parent)?;
+                let canon_parent = fs::canonicalize(parent)?;
+                if !canon_parent.starts_with(&canonical_out) {
                     return Err(format!(
-                        "Security violation: SquashFS entry escapes mount root via ancestor: `{}`",
+                        "Security violation: SquashFS entry escapes mount root: `{}`",
                         node.fullpath.display()
                     )
                     .into());
                 }
-            }
-            fs::create_dir_all(parent)?;
-            let canon_parent = fs::canonicalize(parent)?;
-            if !canon_parent.starts_with(&canonical_out) {
-                return Err(format!(
-                    "Security violation: SquashFS entry escapes mount root: `{}`",
-                    node.fullpath.display()
-                )
-                .into());
+                verified_parents.insert(parent.to_path_buf());
             }
         }
 
         match &node.inner {
             backhand::InnerNode::File(sqfs_file) => {
                 let mut file_reader = filesystem.file(sqfs_file).reader();
-                write_extracted_file(&full_path, &mut file_reader, node.header.permissions as u32)?;
+                let remaining_total = MAX_TOTAL_BYTES.saturating_sub(total_bytes);
+                let cap = MAX_ENTRY_BYTES.min(remaining_total);
+                let written = write_extracted_file_with_limit(
+                    &full_path,
+                    &mut file_reader,
+                    node.header.permissions as u32,
+                    cap,
+                )?;
+                total_bytes = total_bytes.saturating_add(written);
             }
             backhand::InnerNode::Dir(_) => {
                 if let Ok(meta) = fs::symlink_metadata(&full_path) {
@@ -657,6 +732,7 @@ fn extract_squashfs(
                     }
                 }
                 fs::create_dir_all(&full_path)?;
+                deferred_dir_perms.push((full_path, node.header.permissions as u32));
             }
             backhand::InnerNode::Symlink(link) => {
                 pending_symlinks.push((full_path, link.link.clone()));
@@ -666,6 +742,17 @@ fn extract_squashfs(
     }
 
     materialize_and_validate_symlinks(&canonical_out, &pending_symlinks)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Apply directory modes deepest-first after all files and symlinks are written
+        // so read-only (e.g. 0o555) directories do not block child extraction.
+        deferred_dir_perms.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
+        for (dir_path, mode) in deferred_dir_perms {
+            let _ = fs::set_permissions(&dir_path, fs::Permissions::from_mode(mode & 0o0777));
+        }
+    }
 
     Ok(())
 }
@@ -1058,5 +1145,93 @@ mod tests {
 
         let found = locate_squashfs_offset(&path).expect("locate valid superblock");
         assert_eq!(found, sb_off as u64);
+    }
+
+    #[test]
+    fn test_write_extracted_file_with_limit_rejects_oversized_stream() {
+        let dir = create_exclusive_mount_dir().expect("temp dir");
+        let _guard = TempMountGuard(dir.clone());
+
+        let out_path = dir.join("oversized.bin");
+        let payload = vec![0xAAu8; 128];
+        let mut reader: &[u8] = &payload;
+
+        let err = write_extracted_file_with_limit(&out_path, &mut reader, 0o644, 64)
+            .expect_err("must reject stream exceeding cap");
+        assert!(
+            err.to_string().contains("exceeds maximum allowed size"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !out_path.exists(),
+            "partial oversized file must be removed on error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_extract_squashfs_preserves_0555_dir_and_temp_mount_guard_cleans_up() {
+        use backhand::compression::Compressor;
+        use backhand::{FilesystemCompressor, FilesystemWriter, NodeHeader};
+        use std::os::unix::fs::PermissionsExt;
+
+        let outer = tempfile::tempdir().expect("outer tempdir");
+        let sqfs_path = outer.path().join("readonly_dir.sqfs");
+
+        let mut writer = FilesystemWriter::default();
+        writer.set_compressor(
+            FilesystemCompressor::new(Compressor::Gzip, None).expect("gzip compressor"),
+        );
+        writer
+            .push_dir(
+                Path::new("ro_dir"),
+                NodeHeader {
+                    permissions: 0o555,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                },
+            )
+            .expect("push ro_dir");
+        let data: &[u8] = b"inside readonly dir";
+        writer
+            .push_file(
+                std::io::Cursor::new(data),
+                Path::new("ro_dir/hello.txt"),
+                NodeHeader {
+                    permissions: 0o444,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                },
+            )
+            .expect("push hello.txt");
+
+        let mut sqfs_file = File::create(&sqfs_path).expect("create sqfs");
+        writer.write(&mut sqfs_file).expect("write sqfs");
+        drop(sqfs_file);
+
+        let mount_dir = create_exclusive_mount_dir().expect("mount dir");
+        {
+            let _guard = TempMountGuard(mount_dir.clone());
+            extract_squashfs(&sqfs_path, 0, &mount_dir).expect("extract squashfs");
+
+            let ro_dir = mount_dir.join("ro_dir");
+            let mode = fs::metadata(&ro_dir)
+                .expect("ro_dir metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o555, "ro_dir mode must be 0o555, got {mode:o}");
+            assert_eq!(
+                fs::read(ro_dir.join("hello.txt")).expect("read hello.txt"),
+                b"inside readonly dir"
+            );
+        }
+
+        assert!(
+            !mount_dir.exists(),
+            "TempMountGuard::drop must remove mount dir containing 0o555 subdir cleanly"
+        );
     }
 }

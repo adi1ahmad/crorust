@@ -82,3 +82,59 @@ fn test_android_ndk_host_prebuilt_tag_resolution() -> anyhow::Result<()> {
     assert!(expected_dir.join("sysroot").exists());
     Ok(())
 }
+
+#[test]
+fn test_cargo_config_env_stays_child_only() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+
+    std::fs::create_dir_all(root.join("src"))?;
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"env-test-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n")?;
+
+    std::fs::create_dir_all(root.join(".cargo"))?;
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        "[env]\nFOO_TEST_VAR = \"123\"\nCARGO_TARGET_DIR = \"custom-target\"\n",
+    )?;
+
+    let session = crorust::CargoWorkspaceSession::new(
+        None,
+        None,
+        Vec::new(),
+        false,
+        Some(root.join("Cargo.toml")),
+        None,
+        false,
+    )?;
+
+    assert!(
+        std::env::var("FOO_TEST_VAR").is_err(),
+        "Cargo [env] must not leak into the host process environment"
+    );
+    assert!(
+        session.target_directory().ends_with("custom-target"),
+        "expected target_directory() to end with `custom-target`, got {:?}",
+        session.target_directory()
+    );
+
+    let unit = crorust::TargetCompilationUnit::new(
+        crorust::TargetPlatform::Linux,
+        crorust::TargetArch::X64,
+        crorust::TargetOpt::Debug,
+    );
+    let mut env = session.create_compilation_invocation(unit, session.target_directory())?;
+    env.finalize_environment()?;
+
+    let envs = env.command_envs_for_test();
+    assert!(
+        envs.iter()
+            .any(|(k, v)| k == "FOO_TEST_VAR" && v.as_deref() == Some("123")),
+        "expected FOO_TEST_VAR=123 on child Cargo Command, got: {envs:?}"
+    );
+
+    Ok(())
+}

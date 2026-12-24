@@ -7,8 +7,9 @@ pub mod devices;
 pub mod i;
 pub mod run;
 pub mod template;
+pub mod verify;
 
-pub use build::build;
+pub use build::{build, build_with_services};
 pub use cert::create_apple_api_key;
 pub use debug::debug;
 pub use devices::list_connected_devices;

@@ -8,7 +8,9 @@ pub mod tool_resolver;
 mod utils;
 
 pub use artifact::{CompilationArtifact, CompilationCrateKind};
-pub use config::{CargoBuildConfig, CargoEnvVarSpec, CargoTomlConfig, CargoWorkspaceConfig};
+pub use config::{
+    CargoBuildConfig, CargoEnvEntry, CargoEnvVarSpec, CargoTomlConfig, CargoWorkspaceConfig,
+};
 pub use env_builder::{CargoCompilationEnvironment, CompilationTool};
 pub use manifest::{
     CargoBinTarget, CargoLibTarget, CargoPackageManifest, CargoPackageSection,

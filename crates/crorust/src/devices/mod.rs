@@ -557,9 +557,7 @@ impl TargetDevice {
             }
             DeviceBackend::Host(h) => h.lldb(executable),
             DeviceBackend::Apple(apple) => apple.lldb(env, &self.id, executable),
-            DeviceBackend::Simulator(_) => {
-                bail!("LLDB debugging on iOS simulator is not currently supported")
-            }
+            DeviceBackend::Simulator(sim) => sim.lldb(executable),
         }
     }
 

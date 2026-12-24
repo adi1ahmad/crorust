@@ -11,8 +11,8 @@ Internal utilities for local CI simulation, diagnostics retrieval, log analysis,
 | `check-release-assets.sh` | Periodically tests that all external toolchain download URLs in `toolchain/catalog.rs` are reachable and resolve with HTTP 200. |
 | `build-appimage-runtimes.sh` | Cross-compiles the static-PIE musl `crorust-runtime-stub` binaries (`runtime-x86_64`, `runtime-aarch64`) and embeds them into `crates/crorust-linux/assets/`. |
 | `verify-appimage-runtimes.sh` | Verifies the committed `crorust-linux` AppImage runtime stubs (ELF64 static-PIE headers, `AI\x02` magic bytes, 16 KiB `.sha256_sig`/`.sig_key` sections, and zero dynamic dependencies). |
-| `verify-docs-sync.sh` | Ensures all 13 `docs/` <-> `crates/*/docs/` markdown pairs and 8 `mermaid-header.html` copies are byte-identical (enforced in CI Tier 1). |
-| `verify-template-archive.sh` | Verifies the embedded `minimal` starter template archive (`crates/crorust/assets/template.tar.zst`) matches `templates/minimal/` cleanly. |
+| `verify-docs-sync.sh` | Ensures all 14 `docs/` <-> `crates/*/docs/` markdown pairs (with Rustdoc link rewriting via `sync-docs.py --check`) and 8 `mermaid-header.html` copies are in sync (enforced in CI Tier 1). |
+| `verify-template-archive.sh` | Verifies the embedded `minimal` starter template archive (`crates/crorust/assets/template.tar.zst`) matches `templates/minimal/` cleanly and verifies all 7 `crates/crorust/assets/template_manifests/*.toml` manifests against `templates/*/template.toml`. |
 | `build_manual_diagrams.sh` | Renders Mermaid diagrams from the documentation into SVG assets for the interactive showcase manual. |
 | `sanitize_svg.py` | Normalizes and sanitizes rendered SVG diagrams for deterministic embedding in web and egui views. |
 | `verify-containers/verify_android.sh` | Tier 4.5 native Android verification: validates APK/AAB structure, 16KB `.so` alignment, AXML/ARSC tables, and APK Signature Scheme v2/v3/v3.1 via `apksigner` / `aapt2`. |

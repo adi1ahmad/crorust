@@ -2,9 +2,9 @@ pub(crate) mod hfsplus;
 pub(crate) mod sign;
 pub(crate) mod udif;
 
-use anyhow::{Context, Result};
-use crorust_common::crypto::cms::verify_cms_signed_data;
-use crorust_common::crypto::cms::TsaTransportCallback;
+use anyhow::{bail, Context, Result};
+use crorust_common::crypto::cms::{verify_cms_signed_data_detailed, TsaTransportCallback};
+use crorust_common::crypto::trust::{TrustPolicy, TrustStatus, VerificationReport};
 use crorust_common::IdentityKeypair;
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -14,6 +14,9 @@ use std::path::Path;
 use crate::codesign::blobs::{
     find_sha256_codedirectory, parse_code_directory, parse_superblob, CSMAGIC_BLOBWRAPPER,
     CSSLOT_REQUIREMENTS, CSSLOT_SIGNATURESLOT,
+};
+use crate::codesign::cms::{
+    evaluate_apple_cms_trust, make_verification_report, verify_apple_cms_cdhash_attrs,
 };
 use crate::codesign::staple::{KOLY_SIG_OFFSET_POS, KOLY_SIG_SIZE_POS, KOLY_SIZE};
 
@@ -81,6 +84,13 @@ pub fn sign_disk_image_with_tsa(
 /// self-consistency only; X.509 chain / trust-anchor authenticity validation is deferred to
 /// `v0.0.4`.
 pub fn verify_dmg_archive(path: &Path) -> Result<()> {
+    let _ = verify_dmg_authenticity(path, &TrustPolicy::IntegrityOnly)?;
+    Ok(())
+}
+
+/// Verifies UDIF `.dmg` structural/cryptographic integrity and evaluates signer authenticity
+/// against `policy`. Rejects unsigned DMGs under non-`IntegrityOnly` policies.
+pub fn verify_dmg_authenticity(path: &Path, policy: &TrustPolicy) -> Result<VerificationReport> {
     let mut file =
         File::open(path).with_context(|| format!("Failed opening DMG `{}`", path.display()))?;
     let file_len = file.metadata()?.len();
@@ -117,8 +127,20 @@ pub fn verify_dmg_archive(path: &Path) -> Result<()> {
             .unwrap(),
     );
     if sig_offset == 0 && sig_size == 0 {
-        // Unsigned DMG: the koly trailer is structurally valid; nothing else to check.
-        return Ok(());
+        if matches!(policy, TrustPolicy::IntegrityOnly) {
+            return Ok(make_verification_report(
+                path,
+                true,
+                TrustStatus::IntegrityOnly,
+                None,
+                None,
+                vec!["DMG is unsigned".to_string()],
+            ));
+        }
+        bail!(
+            "DMG `{}` is unsigned and cannot satisfy trust policy",
+            path.display()
+        );
     }
 
     anyhow::ensure!(
@@ -150,10 +172,10 @@ pub fn verify_dmg_archive(path: &Path) -> Result<()> {
         .context("DMG CS_SuperBlob is missing a SHA-256 CS_CodeDirectory")?;
     let cd = parse_code_directory(cd_blob)?;
 
-    // CodeDirectory hashes cover the DMG bytes preceding the signature region.
+    // CodeDirectory hashes must cover the exact DMG prefix up to the signature region.
     anyhow::ensure!(
-        cd.code_limit <= sig_offset,
-        "DMG CS_CodeDirectory codeLimit ({}) extends into the signature region at offset {sig_offset}",
+        cd.code_limit == sig_offset,
+        "DMG CS_CodeDirectory codeLimit ({}) does not equal signature offset {sig_offset}",
         cd.code_limit
     );
     anyhow::ensure!(
@@ -207,34 +229,43 @@ pub fn verify_dmg_archive(path: &Path) -> Result<()> {
     }
 
     // Special slot -2 (Requirements): verify against the SuperBlob's requirements blob.
-    if let Some(expected) = cd.special_slot(2) {
-        let (_, requirements_blob) = entries
-            .iter()
-            .find(|(slot, _)| *slot == CSSLOT_REQUIREMENTS)
-            .context(
-                "DMG CS_CodeDirectory declares special slot -2 but CS_SuperBlob has no Requirements",
-            )?;
-        let actual = Sha256::digest(requirements_blob);
-        anyhow::ensure!(
-            expected == actual.as_slice(),
-            "DMG special slot -2 (Requirements) SHA-256 mismatch"
-        );
+    let req_blob_opt = entries
+        .iter()
+        .find(|(slot, _)| *slot == CSSLOT_REQUIREMENTS)
+        .map(|(_, b)| b.as_slice());
+    match (req_blob_opt, cd.special_slot(2)) {
+        (Some(requirements_blob), Some(expected)) => {
+            let actual = Sha256::digest(requirements_blob);
+            anyhow::ensure!(
+                expected == actual.as_slice(),
+                "DMG special slot -2 (Requirements) SHA-256 mismatch"
+            );
+        }
+        (Some(_), None) => {
+            bail!(
+                "DMG CS_SuperBlob has Requirements but CS_CodeDirectory is missing special slot -2"
+            );
+        }
+        (None, Some(declared)) if declared.iter().any(|&b| b != 0) => {
+            bail!("DMG CS_CodeDirectory declares non-zero special slot -2 but CS_SuperBlob has no Requirements");
+        }
+        _ => {}
     }
 
-    // Special slot -6 (DMG rep-specific): hashes a 512-byte koly copy with the signature size
-    // zeroed and the signature offset set (matching `sign::sign_udif_dmg`).
-    if let Some(expected) = cd.special_slot(6) {
-        let mut koly_for_hash = koly;
-        koly_for_hash[KOLY_SIG_OFFSET_POS..KOLY_SIG_OFFSET_POS + 8]
-            .copy_from_slice(&sig_offset.to_be_bytes());
-        koly_for_hash[KOLY_SIG_SIZE_POS..KOLY_SIG_SIZE_POS + 8]
-            .copy_from_slice(&0u64.to_be_bytes());
-        let actual = Sha256::digest(koly_for_hash);
-        anyhow::ensure!(
-            expected == actual.as_slice(),
-            "DMG special slot -6 (koly rep-specific) SHA-256 mismatch"
-        );
-    }
+    // Special slot -6 (DMG rep-specific): required for signed DMGs; hashes a 512-byte koly
+    // copy with the signature size zeroed and the signature offset set.
+    let expected_slot6 = cd
+        .special_slot(6)
+        .context("DMG CS_CodeDirectory is missing required special slot -6 (koly rep-specific)")?;
+    let mut koly_for_hash = koly;
+    koly_for_hash[KOLY_SIG_OFFSET_POS..KOLY_SIG_OFFSET_POS + 8]
+        .copy_from_slice(&sig_offset.to_be_bytes());
+    koly_for_hash[KOLY_SIG_SIZE_POS..KOLY_SIG_SIZE_POS + 8].copy_from_slice(&0u64.to_be_bytes());
+    let actual_slot6 = Sha256::digest(koly_for_hash);
+    anyhow::ensure!(
+        expected_slot6 == actual_slot6.as_slice(),
+        "DMG special slot -6 (koly rep-specific) SHA-256 mismatch"
+    );
 
     // Detached CMS SignedData over the CS_CodeDirectory blob.
     let (_, wrapper) = entries
@@ -251,10 +282,34 @@ pub fn verify_dmg_archive(path: &Path) -> Result<()> {
         wrapper_len == wrapper.len(),
         "DMG CS_BlobWrapper length mismatch"
     );
-    verify_cms_signed_data(&wrapper[8..], Some(cd_blob))
-        .context("DMG CMS SignedData verification failed over CS_CodeDirectory")?;
-
-    Ok(())
+    let cms_der = &wrapper[8..];
+    if matches!(policy, TrustPolicy::IntegrityOnly) {
+        let cms_signer = verify_cms_signed_data_detailed(cms_der, Some(cd_blob), false)
+            .context("DMG CMS SignedData verification failed over CS_CodeDirectory")?;
+        if let Some(ref signed_attrs) = cms_signer.signed_attrs_der {
+            verify_apple_cms_cdhash_attrs(signed_attrs, cd_blob)?;
+        }
+        Ok(make_verification_report(
+            path,
+            true,
+            TrustStatus::IntegrityOnly,
+            None,
+            None,
+            Vec::new(),
+        ))
+    } else {
+        let (trust_status, signer, timestamp, diagnostics) =
+            evaluate_apple_cms_trust(cms_der, cd_blob, policy)
+                .context("DMG CMS SignedData verification failed over CS_CodeDirectory")?;
+        Ok(make_verification_report(
+            path,
+            true,
+            trust_status,
+            signer,
+            timestamp,
+            diagnostics,
+        ))
+    }
 }
 
 /// Feeds exactly `remaining` bytes from the current file position into `hasher` using a bounded

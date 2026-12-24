@@ -12,7 +12,7 @@ pub use manifest_dom::{
     AndroidMetaDataDescriptor, AndroidPermissionDescriptor, AndroidProviderDescriptor,
     AndroidQueriesDescriptor, AndroidReceiverDescriptor, AndroidSdkDescriptor,
     AndroidServiceDescriptor, AndroidUsesLibraryDescriptor, AndroidVersionCode,
-    AndroidXmlManifestDescriptor,
+    AndroidXmlManifestDescriptor, ManifestDomAttr, ManifestDomOptions, ManifestDomVisitor,
 };
 pub use merger::{collect_aar_file_resources, collect_aar_strings, merge_manifests};
 pub use typed_values::{CompiledAttrValue, Strictness};

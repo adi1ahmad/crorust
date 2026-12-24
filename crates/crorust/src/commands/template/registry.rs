@@ -119,51 +119,13 @@ pub struct TemplateRegistry;
 impl TemplateRegistry {
     /// Returns every registered template in display order.
     ///
-    /// Keep this list synchronized with `TEMPLATE_MANIFEST_SOURCES` in `build.rs`
-    /// and `scripts/verify-template-archive.sh`.
+    /// Populated automatically from `templates/*/template.toml` (or `assets/template_manifests/`)
+    /// via `build.rs` -> `OUT_DIR/template_registry_generated.rs`.
     pub fn entries() -> &'static [TemplateRegistryEntry] {
         static ENTRIES: OnceLock<Vec<TemplateRegistryEntry>> = OnceLock::new();
         ENTRIES.get_or_init(|| {
-            let specs: &[(TemplateVariant, &str, &str)] = &[
-                (
-                    TemplateVariant::Minimal,
-                    "templates/minimal",
-                    include_str!(concat!(env!("OUT_DIR"), "/template_manifests/minimal.toml")),
-                ),
-                (
-                    TemplateVariant::Showcase,
-                    "templates/crorust.ruxt",
-                    include_str!(concat!(
-                        env!("OUT_DIR"),
-                        "/template_manifests/showcase.toml"
-                    )),
-                ),
-                (
-                    TemplateVariant::Bevy,
-                    "templates/bevy",
-                    include_str!(concat!(env!("OUT_DIR"), "/template_manifests/bevy.toml")),
-                ),
-                (
-                    TemplateVariant::Slint,
-                    "templates/slint",
-                    include_str!(concat!(env!("OUT_DIR"), "/template_manifests/slint.toml")),
-                ),
-                (
-                    TemplateVariant::Gpui,
-                    "templates/gpui",
-                    include_str!(concat!(env!("OUT_DIR"), "/template_manifests/gpui.toml")),
-                ),
-                (
-                    TemplateVariant::Iced,
-                    "templates/iced",
-                    include_str!(concat!(env!("OUT_DIR"), "/template_manifests/iced.toml")),
-                ),
-                (
-                    TemplateVariant::Dioxus,
-                    "templates/dioxus",
-                    include_str!(concat!(env!("OUT_DIR"), "/template_manifests/dioxus.toml")),
-                ),
-            ];
+            let specs: &[(TemplateVariant, &str, &str)] =
+                include!(concat!(env!("OUT_DIR"), "/template_registry_generated.rs"));
             specs
                 .iter()
                 .map(|(variant, rel_dir, raw)| TemplateRegistryEntry {

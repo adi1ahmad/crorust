@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Supported Linux distro package managers for host `-dev` library installation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum LinuxPackageManager {
     Apt,
     Dnf,
@@ -41,7 +41,7 @@ impl LinuxPackageManager {
 }
 
 /// Mapping from a Rust `-sys` crate to its host `pkg-config` / `ldconfig` probe and distro packages.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct LinuxSysDep {
     pub sys_crate: &'static str,
     pub display_name: &'static str,

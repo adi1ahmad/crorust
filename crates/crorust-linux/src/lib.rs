@@ -30,6 +30,8 @@
 //!
 //! Official Website: [crorust.com](https://crorust.com)
 
+#![forbid(unsafe_code)]
+
 pub mod appimage;
 pub mod manual {
     #![doc = include_str!("../docs/linux.md")]
@@ -40,8 +42,10 @@ mod readme_doctests {}
 pub mod portable;
 
 pub use appimage::{
-    assemble_linux_package, verify_appimage_signature, AppImageContainerBuilder, AppImageOptions,
-    LinuxPackageSpec, PackageOutputDescriptor, SquashfsBackend, SquashfsCompression,
+    appimage_has_embedded_signature, assemble_linux_package, assemble_linux_package_with_options,
+    verify_appimage_authenticity, verify_appimage_integrity, verify_appimage_signature,
+    AppImageContainerBuilder, AppImageOptions, LinuxPackageOptions, LinuxPackageSpec,
+    PackageOutputDescriptor, SquashfsBackend, SquashfsCompression, VerifiedAppImageSignature,
     RUNTIME_AARCH64, RUNTIME_X86_64,
 };
 

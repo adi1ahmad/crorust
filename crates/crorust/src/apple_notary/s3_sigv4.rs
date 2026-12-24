@@ -1,4 +1,4 @@
-use crate::apple_notary::retry::{send_with_retry, RetryPolicy};
+use crate::apple_notary::retry::RetryPolicy;
 use anyhow::{bail, Context, Result};
 use crorust_common::crypto::pki::hmac_sha256;
 use reqwest::blocking::Client;
@@ -17,6 +17,12 @@ const SINGLE_PUT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const MULTIPART_CHUNK_SIZE: usize = 16 * 1024 * 1024;
 const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
+/// Returns the shared hardened HTTP client with redirects disabled (`Policy::none()`),
+/// scoped strictly to S3 SigV4 uploads.
+pub fn create_s3_no_redirect_http_client() -> Result<Client> {
+    crate::core::services::BuildServices::shared_s3_http_client()
+}
+
 /// Builds a hardened HTTP client with redirects disabled (`Policy::none()`),
 /// scoped strictly to S3 SigV4 uploads.
 ///
@@ -24,7 +30,7 @@ const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934c
 /// default redirect policy would convert `PUT`/`POST` to `GET` and strip the
 /// `Authorization` header before `send_s3_signed_with_region_retry` can re-sign
 /// for the redirected region.
-pub fn create_s3_no_redirect_http_client() -> Result<Client> {
+pub(crate) fn build_s3_no_redirect_http_client() -> Result<Client> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     Client::builder()
@@ -206,11 +212,22 @@ pub fn upload_file_to_s3(
     upload_file_to_s3_with_options(client, creds, file_path, S3UploadOptions::default())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn upload_file_to_s3_with_options(
     client: &Client,
     creds: &S3UploadCredentials,
     file_path: &Path,
     opts: S3UploadOptions<'_>,
+) -> Result<()> {
+    upload_file_to_s3_with_deadline(client, creds, file_path, opts, None)
+}
+
+pub(crate) fn upload_file_to_s3_with_deadline(
+    client: &Client,
+    creds: &S3UploadCredentials,
+    file_path: &Path,
+    opts: S3UploadOptions<'_>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<()> {
     let file_size = std::fs::metadata(file_path)
         .with_context(|| format!("Failed reading file metadata for {}", file_path.display()))?
@@ -230,12 +247,21 @@ pub(crate) fn upload_file_to_s3_with_options(
             body,
             Some("application/octet-stream"),
             opts,
+            deadline,
         )?;
         ensure_s3_success("S3 PutObject", resp)?;
         return Ok(());
     }
 
-    upload_file_multipart(client, creds, &mut region, file_path, file_size, opts)
+    upload_file_multipart(
+        client,
+        creds,
+        &mut region,
+        file_path,
+        file_size,
+        opts,
+        deadline,
+    )
 }
 
 fn upload_file_multipart(
@@ -245,6 +271,7 @@ fn upload_file_multipart(
     file_path: &Path,
     file_size: u64,
     opts: S3UploadOptions<'_>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<()> {
     tracing::info!(
         path = %file_path.display(),
@@ -263,6 +290,7 @@ fn upload_file_multipart(
         Arc::<[u8]>::default(),
         None,
         opts,
+        deadline,
     )?;
     let create_xml = ensure_s3_success("S3 CreateMultipartUpload", create_resp)?;
     let upload_id = extract_xml_tag_value(&create_xml, "UploadId")
@@ -296,6 +324,7 @@ fn upload_file_multipart(
                 Arc::<[u8]>::from(&buf[..n]),
                 Some("application/octet-stream"),
                 opts,
+                deadline,
             )?;
             let etag = resp
                 .headers()
@@ -324,6 +353,7 @@ fn upload_file_multipart(
             Arc::<[u8]>::default(),
             None,
             opts,
+            deadline,
         );
     };
 
@@ -355,6 +385,7 @@ fn upload_file_multipart(
             Arc::<[u8]>::from(xml.into_bytes()),
             Some("application/xml"),
             opts,
+            deadline,
         )?;
         let complete_body = ensure_s3_success("S3 CompleteMultipartUpload", complete_resp)?;
         if complete_body.contains("<Error>") {
@@ -392,6 +423,7 @@ fn send_s3_signed_with_region_retry(
     body: Arc<[u8]>,
     content_type: Option<&str>,
     opts: S3UploadOptions<'_>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<reqwest::blocking::Response> {
     let payload_sha256_hex = if body.is_empty() {
         EMPTY_SHA256_HEX.to_string()
@@ -409,6 +441,7 @@ fn send_s3_signed_with_region_retry(
         Arc::clone(&body),
         content_type,
         opts,
+        deadline,
     )?;
 
     if resp.status().as_u16() == 301 {
@@ -434,6 +467,7 @@ fn send_s3_signed_with_region_retry(
                 body,
                 content_type,
                 opts,
+                deadline,
             );
         }
     }
@@ -452,6 +486,7 @@ fn send_s3_signed_once(
     body: Arc<[u8]>,
     content_type: Option<&str>,
     opts: S3UploadOptions<'_>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<reqwest::blocking::Response> {
     let trimmed_object = creds.object.trim_start_matches('/');
     let canonical_uri = format!("/{}", aws_uri_encode(trimmed_object, false));
@@ -478,54 +513,80 @@ fn send_s3_signed_once(
         (host, full_url)
     };
 
-    send_with_retry(opts.retry_policy, "S3 SigV4 request", || {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let (amz_date, date_stamp) = format_amz_timestamps(now);
-        let session_token = Some(creds.session_token.as_str()).filter(|t| !t.is_empty());
-        let auth = build_sigv4_authorization(&SigV4Request {
-            method: method.as_str(),
-            host: &host,
-            canonical_uri: &canonical_uri,
-            canonical_query,
-            payload_sha256_hex,
-            amz_date: &amz_date,
-            date_stamp: &date_stamp,
-            region,
-            access_key_id: creds.access_key_id.as_str(),
-            secret_access_key: creds.secret_access_key.as_str(),
-            session_token,
-        });
+    if let Some(dl) = deadline {
+        crate::apple_notary::remaining_timeout(
+            dl,
+            crate::apple_notary::MAX_S3_PART_TIMEOUT,
+            "S3 upload",
+        )?;
+    }
 
-        let mut req = client
-            .request(method.clone(), &url)
-            .header("host", &host)
-            .header("x-amz-content-sha256", payload_sha256_hex)
-            .header("x-amz-date", &amz_date)
-            .header("authorization", auth);
-        if let Some(token) = session_token {
-            req = req.header("x-amz-security-token", token);
-        }
-        if let Some(ct) = content_type {
-            req = req.header("content-type", ct);
-        }
-        if !body.is_empty() {
-            let body_len = body.len() as u64;
-            req = req.body(reqwest::blocking::Body::sized(
-                Cursor::new(Arc::clone(&body)),
-                body_len,
-            ));
-        }
-        req.send()
-    })
+    crate::apple_notary::retry::send_with_retry_until(
+        opts.retry_policy,
+        deadline,
+        "S3 SigV4 request",
+        || {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let (amz_date, date_stamp) = format_amz_timestamps(now);
+            let session_token = Some(creds.session_token.as_str()).filter(|t| !t.is_empty());
+            let auth = build_sigv4_authorization(&SigV4Request {
+                method: method.as_str(),
+                host: &host,
+                canonical_uri: &canonical_uri,
+                canonical_query,
+                payload_sha256_hex,
+                amz_date: &amz_date,
+                date_stamp: &date_stamp,
+                region,
+                access_key_id: creds.access_key_id.as_str(),
+                secret_access_key: creds.secret_access_key.as_str(),
+                session_token,
+            });
+
+            let req_timeout = if let Some(dl) = deadline {
+                dl.saturating_duration_since(std::time::Instant::now())
+                    .max(Duration::from_millis(1))
+                    .min(crate::apple_notary::MAX_S3_PART_TIMEOUT)
+            } else {
+                crate::apple_notary::MAX_S3_PART_TIMEOUT
+            };
+
+            let mut req = client
+                .request(method.clone(), &url)
+                .timeout(req_timeout)
+                .header("host", &host)
+                .header("x-amz-content-sha256", payload_sha256_hex)
+                .header("x-amz-date", &amz_date)
+                .header("authorization", auth);
+            if let Some(token) = session_token {
+                req = req.header("x-amz-security-token", token);
+            }
+            if let Some(ct) = content_type {
+                req = req.header("content-type", ct);
+            }
+            if !body.is_empty() {
+                let body_len = body.len() as u64;
+                req = req.body(reqwest::blocking::Body::sized(
+                    Cursor::new(Arc::clone(&body)),
+                    body_len,
+                ));
+            }
+            req.send()
+        },
+    )
     .with_context(|| format!("S3 HTTP request failed for {url}"))
 }
 
 fn ensure_s3_success(op: &str, resp: reqwest::blocking::Response) -> Result<String> {
     let status = resp.status();
-    let body = resp.text().unwrap_or_default();
+    let body = crate::apple_notary::read_response_text_limited(
+        resp,
+        crate::apple_notary::MAX_NOTARY_API_BODY_BYTES,
+        op,
+    )?;
     anyhow::ensure!(
         status.is_success(),
         "{op} failed with HTTP {status}:\n{body}"

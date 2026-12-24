@@ -15,9 +15,21 @@ pub struct LinuxPackageSpec<'a> {
     pub signing_identity: Option<&'a crorust_common::IdentityKeypair>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct LinuxPackageOptions<'a> {
+    pub assets_dir: Option<&'a Path>,
+}
+
 pub use crorust_common::PackageOutputDescriptor;
 
 pub fn assemble_linux_package(spec: &LinuxPackageSpec) -> Result<PackageOutputDescriptor> {
+    assemble_linux_package_with_options(spec, &LinuxPackageOptions::default())
+}
+
+pub fn assemble_linux_package_with_options(
+    spec: &LinuxPackageSpec,
+    opts: &LinuxPackageOptions,
+) -> Result<PackageOutputDescriptor> {
     let parent = spec.output_path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).with_context(|| {
         format!(
@@ -51,6 +63,12 @@ pub fn assemble_linux_package(spec: &LinuxPackageSpec) -> Result<PackageOutputDe
 
     if let Some(icon) = spec.icon_path {
         app.install_icon(icon)?;
+    }
+
+    if let Some(assets_dir) = opts.assets_dir {
+        if assets_dir.is_dir() {
+            app.install_directory(assets_dir, Path::new("assets"))?;
+        }
     }
 
     app.install_file(spec.binary_path, Path::new(spec.application_name))?;

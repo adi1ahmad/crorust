@@ -1,6 +1,8 @@
+use super::config::CargoEnvEntry;
 use super::tool_resolver;
 use crate::{task, TargetCompilationUnit, TargetOpt, TargetPlatform};
 use anyhow::Result;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -16,6 +18,7 @@ pub struct CargoCompilationEnvironment {
     pub(super) shim_dir: PathBuf,
     pub(super) output_dir: PathBuf,
     pub(super) extra_path_dirs: Vec<PathBuf>,
+    pub(super) cargo_config_env: BTreeMap<String, CargoEnvEntry>,
 }
 
 impl CargoCompilationEnvironment {
@@ -85,7 +88,13 @@ impl CargoCompilationEnvironment {
             shim_dir: tool_resolver::default_shim_dir(),
             output_dir: output_dir.to_path_buf(),
             extra_path_dirs: Vec::new(),
+            cargo_config_env: BTreeMap::new(),
         })
+    }
+
+    pub fn with_cargo_config_env(mut self, env: &BTreeMap<String, CargoEnvEntry>) -> Self {
+        self.cargo_config_env = env.clone();
+        self
     }
 
     pub fn with_shim_dir(mut self, shim_dir: PathBuf) -> Self {
@@ -335,9 +344,15 @@ impl CargoCompilationEnvironment {
         combined.join("\x1f")
     }
 
-    /// Materializes PATH, `CARGO_ENCODED_RUSTFLAGS`, `CFLAGS`/`CXXFLAGS`, `CL`, and
-    /// `BINDGEN_EXTRA_CLANG_ARGS` onto the underlying Cargo `Command` before execution.
+    /// Materializes Cargo `[env]`, PATH, `CARGO_ENCODED_RUSTFLAGS`, `CFLAGS`/`CXXFLAGS`, `CL`,
+    /// and `BINDGEN_EXTRA_CLANG_ARGS` onto the underlying Cargo `Command` before execution.
     pub fn finalize_environment(&mut self) -> Result<()> {
+        for (key, entry) in &self.cargo_config_env {
+            if !entry.force && std::env::var_os(key).is_some() {
+                continue;
+            }
+            self.execution_command.env(key, &entry.value);
+        }
         if !self.extra_path_dirs.is_empty() {
             let mut synth = crate::toolchain::env::EnvSynthesizer::new();
             for dir in &self.extra_path_dirs {
@@ -395,7 +410,7 @@ impl CargoCompilationEnvironment {
         &self.cxx_compiler_flags
     }
 
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn command_envs_for_test(&self) -> Vec<(String, Option<String>)> {
         self.execution_command
             .get_envs()

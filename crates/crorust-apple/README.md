@@ -58,7 +58,7 @@ Add `crorust-apple` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crorust-apple = "0.0.3"
+crorust-apple = "0.0.4"
 ```
 
 ### Programmatic App Bundle Creation Example

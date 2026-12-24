@@ -1,6 +1,7 @@
 use crate::boundary_archive::{
     ensure_no_symlink_ancestors, validate_contained_symlink_target,
     verify_extracted_symlinks_contained, ArchiveExtractionLimits, ArchiveSecurityError,
+    ExtractionLimitTracker,
 };
 use crate::path::is_path_contained;
 use anyhow::{Context, Result};
@@ -30,26 +31,8 @@ impl ExtractionPolicy {
 
 /// Validates that a TAR entry path is strictly relative with no `..`, root, or prefix components.
 pub fn validate_safe_relative_tar_path(path: &Path) -> Result<PathBuf> {
-    let mut clean = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Normal(seg) => clean.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                    "TAR entry '{}' escapes destination root",
-                    path.display()
-                ))));
-            }
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-            "TAR entry '{}' resolves to empty path",
-            path.display()
-        ))));
-    }
-    Ok(clean)
+    crorust_path_policy::validate_safe_relative_tar_path(path)
+        .map_err(|err| anyhow::Error::new(ArchiveSecurityError::from(err)))
 }
 
 /// Streams regular files from a TAR reader with strict traversal, entry-type, entry-count,
@@ -68,18 +51,11 @@ where
         .saturating_mul(2)
         .max(16 * 1024 * 1024);
     let mut archive = Archive::new(reader.take(stream_cap));
-    let mut entry_count: usize = 0;
-    let mut total_bytes: u64 = 0;
+    let mut tracker = ExtractionLimitTracker::new(limits);
 
     for entry_res in archive.entries().context("Failed reading TAR entries")? {
         let entry = entry_res.context("Failed parsing TAR entry header")?;
-        entry_count += 1;
-        if entry_count > limits.max_entries {
-            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                "TAR archive exceeds safety limit of {} entries",
-                limits.max_entries
-            ))));
-        }
+        tracker.record_entry("TAR archive")?;
 
         let etype = entry.header().entry_type();
         if etype.is_dir() {
@@ -105,8 +81,7 @@ where
             .filter(|&m| (m & 0o0777) != 0)
             .unwrap_or(0o644);
 
-        let remaining = limits.max_total_bytes.saturating_sub(total_bytes);
-        let cap = limits.max_entry_bytes.min(remaining);
+        let cap = tracker.remaining_entry_cap("TAR archive")?;
         let mut buf = Vec::new();
         let mut limited = entry.take(cap.saturating_add(1));
         limited
@@ -120,7 +95,7 @@ where
                 cap
             ))));
         }
-        total_bytes = total_bytes.saturating_add(buf.len() as u64);
+        tracker.record_bytes(buf.len() as u64, "TAR archive")?;
         on_file(&clean_rel, buf, mode)?;
     }
 
@@ -243,17 +218,10 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
     let skip_colons = policy.skip_colons_on_windows && cfg!(target_os = "windows");
     let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut deferred_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut entry_count: usize = 0;
-    let mut total_extracted: u64 = 0;
+    let mut tracker = ExtractionLimitTracker::new(limits);
 
     for entry in archive.entries()? {
-        entry_count += 1;
-        if entry_count > limits.max_entries {
-            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                "TAR archive entry count exceeded limit {}",
-                limits.max_entries
-            ))));
-        }
+        tracker.record_entry("TAR archive")?;
 
         let mut entry = entry?;
         let entry_type = entry.header().entry_type();
@@ -343,19 +311,10 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                 deferred_hardlinks.push((out_path, target.into_owned()));
             }
         } else {
-            let remaining_total = limits
-                .max_total_bytes
-                .checked_sub(total_extracted)
-                .ok_or_else(|| {
-                    anyhow::Error::new(ArchiveSecurityError(format!(
-                        "TAR archive total extracted bytes exceeded limit {}",
-                        limits.max_total_bytes
-                    )))
-                })?;
-            let effective_cap = limits.max_entry_bytes.min(remaining_total);
+            let effective_cap = tracker.remaining_entry_cap("TAR archive")?;
 
             let entry_mode = entry.header().mode().ok();
-            let mut out_file = std::fs::File::create(&out_path).with_context(|| {
+            let mut out_file = crate::fs::create_file_nofollow(&out_path).with_context(|| {
                 format!(
                     "Failed creating TAR extracted file `{}`",
                     out_path.display()
@@ -375,7 +334,7 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                     effective_cap
                 ))));
             }
-            total_extracted += copied;
+            tracker.record_bytes(copied, "TAR archive")?;
 
             #[cfg(unix)]
             if let Some(mode) = entry_mode {
@@ -432,19 +391,9 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
             }
             if std::fs::hard_link(&resolved_target, &hardlink_path).is_err() {
                 let src_len = meta.len();
-                let new_total = total_extracted.checked_add(src_len).ok_or_else(|| {
-                    anyhow::Error::new(ArchiveSecurityError(
-                        "TAR hardlink copy total byte overflow".into(),
-                    ))
-                })?;
-                if new_total > limits.max_total_bytes {
-                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                        "TAR archive total extracted bytes exceeded limit {} via hardlink copy",
-                        limits.max_total_bytes
-                    ))));
-                }
+                tracker.check_additional_total_bytes(src_len, "TAR hardlink copy")?;
                 std::fs::copy(&resolved_target, &hardlink_path)?;
-                total_extracted = new_total;
+                tracker.record_bytes(src_len, "TAR hardlink copy")?;
             }
         } else {
             tracing::warn!(
@@ -530,14 +479,14 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                 target.display(),
                 symlink_path.display()
             );
-            let remaining = limits.max_total_bytes.saturating_sub(total_extracted);
+            let remaining = tracker.remaining_total_bytes("TAR symlink copy")?;
             let copy_bytes = measure_copy_bytes_within_budget(&target, remaining)?;
             if target.is_dir() {
                 crate::symlink::copy_dir_all(&target, &symlink_path)?;
             } else {
                 std::fs::copy(&target, &symlink_path)?;
             }
-            total_extracted = total_extracted.saturating_add(copy_bytes);
+            tracker.record_bytes(copy_bytes, "TAR symlink copy")?;
         } else {
             tracing::warn!(
                 "Dangling symlink in archive: `{}` -> `{}` (skipped)",

@@ -440,6 +440,28 @@ impl ToolCatalog {
                 binary_rel_paths: &[],
                 extraction_policy: ExtractionPolicy::default(),
             }),
+            "Linux.musl-sysroot-x86_64" => Some(ToolArtifact {
+                category: ToolCategory::Sysroot,
+                name: Cow::Borrowed("Linux.musl-sysroot-x86_64"),
+                version: Cow::Borrowed("2024.05-1"),
+                url: Cow::Borrowed("https://toolchains.bootlin.com/downloads/releases/toolchains/x86-64/tarballs/x86-64--musl--stable-2024.05-1.tar.xz"),
+                sha256: Cow::Borrowed("f3cf417d28e7df95bdab632ff837de66ac03145bd0e1dd78cc89aadfa6e31526"),
+                archive_kind: ArchiveKind::TarXz,
+                strip_components: 1,
+                binary_rel_paths: &[],
+                extraction_policy: ExtractionPolicy::default(),
+            }),
+            "Linux.musl-sysroot-aarch64" => Some(ToolArtifact {
+                category: ToolCategory::Sysroot,
+                name: Cow::Borrowed("Linux.musl-sysroot-aarch64"),
+                version: Cow::Borrowed("2024.05-1"),
+                url: Cow::Borrowed("https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/aarch64--musl--stable-2024.05-1.tar.xz"),
+                sha256: Cow::Borrowed("f847da1195325525f3f07eef045ef40c6b48464a37e0f7fea77360dfe0bc1aa1"),
+                archive_kind: ArchiveKind::TarXz,
+                strip_components: 1,
+                binary_rel_paths: &[],
+                extraction_policy: ExtractionPolicy::default(),
+            }),
             _ => None,
         }
     }
@@ -504,6 +526,8 @@ impl ToolCatalog {
             "Windows.sdk",
             "Linux.sysroot-x86_64",
             "Linux.sysroot-aarch64",
+            "Linux.musl-sysroot-x86_64",
+            "Linux.musl-sysroot-aarch64",
         ] {
             if let Some(sys) = Self::get_sysroot(s) {
                 list.push(sys);

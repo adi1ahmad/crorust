@@ -273,6 +273,8 @@ fn parse_maven_version_items(input: &str) -> Vec<VersionItem> {
         }
     };
 
+    const MAX_VERSION_NESTING_DEPTH: usize = 64;
+
     for i in 0..bytes.len() {
         let c = bytes[i];
         if c == b'.' {
@@ -283,17 +285,21 @@ fn parse_maven_version_items(input: &str) -> Vec<VersionItem> {
         } else if c == b'-' || c == b'_' {
             let token = &input[start..i];
             push_token(&mut stack, token, is_digit, false);
-            if let Some(current) = stack.last_mut() {
-                normalize_list(current);
+            if stack.len() < MAX_VERSION_NESTING_DEPTH {
+                if let Some(current) = stack.last_mut() {
+                    normalize_list(current);
+                }
+                stack.push(Vec::new());
             }
-            stack.push(Vec::new());
             start = i + 1;
             is_digit = false;
         } else if c.is_ascii_digit() {
             if !is_digit && i > start {
                 let token = &input[start..i];
                 push_token(&mut stack, token, false, true);
-                stack.push(Vec::new());
+                if stack.len() < MAX_VERSION_NESTING_DEPTH {
+                    stack.push(Vec::new());
+                }
                 start = i;
             }
             is_digit = true;
@@ -301,7 +307,9 @@ fn parse_maven_version_items(input: &str) -> Vec<VersionItem> {
             if is_digit && i > start {
                 let token = &input[start..i];
                 push_token(&mut stack, token, true, false);
-                stack.push(Vec::new());
+                if stack.len() < MAX_VERSION_NESTING_DEPTH {
+                    stack.push(Vec::new());
+                }
                 start = i;
             }
             is_digit = false;
@@ -743,5 +751,15 @@ mod tests {
         assert!(sorted.windows(2).all(|w| w[0] <= w[1]));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_parse_deeply_nested_version_caps_depth_without_stack_overflow() {
+        let pathological = "-".repeat(100_000);
+        let parsed: MavenVersion = pathological.parse().unwrap();
+        let other: MavenVersion = "1.0.0".parse().unwrap();
+        let _ = parsed.cmp(&other);
+        assert_eq!(parsed.clone(), parsed);
+        drop(parsed);
     }
 }

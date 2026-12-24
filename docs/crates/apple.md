@@ -28,14 +28,14 @@ flowchart TB
 
     subgraph Cryptography["Codesigning & Offline Stapling"]
         Sign["codesign::mod.rs<br/><i>Clean-room Mach-O CS_SuperBlob (v0x20500/v0x20400)</i>"]
-        Staple["staple::mod.rs<br/><i>Offline CloudKit Ticket Stapling (0x00010002)</i>"]
+        Staple["codesign::staple_ticket_to_{app,dmg}<br/><i>Offline CloudKit Ticket Stapling (0x00010002)</i>"]
         Bundle --> Sign
         Cert --> Sign
         Sign --> Staple
     end
 
     subgraph Outputs["Distribution Artifacts"]
-        Sign --> DMG["dmg::create_and_sign_dmg<br/><i>Streaming HFSX + UDIF UDZO + koly signer</i>"]
+        Sign --> DMG["dmg::create_disk_image + sign_disk_image<br/><i>Streaming HFSX + UDIF UDZO + koly signer</i>"]
         Sign --> IPA["ipa::create_ipa (.ipa)"]
     end
 
@@ -48,7 +48,7 @@ flowchart TB
     %% Class Assignments
     class Bin,Icon,Man,Cert input
     class Plist,ICNS,Bundle assembly
-    class Sign,Notary crypto
+    class Sign,Staple crypto
     class DMG,IPA output
 ```
 

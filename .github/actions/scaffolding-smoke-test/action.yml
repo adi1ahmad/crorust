@@ -36,17 +36,32 @@ runs:
         toolchain: stable
         targets: wasm32-unknown-unknown
 
+    - name: Discover stable template workspaces for Cargo cache
+      id: discover_templates
+      shell: bash
+      run: |
+        set -euo pipefail
+        WORKSPACES=$(python3 - <<'PY'
+        import glob, os, tomllib
+        lines = [". -> .cache/target"]
+        for path in sorted(glob.glob("templates/*/template.toml")):
+            with open(path, "rb") as f:
+                data = tomllib.load(f)
+            if data["template"].get("rust_toolchain", "stable") == "stable":
+                lines.append(f"{os.path.dirname(path)} -> .cache/target")
+        print("\n".join(lines))
+        PY
+        )
+        {
+          echo "workspaces<<EOF"
+          echo "$WORKSPACES"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
     - name: Configure Cargo Cache for Templates
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
-        workspaces: |
-          . -> .cache/target
-          templates/minimal -> .cache/target
-          templates/bevy -> .cache/target
-          templates/slint -> .cache/target
-          templates/gpui -> .cache/target
-          templates/iced -> .cache/target
-          templates/dioxus -> .cache/target
+        workspaces: ${{ steps.discover_templates.outputs.workspaces }}
         shared-key: "template-all-v1-${{ inputs.os }}"
         cache-on-failure: false
         save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
@@ -74,14 +89,15 @@ runs:
     - name: Inspect template registry and metadata (crorust template list / info)
       shell: bash
       run: |
+        set -euo pipefail
         "./bin/${{ inputs.bin }}" template list
         "./bin/${{ inputs.bin }}" template info
-        "./bin/${{ inputs.bin }}" template info --template bevy
-        "./bin/${{ inputs.bin }}" template info --template slint
-        "./bin/${{ inputs.bin }}" template info --template gpui
-        "./bin/${{ inputs.bin }}" template info --template iced
-        "./bin/${{ inputs.bin }}" template info --template dioxus
-        "./bin/${{ inputs.bin }}" template info --template showcase
+        for f in templates/*/template.toml; do
+          TMPL="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["template"]["id"])' "$f")"
+          if [ "$TMPL" != "minimal" ]; then
+            "./bin/${{ inputs.bin }}" template info --template "$TMPL"
+          fi
+        done
 
     - name: Scaffold new application with crorust template init (default minimal)
       shell: bash
@@ -129,28 +145,25 @@ runs:
       run: |
         ./bin/crorust build --project "$APP" --platform linux --arch x64
 
-    - name: Verify --template showcase scaffolding & identifier substitution
-      shell: bash
-      run: |
-        SHOWCASE_APP="$RUNNER_TEMP/e2e_sandbox/showcase_smoke_app"
-        "./bin/${{ inputs.bin }}" template init "$SHOWCASE_APP" --template showcase
-        grep -q 'name = "showcase-smoke-app"' "$SHOWCASE_APP/Cargo.toml"
-        grep -q 'package = "showcase-smoke-app"' "$SHOWCASE_APP/manifest.toml"
-        grep -q 'package com.example.showcase_smoke_app' "$SHOWCASE_APP/kotlin/MainActivity.kt"
-
-    - name: Verify --template bevy, --template slint, --template gpui, --template iced, and --template dioxus scaffolding & checks
+    - name: Verify non-minimal templates scaffolding & checks
       shell: bash
       run: |
         set -euo pipefail
         if [ "${{ runner.os }}" = "Windows" ]; then
           export RUSTFLAGS="-C linker=rust-lld.exe"
         fi
-        for TMPL in bevy slint gpui iced dioxus; do
+        for f in templates/*/template.toml; do
+          read -r TMPL TOOLCHAIN < <(python3 -c 'import sys, tomllib; t=tomllib.load(open(sys.argv[1],"rb"))["template"]; print(t["id"], t.get("rust_toolchain","stable"))' "$f")
+          if [ "$TMPL" = "minimal" ]; then
+            continue
+          fi
           TMPL_APP="$RUNNER_TEMP/e2e_sandbox/${TMPL}_smoke_app"
           "./bin/${{ inputs.bin }}" template init "$TMPL_APP" --template "$TMPL"
           test ! -f "$TMPL_APP/template.toml"
           grep -q "name = \"${TMPL}-smoke-app\"" "$TMPL_APP/Cargo.toml"
           grep -q "package = \"${TMPL}-smoke-app\"" "$TMPL_APP/manifest.toml"
-          (cd "$TMPL_APP" && cargo check --locked)
-          "./bin/${{ inputs.bin }}" template check --template "$TMPL"
+          if [ "$TOOLCHAIN" = "stable" ]; then
+            (cd "$TMPL_APP" && cargo check --locked)
+            "./bin/${{ inputs.bin }}" template check --template "$TMPL"
+          fi
         done

@@ -175,3 +175,22 @@ fn test_build_resolved_package_omits_unverified_digest_for_unknown_url() {
     );
     assert_eq!(resolved.expected_size, Some(61_000_000));
 }
+
+#[test]
+fn test_apple_cdn_url_requires_https_and_apple_domain() {
+    assert!(AppleCdnResolver::is_trusted_apple_cdn_url(
+        "https://swcdn.apple.com/content/downloads/CLTools_macOSNMOS_SDK.pkg"
+    ));
+    assert!(AppleCdnResolver::is_trusted_apple_cdn_url(
+        "https://apple.com/CLTools_macOSNMOS_SDK.pkg"
+    ));
+    assert!(!AppleCdnResolver::is_trusted_apple_cdn_url(
+        "http://swcdn.apple.com/content/downloads/CLTools_macOSNMOS_SDK.pkg"
+    ));
+    assert!(!AppleCdnResolver::is_trusted_apple_cdn_url(
+        "https://evil.example.com/CLTools_macOSNMOS_SDK.pkg"
+    ));
+    assert!(!AppleCdnResolver::is_trusted_apple_cdn_url(
+        "https://notapple.com/CLTools_macOSNMOS_SDK.pkg"
+    ));
+}

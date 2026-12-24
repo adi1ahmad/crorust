@@ -61,8 +61,8 @@ Add `crorust-windows` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crorust-windows = "0.0.3"
-crorust-common = "0.0.3"
+crorust-windows = "0.0.4"
+crorust-common = "0.0.4"
 ```
 
 ### Programmatic MSIX Creation Example

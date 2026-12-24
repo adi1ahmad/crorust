@@ -1,9 +1,11 @@
+use crate::package::authenticity::evaluate_x509_trust_policy;
 use anyhow::{bail, Context, Result};
 use base64::prelude::*;
 use crorust_common::crypto::cms::{
     strip_der_tlv_header, verify_cms_signed_data_returning_signer, CmsContentMode,
     CmsSignedDataBuilder, RsaCmsSigOidMode,
 };
+use crorust_common::crypto::{TrustPolicy, VerificationReport};
 use crorust_common::identity_keypair::{IdentityKeypair, SigningKeyAlgorithm};
 use crorust_common::{atomic_replace_file, ArchiveEntryOptions, BoundaryZipArchive};
 use rasn_pkix::Certificate;
@@ -463,10 +465,29 @@ fn split_der_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
     Ok((&input[..total], &input[total..]))
 }
 
-/// Verifies the v1 JAR signature (`META-INF/MANIFEST.MF`, `META-INF/CERT.SF`, and
-/// `META-INF/CERT.{RSA,EC,DSA}`) of an APK or AAB archive: CMS signature, `CERT.SF`
-/// manifest digest, and every non-signature ZIP entry's SHA-256 digest.
+/// Verifies the v1 JAR signature (`META-INF/MANIFEST.MF`, `META-INF/<ALIAS>.SF`, and
+/// `META-INF/<ALIAS>.{RSA,EC,DSA}`) of an APK or AAB archive: all CMS signatures, every
+/// `.SF` manifest digest, and every non-signature ZIP entry's SHA-256 digest.
 pub fn verify_jar_signature_archive(zip_path: &Path) -> Result<JarVerificationResult> {
+    let mut results = verify_jar_signature_archive_all(zip_path)?;
+    Ok(results.remove(0))
+}
+
+/// Verifies a JAR/AAB archive's v1 signatures and evaluates all verified signer certificates
+/// against `policy`.
+pub fn verify_jar_authenticity(
+    zip_path: &Path,
+    policy: &TrustPolicy,
+) -> Result<VerificationReport> {
+    let results = verify_jar_signature_archive_all(zip_path)?;
+    let chains: Vec<Vec<Vec<u8>>> = results
+        .into_iter()
+        .map(|r| vec![r.certificate_der])
+        .collect();
+    evaluate_x509_trust_policy(zip_path, &chains, policy)
+}
+
+fn verify_jar_signature_archive_all(zip_path: &Path) -> Result<Vec<JarVerificationResult>> {
     reject_duplicate_zip_cd_entries(zip_path)?;
     let file = std::fs::File::open(zip_path)
         .with_context(|| format!("Failed opening archive `{}`", zip_path.display()))?;
@@ -492,91 +513,72 @@ pub fn verify_jar_signature_archive(zip_path: &Path) -> Result<JarVerificationRe
         .map(|(i, _)| *i)
         .context("Missing META-INF/MANIFEST.MF")?;
 
-    // Locate any top-level META-INF/<ALIAS>.SF and pair it with its matching
-    // META-INF/<ALIAS>.{RSA,EC,DSA} signature block.
-    let mut matched_pair: Option<(usize, usize, String)> = None;
-    for &(sf_idx, ref name) in &entries {
+    // Locate all top-level META-INF/<ALIAS>.SF and META-INF/<ALIAS>.{RSA,EC,DSA} entries
+    // and ensure every signature file is paired (no orphaned .SF or .RSA/.EC/.DSA files).
+    let mut sf_entries: Vec<(usize, String, String)> = Vec::new();
+    let mut seen_sf_aliases: HashSet<String> = HashSet::new();
+    let mut sig_entries: Vec<(usize, String, String)> = Vec::new();
+
+    for &(idx, ref name) in &entries {
         if name.len() <= 9 || !name[..9].eq_ignore_ascii_case("META-INF/") {
             continue;
         }
         let rest = &name[9..];
-        if rest.contains('/')
-            || rest.len() <= 3
-            || !rest[rest.len() - 3..].eq_ignore_ascii_case(".SF")
-        {
+        if rest.contains('/') {
             continue;
         }
-        let alias = &rest[..rest.len() - 3];
-        if let Some(&(sig_idx, _)) = entries.iter().find(|(_, cand)| {
-            if cand.len() <= 9 || !cand[..9].eq_ignore_ascii_case("META-INF/") {
-                return false;
-            }
-            let crest = &cand[9..];
-            if crest.contains('/') {
-                return false;
-            }
-            let Some((c_alias, c_ext)) = crest.rsplit_once('.') else {
-                return false;
-            };
-            c_alias.eq_ignore_ascii_case(alias)
+        if rest.len() > 3 && rest[rest.len() - 3..].eq_ignore_ascii_case(".SF") {
+            let alias = &rest[..rest.len() - 3];
+            anyhow::ensure!(
+                seen_sf_aliases.insert(alias.to_ascii_uppercase()),
+                "Duplicate JAR signature file alias `{alias}` (`{name}`)"
+            );
+            sf_entries.push((idx, alias.to_string(), name.clone()));
+        } else if let Some((c_alias, c_ext)) = rest.rsplit_once('.') {
+            if !c_alias.is_empty()
                 && (c_ext.eq_ignore_ascii_case("RSA")
                     || c_ext.eq_ignore_ascii_case("EC")
                     || c_ext.eq_ignore_ascii_case("DSA"))
-        }) {
-            matched_pair = Some((sf_idx, sig_idx, alias.to_string()));
-            break;
+            {
+                sig_entries.push((idx, c_alias.to_string(), name.clone()));
+            }
         }
     }
 
-    let Some((sf_idx, sig_idx, alias)) = matched_pair else {
-        bail!(
-            "Missing paired JAR signature files (expected META-INF/<ALIAS>.SF with matching .RSA, .EC, or .DSA)"
+    for (_, sf_alias, sf_name) in &sf_entries {
+        let has_sig = sig_entries
+            .iter()
+            .any(|(_, sig_alias, _)| sig_alias.eq_ignore_ascii_case(sf_alias));
+        anyhow::ensure!(
+            has_sig,
+            "Orphaned JAR signature file `{sf_name}` without matching .RSA, .EC, or .DSA block"
         );
-    };
+    }
+
+    let mut pairs: Vec<(usize, usize, String)> = Vec::with_capacity(sig_entries.len());
+    for (sig_idx, sig_alias, sig_name) in &sig_entries {
+        let (sf_idx, _, _) = sf_entries
+            .iter()
+            .find(|(_, sf_alias, _)| sf_alias.eq_ignore_ascii_case(sig_alias))
+            .with_context(|| {
+                format!("Orphaned JAR signature block `{sig_name}` without matching .SF file")
+            })?;
+        pairs.push((*sf_idx, *sig_idx, sig_alias.clone()));
+    }
+
+    anyhow::ensure!(
+        !pairs.is_empty(),
+        "Missing paired JAR signature files (expected META-INF/<ALIAS>.SF with matching .RSA, .EC, or .DSA)"
+    );
 
     let mut manifest_mf_bytes = Vec::new();
     archive
         .by_index(manifest_idx)?
         .read_to_end(&mut manifest_mf_bytes)?;
 
-    let mut cert_sf_bytes = Vec::new();
-    archive.by_index(sf_idx)?.read_to_end(&mut cert_sf_bytes)?;
-
-    let mut cert_sig_bytes = Vec::new();
-    archive
-        .by_index(sig_idx)?
-        .read_to_end(&mut cert_sig_bytes)?;
-
-    let (certificate, certificate_der) =
-        verify_jar_pkcs7_and_cert(&cert_sig_bytes, &cert_sf_bytes)?;
-
-    let cert_sf_str = std::str::from_utf8(&cert_sf_bytes)
-        .with_context(|| format!("META-INF/{alias}.SF is not valid UTF-8"))?;
     let manifest_mf_str =
         std::str::from_utf8(&manifest_mf_bytes).context("MANIFEST.MF is not valid UTF-8")?;
-
-    let sf_sections = parse_jar_sections(cert_sf_str);
-    let sf_main = sf_sections
-        .first()
-        .with_context(|| format!("META-INF/{alias}.SF is missing main attributes section"))?;
-
     let expected_mf_b64 = BASE64_STANDARD.encode(Sha256::digest(&manifest_mf_bytes));
-    let actual_mf_b64 = sf_main
-        .get("SHA-256-Digest-Manifest")
-        .with_context(|| format!("META-INF/{alias}.SF missing SHA-256-Digest-Manifest"))?;
-    anyhow::ensure!(
-        actual_mf_b64 == &expected_mf_b64,
-        "META-INF/{alias}.SF SHA-256-Digest-Manifest mismatch"
-    );
-
-    let x_android_apk_signed = sf_main
-        .get("X-Android-APK-Signed")
-        .map(|raw| {
-            raw.split(',')
-                .filter_map(|part| part.trim().parse::<u32>().ok())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
 
     let mf_sections = parse_jar_sections(manifest_mf_str);
     let mut mf_digests: BTreeMap<String, String> = BTreeMap::new();
@@ -605,11 +607,52 @@ pub fn verify_jar_signature_archive(zip_path: &Path) -> Result<JarVerificationRe
         );
     }
 
-    Ok(JarVerificationResult {
-        x_android_apk_signed,
-        certificate,
-        certificate_der,
-    })
+    let mut results = Vec::with_capacity(pairs.len());
+    for (sf_idx, sig_idx, alias) in pairs {
+        let mut cert_sf_bytes = Vec::new();
+        archive.by_index(sf_idx)?.read_to_end(&mut cert_sf_bytes)?;
+
+        let mut cert_sig_bytes = Vec::new();
+        archive
+            .by_index(sig_idx)?
+            .read_to_end(&mut cert_sig_bytes)?;
+
+        let (certificate, certificate_der) =
+            verify_jar_pkcs7_and_cert(&cert_sig_bytes, &cert_sf_bytes)?;
+
+        let cert_sf_str = std::str::from_utf8(&cert_sf_bytes)
+            .with_context(|| format!("META-INF/{alias}.SF is not valid UTF-8"))?;
+
+        let sf_sections = parse_jar_sections(cert_sf_str);
+        let sf_main = sf_sections
+            .first()
+            .with_context(|| format!("META-INF/{alias}.SF is missing main attributes section"))?;
+
+        let actual_mf_b64 = sf_main
+            .get("SHA-256-Digest-Manifest")
+            .with_context(|| format!("META-INF/{alias}.SF missing SHA-256-Digest-Manifest"))?;
+        anyhow::ensure!(
+            actual_mf_b64 == &expected_mf_b64,
+            "META-INF/{alias}.SF SHA-256-Digest-Manifest mismatch"
+        );
+
+        let x_android_apk_signed = sf_main
+            .get("X-Android-APK-Signed")
+            .map(|raw| {
+                raw.split(',')
+                    .filter_map(|part| part.trim().parse::<u32>().ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        results.push(JarVerificationResult {
+            x_android_apk_signed,
+            certificate,
+            certificate_der,
+        });
+    }
+
+    Ok(results)
 }
 
 /// Parses unfolded JAR manifest / signature sections separated by blank lines.
@@ -999,6 +1042,182 @@ mod tests {
             err.to_string().contains("too small"),
             "unexpected error: {err}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_jar_verifies_all_signers_and_rejects_orphans() -> Result<()> {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir()?;
+        let payload = b"dex-payload-bytes";
+        let mut digests = BTreeMap::new();
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&Sha256::digest(payload));
+        digests.insert("classes.dex".to_string(), h);
+
+        let key1 = IdentityKeypair::debug_identity().clone();
+        let key2 = IdentityKeypair::test_ecdsa_p256_identity();
+        let files1 = generate_jar_signature_from_digests(
+            &digests,
+            Some(&key1),
+            &JarSignOptions::aab_v1_only(),
+        )?;
+        let files2 = generate_jar_signature_from_digests(
+            &digests,
+            Some(&key2),
+            &JarSignOptions::aab_v1_only(),
+        )?;
+
+        // 1. Two valid signer pairs must both verify cleanly.
+        let dual_jar = tmp.path().join("dual.jar");
+        {
+            let f = std::fs::File::create(&dual_jar)?;
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("classes.dex", opts)?;
+            w.write_all(payload)?;
+            w.start_file("META-INF/MANIFEST.MF", opts)?;
+            w.write_all(&files1[0].1)?;
+            w.start_file("META-INF/CERT.SF", opts)?;
+            w.write_all(&files1[1].1)?;
+            w.start_file("META-INF/CERT.RSA", opts)?;
+            w.write_all(&files1[2].1)?;
+            w.start_file("META-INF/SECOND.SF", opts)?;
+            w.write_all(&files2[1].1)?;
+            w.start_file("META-INF/SECOND.EC", opts)?;
+            w.write_all(&files2[2].1)?;
+            w.finish()?;
+        }
+        verify_jar_signature_archive(&dual_jar)?;
+
+        // 2. Tampering the second signer's signature block must fail even when the first is valid.
+        let bad_second_jar = tmp.path().join("bad_second.jar");
+        {
+            let mut tampered_ec = files2[2].1.clone();
+            let last = tampered_ec.len() - 1;
+            tampered_ec[last] ^= 0xFF;
+            let f = std::fs::File::create(&bad_second_jar)?;
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("classes.dex", opts)?;
+            w.write_all(payload)?;
+            w.start_file("META-INF/MANIFEST.MF", opts)?;
+            w.write_all(&files1[0].1)?;
+            w.start_file("META-INF/CERT.SF", opts)?;
+            w.write_all(&files1[1].1)?;
+            w.start_file("META-INF/CERT.RSA", opts)?;
+            w.write_all(&files1[2].1)?;
+            w.start_file("META-INF/SECOND.SF", opts)?;
+            w.write_all(&files2[1].1)?;
+            w.start_file("META-INF/SECOND.EC", opts)?;
+            w.write_all(&tampered_ec)?;
+            w.finish()?;
+        }
+        assert!(
+            verify_jar_signature_archive(&bad_second_jar).is_err(),
+            "tampered second signer must be rejected"
+        );
+
+        // 3. Orphaned .SF file must be rejected.
+        let orphan_sf_jar = tmp.path().join("orphan_sf.jar");
+        {
+            let f = std::fs::File::create(&orphan_sf_jar)?;
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("classes.dex", opts)?;
+            w.write_all(payload)?;
+            w.start_file("META-INF/MANIFEST.MF", opts)?;
+            w.write_all(&files1[0].1)?;
+            w.start_file("META-INF/CERT.SF", opts)?;
+            w.write_all(&files1[1].1)?;
+            w.start_file("META-INF/CERT.RSA", opts)?;
+            w.write_all(&files1[2].1)?;
+            w.start_file("META-INF/ORPHAN.SF", opts)?;
+            w.write_all(&files2[1].1)?;
+            w.finish()?;
+        }
+        let err = verify_jar_signature_archive(&orphan_sf_jar)
+            .expect_err("orphaned .SF file must be rejected");
+        assert!(
+            err.to_string().contains("Orphaned"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Orphaned .RSA file must be rejected.
+        let orphan_rsa_jar = tmp.path().join("orphan_rsa.jar");
+        {
+            let f = std::fs::File::create(&orphan_rsa_jar)?;
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("classes.dex", opts)?;
+            w.write_all(payload)?;
+            w.start_file("META-INF/MANIFEST.MF", opts)?;
+            w.write_all(&files1[0].1)?;
+            w.start_file("META-INF/CERT.SF", opts)?;
+            w.write_all(&files1[1].1)?;
+            w.start_file("META-INF/CERT.RSA", opts)?;
+            w.write_all(&files1[2].1)?;
+            w.start_file("META-INF/ORPHAN.RSA", opts)?;
+            w.write_all(&files2[2].1)?;
+            w.finish()?;
+        }
+        let err = verify_jar_signature_archive(&orphan_rsa_jar)
+            .expect_err("orphaned .RSA file must be rejected");
+        assert!(
+            err.to_string().contains("Orphaned"),
+            "unexpected error: {err}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_jar_authenticity_pinned_fingerprints() -> Result<()> {
+        use crorust_common::crypto::TrustStatus;
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir()?;
+        let payload = b"aab-entry-bytes";
+        let mut digests = BTreeMap::new();
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&Sha256::digest(payload));
+        digests.insert("base/manifest/AndroidManifest.xml".to_string(), h);
+
+        let signer = IdentityKeypair::test_ecdsa_p256_identity();
+        let fp = hex::encode(Sha256::digest(signer.leaf_certificate_der()));
+        let sig_files = generate_jar_signature_from_digests(
+            &digests,
+            Some(&signer),
+            &JarSignOptions::aab_v1_only(),
+        )?;
+
+        let aab_path = tmp.path().join("test.aab");
+        {
+            let f = std::fs::File::create(&aab_path)?;
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("base/manifest/AndroidManifest.xml", opts)?;
+            w.write_all(payload)?;
+            for (name, bytes) in &sig_files {
+                w.start_file(name, opts)?;
+                w.write_all(bytes)?;
+            }
+            w.finish()?;
+        }
+
+        let ok_report =
+            verify_jar_authenticity(&aab_path, &TrustPolicy::PinnedFingerprints(vec![fp]))?;
+        assert!(ok_report.verified_integrity);
+        assert_eq!(ok_report.trust_status, TrustStatus::Trusted);
+
+        let bad_report = verify_jar_authenticity(
+            &aab_path,
+            &TrustPolicy::PinnedFingerprints(vec!["ff".repeat(32)]),
+        )?;
+        assert!(bad_report.verified_integrity);
+        assert_eq!(bad_report.trust_status, TrustStatus::Untrusted);
 
         Ok(())
     }

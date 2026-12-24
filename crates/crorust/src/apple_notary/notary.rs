@@ -1,8 +1,12 @@
 use crate::apple_notary::jwt::{current_unix_secs, mint_es256_jwt_at, AppleApiKeyConfig};
-use crate::apple_notary::retry::{send_with_retry, RetryPolicy};
+use crate::apple_notary::retry::{send_with_retry_until, RetryPolicy};
 use crate::apple_notary::s3_sigv4::{
-    create_s3_no_redirect_http_client, upload_file_to_s3_with_options, S3UploadCredentials,
+    create_s3_no_redirect_http_client, upload_file_to_s3_with_deadline, S3UploadCredentials,
     S3UploadOptions,
+};
+use crate::apple_notary::{
+    read_response_text_limited, remaining_timeout, MAX_NOTARY_API_BODY_BYTES,
+    MAX_SINGLE_API_CALL_TIMEOUT,
 };
 use anyhow::{bail, Context, Result};
 use crorust_common::{ArchiveEntryOptions, BoundaryZipArchive, TempPathGuard};
@@ -148,19 +152,27 @@ where
         "Submitting artifact to Apple Notary v2"
     );
 
+    let deadline = Instant::now() + timeout;
     let mut jwt = mint_es256_jwt_at(api_key, clock()?)?;
 
     // 1. POST /notary/v2/submissions
+    remaining_timeout(deadline, MAX_SINGLE_API_CALL_TIMEOUT, "POST /submissions")?;
     let create_body = serde_json::to_vec(&serde_json::json!({
         "submissionName": submission_name,
         "sha256": sha256_hex,
     }))?;
-    let create_resp = send_with_retry(
+    let create_resp = send_with_retry_until(
         opts.retry_policy,
+        Some(deadline),
         "Apple Notary v2 POST /submissions",
         || {
+            let call_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+                .min(MAX_SINGLE_API_CALL_TIMEOUT);
             client
                 .post(opts.submissions_url)
+                .timeout(call_timeout)
                 .bearer_auth(jwt.token.as_str())
                 .header("content-type", "application/json")
                 .body(create_body.clone())
@@ -169,7 +181,11 @@ where
     )
     .context("Failed calling Apple Notary v2 POST /submissions")?;
     let create_status = create_resp.status();
-    let create_text = Zeroizing::new(create_resp.text().unwrap_or_default());
+    let create_text = Zeroizing::new(read_response_text_limited(
+        create_resp,
+        MAX_NOTARY_API_BODY_BYTES,
+        "Apple Notary v2 POST /submissions",
+    )?);
     anyhow::ensure!(
         create_status.is_success(),
         "Apple Notary v2 submission creation failed with HTTP {create_status}:\n{}",
@@ -188,9 +204,14 @@ where
     };
 
     // 2. Upload artifact to Apple's temporary S3 bucket (using no-redirect S3 client)
-    upload_file_to_s3_with_options(s3_client, &creds, &upload_path, opts.s3_options).with_context(
-        || format!("Failed uploading artifact to S3 for submission {submission_id}"),
-    )?;
+    upload_file_to_s3_with_deadline(
+        s3_client,
+        &creds,
+        &upload_path,
+        opts.s3_options,
+        Some(deadline),
+    )
+    .with_context(|| format!("Failed uploading artifact to S3 for submission {submission_id}"))?;
     tracing::info!(
         submission_id = %submission_id,
         "Artifact uploaded to Apple Notary S3; polling status"
@@ -201,20 +222,35 @@ where
     let base_trimmed = opts.submissions_url.trim_end_matches('/');
     let status_url = format!("{base_trimmed}/{submission_id}");
     loop {
+        remaining_timeout(deadline, MAX_SINGLE_API_CALL_TIMEOUT, "status poll")?;
         let now_unix = clock()?;
         if jwt.remaining_secs(now_unix) < opts.jwt_refresh_threshold_secs {
             jwt = mint_es256_jwt_at(api_key, now_unix)?;
         }
 
-        let poll_resp = send_with_retry(opts.retry_policy, "Apple Notary v2 status poll", || {
-            client
-                .get(&status_url)
-                .bearer_auth(jwt.token.as_str())
-                .send()
-        })
+        let poll_resp = send_with_retry_until(
+            opts.retry_policy,
+            Some(deadline),
+            "Apple Notary v2 status poll",
+            || {
+                let call_timeout = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1))
+                    .min(MAX_SINGLE_API_CALL_TIMEOUT);
+                client
+                    .get(&status_url)
+                    .timeout(call_timeout)
+                    .bearer_auth(jwt.token.as_str())
+                    .send()
+            },
+        )
         .with_context(|| format!("Failed polling Notary v2 status for {submission_id}"))?;
         let poll_status = poll_resp.status();
-        let poll_text = poll_resp.text().unwrap_or_default();
+        let poll_text = read_response_text_limited(
+            poll_resp,
+            MAX_NOTARY_API_BODY_BYTES,
+            "Apple Notary v2 status poll",
+        )?;
         anyhow::ensure!(
             poll_status.is_success(),
             "Apple Notary v2 status poll failed with HTTP {poll_status}:\n{poll_text}"
@@ -238,6 +274,7 @@ where
                 jwt.token.as_str(),
                 &submission_id,
                 opts.retry_policy,
+                deadline,
             )
             .unwrap_or_else(|e| format!("<failed to fetch developer logs: {e}>"));
             tracing::info!(
@@ -255,12 +292,13 @@ where
             );
         }
 
+        let rem = deadline.saturating_duration_since(Instant::now());
         anyhow::ensure!(
-            elapsed < timeout,
+            !rem.is_zero(),
             "Apple notarization timed out after {} seconds (submission_id: {submission_id})",
             elapsed.as_secs()
         );
-        std::thread::sleep(opts.poll_interval);
+        std::thread::sleep(opts.poll_interval.min(rem));
     }
 }
 
@@ -270,26 +308,53 @@ fn fetch_submission_logs(
     jwt_token: &str,
     submission_id: &str,
     retry_policy: RetryPolicy,
+    deadline: Instant,
 ) -> Result<String> {
+    remaining_timeout(deadline, MAX_SINGLE_API_CALL_TIMEOUT, "submission logs")?;
     let logs_url = format!("{submissions_base_url}/{submission_id}/logs");
-    let resp = send_with_retry(retry_policy, "Notary v2 /logs", || {
-        client.get(&logs_url).bearer_auth(jwt_token).send()
+    let resp = send_with_retry_until(retry_policy, Some(deadline), "Notary v2 /logs", || {
+        let call_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1))
+            .min(MAX_SINGLE_API_CALL_TIMEOUT);
+        client
+            .get(&logs_url)
+            .timeout(call_timeout)
+            .bearer_auth(jwt_token)
+            .send()
     })
     .context("Failed fetching Notary v2 submission logs endpoint")?;
     let status = resp.status();
-    let text = resp.text().unwrap_or_default();
+    let text = read_response_text_limited(resp, MAX_NOTARY_API_BODY_BYTES, "Notary v2 /logs")?;
     anyhow::ensure!(
         status.is_success(),
         "Notary v2 /logs returned HTTP {status}: {text}"
     );
     let parsed: SubmissionLogsResponse =
         serde_json::from_str(&text).context("Failed parsing Notary v2 /logs JSON")?;
-    let log_resp = send_with_retry(retry_policy, "Notary v2 developerLogUrl", || {
-        client.get(&parsed.data.attributes.developer_log_url).send()
-    })
+    remaining_timeout(deadline, MAX_SINGLE_API_CALL_TIMEOUT, "developerLogUrl")?;
+    let log_resp = send_with_retry_until(
+        retry_policy,
+        Some(deadline),
+        "Notary v2 developerLogUrl",
+        || {
+            let call_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+                .min(MAX_SINGLE_API_CALL_TIMEOUT);
+            client
+                .get(&parsed.data.attributes.developer_log_url)
+                .timeout(call_timeout)
+                .send()
+        },
+    )
     .context("Failed downloading Notary v2 developerLogUrl")?;
     let log_status = log_resp.status();
-    let log_body = log_resp.text().unwrap_or_default();
+    let log_body = read_response_text_limited(
+        log_resp,
+        MAX_NOTARY_API_BODY_BYTES,
+        "Notary v2 developerLogUrl",
+    )?;
     anyhow::ensure!(
         log_status.is_success(),
         "Notary v2 developerLogUrl returned HTTP {log_status}"
@@ -307,11 +372,11 @@ fn prepare_upload_artifact(
         .context("Artifact path has no valid filename")?;
 
     if artifact_path.is_dir() {
-        let tmp_zip = crorust_common::unique_temp_path(&std::env::temp_dir(), "crorust-notary")
-            .with_extension("zip");
+        let (tmp_file, tmp_zip) =
+            crorust_common::fs::create_temp_file_nofollow(&std::env::temp_dir(), "crorust-notary")?;
         let guard = TempPathGuard::new(tmp_zip.clone());
 
-        let mut zip = BoundaryZipArchive::new(&tmp_zip)?;
+        let mut zip = BoundaryZipArchive::from_file(tmp_file);
         let exe_names = read_macos_executable_name(artifact_path);
         let exe_refs: Vec<&str> = exe_names.iter().map(String::as_str).collect();
         zip.add_directory_preserving_unix_metadata(
@@ -367,5 +432,72 @@ mod tests {
         assert!(!dbg.contains("ASIASECRETKEYID"));
         assert!(!dbg.contains("wJalrXUtnFEMI/SECRET"));
         assert!(!dbg.contains("FwoGZXIvSESSIONTOKEN"));
+    }
+
+    #[test]
+    fn test_notary_stalled_socket_respects_deadline() -> Result<()> {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+        let server_handle = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                let _ = hold_rx.recv_timeout(Duration::from_secs(10));
+            }
+        });
+
+        let dir = tempfile::tempdir()?;
+        let artifact = dir.path().join("app.dmg");
+        std::fs::write(&artifact, b"dummy-dmg-bytes")?;
+
+        let kp = crorust_common::IdentityKeypair::test_ecdsa_p256_identity();
+        let b64 = STANDARD.encode(kp.private_key_pkcs8_der());
+        let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str("-----END PRIVATE KEY-----\n");
+        let api_key = AppleApiKeyConfig {
+            issuer_id: "11111111-2222-3333-4444-555555555555".to_string(),
+            key_id: "MOCKKEY123".to_string(),
+            private_key: Zeroizing::new(pem),
+        };
+
+        let client = crate::download::http::create_hardened_http_client()?;
+        let s3_client = create_s3_no_redirect_http_client()?;
+        let submissions_url = format!("http://{addr}/notary/v2/submissions");
+        let opts = NotarySubmitOptions {
+            submissions_url: &submissions_url,
+            retry_policy: RetryPolicy {
+                max_attempts: 1,
+                ..RetryPolicy::default()
+            },
+            ..NotarySubmitOptions::default()
+        };
+
+        let started = Instant::now();
+        let res = submit_and_wait_with_options(
+            &client,
+            &s3_client,
+            &api_key,
+            &artifact,
+            Duration::from_secs(2),
+            opts,
+            current_unix_secs,
+        );
+        let elapsed = started.elapsed();
+        let _ = hold_tx.send(());
+        let _ = server_handle.join();
+
+        assert!(res.is_err(), "stalled socket must fail on deadline");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "stalled socket took too long: {elapsed:?}"
+        );
+        Ok(())
     }
 }

@@ -1,9 +1,10 @@
 use super::{
     AndroidActivityConfig, AndroidDebugIdentityConfig, AndroidGameActivityConfig,
     AndroidPlatformConfig, AndroidSigningConfig, GradleConfig, IosPlatformConfig,
-    LinuxPlatformConfig, MacosPlatformConfig, ManifestConfig, ToolchainAndroidConfig,
+    LinuxPlatformConfig, MacosEntitlementsConfig, MacosPlatformConfig, ManifestConfig,
+    ToolchainAndroidConfig,
     ToolchainAppleConfig, ToolchainConfig, ToolchainWindowsConfig, WebPlatformConfig,
-    WindowsPlatformConfig,
+    WebviewConfig, WindowsPlatformConfig,
 };
 
 impl ManifestConfig {
@@ -36,6 +37,7 @@ impl ManifestConfig {
             linux,
             windows,
             web,
+            webview,
         } = incoming;
 
         if package.is_some() {
@@ -64,6 +66,7 @@ impl ManifestConfig {
         merge_linux(&mut self.linux, linux);
         merge_windows(&mut self.windows, windows);
         merge_web(&mut self.web, web);
+        merge_webview(&mut self.webview, webview);
     }
 }
 
@@ -329,6 +332,49 @@ fn merge_ios(dst: &mut IosPlatformConfig, incoming: IosPlatformConfig) {
     dst.info.merge(info);
 }
 
+fn merge_macos_entitlements(
+    dst: &mut MacosEntitlementsConfig,
+    incoming: MacosEntitlementsConfig,
+) {
+    let MacosEntitlementsConfig {
+        app_sandbox,
+        network_client,
+        network_server,
+        allow_jit,
+        allow_unsigned_executable_memory,
+        disable_library_validation,
+        files_user_selected_read_only,
+        files_user_selected_read_write,
+        custom,
+    } = incoming;
+
+    if app_sandbox.is_some() {
+        dst.app_sandbox = app_sandbox;
+    }
+    if network_client.is_some() {
+        dst.network_client = network_client;
+    }
+    if network_server.is_some() {
+        dst.network_server = network_server;
+    }
+    if allow_jit.is_some() {
+        dst.allow_jit = allow_jit;
+    }
+    if allow_unsigned_executable_memory.is_some() {
+        dst.allow_unsigned_executable_memory = allow_unsigned_executable_memory;
+    }
+    if disable_library_validation.is_some() {
+        dst.disable_library_validation = disable_library_validation;
+    }
+    if files_user_selected_read_only.is_some() {
+        dst.files_user_selected_read_only = files_user_selected_read_only;
+    }
+    if files_user_selected_read_write.is_some() {
+        dst.files_user_selected_read_write = files_user_selected_read_write;
+    }
+    dst.custom.extend(custom);
+}
+
 fn merge_macos(dst: &mut MacosPlatformConfig, incoming: MacosPlatformConfig) {
     let MacosPlatformConfig {
         sdk,
@@ -336,6 +382,7 @@ fn merge_macos(dst: &mut MacosPlatformConfig, incoming: MacosPlatformConfig) {
         minimum_system_version,
         bundle_identifier,
         info,
+        entitlements,
     } = incoming;
 
     if sdk.is_some() {
@@ -351,6 +398,11 @@ fn merge_macos(dst: &mut MacosPlatformConfig, incoming: MacosPlatformConfig) {
         dst.bundle_identifier = bundle_identifier;
     }
     dst.info.merge(info);
+    match (&mut dst.entitlements, entitlements) {
+        (Some(existing), Some(inc)) => merge_macos_entitlements(existing, inc),
+        (None, Some(inc)) => dst.entitlements = Some(inc),
+        (_, None) => {}
+    }
 }
 
 fn merge_linux(dst: &mut LinuxPlatformConfig, incoming: LinuxPlatformConfig) {
@@ -422,5 +474,13 @@ fn merge_web(dst: &mut WebPlatformConfig, incoming: WebPlatformConfig) {
     }
     if watch_ignore.is_some() {
         dst.watch_ignore = watch_ignore;
+    }
+}
+
+fn merge_webview(dst: &mut WebviewConfig, incoming: WebviewConfig) {
+    let WebviewConfig { local_networking } = incoming;
+
+    if local_networking.is_some() {
+        dst.local_networking = local_networking;
     }
 }

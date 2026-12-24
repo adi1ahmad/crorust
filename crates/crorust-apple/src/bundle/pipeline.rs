@@ -1,6 +1,7 @@
 use crate::bundle::AppleBundleContainer;
 use crate::plist::DarwinPropertyList;
 use anyhow::{Context, Result};
+use crorust_common::crypto::cms::TsaTransportCallback;
 use crorust_common::identity_keypair::IdentityKeypair;
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -18,9 +19,25 @@ pub struct DarwinPackageSpec<'a> {
     pub signing_identity: Option<&'a IdentityKeypair>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct DarwinPackageOptions<'a> {
+    pub development_signing: Option<bool>,
+    pub icon_cache_dir: Option<&'a Path>,
+    pub provisioning_profile_bytes: Option<&'a [u8]>,
+    pub extra_resources: &'a [(&'a Path, &'a Path)],
+}
+
 pub use crorust_common::PackageOutputDescriptor;
 
 pub fn assemble_darwin_package(spec: &DarwinPackageSpec) -> Result<PackageOutputDescriptor> {
+    assemble_darwin_package_with_options(spec, &DarwinPackageOptions::default(), None)
+}
+
+pub fn assemble_darwin_package_with_options(
+    spec: &DarwinPackageSpec,
+    opts: &DarwinPackageOptions,
+    tsa_client: Option<TsaTransportCallback<'_>>,
+) -> Result<PackageOutputDescriptor> {
     let mut metadata = spec.metadata.clone();
     if metadata.bundle_name.is_none() && !spec.bundle_name.is_empty() {
         metadata.bundle_name = Some(spec.bundle_name.to_string());
@@ -31,6 +48,13 @@ pub fn assemble_darwin_package(spec: &DarwinPackageSpec) -> Result<PackageOutput
             spec.output_dir.display()
         )
     })?;
+
+    if let Some(cache_dir) = opts.icon_cache_dir {
+        bundle.set_icon_cache_dir(cache_dir);
+    }
+    if let Some(is_dev) = opts.development_signing {
+        bundle.set_development_signing(is_dev);
+    }
 
     bundle
         .stage_executable_binary(spec.executable_binary)
@@ -56,7 +80,13 @@ pub fn assemble_darwin_package(spec: &DarwinPackageSpec) -> Result<PackageOutput
         })?;
     }
 
-    if let Some(profile_path) = spec.provisioning_profile {
+    for (src, rel_dest) in opts.extra_resources {
+        bundle.install_resource_file(src, rel_dest)?;
+    }
+
+    if let Some(profile_bytes) = opts.provisioning_profile_bytes {
+        bundle.install_provisioning_profile(profile_bytes)?;
+    } else if let Some(profile_path) = spec.provisioning_profile {
         let profile_bytes = std::fs::read(profile_path).with_context(|| {
             format!(
                 "failed reading provisioning profile `{}`",
@@ -67,7 +97,7 @@ pub fn assemble_darwin_package(spec: &DarwinPackageSpec) -> Result<PackageOutput
     }
 
     bundle
-        .finalize_bundle(spec.signing_identity.cloned())
+        .finalize_bundle_with_tsa(spec.signing_identity.cloned(), tsa_client)
         .context("failed to codesign and finalize Darwin app bundle")?;
 
     let appdir = bundle.bundle_appdir().to_path_buf();

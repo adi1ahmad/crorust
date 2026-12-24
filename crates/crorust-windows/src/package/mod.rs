@@ -21,7 +21,8 @@ pub use msix_container::{
     EMBEDDED_DEBUG_CERTIFICATE_PEM,
 };
 pub use msix_packager::{
-    assemble_windows_package, PackageOutputDescriptor, WindowsPackageSpec, WindowsPayloadEntry,
+    assemble_windows_package, assemble_windows_package_with_options, PackageOutputDescriptor,
+    WindowsPackageOptions, WindowsPackageSpec, WindowsPayloadEntry,
 };
 pub use opc::{
     DefaultContentType, OpcContentTypesBuilder, OpcContentTypesManifest, OverrideContentType,
