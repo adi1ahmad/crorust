@@ -558,7 +558,7 @@ fn sanitize_relative_path(raw: &Path) -> Result<PathBuf, Box<dyn std::error::Err
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn write_extracted_file<R: Read>(
     full_path: &Path,
     reader: &mut R,
@@ -599,13 +599,17 @@ fn write_extracted_file_with_limit<R: Read>(
         )
         .into());
     }
-    let out_file = writer.into_inner()?;
     #[cfg(unix)]
     {
+        let out_file = writer.into_inner()?;
         use std::os::unix::fs::PermissionsExt;
         // Strip SUID/SGID/sticky bits (0o7000) via fchmod on the open FD to prevent
         // privilege escalation and path-based TOCTOU races in /tmp/.mount_*.
         let _ = out_file.set_permissions(fs::Permissions::from_mode(permissions & 0o0777));
+    }
+    #[cfg(not(unix))]
+    {
+        writer.into_inner()?;
     }
     Ok(written)
 }
