@@ -368,20 +368,20 @@ mod tests {
         };
 
         assert_eq!(
-            get_env("ANDROID_HOME"),
-            Some(sdk_root.to_string_lossy().into_owned())
+            get_env("ANDROID_HOME").map(PathBuf::from).as_deref(),
+            Some(sdk_root.as_path())
         );
         assert_eq!(
-            get_env("ANDROID_SDK_ROOT"),
-            Some(sdk_root.to_string_lossy().into_owned())
+            get_env("ANDROID_SDK_ROOT").map(PathBuf::from).as_deref(),
+            Some(sdk_root.as_path())
         );
         assert_eq!(
-            get_env("ANDROID_JAR"),
-            Some(android_jar.to_string_lossy().into_owned())
+            get_env("ANDROID_JAR").map(PathBuf::from).as_deref(),
+            Some(android_jar.as_path())
         );
         assert_eq!(
-            get_env("ANDROID_D8_JAR"),
-            Some(r8_jar.to_string_lossy().into_owned())
+            get_env("ANDROID_D8_JAR").map(PathBuf::from).as_deref(),
+            Some(r8_jar.as_path())
         );
         assert!(get_env("JAVA_HOME").is_some());
         assert!(env

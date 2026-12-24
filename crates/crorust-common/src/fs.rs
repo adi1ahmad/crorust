@@ -7,14 +7,10 @@ use std::sync::{Arc, Mutex};
 
 /// Generates a process- and thread-unique temporary path inside `dir` using a CSPRNG suffix.
 pub fn unique_temp_path(dir: &Path, prefix: &str) -> PathBuf {
-    let formatted_prefix = format!("{prefix}-");
-    let named = tempfile::Builder::new()
-        .prefix(&formatted_prefix)
-        .rand_bytes(16)
-        .make_in(dir, |_| Ok(()))
-        .expect("infallible CSPRNG temp path generation");
-    let (_, path) = named.keep().expect("infallible CSPRNG temp path keep");
-    path
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("infallible OS CSPRNG entropy");
+    let suffix = hex::encode(bytes);
+    dir.join(format!("{prefix}-{suffix}"))
 }
 
 /// Atomically creates a new unique temporary file in `dir` with `create_new(true)` (`O_CREAT | O_EXCL`)
@@ -473,7 +469,14 @@ mod tests {
         let u1 = unique_temp_path(dir.path(), "prefix");
         let u2 = unique_temp_path(dir.path(), "prefix");
         assert_ne!(u1, u2);
+        assert_eq!(u1.parent(), Some(dir.path()));
         assert!(!u1.exists());
+        assert!(!u2.exists());
+
+        let missing_dir = dir.path().join("nonexistent-subdir");
+        let u3 = unique_temp_path(&missing_dir, "prefix");
+        assert_eq!(u3.parent(), Some(missing_dir.as_path()));
+        assert!(!u3.exists());
         Ok(())
     }
 

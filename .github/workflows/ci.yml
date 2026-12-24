@@ -297,9 +297,12 @@ jobs:
 
       - name: Security advisory audit (cargo-audit)
         if: needs.changes.outputs.code == 'true'
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          if ! command -v cargo-audit >/dev/null 2>&1; then
+            cargo install --locked cargo-audit || cargo install cargo-audit
+          fi
+          cargo audit
 
   msrv-check:
     name: "Tier 1: MSRV Check (Rust 1.90)"

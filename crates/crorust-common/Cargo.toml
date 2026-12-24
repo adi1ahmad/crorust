@@ -33,6 +33,7 @@ elf = []
 anyhow.workspace = true
 crorust-path-policy.workspace = true
 dunce.workspace = true
+getrandom.workspace = true
 hex.workspace = true
 serde.workspace = true
 sha2.workspace = true

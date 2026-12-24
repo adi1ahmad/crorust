@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 impl SessionExecutionContext {
     fn resolve_configured_path(&self, path: Option<&Path>) -> Option<PathBuf> {
         path.map(|p| {
-            let simplified = dunce::simplified(p);
-            if simplified.is_absolute() {
-                simplified.to_path_buf()
+            // Re-collect components so forward slashes from manifest.toml normalize
+            // to native separators on Windows (avoiding mixed `C:/...\...` paths).
+            let normalized: PathBuf = dunce::simplified(p).components().collect();
+            if normalized.is_absolute() {
+                normalized
             } else {
-                self.cargo.package_root_path().join(simplified)
+                self.cargo.package_root_path().join(normalized)
             }
         })
     }
