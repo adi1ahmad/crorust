@@ -1,14 +1,17 @@
 [package]
 name = "crorust-path-policy"
 description = "Dependency-free path containment, normalization, and archive entry sanitization policy for CroRust."
-publish = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
+documentation = "https://docs.rs/crorust-path-policy"
 license.workspace = true
+readme = "README.md"
+keywords = ["path", "security", "archive", "zip-slip", "containment"]
+categories = ["development-tools::build-utils", "filesystem"]
 
 [lints]
 workspace = true
