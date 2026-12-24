@@ -4,26 +4,34 @@ use crate::core::env::SessionExecutionContext;
 use crate::core::target::TargetPlatform;
 use crate::download::{create_hardened_http_client, VerifiableDownload};
 use anyhow::{bail, Context, Result};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+pub mod registry;
 pub mod scaffold;
+pub use registry::{EntryPointKind, TemplateManifest, TemplateRegistry, TemplateTokenSpec};
 pub use scaffold::{
     extract_raw_template_archive, extract_zst_archive_file, init, ProjectNames, ScaffoldEngine,
-    TemplateTokens, TemplateVariant,
+    TemplateVariant,
 };
 
-pub enum ShowcaseSource {
+pub enum TemplateSource {
     Directory(PathBuf),
     Archive(PathBuf),
 }
 
 fn find_in_tree_template_dir(variant: TemplateVariant) -> Result<Option<PathBuf>> {
     let rel = variant.in_tree_rel_dir();
-    let in_workspace = Path::new(rel);
-    if in_workspace.join("Cargo.toml").exists() {
-        return Ok(Some(dunce::canonicalize(in_workspace).with_context(
-            || format!("Failed to canonicalize in-repo template path '{rel}'"),
-        )?));
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = Some(cwd.as_path());
+        while let Some(dir) = cur {
+            let candidate = dir.join(rel);
+            if candidate.join("Cargo.toml").exists() {
+                return Ok(Some(dunce::canonicalize(candidate).with_context(|| {
+                    format!("Failed to canonicalize in-repo template path '{rel}'")
+                })?));
+            }
+            cur = dir.parent();
+        }
     }
 
     if let Ok(exe) = std::env::current_exe() {
@@ -56,19 +64,21 @@ fn parse_sha256_for_asset(sums_content: &str, asset_name: &str) -> Option<String
     None
 }
 
-pub fn resolve_showcase_source(offline: bool) -> Result<ShowcaseSource> {
-    // 1. Local in-tree `templates/crorust.ruxt` (dev & pre-tag CI)
-    if let Some(dir) = find_in_tree_template_dir(TemplateVariant::Showcase)? {
-        return Ok(ShowcaseSource::Directory(dir));
+pub fn resolve_template_source(variant: TemplateVariant, offline: bool) -> Result<TemplateSource> {
+    let id = variant.display_name();
+
+    // 1. Local in-tree `templates/<dir>` (dev & pre-tag CI)
+    if let Some(dir) = find_in_tree_template_dir(variant)? {
+        return Ok(TemplateSource::Directory(dir));
     }
 
     // 2. Cached archive (project-local `.cache/crorust/templates/` or user cache dir)
     let version = env!("CARGO_PKG_VERSION");
-    let archive_name = format!("template-showcase-v{version}.tar.zst");
+    let archive_name = format!("template-{id}-v{version}.tar.zst");
 
     let local_cache_path = PathBuf::from(".cache/crorust/templates").join(&archive_name);
     if local_cache_path.is_file() {
-        return Ok(ShowcaseSource::Archive(local_cache_path));
+        return Ok(TemplateSource::Archive(local_cache_path));
     }
 
     let global_cache_dir = dirs::cache_dir()
@@ -76,12 +86,12 @@ pub fn resolve_showcase_source(offline: bool) -> Result<ShowcaseSource> {
         .join("crorust/templates");
     let global_cache_path = global_cache_dir.join(&archive_name);
     if global_cache_path.is_file() {
-        return Ok(ShowcaseSource::Archive(global_cache_path));
+        return Ok(TemplateSource::Archive(global_cache_path));
     }
 
     if offline {
         bail!(
-            "Offline mode enabled and showcase template archive '{}' was not found in local tree or cache ('{}'). \
+            "Offline mode enabled and {id} template archive '{}' was not found in local tree or cache ('{}'). \
              Run once online or pre-stage the release archive.",
             archive_name,
             global_cache_path.display()
@@ -89,9 +99,10 @@ pub fn resolve_showcase_source(offline: bool) -> Result<ShowcaseSource> {
     }
 
     // 3. Fetch pinned release SHA256SUMS.txt for exact `v{CARGO_PKG_VERSION}` tag (never `releases/latest`)
+    let asset_name = variant.archive_asset_name();
     let base_url = format!("https://github.com/adi1ahmad/crorust/releases/download/v{version}");
     let sums_url = format!("{base_url}/SHA256SUMS.txt");
-    let asset_url = format!("{base_url}/template-showcase.tar.zst");
+    let asset_url = format!("{base_url}/{asset_name}");
 
     let client = create_hardened_http_client()?;
     let sums_resp = client
@@ -100,27 +111,24 @@ pub fn resolve_showcase_source(offline: bool) -> Result<ShowcaseSource> {
         .with_context(|| format!("Failed to fetch release checksums from {sums_url}"))?;
     anyhow::ensure!(
         sums_resp.status().is_success(),
-        "Failed to fetch showcase checksums from {sums_url} (HTTP {}). \
-         Ensure release tag v{version} has been published with template-showcase.tar.zst.",
+        "Failed to fetch {id} checksums from {sums_url} (HTTP {}). \
+         Ensure release tag v{version} has been published with {asset_name}.",
         sums_resp.status()
     );
     let sums_text = sums_resp
         .text()
         .context("Failed to read SHA256SUMS.txt response body")?;
 
-    let expected_sha256 = parse_sha256_for_asset(&sums_text, "template-showcase.tar.zst")
-        .with_context(|| {
-            format!("SHA256SUMS.txt at {sums_url} does not contain an entry for template-showcase.tar.zst")
-        })?;
+    let expected_sha256 = parse_sha256_for_asset(&sums_text, &asset_name).with_context(|| {
+        format!("SHA256SUMS.txt at {sums_url} does not contain an entry for {asset_name}")
+    })?;
 
     std::fs::create_dir_all(&global_cache_dir)?;
     VerifiableDownload::new(&asset_url, Some(&expected_sha256))
         .download(&client, &global_cache_path)
-        .with_context(|| {
-            format!("Failed to download and verify showcase template from {asset_url}")
-        })?;
+        .with_context(|| format!("Failed to download and verify {id} template from {asset_url}"))?;
 
-    Ok(ShowcaseSource::Archive(global_cache_path))
+    Ok(TemplateSource::Archive(global_cache_path))
 }
 
 pub fn resolve_template_dir(variant: TemplateVariant, offline: bool) -> Result<PathBuf> {
@@ -131,7 +139,7 @@ pub fn resolve_template_dir(variant: TemplateVariant, offline: bool) -> Result<P
     let version = env!("CARGO_PKG_VERSION");
     let cache_dir = dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from(".cache"))
-        .join("crorust/template")
+        .join("crorust/templates/extracted")
         .join(variant.display_name());
 
     let marker = cache_dir.join(".extracted");
@@ -144,16 +152,15 @@ pub fn resolve_template_dir(variant: TemplateVariant, offline: bool) -> Result<P
             std::fs::remove_dir_all(&cache_dir)?;
         }
         std::fs::create_dir_all(&cache_dir)?;
-        match variant {
-            TemplateVariant::Minimal => {
-                scaffold::extract_raw_template_archive(&cache_dir)?;
-            }
-            TemplateVariant::Showcase => match resolve_showcase_source(offline)? {
-                ShowcaseSource::Directory(dir) => return Ok(dir),
-                ShowcaseSource::Archive(archive_path) => {
+        if TemplateRegistry::get(variant).manifest.template.embedded {
+            scaffold::extract_raw_template_archive(&cache_dir)?;
+        } else {
+            match resolve_template_source(variant, offline)? {
+                TemplateSource::Directory(dir) => return Ok(dir),
+                TemplateSource::Archive(archive_path) => {
                     scaffold::extract_zst_archive_file(&archive_path, &cache_dir)?;
                 }
-            },
+            }
         }
         std::fs::write(marker, version.as_bytes())?;
     }
@@ -234,7 +241,7 @@ pub fn check(
     offline: bool,
 ) -> Result<()> {
     let tmpl_dir = resolve_template_dir(variant, offline)?;
-    let tokens = TemplateTokens::for_variant(variant);
+    let manifest = &TemplateRegistry::get(variant).manifest;
     println!(
         "Typechecking template [{}] at `{}`...",
         variant.display_name(),
@@ -255,23 +262,36 @@ pub fn check(
         cmd.env_remove("RUSTUP_TOOLCHAIN");
         cmd.arg("check");
 
-        match platform {
-            TargetPlatform::Web => {
-                cmd.arg("--target")
-                    .arg("wasm32-unknown-unknown")
-                    .arg("--lib");
+        let (target_triple, entry_kind) = match platform {
+            TargetPlatform::Web => (
+                Some("wasm32-unknown-unknown"),
+                manifest.template.entry_points.web,
+            ),
+            TargetPlatform::Android => (
+                Some("aarch64-linux-android"),
+                manifest.template.entry_points.android,
+            ),
+            TargetPlatform::Ios => (
+                Some("aarch64-apple-ios"),
+                manifest.template.entry_points.ios,
+            ),
+            TargetPlatform::Linux | TargetPlatform::Macos | TargetPlatform::Windows => {
+                (None, manifest.template.entry_points.desktop)
             }
-            TargetPlatform::Android => {
-                cmd.arg("--target")
-                    .arg("aarch64-linux-android")
-                    .arg("--lib");
-            }
-            TargetPlatform::Linux | TargetPlatform::Macos | TargetPlatform::Windows => {}
-            TargetPlatform::Ios => {
-                cmd.arg("--target")
-                    .arg("aarch64-apple-ios")
-                    .arg("--bin")
-                    .arg(tokens.bin_name);
+        };
+
+        if let Some(triple) = target_triple {
+            cmd.arg("--target").arg(triple);
+        }
+
+        if target_triple.is_some() {
+            match entry_kind {
+                EntryPointKind::Bin => {
+                    cmd.arg("--bin").arg(&manifest.tokens.bin_name);
+                }
+                EntryPointKind::Cdylib | EntryPointKind::Lib => {
+                    cmd.arg("--lib");
+                }
             }
         }
 
@@ -290,40 +310,49 @@ pub fn check(
     Ok(())
 }
 
+/// List all available templates in the registry
+pub fn list() -> Result<()> {
+    println!(
+        "{:<12} {:<14} {:<14} {:<10} PLATFORMS",
+        "ID", "CATEGORY", "TIER", "TOOLCHAIN"
+    );
+    println!("{}", "-".repeat(78));
+    for entry in TemplateRegistry::entries() {
+        let m = &entry.manifest.template;
+        println!(
+            "{:<12} {:<14} {:<14} {:<10} {}",
+            m.id,
+            m.category,
+            m.tier,
+            m.rust_toolchain,
+            m.platforms.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// Display metadata and capabilities of the selected template
 pub fn info(variant: TemplateVariant) -> Result<()> {
-    match variant {
-        TemplateVariant::Minimal => {
-            println!("Embedded Starter Template: minimal (crorust-minimal)");
-            println!("  Rust Toolchain:     Stable Rust (Edition 2021)");
-            println!("  Primary Framework:  egui / eframe (Cross-platform immediate-mode GUI)");
-            println!("  Graphics Backend:   wgpu (DirectX 12, Metal, Vulkan, WebGPU, GLES 3)");
-            println!("  Supported Targets:");
-            println!("    - Linux Desktop:  Native X11 / Wayland (.AppImage / AppDir)");
-            println!("    - macOS:          Native Cocoa (.app bundle / DMG)");
-            println!("    - Windows:        Native Win32 (.exe / MSIX package)");
-            println!("    - Android:        GameActivity + Kotlin bridge (.apk / .aab)");
-            println!("    - iOS:            UIKit (.app / IPA)");
-            println!("    - Web:            WebAssembly (wasm32-unknown-unknown + HTML5 Canvas)");
-            println!("  Manifest:           Canonical Invariant 5 manifest.toml with all options documented");
-            println!("\nTo scaffold a new project:");
-            println!("  crorust template init <project_name>");
-            println!("  crorust template init <project_name> --template showcase");
-        }
-        TemplateVariant::Showcase => {
-            println!("Showcase Reference Template: showcase (crorust.ruxt)");
-            println!("  Rust Toolchain:     Pinned Nightly (Edition 2024)");
-            println!(
-                "  Primary Framework:  egui / eframe (Full dogfood showcase & technical manual)"
-            );
-            println!("  Graphics Backend:   wgpu (DirectX 12, Metal, Vulkan, WebGPU, GLES 3)");
-            println!("  Supported Targets:  Linux, macOS, Windows, Android, iOS, Web");
-            println!(
-                "  Included Tooling:   Hermetic Nix Flake, CI workflow scripts, VS Code settings"
-            );
-            println!("\nTo scaffold the showcase project:");
-            println!("  crorust template init <project_name> --template showcase");
-        }
+    let m = &TemplateRegistry::get(variant).manifest.template;
+    let source_kind = if m.embedded {
+        "Embedded Starter Template"
+    } else {
+        "Release-Archive Template"
+    };
+    println!("{}: {} ({})", source_kind, m.id, m.display_name);
+    println!("  Category:           {}", m.category);
+    println!("  Tier:               {}", m.tier);
+    println!(
+        "  Rust Toolchain:     {} (Edition {})",
+        m.rust_toolchain, m.edition
+    );
+    println!("  Summary:            {}", m.summary);
+    println!("  Supported Targets:  {}", m.platforms.join(", "));
+    println!("\nTo scaffold a new project:");
+    if m.id == "minimal" {
+        println!("  crorust template init <project_name>");
+    } else {
+        println!("  crorust template init <project_name> --template {}", m.id);
     }
     Ok(())
 }

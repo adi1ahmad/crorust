@@ -7,7 +7,7 @@ use crate::core::env::SessionExecutionContext;
 use anyhow::Result;
 use crorust_android::{AndroidAbi, AndroidXmlManifestDescriptor, ResourceSymbols};
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub(crate) struct CompiledBytecodeBundle {
     pub(crate) resolved_deps: ResolvedArtifacts,
@@ -17,15 +17,9 @@ pub(crate) struct CompiledBytecodeBundle {
     pub(crate) manifest: AndroidXmlManifestDescriptor,
 }
 
-/// Returns true when the project's Android Kotlin source root (`<package_root>/kotlin`)
-/// contains at least one `.kt` source file.
-fn project_has_kotlin_sources(package_root: &Path) -> bool {
-    let kotlin_src_dir = package_root.join("kotlin");
-    kotlin_src_dir.is_dir()
-        && walkdir::WalkDir::new(&kotlin_src_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .any(|e| e.file_type().is_file() && e.path().extension().is_some_and(|ext| ext == "kt"))
+#[cfg(test)]
+fn project_has_kotlin_sources(package_root: &std::path::Path) -> bool {
+    crate::android::compiler::dirs_have_source_extensions(&[package_root.join("kotlin")], &["kt"])
 }
 
 /// Resolves Maven AAR dependencies, compiles Kotlin/Java sources to DEX, merges AAR
@@ -35,7 +29,9 @@ pub(crate) fn prepare_bytecode_and_resources(
     libraries: &mut Vec<(AndroidAbi, PathBuf)>,
 ) -> Result<CompiledBytecodeBundle> {
     let package_root = env.cargo_session().package_root_path();
-    let has_kotlin_sources = project_has_kotlin_sources(package_root);
+    let kotlin_dirs = env.android_kotlin_source_dirs();
+    let has_kotlin_sources =
+        crate::android::compiler::dirs_have_source_extensions(&kotlin_dirs, &["kt"]);
     let android_cfg = env.manifest_config().android_platform_config();
     let resolved_deps = if !android_cfg.dependencies.is_empty() || has_kotlin_sources {
         let resolver = AndroidMvnResolver::new(env)?;
@@ -55,19 +51,9 @@ pub(crate) fn prepare_bytecode_and_resources(
         }
     }
 
-    let pkg_root = env.cargo_session().package_root_path();
-    let kotlin_src_dir = pkg_root.join("kotlin");
-    let app_res_dir = pkg_root.join("res");
-    let has_user_kotlin = kotlin_src_dir.exists()
-        && walkdir::WalkDir::new(&kotlin_src_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .any(|e| {
-                e.file_type().is_file()
-                    && e.path()
-                        .extension()
-                        .is_some_and(|ext| ext == "kt" || ext == "java")
-            });
+    let app_res_dir = package_root.join("res");
+    let has_user_kotlin =
+        crate::android::compiler::dirs_have_source_extensions(&kotlin_dirs, &["kt", "java"]);
 
     let (dex_paths, mut resource_symbols): (Vec<PathBuf>, Option<ResourceSymbols>) =
         if has_user_kotlin

@@ -5,6 +5,23 @@ pub use r_bytecode::RClassBytecodeWriter;
 pub(crate) use r_generator::validate_java_package_name;
 pub use r_generator::RClassGenerator;
 
+/// Returns true when any existing directory in `dirs` contains a file matching one of `exts`.
+pub(crate) fn dirs_have_source_extensions(dirs: &[PathBuf], exts: &[&str]) -> bool {
+    dirs.iter().any(|dir| {
+        dir.is_dir()
+            && walkdir::WalkDir::new(dir)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .any(|e| {
+                    e.file_type().is_file()
+                        && e.path()
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| exts.contains(&ext))
+                })
+    })
+}
+
 /// Quotes and escapes an argument token for JVM `@argfile` response files (`kotlinc` / `javac`).
 pub(crate) fn quote_jvm_argfile_token(token: &str) -> String {
     let escaped = token.replace('\\', "\\\\").replace('"', "\\\"");
@@ -53,7 +70,6 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         artifacts: &ResolvedArtifacts,
     ) -> Result<(Vec<PathBuf>, Option<crorust_android::ResourceSymbols>)> {
         let pkg_root = self.env.cargo_session().package_root_path();
-        let kotlin_src_dir = pkg_root.join("kotlin");
         let app_res_dir = pkg_root.join("res");
         let root_package = config.manifest.package.as_deref().unwrap_or("app");
         let has_resources = !artifacts.r_txt_files.is_empty()
@@ -126,19 +142,11 @@ impl<'a> AndroidBytecodeCompiler<'a> {
             None
         };
 
-        let has_user_kotlin = kotlin_src_dir.exists()
-            && walkdir::WalkDir::new(&kotlin_src_dir)
-                .into_iter()
-                .filter_map(|e| e.ok())
-                .any(|e| {
-                    e.file_type().is_file()
-                        && e.path()
-                            .extension()
-                            .is_some_and(|ext| ext == "kt" || ext == "java")
-                });
+        let kotlin_src_dirs = self.env.android_kotlin_source_dirs();
+        let has_user_kotlin = dirs_have_source_extensions(&kotlin_src_dirs, &["kt", "java"]);
 
         if has_user_kotlin {
-            self.compile_kotlin(&kotlin_src_dir, config, artifacts)?;
+            self.compile_kotlin(&kotlin_src_dirs, config, artifacts)?;
         }
 
         let dex_files = self.compile_dex(config, artifacts)?;
@@ -220,7 +228,7 @@ impl<'a> AndroidBytecodeCompiler<'a> {
 
     fn compile_kotlin(
         &self,
-        kotlin_src_dir: &Path,
+        kotlin_src_dirs: &[PathBuf],
         config: &AndroidPlatformConfig,
         artifacts: &ResolvedArtifacts,
     ) -> Result<()> {
@@ -246,17 +254,22 @@ impl<'a> AndroidBytecodeCompiler<'a> {
 
         let mut kt_files = Vec::new();
         let mut java_files = Vec::new();
-        for entry in walkdir::WalkDir::new(kotlin_src_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            if !entry.file_type().is_file() {
+        for dir in kotlin_src_dirs {
+            if !dir.exists() {
                 continue;
             }
-            match entry.path().extension().and_then(|e| e.to_str()) {
-                Some("kt") => kt_files.push(entry.into_path()),
-                Some("java") => java_files.push(entry.into_path()),
-                _ => {}
+            for entry in walkdir::WalkDir::new(dir)
+                .into_iter()
+                .filter_map(|e| e.ok())
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                match entry.path().extension().and_then(|e| e.to_str()) {
+                    Some("kt") => kt_files.push(entry.into_path()),
+                    Some("java") => java_files.push(entry.into_path()),
+                    _ => {}
+                }
             }
         }
 

@@ -5,6 +5,7 @@
 
 pub mod catalog;
 pub mod host_discovery;
+pub mod linux_sys_deps;
 pub mod locator;
 pub mod provision;
 pub mod wiring;

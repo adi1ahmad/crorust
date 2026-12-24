@@ -36,3 +36,22 @@ if ! cmp -s "$OUT_ARCHIVE" "$COMMITTED_ARCHIVE"; then
     exit 1
 fi
 echo "OK: $COMMITTED_ARCHIVE matches templates/minimal byte-for-byte."
+
+for pair in \
+  "minimal:templates/minimal/template.toml" \
+  "showcase:templates/crorust.ruxt/template.toml" \
+  "bevy:templates/bevy/template.toml" \
+  "slint:templates/slint/template.toml" \
+  "gpui:templates/gpui/template.toml" \
+  "iced:templates/iced/template.toml" \
+  "dioxus:templates/dioxus/template.toml"; do
+    id="${pair%%:*}"
+    live="${pair##*:}"
+    bundled="crates/crorust/assets/template_manifests/${id}.toml"
+    if ! cmp -s "$live" "$bundled"; then
+        echo "ERROR: $bundled is out of sync with $live!" >&2
+        echo "Run: CRORUST_REFRESH_TEMPLATE_ARCHIVE=1 cargo build -p crorust --lib" >&2
+        exit 1
+    fi
+done
+echo "OK: all bundled template manifests match live templates/*/template.toml."

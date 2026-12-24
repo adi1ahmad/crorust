@@ -1,0 +1,60 @@
+[package]
+name = "crorust-bevy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "crorust-bevy-app"
+
+[lib]
+name = "crorust_bevy"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "crorust-bevy-app"
+path = "src/main.rs"
+
+[dependencies]
+bevy = { version = "0.20", default-features = false, features = [
+    "bevy_asset",
+    "bevy_winit",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_sprite",
+    "bevy_sprite_render",
+    "bevy_ui",
+    "bevy_ui_render",
+    "bevy_text",
+    "default_font",
+    "png",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies.bevy]
+version = "0.20"
+default-features = false
+features = ["x11", "wayland"]
+
+[target.'cfg(target_os = "android")'.dependencies.bevy]
+version = "0.20"
+default-features = false
+features = ["android-game-activity"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.bevy]
+version = "0.20"
+default-features = false
+features = ["webgl2"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+
+# Optional heavy features (enable as needed; audio/gamepad require host C/sysroot headers when cross-compiling):
+# bevy_pbr = ["bevy/bevy_pbr"]
+# bevy_audio = ["bevy/bevy_audio", "bevy/vorbis"]
+# bevy_gilrs = ["bevy/bevy_gilrs"]
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[workspace]

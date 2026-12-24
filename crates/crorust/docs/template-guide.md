@@ -1,16 +1,31 @@
-# Application Templates (`minimal` & `showcase`)
+# Application Templates (`minimal`, `bevy`, `slint`, `gpui`, `iced`, `dioxus` & `showcase`)
 
 ## 1. Overview & Scaffolding
 
-`crorust` provides two starter templates:
+`crorust` provides seven ready-to-use cross-platform templates targeting Linux, macOS, Windows, Android, iOS, and Web:
 1. **`minimal` (Default, Embedded):** Located at [`templates/minimal`](https://github.com/adi1ahmad/crorust/tree/main/templates/minimal). Compiles out of the box on **stable Rust** with zero nightly flags, and ships the canonical reference `manifest.toml` documenting every supported configuration field.
-2. **`showcase` (`--template showcase`):** Located at [`templates/crorust.ruxt`](https://github.com/adi1ahmad/crorust/tree/main/templates/crorust.ruxt). A full cross-platform graphics showcase built with `egui`, `wgpu`, `winit`, Android `GameActivity` JNI, and WebAssembly canvas rendering (uses a pinned nightly toolchain via `rust-toolchain.toml`).
+2. **`bevy` (`--template bevy`):** Located at [`templates/bevy`](https://github.com/adi1ahmad/crorust/tree/main/templates/bevy). A bare-minimum 6-platform Bevy 0.20 starter with pure-Rust `wgpu` rendering, `GameActivity` on Android, Trunk WebAssembly config, and an on-device self-test screen in `src/demo.rs`.
+3. **`slint` (`--template slint`):** Located at [`templates/slint`](https://github.com/adi1ahmad/crorust/tree/main/templates/slint). A bare-minimum 6-platform Slint 1.19 starter using pure-Rust `FemtoVG` rendering, a single `ui/app.slint` self-test screen, and `ui/` live-reload watch support.
+4. **`gpui` (`--template gpui`):** Located at [`templates/gpui`](https://github.com/adi1ahmad/crorust/tree/main/templates/gpui). A bare-minimum 6-platform Zed GPUI 0.3.0 starter using `gpui_platform` for Desktop/iOS/Web and `gpui_renderer_wgpu` + `android-activity` for Android.
+5. **`iced` (`--template iced`):** Located at [`templates/iced`](https://github.com/adi1ahmad/crorust/tree/main/templates/iced). A bare-minimum 6-platform Iced 0.14 starter using `iced_wgpu` and `winit` across Desktop, Android, iOS, and Web.
+6. **`dioxus` (`--template dioxus`):** Located at [`templates/dioxus`](https://github.com/adi1ahmad/crorust/tree/main/templates/dioxus). A bare-minimum 6-platform Dioxus 0.7 starter using WebView / `wry` across Desktop, Android (`dev.dioxus.main.MainActivity`), iOS, and Web.
+7. **`showcase` (`--template showcase`):** Located at [`templates/crorust.ruxt`](https://github.com/adi1ahmad/crorust/tree/main/templates/crorust.ruxt). A full cross-platform graphics showcase built with `egui`, `wgpu`, `winit`, Android `GameActivity` JNI, and WebAssembly canvas rendering (uses a pinned nightly toolchain via `rust-toolchain.toml`).
 
 Scaffolding a new application takes one command:
 
 ```sh
+# List all available templates
+crorust template list
+
 # Default: embedded minimal stable-Rust starter
 crorust template init my_app
+
+# Bevy, Slint, GPUI, Iced, or Dioxus 6-platform starters
+crorust template init my_game --template bevy
+crorust template init my_ui --template slint
+crorust template init my_gpui --template gpui
+crorust template init my_iced --template iced
+crorust template init my_dioxus --template dioxus
 
 # Full egui + wgpu + GameActivity showcase
 crorust template init my_app --template showcase

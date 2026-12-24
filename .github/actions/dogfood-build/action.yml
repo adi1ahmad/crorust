@@ -63,6 +63,7 @@ runs:
           clang \
           lld \
           llvm \
+          musl-tools \
           cpio \
           libarchive-tools \
           libasound2-dev \

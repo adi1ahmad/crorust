@@ -460,22 +460,7 @@ pub fn build(
         quick_xml::se::to_string(&app_manifest)?,
     )?;
 
-    let user_kt_dir = env.cargo_session().package_root_path().join("kotlin");
-    if user_kt_dir.exists() {
-        for entry in walkdir::WalkDir::new(&user_kt_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-        {
-            if let Ok(rel) = entry.path().strip_prefix(&user_kt_dir) {
-                let target = kt_dest.join(rel);
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::copy(entry.path(), &target)?;
-            }
-        }
-    }
+    copy_android_kotlin_sources(&env.android_kotlin_source_dirs(), &kt_dest)?;
 
     for (target_triple, lib_path) in libraries {
         let fname = lib_path.file_name().context("invalid lib leaf")?;
@@ -597,6 +582,36 @@ pub fn build(
     Ok(())
 }
 
+fn copy_android_kotlin_sources(source_dirs: &[PathBuf], kt_dest: &Path) -> Result<()> {
+    for kt_src_dir in source_dirs {
+        if !kt_src_dir.exists() {
+            continue;
+        }
+        for entry in walkdir::WalkDir::new(kt_src_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+        {
+            let is_jvm_source = entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext == "kt" || ext == "java");
+            if !is_jvm_source {
+                continue;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(kt_src_dir) {
+                let target = kt_dest.join(rel);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(entry.path(), &target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,6 +685,38 @@ mod tests {
         clean_gradle_staging_dirs(&[&kt, &tmp.path().join("jniLibs")])?;
         assert!(!kt.exists());
         assert!(!tmp.path().join("jniLibs").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_copy_android_kotlin_sources_includes_generated_and_skips_pro() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let user_kt = tmp.path().join("kotlin");
+        let wry_kt = tmp.path().join("generated_kotlin/app/wry");
+        let tauri_kt = tmp.path().join("generated_kotlin/app/tauri");
+        let dest = tmp.path().join("src/main/kotlin");
+
+        std::fs::create_dir_all(user_kt.join("dev/dioxus/main"))?;
+        std::fs::create_dir_all(&wry_kt)?;
+        std::fs::create_dir_all(&tauri_kt)?;
+
+        std::fs::write(
+            user_kt.join("dev/dioxus/main/MainActivity.kt"),
+            "class MainActivity",
+        )?;
+        std::fs::write(wry_kt.join("WryActivity.kt"), "abstract class WryActivity")?;
+        std::fs::write(wry_kt.join("proguard-wry.pro"), "-keep class *")?;
+        std::fs::write(
+            tauri_kt.join("TauriActivity.kt"),
+            "abstract class TauriActivity",
+        )?;
+
+        copy_android_kotlin_sources(&[user_kt, wry_kt, tauri_kt], &dest)?;
+
+        assert!(dest.join("dev/dioxus/main/MainActivity.kt").is_file());
+        assert!(dest.join("WryActivity.kt").is_file());
+        assert!(dest.join("TauriActivity.kt").is_file());
+        assert!(!dest.join("proguard-wry.pro").exists());
         Ok(())
     }
 }

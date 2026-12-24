@@ -302,12 +302,18 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
     let missing_sys = inspector.missing_system_packages_in(&cache_roots);
     let missing_imobile = inspector.missing_optional_imobile_tools(&cache_roots);
     let nix_override = parsed_manifest.as_ref().and_then(|m| m.toolchain.nix);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let project_root = crate::toolchain::linux_sys_deps::find_cargo_lock_root(&cwd).unwrap_or(cwd);
+    let missing_linux_deps =
+        crate::toolchain::linux_sys_deps::find_missing_host_deps(&project_root);
     if args.fix && args.system {
         let mut all_missing = missing_sys.clone();
         all_missing.extend(missing_imobile.iter().copied());
         execute_system_package_installation(&all_missing, nix_override)?;
+        system_install::install_linux_project_sys_deps(&missing_linux_deps, nix_override)?;
     } else {
         print_system_remediation_hints(&missing_sys, &missing_imobile, nix_override);
+        system_install::print_linux_project_sys_dep_hints(&missing_linux_deps, nix_override);
     }
 
     let emit_sideload = args.emit_sideload_manifest || args.sideload_out.is_some();

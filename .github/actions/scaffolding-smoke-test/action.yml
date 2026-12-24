@@ -36,13 +36,18 @@ runs:
         toolchain: stable
         targets: wasm32-unknown-unknown
 
-    - name: Configure Cargo Cache for Minimal Template
+    - name: Configure Cargo Cache for Templates
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         workspaces: |
           . -> .cache/target
           templates/minimal -> .cache/target
-        shared-key: "template-minimal-v2-${{ inputs.os }}"
+          templates/bevy -> .cache/target
+          templates/slint -> .cache/target
+          templates/gpui -> .cache/target
+          templates/iced -> .cache/target
+          templates/dioxus -> .cache/target
+        shared-key: "template-all-v1-${{ inputs.os }}"
         cache-on-failure: false
         save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
 
@@ -60,12 +65,22 @@ runs:
           libwayland-dev \
           libx11-dev \
           libxkbcommon-dev \
-          libxkbcommon-x11-0
+          libxkbcommon-x11-0 \
+          libxdo-dev \
+          libwebkit2gtk-4.1-dev \
+          libgtk-3-dev \
+          libsoup-3.0-dev
 
-    - name: Inspect embedded template metadata (crorust template info)
+    - name: Inspect template registry and metadata (crorust template list / info)
       shell: bash
       run: |
+        "./bin/${{ inputs.bin }}" template list
         "./bin/${{ inputs.bin }}" template info
+        "./bin/${{ inputs.bin }}" template info --template bevy
+        "./bin/${{ inputs.bin }}" template info --template slint
+        "./bin/${{ inputs.bin }}" template info --template gpui
+        "./bin/${{ inputs.bin }}" template info --template iced
+        "./bin/${{ inputs.bin }}" template info --template dioxus
         "./bin/${{ inputs.bin }}" template info --template showcase
 
     - name: Scaffold new application with crorust template init (default minimal)
@@ -122,3 +137,20 @@ runs:
         grep -q 'name = "showcase-smoke-app"' "$SHOWCASE_APP/Cargo.toml"
         grep -q 'package = "showcase-smoke-app"' "$SHOWCASE_APP/manifest.toml"
         grep -q 'package com.example.showcase_smoke_app' "$SHOWCASE_APP/kotlin/MainActivity.kt"
+
+    - name: Verify --template bevy, --template slint, --template gpui, --template iced, and --template dioxus scaffolding & checks
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          export RUSTFLAGS="-C linker=rust-lld.exe"
+        fi
+        for TMPL in bevy slint gpui iced dioxus; do
+          TMPL_APP="$RUNNER_TEMP/e2e_sandbox/${TMPL}_smoke_app"
+          "./bin/${{ inputs.bin }}" template init "$TMPL_APP" --template "$TMPL"
+          test ! -f "$TMPL_APP/template.toml"
+          grep -q "name = \"${TMPL}-smoke-app\"" "$TMPL_APP/Cargo.toml"
+          grep -q "package = \"${TMPL}-smoke-app\"" "$TMPL_APP/manifest.toml"
+          (cd "$TMPL_APP" && cargo check --locked)
+          "./bin/${{ inputs.bin }}" template check --template "$TMPL"
+        done

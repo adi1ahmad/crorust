@@ -106,21 +106,60 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+  build-cli-macos:
+    name: "Build CLI (${{ needs.build-cli.outputs.macos_runner }})"
+    needs: [build-cli]
+    runs-on: ${{ needs.build-cli.outputs.macos_runner }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+
+      - name: Configure Cargo Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ". -> .cache/target"
+          shared-key: "crorust-nightly-cli-${{ needs.build-cli.outputs.macos_runner }}"
+          cache-on-failure: false
+
+      - name: Build crorust CLI in release mode
+        run: cargo build --release --locked -p crorust
+
+      - name: Stage CLI binary
+        run: |
+          mkdir -p bin
+          cp .cache/target/release/crorust bin/crorust
+
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: crorust-nightly-macos-arm64
+          path: bin/crorust
+          retention-days: 3
+          if-no-files-found: error
+
   secondary-matrix:
     name: "Secondary Target (${{ matrix.platform }}-${{ matrix.arch }})"
-    needs: [build-cli]
-    runs-on: ubuntu-24.04
+    needs: [build-cli, build-cli-macos]
+    runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { platform: linux,   arch: x64-musl, rust_target: x86_64-unknown-linux-musl }
-          - { platform: linux,   arch: arm64,    rust_target: aarch64-unknown-linux-gnu }
-          - { platform: windows, arch: arm64,    rust_target: aarch64-pc-windows-msvc }
-          - { platform: macos,   arch: x64,      rust_target: x86_64-apple-darwin }
-          - { platform: ios,     arch: sim,      rust_target: aarch64-apple-ios-sim }
-          - { platform: android, arch: x64,      rust_target: x86_64-linux-android }
+          - { platform: linux,   arch: x64-musl, rust_target: x86_64-unknown-linux-musl, runs_on: ubuntu-24.04, cli_artifact: crorust-nightly-linux-x64, host_slug: nightly-linux-x64 }
+          - { platform: linux,   arch: arm64,    rust_target: aarch64-unknown-linux-gnu, runs_on: ubuntu-24.04, cli_artifact: crorust-nightly-linux-x64, host_slug: nightly-linux-x64 }
+          - { platform: windows, arch: arm64,    rust_target: aarch64-pc-windows-msvc,   runs_on: ubuntu-24.04, cli_artifact: crorust-nightly-linux-x64, host_slug: nightly-linux-x64 }
+          - { platform: macos,   arch: x64,      rust_target: x86_64-apple-darwin,       runs_on: ubuntu-24.04, cli_artifact: crorust-nightly-linux-x64, host_slug: nightly-linux-x64 }
+          - { platform: ios,     arch: sim,      rust_target: aarch64-apple-ios-sim,     runs_on: "${{ needs.build-cli.outputs.macos_runner }}", cli_artifact: crorust-nightly-macos-arm64, host_slug: nightly-macos-arm64 }
+          - { platform: android, arch: x64,      rust_target: x86_64-linux-android,      runs_on: ubuntu-24.04, cli_artifact: crorust-nightly-linux-x64, host_slug: nightly-linux-x64 }
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -133,11 +172,11 @@ jobs:
           platform: ${{ matrix.platform }}
           arch: ${{ matrix.arch }}
           rust_target: ${{ matrix.rust_target }}
-          cli_artifact: crorust-nightly-linux-x64
-          host_slug: nightly-linux-x64
+          cli_artifact: ${{ matrix.cli_artifact }}
+          host_slug: ${{ matrix.host_slug }}
           nightly: ${{ env.RUST_NIGHTLY }}
           cache_dir: ${{ github.workspace }}/.cache/crorust
-          tool_cache_key: nightly-tools-${{ hashFiles('crates/crorust/src/toolchain/**', 'templates/crorust.ruxt/manifest.toml') }}
+          tool_cache_key: nightly-tools-${{ matrix.runs_on }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('crates/crorust/src/toolchain/**', 'templates/crorust.ruxt/manifest.toml') }}
 
   # ============================================================================
   # TIER 4.5: Native Container Verification for Secondary Targets
@@ -274,7 +313,7 @@ jobs:
       - name: Download iOS simulator artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: ruxt-ios-sim-via-nightly-linux-x64
+          name: ruxt-ios-sim-via-nightly-macos-arm64
           path: downloaded_artifacts/ios-sim
 
       - name: Verify macOS x64 bundle & DMG

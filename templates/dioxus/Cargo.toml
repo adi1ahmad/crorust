@@ -1,0 +1,33 @@
+[package]
+name = "crorust-dioxus"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "crorust-dioxus-app"
+
+[lib]
+name = "crorust_dioxus"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "crorust-dioxus-app"
+path = "src/main.rs"
+
+[dependencies]
+log = "0.4.35"
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
+dioxus = { version = "0.7.10", features = ["desktop"] }
+env_logger = "0.11.13"
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+dioxus = { version = "0.7.10", features = ["mobile"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+dioxus = { version = "0.7.10", features = ["web"] }
+console_error_panic_hook = "0.1.7"
+
+[workspace]

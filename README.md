@@ -118,10 +118,16 @@ flowchart LR
     A["template init"] --> B["i --fix"] --> C["run"]
 ```
 
-**1. Scaffold an app** from the embedded `minimal` stable-Rust template (`templates/minimal`, works out of the box on stable Rust with the canonical `manifest.toml`), or pass `--template showcase` for the full `egui`/`wgpu`/`GameActivity` reference app (`templates/crorust.ruxt`), then let `crorust` install whatever toolchains are missing:
+**1. Scaffold an app** from the embedded `minimal` stable-Rust template (`templates/minimal`), or pick `--template bevy`, `--template slint`, `--template gpui`, `--template iced`, `--template dioxus`, or `--template showcase`, then let `crorust` install whatever toolchains are missing:
 ```sh
-crorust template init my_app
-# Or scaffold the full egui + wgpu showcase:
+crorust template list                             # View all available templates
+crorust template init my_app                      # Embedded minimal egui starter
+# Or choose another 6-platform starter:
+# crorust template init my_game --template bevy
+# crorust template init my_ui --template slint
+# crorust template init my_gpui --template gpui
+# crorust template init my_iced --template iced
+# crorust template init my_dioxus --template dioxus
 # crorust template init my_app --template showcase
 cd my_app
 crorust i --fix --platform android   # Fast (~1 min): Android only (or `crorust i --fix` for all targets)
@@ -501,7 +507,7 @@ Every row works on Linux, macOS and Windows hosts unless noted.
 | Android platform-tools 35.0.0 (`adb`) | tool | Android | `tools/<host>/platform-tools/` |
 | Desugar JDK Libs 2.1.4 | tool | Android | `tools/<host>/` |
 | Gradle 8.7 / 8.8 | tool, **opt-in** (`use_gradle = true`) | Android legacy | `tools/<host>/gradle/` |
-| Android NDK r26d | sysroot | Android | `tools/<host>/ndk/` |
+| Android NDK r30 | sysroot | Android | `tools/<host>/ndk/` |
 | Windows SDK 10.0.22621 | sysroot | Windows | `sysroots/Windows.sdk/` |
 | `MacOSX.sdk` 14.0 | sysroot | macOS | `sysroots/MacOSX.sdk/` |
 | `iPhoneOS.sdk` 16.5 | sysroot | iOS device | `sysroots/iPhoneOS.sdk/` |

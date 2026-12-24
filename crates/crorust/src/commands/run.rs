@@ -63,7 +63,8 @@ pub fn build_trunk_serve_args(
                 }
             }
         } else {
-            let default_watch_targets = ["src", "index.html", "Cargo.toml", "assets", "static"];
+            let default_watch_targets =
+                ["src", "index.html", "Cargo.toml", "assets", "static", "ui"];
             for target in default_watch_targets {
                 let path = project_root.join(target);
                 if path.exists() {

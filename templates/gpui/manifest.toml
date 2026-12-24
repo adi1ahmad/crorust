@@ -1,0 +1,29 @@
+package = "crorust-gpui"
+name = "crorust_gpui"
+bin = "crorust-gpui-app"
+version = "0.1.0"
+version_code = 1
+icon = "assets/icon.png"
+
+[toolchain]
+cache_scope = "global"
+offline = false
+
+[android]
+min_sdk = 24
+target_sdk = 34
+compile_sdk = 35
+use_gradle = false
+game_activity = false
+
+[android.manifest]
+package = "com.example.gpuiapp"
+
+[android.manifest.application]
+label = "GPUI Starter"
+
+[windows]
+publisher = "CN=Example"
+
+[web]
+watch = ["src", "index.html", "Cargo.toml", "assets"]

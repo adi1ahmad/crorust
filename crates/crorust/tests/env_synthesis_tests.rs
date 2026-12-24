@@ -67,7 +67,7 @@ fn test_path_delimiters_match_os_rules() {
 #[test]
 fn test_android_ndk_host_prebuilt_tag_resolution() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
-    let ndk = tmp.path().join("android-ndk-r26d");
+    let ndk = tmp.path().join("android-ndk-r30");
 
     let host_tag = if cfg!(target_os = "windows") {
         "windows-x86_64"

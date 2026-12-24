@@ -76,6 +76,67 @@ fn main() -> Result<()> {
         );
     }
 
+    stage_template_manifests(&manifest_dir, &out_dir)?;
+
+    Ok(())
+}
+
+const TEMPLATE_MANIFEST_SOURCES: &[(&str, &str)] = &[
+    ("minimal", "../../templates/minimal/template.toml"),
+    ("showcase", "../../templates/crorust.ruxt/template.toml"),
+    ("bevy", "../../templates/bevy/template.toml"),
+    ("slint", "../../templates/slint/template.toml"),
+    ("gpui", "../../templates/gpui/template.toml"),
+    ("iced", "../../templates/iced/template.toml"),
+    ("dioxus", "../../templates/dioxus/template.toml"),
+];
+
+fn stage_template_manifests(manifest_dir: &Path, out_dir: &Path) -> Result<()> {
+    let out_manifests_dir = out_dir.join("template_manifests");
+    let bundled_manifests_dir = manifest_dir.join("assets/template_manifests");
+    fs::create_dir_all(&out_manifests_dir)?;
+
+    let refresh = env::var("CRORUST_REFRESH_TEMPLATE_ARCHIVE").as_deref() == Ok("1");
+
+    for (id, rel_src) in TEMPLATE_MANIFEST_SOURCES {
+        let live_path = manifest_dir.join(rel_src);
+        let bundled_path = bundled_manifests_dir.join(format!("{id}.toml"));
+        let out_path = out_manifests_dir.join(format!("{id}.toml"));
+
+        if live_path.is_file() {
+            println!("cargo:rerun-if-changed={}", live_path.display());
+            fs::copy(&live_path, &out_path).with_context(|| {
+                format!(
+                    "Failed to copy live template manifest '{}'",
+                    live_path.display()
+                )
+            })?;
+            if refresh {
+                fs::create_dir_all(&bundled_manifests_dir)?;
+                fs::copy(&live_path, &bundled_path).with_context(|| {
+                    format!(
+                        "Failed to refresh bundled template manifest '{}'",
+                        bundled_path.display()
+                    )
+                })?;
+            }
+        } else if bundled_path.is_file() {
+            println!("cargo:rerun-if-changed={}", bundled_path.display());
+            fs::copy(&bundled_path, &out_path).with_context(|| {
+                format!(
+                    "Failed to copy bundled template manifest '{}'",
+                    bundled_path.display()
+                )
+            })?;
+        } else {
+            anyhow::bail!(
+                "Template manifest for '{id}' not found at '{}' or '{}'. \
+                 Run `CRORUST_REFRESH_TEMPLATE_ARCHIVE=1 cargo build -p crorust --lib` inside the workspace.",
+                live_path.display(),
+                bundled_path.display()
+            );
+        }
+    }
     Ok(())
 }
 

@@ -1,0 +1,35 @@
+[template]
+id = "slint"
+display_name = "Slint"
+category = "gui"
+tier = "full-6"
+summary = "Declarative native-feel UI starter built with Slint and FemtoVG across all 6 platforms"
+rust_toolchain = "stable"
+edition = "2021"
+platforms = ["linux", "macos", "windows", "android", "ios", "web"]
+embedded = false
+
+[template.entry_points]
+desktop = "bin"
+android = "cdylib"
+ios = "bin"
+web = "bin"
+
+[tokens]
+pkg_kebab = "crorust-slint"
+pkg_snake = "crorust_slint"
+bin_name = "crorust-slint-app"
+app_type = "SlintApp"
+package_id = "com.example.slintapp"
+jni_path = "com/example/slintapp"
+jni_prefix = "Java_com_example_slintapp_"
+publisher_cn = "CN=Example"
+label = "Slint Starter"
+
+[[tokens.literal_replacements]]
+match = "Slint Starter"
+replace = "{title}"
+
+[scaffold]
+exclude = ["template.toml", "**/.gitkeep"]
+post_init_hints = []

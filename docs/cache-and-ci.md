@@ -163,6 +163,10 @@ digests, a cache hit is guaranteed to be uncorrupted and ready for immediate com
   on Windows, runtime extraction + OpenPGP v4 verification on Linux, and headless Web smoke checks),
   complemented by the nightly secondary-target matrix in `.github/workflows/nightly-matrix.yml` and
   weekly upstream URL / `xwin` health checks in `.github/workflows/scheduled-health.yml`.
+- In `nightly-matrix.yml`, `ios-sim` (`aarch64-apple-ios-sim`) is built on the resolved macOS runner
+  (`build-cli-macos` -> `macos-15` / `macos-26`) rather than `ubuntu-24.04` because `iPhoneSimulator.sdk`
+  is proprietary and cannot be redistributed publicly; running on macOS lets `AppleSdkDiscovery` stage
+  it directly from Xcode.
 
 ### 4.2 CI Artifact Taxonomy & Staging Convention
 

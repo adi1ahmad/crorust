@@ -794,7 +794,7 @@ impl TerminalWorkbench {
     pub fn prerequisites_text(&self) -> &'static str {
         match self.target {
             TargetPlatform::AndroidApk | TargetPlatform::AndroidAab => {
-                "Zero Gradle / Android Studio (JDK 17 + NDK r26d)"
+                "Zero Gradle / Android Studio (JDK 17 + NDK r30)"
             }
             TargetPlatform::MacOsDmg => "Zero Mac / Xcode (Pure-Rust codesign + DMG)",
             TargetPlatform::IosApp => "Zero Mac / Xcode (Ad-hoc CMS Mach-O signature)",
@@ -823,7 +823,7 @@ impl TerminalWorkbench {
                 "Compiles native Rust shared library, generates AXML/ARSC tables, translates Dalvik bytecode with D8, and signs APK via v2 scheme without Gradle.",
                 "[crorust] Resolving target: aarch64-linux-android (API 34, min 23)\n\
 [crorust] Toolchain cache: .cache/crorust/ (project scope)\n\
-[crorust] Verified Adoptium JDK 17 & Android NDK r26d (streaming SHA-256)\n\
+[crorust] Verified Adoptium JDK 17 & Android NDK r30 (streaming SHA-256)\n\
 [crorust] Resolving dependencies via PubGrub Maven resolver: androidx.core:1.12.0\n\
 [crorust] Compiling libruxt.so via clang (RUSTFLAGS synthesized)\n\
 [crorust] Synthesizing Android Binary XML (AXML) with 1-to-1 string pool index binding\n\

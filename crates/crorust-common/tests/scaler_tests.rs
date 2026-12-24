@@ -176,3 +176,38 @@ fn test_scaler_disk_cache_serves_cached_bytes_without_rerendering() -> anyhow::R
 
     Ok(())
 }
+
+#[test]
+fn test_scaler_allows_small_square_icon_and_upscales() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let small_path = dir.path().join("small_64.png");
+    let img = ImageBuffer::from_pixel(64, 64, Rgba([0x22u8, 0x66, 0xCC, 0xFF]));
+    DynamicImage::ImageRgba8(img).save(&small_path)?;
+
+    let scaler = RasterResizer::open(&small_path)?;
+
+    let down_bytes = scaler.try_to_vec(TransformConstraint::new(48))?;
+    let down_img = image::load_from_memory(&down_bytes)?;
+    assert_eq!(down_img.dimensions(), (48, 48));
+
+    let up_bytes = scaler.try_to_vec(TransformConstraint::new(512))?;
+    let up_img = image::load_from_memory(&up_bytes)?;
+    assert_eq!(up_img.dimensions(), (512, 512));
+
+    Ok(())
+}
+
+#[test]
+fn test_scaler_rejects_non_square_icon() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let rect_path = dir.path().join("rect.png");
+    let img = ImageBuffer::from_pixel(64, 32, Rgba([0x22u8, 0x66, 0xCC, 0xFF]));
+    DynamicImage::ImageRgba8(img).save(&rect_path)?;
+
+    let err = RasterResizer::open(&rect_path)
+        .err()
+        .expect("non-square icon should still be rejected");
+    assert!(err.to_string().contains("square"));
+
+    Ok(())
+}

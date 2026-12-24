@@ -32,7 +32,8 @@ pub(crate) fn compute_android_bytecode_stamp(
     r_symbols_text: &str,
 ) -> Result<AndroidBytecodeStamp> {
     let pkg_root = env.cargo_session().package_root_path();
-    let source_dirs = [pkg_root.join("kotlin"), pkg_root.join("res")];
+    let mut source_dirs = env.android_kotlin_source_dirs();
+    source_dirs.push(pkg_root.join("res"));
     let android_cfg = env.manifest_config().android_platform_config();
     let sdk_levels = android_cfg.resolved_sdk_levels();
     let min_sdk = sdk_levels.min_sdk;
@@ -76,4 +77,58 @@ pub(crate) fn collect_compiled_cdylib_paths(
     }
     lib_paths.sort();
     lib_paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bytecode_stamp_changes_when_generated_wry_or_tauri_kotlin_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let pkg_root = tmp.path().join("app");
+        std::fs::create_dir_all(pkg_root.join("src"))?;
+        std::fs::write(
+            pkg_root.join("Cargo.toml"),
+            "[package]\nname = \"tauri-stamp-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )?;
+        std::fs::write(pkg_root.join("src/lib.rs"), "")?;
+        std::fs::write(pkg_root.join("manifest.toml"), "[android]\nmin_sdk = 24\n")?;
+
+        let args = crate::ProjectBuildArguments {
+            cargo: crate::CargoPipelineArguments {
+                package: None,
+                bin: None,
+                project: None,
+                manifest_path: Some(pkg_root.join("Cargo.toml")),
+                target_dir: None,
+                offline: true,
+                features: Vec::new(),
+                no_default_features: false,
+                project_cache: false,
+                global_cache: false,
+                cache_dir: Some(tmp.path().join("cache")),
+                skip_artifact_verification: false,
+            },
+            build_target: <crate::PlatformTargetArguments as clap::Parser>::parse_from([
+                "crorust",
+                "--platform",
+                "android",
+                "--arch",
+                "arm64",
+            ]),
+            verbose: false,
+        };
+        let env = SessionExecutionContext::new(args)?;
+        let tauri_dir = env.android_generated_kotlin_root().join("tauri");
+        std::fs::create_dir_all(&tauri_dir)?;
+        let tauri_kt = tauri_dir.join("TauriActivity.kt");
+        std::fs::write(&tauri_kt, "abstract class TauriActivity")?;
+
+        let stamp1 = compute_android_bytecode_stamp(&env, "")?;
+        std::fs::write(&tauri_kt, "abstract class TauriActivity { val v = 2 }")?;
+        let stamp2 = compute_android_bytecode_stamp(&env, "")?;
+        assert_ne!(stamp1, stamp2);
+        Ok(())
+    }
 }

@@ -153,11 +153,27 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  pack-showcase:
-    name: "Pack Showcase Template Archive"
+  pack-templates:
+    name: "Pack ${{ matrix.id }} Template Archive"
     needs: [verify-release-gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: showcase
+            dir: templates/crorust.ruxt
+          - id: bevy
+            dir: templates/bevy
+          - id: slint
+            dir: templates/slint
+          - id: gpui
+            dir: templates/gpui
+          - id: iced
+            dir: templates/iced
+          - id: dioxus
+            dir: templates/dioxus
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -167,7 +183,7 @@ jobs:
       - name: Install zstd
         run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zstd
 
-      - name: Deterministically pack template-showcase.tar.zst
+      - name: Deterministically pack template-${{ matrix.id }}.tar.zst
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -175,18 +191,18 @@ jobs:
             --exclude=.cache --exclude=.direnv --exclude=.git --exclude=target \
             --exclude='result*' --exclude=flake.lock --exclude='*.part' \
             --exclude='*.log' \
-            -C templates/crorust.ruxt -cf - . | zstd -19 -o dist/template-showcase.tar.zst
+            -C "${{ matrix.dir }}" -cf - . | zstd -19 -o "dist/template-${{ matrix.id }}.tar.zst"
 
-      - name: Upload showcase archive
+      - name: Upload template archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: release-showcase
-          path: dist/template-showcase.tar.zst
+          name: release-template-${{ matrix.id }}
+          path: dist/template-${{ matrix.id }}.tar.zst
           if-no-files-found: error
 
   publish-release:
     name: "Create GitHub Release & SHA256SUMS.txt"
-    needs: [build-cli, pack-showcase]
+    needs: [build-cli, pack-templates]
     permissions:
       contents: write
     runs-on: ubuntu-24.04

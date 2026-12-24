@@ -1,0 +1,35 @@
+[template]
+id = "gpui"
+display_name = "GPUI"
+category = "gui"
+tier = "full-6"
+summary = "GPU-accelerated code-first UI starter built with Zed's GPUI across all 6 platforms"
+rust_toolchain = "stable"
+edition = "2021"
+platforms = ["linux", "macos", "windows", "android", "ios", "web"]
+embedded = false
+
+[template.entry_points]
+desktop = "bin"
+android = "cdylib"
+ios = "bin"
+web = "bin"
+
+[tokens]
+pkg_kebab = "crorust-gpui"
+pkg_snake = "crorust_gpui"
+bin_name = "crorust-gpui-app"
+app_type = "GpuiApp"
+package_id = "com.example.gpuiapp"
+jni_path = "com/example/gpuiapp"
+jni_prefix = "Java_com_example_gpuiapp_"
+publisher_cn = "CN=Example"
+label = "GPUI Starter"
+
+[[tokens.literal_replacements]]
+match = "GPUI Starter"
+replace = "{title}"
+
+[scaffold]
+exclude = ["template.toml", "**/.gitkeep"]
+post_init_hints = []

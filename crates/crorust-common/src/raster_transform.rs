@@ -42,11 +42,20 @@ impl RasterResizer {
                 path.display()
             )
         })?;
-        anyhow::ensure!(w == h, "Application icon must be square (received {w}x{h})");
         anyhow::ensure!(
-            w >= 512,
-            "Application icon must be at least 512x512 pixels (received {w}x{h})"
+            w > 0 && h > 0,
+            "Application icon must have non-zero dimensions (received {w}x{h})"
         );
+        anyhow::ensure!(w == h, "Application icon must be square (received {w}x{h})");
+        if w < 512 {
+            tracing::warn!(
+                path = %path.display(),
+                width = w,
+                height = h,
+                "Application icon is smaller than recommended 512x512 pixels ({w}x{h}); \
+                 larger icon variants will be upscaled and may appear blurry"
+            );
+        }
 
         Ok(Self {
             source_path: path.to_path_buf(),

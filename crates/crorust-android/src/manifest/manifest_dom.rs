@@ -347,6 +347,11 @@ pub struct AndroidApplicationDescriptor {
     )]
     pub extract_native_libs: Option<bool>,
     #[serde(
+        rename(serialize = "@android:usesCleartextTraffic"),
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub uses_cleartext_traffic: Option<bool>,
+    #[serde(
         rename(serialize = "uses-library"),
         default,
         skip_serializing_if = "Vec::is_empty"
@@ -394,6 +399,7 @@ impl AndroidApplicationDescriptor {
             label,
             app_component_factory,
             extract_native_libs,
+            uses_cleartext_traffic,
             uses_library,
             meta_data,
             providers,
@@ -422,6 +428,9 @@ impl AndroidApplicationDescriptor {
         }
         if extract_native_libs.is_some() {
             self.extract_native_libs = extract_native_libs;
+        }
+        if uses_cleartext_traffic.is_some() {
+            self.uses_cleartext_traffic = uses_cleartext_traffic;
         }
 
         for lib in uses_library {

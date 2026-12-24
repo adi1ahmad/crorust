@@ -13,9 +13,9 @@ use crate::resources::attribute_index::{
     ATTR_MAX_SDK_VERSION, ATTR_MIME_TYPE, ATTR_MIN_SDK_VERSION, ATTR_NAME, ATTR_PATH,
     ATTR_PATH_PATTERN, ATTR_PATH_PREFIX, ATTR_PERMISSION, ATTR_PORT, ATTR_PROTECTION_LEVEL,
     ATTR_REQUIRED, ATTR_RESOURCE, ATTR_SCHEME, ATTR_SCREEN_ORIENTATION, ATTR_TARGET_SDK_VERSION,
-    ATTR_THEME, ATTR_VALUE, ATTR_VERSION, ATTR_VERSION_CODE, ATTR_VERSION_NAME,
-    ATTR_WINDOW_ACTION_BAR, ATTR_WINDOW_ACTION_BAR_OVERLAY, ATTR_WINDOW_NO_TITLE,
-    ATTR_WINDOW_SOFT_INPUT_MODE,
+    ATTR_THEME, ATTR_USES_CLEARTEXT_TRAFFIC, ATTR_VALUE, ATTR_VERSION, ATTR_VERSION_CODE,
+    ATTR_VERSION_NAME, ATTR_WINDOW_ACTION_BAR, ATTR_WINDOW_ACTION_BAR_OVERLAY,
+    ATTR_WINDOW_NO_TITLE, ATTR_WINDOW_SOFT_INPUT_MODE,
 };
 use crate::resources::config_qualifier::ResourceConfig;
 use crate::resources::table_compiler::{
@@ -749,6 +749,16 @@ pub fn encode_manifest_xml_with_symbols(
         ATTR_EXTRACT_NATIVE_LIBS,
         symbols,
     );
+
+    if let Some(cleartext) = manifest.application.uses_cleartext_traffic {
+        write_android_attr(
+            &mut app_elem,
+            "usesCleartextTraffic",
+            if cleartext { "true" } else { "false" },
+            ATTR_USES_CLEARTEXT_TRAFFIC,
+            symbols,
+        );
+    }
 
     for lib in &manifest.application.uses_library {
         let mut lib_elem = ProtoWriter::new();

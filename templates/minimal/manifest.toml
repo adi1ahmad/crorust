@@ -118,7 +118,8 @@ game_activity = true
 
 # Option C: Structured Activity Table
 # [android.activity]
-# type = "game"                          # "game" (GameActivity) | "native" (NativeActivity) | "custom"
+# type = "game"                          # "game" (GameActivity) | "native" (NativeActivity) | "wry" (WryActivity) | "tauri" (TauriActivity) | "custom"
+#                                        # "wry" and "tauri" auto-inject androidx.webkit, androidx.appcompat, androidx.core-ktx and set AppCompat theme + has_code = true
 # version = "4.4.2"                      # Explicit GameActivity version (auto-detected if omitted)
 # name = "com.example.minimal.MainActivity" # Custom Android Activity subclass entrypoint
 
@@ -245,6 +246,7 @@ theme = "@style/Theme.AppCompat.NoActionBar" # Application style theme.
 # icon = "@mipmap/ic_launcher"
 # app_component_factory = "androidx.core.app.CoreComponentFactory"
 # extract_native_libs = false # false enables 16KB/4KB page-aligned zero-copy mmap of .so libraries.
+# uses_cleartext_traffic = false # Allow HTTP/WS cleartext (set true for local WebSocket bridges like Dioxus/Wry).
 
 # Optional application-level metadata entries:
 # [[android.manifest.application.meta_data]]
@@ -424,6 +426,8 @@ simulator = false
 #     "UIInterfaceOrientationLandscapeLeft",
 #     "UIInterfaceOrientationLandscapeRight",
 # ]
+# [ios.info.NSAppTransportSecurity]
+# NSAllowsLocalNetworking = true          # Allow ws://127.0.0.1 / http://127.0.0.1 in WKWebView (Dioxus/Wry/Tauri).
 
 
 # ── Windows Platform Configuration ─────────────────────────────────────────────

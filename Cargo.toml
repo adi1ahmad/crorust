@@ -5,8 +5,13 @@ members = [
 ]
 default-members = ["crates/crorust"]
 exclude = [
+    "templates/bevy",
     "templates/crorust.ruxt",
+    "templates/dioxus",
+    "templates/gpui",
+    "templates/iced",
     "templates/minimal",
+    "templates/slint",
 ]
 
 [workspace.package]

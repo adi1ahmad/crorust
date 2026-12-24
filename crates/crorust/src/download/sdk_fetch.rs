@@ -227,6 +227,19 @@ impl<'a> SdkToolchainFetcher<'a> {
             }
         }
 
+        if self.env.locate_java_jdk().is_none() {
+            if let (Ok(host_platform), Ok(host_arch)) =
+                (TargetPlatform::detect_host(), TargetArch::detect_host())
+            {
+                if let Some(jdk_artifact) = catalog::ToolCatalog::get_jdk(host_platform, host_arch)
+                {
+                    if self.tool_manager.find_installed(&jdk_artifact).is_none() {
+                        tools_to_fetch.push(jdk_artifact);
+                    }
+                }
+            }
+        }
+
         if !tools_to_fetch.is_empty() {
             let refs: Vec<&catalog::ToolArtifact> = tools_to_fetch.iter().collect();
             self.tool_manager.ensure_tools_parallel(&refs)?;
@@ -625,13 +638,14 @@ impl<'a> SdkToolchainFetcher<'a> {
     }
 
     fn fetch_custom_ndk(&self, config: &crate::config::CustomPlatformArtifactConfig) -> Result<()> {
+        let default_ndk = catalog::ToolCatalog::get_ndk();
         let version = self
             .env
             .manifest_config()
             .android_platform_config()
             .ndk_version
             .as_deref()
-            .unwrap_or("26.3.11579264");
+            .unwrap_or(default_ndk.version.as_ref());
         let dest_dir = ToolManager::canonical_ndk_dir(
             self.env.cache_directory(),
             self.env.cargo_session().host_triple(),

@@ -1498,3 +1498,54 @@ required = false
         Some("androidx.window.extensions")
     );
 }
+
+#[test]
+fn test_webview_dependency_injection_matches_exact_group_artifact() {
+    use crorust::cargo::manifest::{CargoPackageSection, WorkspaceInheritable};
+    use crorust::core::TargetOpt;
+
+    let toml_str = r#"
+package = "com.acme.webview"
+
+[android]
+dependencies = [
+    "androidx.core:core-ktx-extensions:1.0.0",
+    "androidx.appcompat:appcompat:1.6.1",
+]
+
+[android.activity]
+type = "wry"
+"#;
+    let mut cfg: ManifestConfig = toml::from_str(toml_str).unwrap();
+    let pkg = CargoPackageSection {
+        name: "webview-app".to_string(),
+        version: WorkspaceInheritable::Value("0.1.0".to_string()),
+        description: None,
+        default_run: None,
+    };
+    cfg.harmonize_with_cargo_package(&pkg, None, TargetOpt::Debug, Path::new("."), None)
+        .unwrap();
+
+    // Exact group:artifact match preserves user's pinned appcompat 1.6.1,
+    // while prefix-only neighbor `core-ktx-extensions` must not block `core-ktx:1.15.0`.
+    assert!(cfg
+        .android
+        .dependencies
+        .iter()
+        .any(|d| d == "androidx.appcompat:appcompat:1.6.1"));
+    assert!(!cfg
+        .android
+        .dependencies
+        .iter()
+        .any(|d| d == "androidx.appcompat:appcompat:1.7.1"));
+    assert!(cfg
+        .android
+        .dependencies
+        .iter()
+        .any(|d| d == "androidx.core:core-ktx:1.15.0"));
+    assert!(cfg
+        .android
+        .dependencies
+        .iter()
+        .any(|d| d == "androidx.webkit:webkit:1.13.0"));
+}

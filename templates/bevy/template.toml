@@ -1,0 +1,35 @@
+[template]
+id = "bevy"
+display_name = "Bevy"
+category = "game-engine"
+tier = "full-6"
+summary = "2D/3D ECS starter built with Bevy and wgpu across all 6 platforms"
+rust_toolchain = "stable"
+edition = "2021"
+platforms = ["linux", "macos", "windows", "android", "ios", "web"]
+embedded = false
+
+[template.entry_points]
+desktop = "bin"
+android = "cdylib"
+ios = "bin"
+web = "bin"
+
+[tokens]
+pkg_kebab = "crorust-bevy"
+pkg_snake = "crorust_bevy"
+bin_name = "crorust-bevy-app"
+app_type = "BevyApp"
+package_id = "com.example.bevyapp"
+jni_path = "com/example/bevyapp"
+jni_prefix = "Java_com_example_bevyapp_"
+publisher_cn = "CN=Example"
+label = "Bevy Starter"
+
+[[tokens.literal_replacements]]
+match = "Bevy Starter"
+replace = "{title}"
+
+[scaffold]
+exclude = ["template.toml", "**/.gitkeep"]
+post_init_hints = []

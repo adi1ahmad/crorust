@@ -4,6 +4,18 @@ All notable changes to `crorust` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Declarative Template Registry & 5 New 6-Platform Starters**: Added `TemplateRegistry` backed by per-template `template.toml` descriptors, `crorust template list`, and five new 6-platform starter templates (`bevy`, `slint`, `gpui`, `iced`, `dioxus`).
+- **Android WebView (`wry`/`tauri`) & Network Security Helpers**: Added `android.activity.type = "wry" | "tauri"` with automatic `WRY_ANDROID_*`/`TAURI_ANDROID_*` Kotlin bridge wiring, `uses_cleartext_traffic` manifest support, and `ios.info.NSAppTransportSecurity` local-networking helper.
+- **Linux Host `-dev` Diagnostics & LLVM `musl` Support**: Added `linux_sys_deps` scanning of `Cargo.lock` for missing Linux `-dev`/`-devel` host packages (`crorust i --fix --system` and `build` hints), plus LLVM-driven `*-unknown-linux-musl` compilation.
+
+### Changed
+- **Android NDK Default Upgraded**: Updated default Android NDK from `r26d` to `r30`.
+- **Windows MSVC Cross-Compilation Flags**: Routed `-imsvc` and `-vfsoverlay` through `CL` for `clang-cl` while keeping `CFLAGS` driver-neutral and sending `-isystem`/`-ivfsoverlay` to `BINDGEN_EXTRA_CLANG_ARGS`.
+- **Icon Upscaling Relaxation**: `RasterResizer` now allows square icons `< 512px` with a structured warning while still rejecting `0x0` and non-square icons.
+
 ## [0.0.3] - 2026-12-21
 
 ### Breaking Changes

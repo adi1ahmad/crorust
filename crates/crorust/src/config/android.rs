@@ -173,6 +173,24 @@ impl AndroidPlatformConfig {
         false
     }
 
+    pub fn is_wry_activity(&self) -> bool {
+        self.activity
+            .as_ref()
+            .and_then(|a| a.activity_type.as_deref())
+            .is_some_and(|t| t.eq_ignore_ascii_case("wry"))
+    }
+
+    pub fn is_tauri_activity(&self) -> bool {
+        self.activity
+            .as_ref()
+            .and_then(|a| a.activity_type.as_deref())
+            .is_some_and(|t| t.eq_ignore_ascii_case("tauri"))
+    }
+
+    pub fn is_webview_activity(&self) -> bool {
+        self.is_wry_activity() || self.is_tauri_activity()
+    }
+
     pub fn explicit_game_activity_version(&self) -> Option<&str> {
         if let Some(act) = &self.activity {
             if let Some(v) = &act.version {

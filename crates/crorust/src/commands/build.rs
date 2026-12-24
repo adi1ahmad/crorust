@@ -71,7 +71,30 @@ pub fn build(env: &SessionExecutionContext) -> Result<()> {
                     cargo.append_cargo_argument("--bins");
                 }
             }
-            cargo.execute_compilation_task()?;
+            if let Err(err) = cargo.execute_compilation_task() {
+                if cfg!(target_os = "linux")
+                    && target.targets_current_host().unwrap_or(false)
+                    && target.target_linux_libc()
+                        != Some(crate::core::target::LinuxLibcVariant::Musl)
+                {
+                    let missing = crate::toolchain::linux_sys_deps::find_missing_host_deps(
+                        env.project_root_dir(),
+                    );
+                    let pm = crate::toolchain::linux_sys_deps::LinuxPackageManager::detect();
+                    let is_nix = std::path::Path::new("/etc/NIXOS").exists()
+                        || std::env::var_os("IN_NIX_SHELL").is_some();
+                    let lines = crate::toolchain::linux_sys_deps::format_missing_deps_hint(
+                        &missing, pm, is_nix,
+                    );
+                    if !lines.is_empty() {
+                        eprintln!();
+                        for line in lines {
+                            eprintln!("[hint] {line}");
+                        }
+                    }
+                }
+                return Err(err);
+            }
 
             if has_bin {
                 let bin =

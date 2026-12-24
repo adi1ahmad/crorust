@@ -1,0 +1,49 @@
+[package]
+name = "crorust-gpui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "crorust-gpui-app"
+
+[lib]
+name = "crorust_gpui"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "crorust-gpui-app"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+anyhow = "1.0"
+log = "0.4"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+gpui_platform = { version = "0.3.0", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies.gpui_platform]
+version = "0.3.0"
+default-features = false
+features = ["wayland", "x11"]
+
+[target.'cfg(target_os = "ios")'.dependencies]
+gpui_platform_ios = "0.3.0"
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
+env_logger = "0.11"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.15"
+futures-channel = "0.3"
+gpui_renderer_wgpu = "0.3.0"
+parking_lot = "0.12"
+raw-window-handle = "0.6"
+uuid = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies.gpui_platform]
+version = "0.3.0"
+default-features = false
+features = ["multithreaded"]
+
+[workspace]

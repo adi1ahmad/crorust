@@ -327,6 +327,23 @@ impl SessionExecutionContext {
             .join(self.build_target().target_platform().to_string())
     }
 
+    /// Per-app directory where Cargo `build.rs` scripts (`wry`, `tauri`) emit Android Kotlin sources.
+    pub fn android_generated_kotlin_root(&self) -> PathBuf {
+        self.target_platform_dir()
+            .join("generated_kotlin")
+            .join(self.app_name().replace('-', "_"))
+    }
+
+    /// Ordered Android Kotlin/Java source roots for both standalone `kotlinc` and Gradle fallback.
+    pub fn android_kotlin_source_dirs(&self) -> Vec<PathBuf> {
+        let gen_root = self.android_generated_kotlin_root();
+        vec![
+            self.cargo_session().package_root_path().join("kotlin"),
+            gen_root.join("wry"),
+            gen_root.join("tauri"),
+        ]
+    }
+
     pub fn target_arch_dir(&self, arch: TargetArch) -> PathBuf {
         self.target_platform_dir().join(arch.to_string())
     }

@@ -182,7 +182,7 @@ pub enum TemplateCommands {
         /// Name or directory path of the new project
         name: String,
 
-        /// Template variant to scaffold (minimal or showcase)
+        /// Template variant to scaffold (minimal, showcase, bevy, slint, gpui, iced, dioxus)
         #[clap(long, value_enum, default_value_t = commands::template::TemplateVariant::Minimal)]
         template: commands::template::TemplateVariant,
 
@@ -191,10 +191,14 @@ pub enum TemplateCommands {
         offline: bool,
     },
 
+    /// List all available application templates and their supported platforms
+    #[clap(name = "list")]
+    List,
+
     /// Display metadata, dependencies, and supported platforms of a template
     #[clap(name = "info")]
     Info {
-        /// Template variant to inspect (minimal or showcase)
+        /// Template variant to inspect (minimal, showcase, bevy, slint, gpui, iced, dioxus)
         #[clap(long, value_enum, default_value_t = commands::template::TemplateVariant::Minimal)]
         template: commands::template::TemplateVariant,
     },
@@ -324,6 +328,9 @@ impl CliSubcommand {
                 commands::run_system_i_check(&args)?;
             }
             Self::Template { action } => match action {
+                TemplateCommands::List => {
+                    commands::template::list()?;
+                }
                 TemplateCommands::Init {
                     name,
                     template,
@@ -426,6 +433,18 @@ mod tests {
     }
 
     #[test]
+    fn test_template_list_parses() {
+        let args = CliArguments::try_parse_from(["crorust", "template", "list"])
+            .expect("crorust template list must parse successfully");
+        assert!(matches!(
+            args.selected_command,
+            CliSubcommand::Template {
+                action: TemplateCommands::List
+            }
+        ));
+    }
+
+    #[test]
     fn test_template_info_parses() {
         let args = CliArguments::try_parse_from(["crorust", "template", "info"])
             .expect("crorust template info must parse successfully");
@@ -436,6 +455,27 @@ mod tests {
                 assert_eq!(template, commands::template::TemplateVariant::Minimal);
             }
             _ => panic!("Expected Template::Info variant"),
+        }
+    }
+
+    #[test]
+    fn test_template_dioxus_parses() {
+        let args = CliArguments::try_parse_from([
+            "crorust",
+            "template",
+            "init",
+            "my-dioxus-app",
+            "--template",
+            "dioxus",
+        ])
+        .expect("crorust template init --template dioxus must parse");
+        match args.selected_command {
+            CliSubcommand::Template {
+                action: TemplateCommands::Init { template, .. },
+            } => {
+                assert_eq!(template, commands::template::TemplateVariant::Dioxus);
+            }
+            _ => panic!("Expected Template::Init variant"),
         }
     }
 

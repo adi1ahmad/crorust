@@ -1,0 +1,41 @@
+[template]
+id = "showcase"
+display_name = "Showcase (crorust.ruxt)"
+category = "showcase"
+tier = "full-6"
+summary = "Full dogfood showcase & technical manual built with egui/eframe"
+rust_toolchain = "nightly"
+edition = "2024"
+platforms = ["linux", "macos", "windows", "android", "ios", "web"]
+embedded = false
+
+[template.entry_points]
+desktop = "bin"
+android = "cdylib"
+ios = "bin"
+web = "bin"
+
+[tokens]
+pkg_kebab = "ruxt"
+pkg_snake = "ruxt"
+bin_name = "ruxt-app"
+app_type = "RuxtApp"
+package_id = "crorust.ruxt"
+jni_path = "crorust/ruxt"
+jni_prefix = "Java_crorust_ruxt_"
+publisher_cn = "CN=crorust"
+label = "ruxt"
+
+[[tokens.literal_replacements]]
+match = "crorust.ruxt — cross-platform egui application"
+replace = "{title} — cross-platform application"
+
+[[tokens.literal_replacements]]
+match = "crorust.ruxt — ruxt app by crorust"
+replace = "{title} application"
+
+[scaffold]
+exclude = ["template.toml", "**/.gitkeep"]
+post_init_hints = [
+    "nix develop                       # Enter hermetic development shell (optional)",
+]

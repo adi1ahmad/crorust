@@ -1,0 +1,58 @@
+package = "crorust-dioxus"
+name = "crorust_dioxus"
+bin = "crorust-dioxus-app"
+version = "0.1.0"
+version_code = 1
+icon = "assets/icon.png"
+
+[toolchain]
+cache_scope = "global"
+offline = false
+
+[android]
+min_sdk = 24
+target_sdk = 34
+compile_sdk = 35
+use_gradle = false
+game_activity = false
+kotlin_version = "2.1.0"
+jvm_target = "17"
+
+repositories = [
+    { standard = "google" },
+    { standard = "mavenCentral" },
+]
+
+dependencies = [
+    "androidx.webkit:webkit:1.13.0",
+    "androidx.appcompat:appcompat:1.7.1",
+    "androidx.core:core-ktx:1.15.0",
+    "org.jetbrains.kotlin:kotlin-stdlib:[2.1.0]",
+]
+
+# Dioxus Android bindings expect `dev.dioxus.main.MainActivity`, so we keep `type = "custom"`
+# with explicit WebView dependencies and activity metadata.
+[android.activity]
+type = "custom"
+name = "dev.dioxus.main.MainActivity"
+
+[android.manifest]
+package = "com.example.dioxusapp"
+
+[android.manifest.application]
+label = "Dioxus Starter"
+theme = "@style/Theme.AppCompat.NoActionBar"
+has_code = true
+uses_cleartext_traffic = true
+
+[[android.manifest.uses_permission]]
+name = "android.permission.INTERNET"
+
+[ios.info.NSAppTransportSecurity]
+NSAllowsLocalNetworking = true
+
+[windows]
+publisher = "CN=Example"
+
+[web]
+watch = ["src", "index.html", "Cargo.toml", "assets"]

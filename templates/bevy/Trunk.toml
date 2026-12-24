@@ -1,0 +1,6 @@
+[build]
+target = "index.html"
+
+[[build.rustc_flags]]
+flag = "-C"
+value = "link-arg=-zstack-size=1048576"

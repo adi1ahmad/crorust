@@ -154,6 +154,13 @@ fn merge_application_attributes(
             base.application.extract_native_libs = Some(extract);
         }
     }
+    if let Some(cleartext) = find_bool_attr(&attrs, "usesCleartextTraffic") {
+        if base.application.uses_cleartext_traffic.is_none()
+            || replace_attrs.contains("usesCleartextTraffic")
+        {
+            base.application.uses_cleartext_traffic = Some(cleartext);
+        }
+    }
     if let Some(theme) = find_attr(&attrs, "theme").filter(|s| !s.is_empty()) {
         if base.application.theme.is_none() || replace_attrs.contains("theme") {
             base.application.theme = Some(theme.to_string());

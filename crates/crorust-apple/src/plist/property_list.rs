@@ -376,6 +376,23 @@ impl DarwinPropertyList {
         }
         self.custom_keys.extend(custom_keys);
     }
+
+    /// Ensures `NSAppTransportSecurity` allows local/loopback networking (`127.0.0.1` / `.local`)
+    /// without disabling HTTPS enforcement for external hosts, unless already configured.
+    pub fn ensure_local_networking_ats(&mut self) {
+        if self.custom_keys.contains_key("NSAppTransportSecurity") {
+            return;
+        }
+        let mut ats = plist::Dictionary::new();
+        ats.insert(
+            "NSAllowsLocalNetworking".to_string(),
+            plist::Value::Boolean(true),
+        );
+        self.custom_keys.insert(
+            "NSAppTransportSecurity".to_string(),
+            plist::Value::Dictionary(ats),
+        );
+    }
 }
 
 impl Serialize for DarwinPropertyList {
@@ -395,5 +412,50 @@ impl<'de> Deserialize<'de> for DarwinPropertyList {
     {
         let dict = plist::Dictionary::deserialize(deserializer)?;
         Ok(Self::from_dictionary(&dict))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ensure_local_networking_ats_sets_default_and_preserves_custom() {
+        let mut plist = DarwinPropertyList::new_ios_app("com.example.app", "App", "app", "1.0.0");
+        plist.ensure_local_networking_ats();
+        let dict = plist
+            .custom_keys
+            .get("NSAppTransportSecurity")
+            .and_then(|v| v.as_dictionary())
+            .expect("NSAppTransportSecurity dictionary must be set");
+        assert_eq!(
+            dict.get("NSAllowsLocalNetworking")
+                .and_then(|v| v.as_boolean()),
+            Some(true)
+        );
+
+        // User-defined NSAppTransportSecurity must not be overwritten.
+        let mut custom = plist::Dictionary::new();
+        custom.insert(
+            "NSAllowsArbitraryLoads".to_string(),
+            plist::Value::Boolean(false),
+        );
+        plist.custom_keys.insert(
+            "NSAppTransportSecurity".to_string(),
+            plist::Value::Dictionary(custom),
+        );
+        plist.ensure_local_networking_ats();
+        let dict2 = plist
+            .custom_keys
+            .get("NSAppTransportSecurity")
+            .and_then(|v| v.as_dictionary())
+            .unwrap();
+        assert_eq!(
+            dict2
+                .get("NSAllowsArbitraryLoads")
+                .and_then(|v| v.as_boolean()),
+            Some(false)
+        );
+        assert!(dict2.get("NSAllowsLocalNetworking").is_none());
     }
 }

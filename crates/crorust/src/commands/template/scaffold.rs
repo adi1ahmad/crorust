@@ -1,5 +1,7 @@
+use super::registry::{TemplateManifest, TemplateRegistry, TemplateTokenSpec};
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -17,63 +19,24 @@ pub enum TemplateVariant {
     #[default]
     Minimal,
     Showcase,
+    Bevy,
+    Slint,
+    Gpui,
+    Iced,
+    Dioxus,
 }
 
 impl TemplateVariant {
     pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Minimal => "minimal",
-            Self::Showcase => "showcase",
-        }
+        TemplateRegistry::get(self).manifest.template.id.as_str()
     }
 
     pub fn in_tree_rel_dir(self) -> &'static str {
-        match self {
-            Self::Minimal => "templates/minimal",
-            Self::Showcase => "templates/crorust.ruxt",
-        }
+        TemplateRegistry::get(self).in_tree_rel_dir
     }
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TemplateTokens {
-    pub pkg_kebab: &'static str,
-    pub pkg_snake: &'static str,
-    pub bin_name: &'static str,
-    pub app_type: &'static str,
-    pub package_id: &'static str,
-    pub jni_path: &'static str,
-    pub jni_prefix: &'static str,
-    pub publisher_cn: &'static str,
-    pub label: &'static str,
-}
-
-impl TemplateTokens {
-    pub const fn for_variant(variant: TemplateVariant) -> Self {
-        match variant {
-            TemplateVariant::Minimal => Self {
-                pkg_kebab: "crorust-minimal",
-                pkg_snake: "crorust_minimal",
-                bin_name: "crorust-minimal-app",
-                app_type: "MinimalApp",
-                package_id: "com.example.minimal",
-                jni_path: "com/example/minimal",
-                jni_prefix: "Java_com_example_minimal_",
-                publisher_cn: "CN=Example",
-                label: "Minimal",
-            },
-            TemplateVariant::Showcase => Self {
-                pkg_kebab: "ruxt",
-                pkg_snake: "ruxt",
-                bin_name: "ruxt-app",
-                app_type: "RuxtApp",
-                package_id: "crorust.ruxt",
-                jni_path: "crorust/ruxt",
-                jni_prefix: "Java_crorust_ruxt_",
-                publisher_cn: "CN=crorust",
-                label: "ruxt",
-            },
-        }
+    pub fn archive_asset_name(self) -> String {
+        format!("template-{}.tar.zst", self.display_name())
     }
 }
 
@@ -204,17 +167,14 @@ impl ProjectNames {
     }
 }
 
-pub fn extract_raw_template_archive(dest_dir: &Path) -> Result<()> {
-    if TEMPLATE_ARCHIVE.is_empty() {
-        bail!("Embedded template archive is empty. Ensure templates/minimal was present during crorust build.");
-    }
+fn extract_zst_reader<R: Read>(reader: R, dest_dir: &Path) -> Result<()> {
     let limits = crorust_common::ArchiveExtractionLimits::TEMPLATE_ARCHIVE;
     // Cap the decompressed zstd stream so zero-block / PAX metadata bombs cannot exhaust CPU or memory.
     let stream_cap = limits
         .max_total_bytes
         .saturating_mul(2)
         .max(16 * 1024 * 1024);
-    let zstd_reader = zstd::stream::Decoder::new(TEMPLATE_ARCHIVE)?.take(stream_cap);
+    let zstd_reader = zstd::stream::Decoder::new(reader)?.take(stream_cap);
     let mut archive = Archive::new(zstd_reader);
     crorust_common::tar_archive::unpack_tar_archive_with_limits(
         &mut archive,
@@ -225,6 +185,13 @@ pub fn extract_raw_template_archive(dest_dir: &Path) -> Result<()> {
     )
 }
 
+pub fn extract_raw_template_archive(dest_dir: &Path) -> Result<()> {
+    if TEMPLATE_ARCHIVE.is_empty() {
+        bail!("Embedded template archive is empty. Ensure templates/minimal was present during crorust build.");
+    }
+    extract_zst_reader(TEMPLATE_ARCHIVE, dest_dir)
+}
+
 pub fn extract_zst_archive_file(archive_path: &Path, dest_dir: &Path) -> Result<()> {
     let file = File::open(archive_path).with_context(|| {
         format!(
@@ -232,20 +199,7 @@ pub fn extract_zst_archive_file(archive_path: &Path, dest_dir: &Path) -> Result<
             archive_path.display()
         )
     })?;
-    let limits = crorust_common::ArchiveExtractionLimits::TEMPLATE_ARCHIVE;
-    let stream_cap = limits
-        .max_total_bytes
-        .saturating_mul(2)
-        .max(16 * 1024 * 1024);
-    let zstd_reader = zstd::stream::Decoder::new(file)?.take(stream_cap);
-    let mut archive = Archive::new(zstd_reader);
-    crorust_common::tar_archive::unpack_tar_archive_with_limits(
-        &mut archive,
-        dest_dir,
-        0,
-        crorust_common::tar_archive::ExtractionPolicy::strict_no_links(),
-        limits,
-    )
+    extract_zst_reader(file, dest_dir)
 }
 
 pub fn init(path_or_name: &str, variant: TemplateVariant, offline: bool) -> Result<()> {
@@ -274,15 +228,14 @@ pub fn init(path_or_name: &str, variant: TemplateVariant, offline: bool) -> Resu
         .with_context(|| format!("Failed to create directory '{}'", target_dir.display()))?;
 
     let engine = ScaffoldEngine::new_with_variant(&names, &target_dir, variant);
-    match variant {
-        TemplateVariant::Minimal => engine.execute()?,
-        TemplateVariant::Showcase => {
-            let source = super::resolve_showcase_source(offline)?;
-            match source {
-                super::ShowcaseSource::Directory(dir) => engine.execute_from_dir(&dir)?,
-                super::ShowcaseSource::Archive(archive_path) => {
-                    engine.execute_from_archive_file(&archive_path)?
-                }
+    if engine.manifest.template.embedded {
+        engine.execute()?;
+    } else {
+        let source = super::resolve_template_source(variant, offline)?;
+        match source {
+            super::TemplateSource::Directory(dir) => engine.execute_from_dir(&dir)?,
+            super::TemplateSource::Archive(archive_path) => {
+                engine.execute_from_archive_file(&archive_path)?
             }
         }
     }
@@ -299,10 +252,8 @@ pub fn init(path_or_name: &str, variant: TemplateVariant, offline: bool) -> Resu
         "  crorust i --fix --platform android   # Install Android toolchains (NDK, JDK 17, ADB)"
     );
     println!("  crorust build -p android             # Build signed Android APK");
-    if variant == TemplateVariant::Showcase {
-        println!(
-            "  nix develop                       # Enter hermetic development shell (optional)"
-        );
+    for hint in &engine.manifest.scaffold.post_init_hints {
+        println!("  {hint}");
     }
 
     Ok(())
@@ -313,7 +264,8 @@ pub struct ScaffoldEngine<'a> {
     pub root: &'a Path,
     pub is_in_tree: bool,
     pub variant: TemplateVariant,
-    pub tokens: TemplateTokens,
+    pub manifest: &'static TemplateManifest,
+    pub tokens: &'static TemplateTokenSpec,
 }
 
 impl<'a> ScaffoldEngine<'a> {
@@ -327,12 +279,14 @@ impl<'a> ScaffoldEngine<'a> {
         variant: TemplateVariant,
     ) -> Self {
         let is_in_tree = Self::detect_in_tree_workspace(root);
+        let manifest = &TemplateRegistry::get(variant).manifest;
         Self {
             names,
             root,
             is_in_tree,
             variant,
-            tokens: TemplateTokens::for_variant(variant),
+            manifest,
+            tokens: &manifest.tokens,
         }
     }
 
@@ -451,8 +405,25 @@ impl<'a> ScaffoldEngine<'a> {
         }
     }
 
+    fn should_exclude(&self, clean_rel: &Path) -> bool {
+        let rel_str = clean_rel.to_string_lossy().replace('\\', "/");
+        for rule in &self.manifest.scaffold.exclude {
+            if let Some(filename) = rule.strip_prefix("**/") {
+                if clean_rel.file_name() == Some(OsStr::new(filename)) {
+                    return true;
+                }
+            } else if rel_str == *rule {
+                return true;
+            }
+        }
+        false
+    }
+
     fn process_template_entry(&self, rel_path: &Path, bytes: Vec<u8>, mode: u32) -> Result<()> {
         let clean_rel = crorust_common::tar_archive::validate_safe_relative_tar_path(rel_path)?;
+        if self.should_exclude(&clean_rel) {
+            return Ok(());
+        }
         let dest_path = self.root.join(&clean_rel);
 
         if let Some(parent) = dest_path.parent() {
@@ -519,8 +490,8 @@ impl<'a> ScaffoldEngine<'a> {
             &format!("label = \"{}\"", t.label),
             &format!("label = \"{}\"", self.names.title),
         );
-        s = s.replace(t.package_id, &self.names.package_id);
-        s = s.replace(t.publisher_cn, &format!("CN={}", self.names.pascal));
+        s = s.replace(&t.package_id, &self.names.package_id);
+        s = s.replace(&t.publisher_cn, &format!("CN={}", self.names.pascal));
         s
     }
 
@@ -638,10 +609,10 @@ impl<'a> ScaffoldEngine<'a> {
             );
         }
 
-        *text = text.replace(t.package_id, &self.names.package_id);
-        *text = text.replace(t.jni_path, &self.names.jni_path);
+        *text = text.replace(t.package_id.as_str(), &self.names.package_id);
+        *text = text.replace(t.jni_path.as_str(), &self.names.jni_path);
         *text = text.replace(
-            t.jni_prefix,
+            t.jni_prefix.as_str(),
             &format!("Java_{}_", self.names.jni_symbol_prefix),
         );
 
@@ -650,16 +621,21 @@ impl<'a> ScaffoldEngine<'a> {
         } else {
             format!("{}App", self.names.pascal)
         };
-        *text = text.replace(t.app_type, &app_type_name);
-        *text = text.replace(t.publisher_cn, &format!("CN={}", self.names.pascal));
+        *text = text.replace(t.app_type.as_str(), &app_type_name);
         *text = text.replace(
-            "crorust.ruxt — cross-platform egui application",
-            &format!("{} — cross-platform application", self.names.title),
+            t.publisher_cn.as_str(),
+            &format!("CN={}", self.names.pascal),
         );
-        *text = text.replace(
-            "crorust.ruxt — ruxt app by crorust",
-            &format!("{} application", self.names.title),
-        );
+
+        for rule in &t.literal_replacements {
+            let expanded = rule
+                .replace
+                .replace("{title}", &self.names.title)
+                .replace("{kebab}", &self.names.kebab)
+                .replace("{snake}", &self.names.snake)
+                .replace("{pascal}", &self.names.pascal);
+            *text = text.replace(&rule.pattern, &expanded);
+        }
 
         if file_name == "flake.nix" && !self.is_in_tree {
             *text = text.replace(

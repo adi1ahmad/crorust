@@ -1,0 +1,35 @@
+[template]
+id = "iced"
+display_name = "Iced"
+category = "gui"
+tier = "full-6"
+summary = "Cross-platform Elm-architecture GUI starter built with Iced 0.14 across all 6 platforms"
+rust_toolchain = "stable"
+edition = "2021"
+platforms = ["linux", "macos", "windows", "android", "ios", "web"]
+embedded = false
+
+[template.entry_points]
+desktop = "bin"
+android = "cdylib"
+ios = "bin"
+web = "bin"
+
+[tokens]
+pkg_kebab = "crorust-iced"
+pkg_snake = "crorust_iced"
+bin_name = "crorust-iced-app"
+app_type = "IcedApp"
+package_id = "com.example.icedapp"
+jni_path = "com/example/icedapp"
+jni_prefix = "Java_com_example_icedapp_"
+publisher_cn = "CN=Example"
+label = "Iced Starter"
+
+[[tokens.literal_replacements]]
+match = "Iced Starter"
+replace = "{title}"
+
+[scaffold]
+exclude = ["template.toml", "**/.gitkeep"]
+post_init_hints = []

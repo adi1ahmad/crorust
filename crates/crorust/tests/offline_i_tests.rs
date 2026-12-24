@@ -74,7 +74,7 @@ fn test_offline_i_reports_ready_when_cache_is_complete() {
     stage_tool("tools", "r8", "9.5.26");
     stage_tool("tools", "kotlinc", "2.1.0");
     stage_tool("tools", "platform-tools", "35.0.0");
-    stage_tool("tools", "ndk", "26.3.11579264");
+    stage_tool("tools", "ndk", "30.0.16248370");
     stage_tool("tools", "desugar_jdk_libs", "2.1.4");
     stage_tool("tools", "desugar_jdk_libs_configuration", "2.1.4");
 
