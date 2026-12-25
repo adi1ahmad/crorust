@@ -297,7 +297,7 @@ jobs:
         run: |
           cargo clippy -p crorust -p crorust-common -p crorust-windows --no-default-features --locked -- -D warnings
           RUSTDOCFLAGS="--html-in-header docs/mermaid-header.html -D warnings -D rustdoc::broken_intra_doc_links" cargo doc -p crorust --no-deps --no-default-features --locked
-          cargo check --manifest-path fuzz/Cargo.toml --offline --locked
+          cargo check --manifest-path fuzz/Cargo.toml --locked
 
       - name: Supply-chain license & advisory check (cargo-deny)
         if: needs.changes.outputs.code == 'true'

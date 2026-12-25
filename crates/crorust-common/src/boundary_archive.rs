@@ -999,20 +999,27 @@ pub(crate) fn measure_copy_bytes_within_budget(path: &Path, remaining_budget: u6
     Ok(0)
 }
 
-/// Resolves `start_dir` + `rel_target` step by step, following any existing
-/// symlinks on disk (up to `MAX_SYMLINK_HOPS`) before applying `..` so
-/// chained symlinks cannot bypass lexical containment.
-fn resolve_contained_path(
+/// Resolves `start_dir` + `rel_target` step by step, following both virtual
+/// links and any existing symlinks on disk (up to `MAX_SYMLINK_HOPS`) before
+/// applying `..` so chained symlinks cannot bypass lexical containment.
+fn resolve_contained_path_with_virtual_links(
     canonical_root: &Path,
     start_dir: &Path,
     rel_target: &Path,
     hops: &mut usize,
+    virtual_links: &std::collections::HashMap<PathBuf, PathBuf>,
 ) -> Result<PathBuf> {
-    crorust_path_policy::resolve_contained_path(canonical_root, start_dir, rel_target, hops)
-        .map_err(|err| match err {
-            crorust_path_policy::PathPolicyError::Io { source, .. } => anyhow::Error::new(source),
-            other => anyhow::Error::new(ArchiveSecurityError::from(other)),
-        })
+    crorust_path_policy::resolve_contained_path_with_virtual_links(
+        canonical_root,
+        start_dir,
+        rel_target,
+        hops,
+        virtual_links,
+    )
+    .map_err(|err| match err {
+        crorust_path_policy::PathPolicyError::Io { source, .. } => anyhow::Error::new(source),
+        other => anyhow::Error::new(ArchiveSecurityError::from(other)),
+    })
 }
 
 /// Validates that a symlink or hardlink at `link_path` pointing to `target`
@@ -1022,6 +1029,16 @@ pub fn validate_contained_symlink_target(
     canonical_root: &Path,
     link_path: &Path,
     target: &Path,
+) -> Result<PathBuf> {
+    let empty = std::collections::HashMap::new();
+    validate_contained_symlink_target_with_virtual_links(canonical_root, link_path, target, &empty)
+}
+
+fn validate_contained_symlink_target_with_virtual_links(
+    canonical_root: &Path,
+    link_path: &Path,
+    target: &Path,
+    virtual_links: &std::collections::HashMap<PathBuf, PathBuf>,
 ) -> Result<PathBuf> {
     if target.is_absolute() {
         return Err(anyhow::Error::new(ArchiveSecurityError(format!(
@@ -1042,7 +1059,13 @@ pub fn validate_contained_symlink_target(
     }
 
     let mut hops = 0usize;
-    let resolved = resolve_contained_path(canonical_root, &canon_parent, target, &mut hops)?;
+    let resolved = resolve_contained_path_with_virtual_links(
+        canonical_root,
+        &canon_parent,
+        target,
+        &mut hops,
+        virtual_links,
+    )?;
 
     if let Ok(canon_resolved) = dunce::canonicalize(&resolved) {
         if !is_path_contained(&canon_resolved, canonical_root) {
@@ -1059,14 +1082,31 @@ pub fn validate_contained_symlink_target(
 }
 
 /// Post-extraction pass over all created symlinks to catch reverse-order
-/// symlink chains (`escape` created before `link1`).
+/// symlink chains (`escape` created before `link1`) and symlink loops even
+/// when symlinks were not materialized on disk (e.g. Windows fallback).
 pub fn verify_extracted_symlinks_contained(
     canonical_root: &Path,
     created_links: &[(PathBuf, PathBuf)], // (target, link_path)
 ) -> Result<()> {
+    let mut virtual_links = std::collections::HashMap::with_capacity(created_links.len());
+    for (target, link_path) in created_links {
+        let key = if let (Some(parent), Some(name)) = (link_path.parent(), link_path.file_name()) {
+            let canon_parent = dunce::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            canon_parent.join(name)
+        } else {
+            link_path.clone()
+        };
+        virtual_links.insert(key, target.clone());
+    }
+
     let mut first_err: Option<anyhow::Error> = None;
     for (target, link_path) in created_links {
-        if let Err(err) = validate_contained_symlink_target(canonical_root, link_path, target) {
+        if let Err(err) = validate_contained_symlink_target_with_virtual_links(
+            canonical_root,
+            link_path,
+            target,
+            &virtual_links,
+        ) {
             if let Ok(meta) = std::fs::symlink_metadata(link_path) {
                 if meta.file_type().is_dir() {
                     let _ = std::fs::remove_dir_all(link_path);
@@ -1497,6 +1537,25 @@ mod security_tests {
         write_symlink_zip(&zip_path, &[("a", true, b"b"), ("b", true, b"a")])?;
         let out = dir.path().join("out_loop");
         let err = unpack_archive_stream_with_strip(&zip_path, &out, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink loop"),
+            "expected symlink loop error, got: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_extracted_symlinks_contained_detects_virtual_loop_without_disk_symlinks(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dunce::canonicalize(dir.path())?;
+        // Simulate platforms (e.g. Windows) where symlinks in `pending_symlinks`
+        // were not materialized as OS symlinks on disk.
+        let created = vec![
+            (PathBuf::from("b"), root.join("a")),
+            (PathBuf::from("a"), root.join("b")),
+        ];
+        let err = verify_extracted_symlinks_contained(&root, &created).unwrap_err();
         assert!(
             err.to_string().contains("symlink loop"),
             "expected symlink loop error, got: {err}"

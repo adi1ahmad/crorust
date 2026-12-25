@@ -22,7 +22,6 @@ use std::cell::RefCell;
 use std::collections::{BinaryHeap, VecDeque};
 use std::ffi::{c_void, OsString};
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -147,17 +146,19 @@ impl TimerWheel {
             .name("gpui-android-timer".to_string())
             .spawn(move || loop {
                 let mut heap = timer_wheel.heap.lock();
-                let Some(next) = heap.peek() else {
+                let Some(deadline) = heap.peek().map(|next| next.deadline) else {
                     timer_wheel.cvar.wait(&mut heap);
                     continue;
                 };
                 let now = Instant::now();
-                if now >= next.deadline {
+                if now >= deadline {
                     let entry = heap.pop().expect("peeked entry must exist");
                     drop(heap);
-                    pool.spawn(Box::new(move || entry.runnable.run()));
+                    pool.spawn(Box::new(move || {
+                        let _ = entry.runnable.run();
+                    }));
                 } else {
-                    timer_wheel.cvar.wait_until(&mut heap, next.deadline);
+                    timer_wheel.cvar.wait_until(&mut heap, deadline);
                 }
             });
         wheel
@@ -213,7 +214,9 @@ impl gpui::PlatformDispatcher for AndroidDispatcher {
     }
 
     fn dispatch(&self, runnable: RunnableVariant, _priority: Priority) {
-        self.worker_pool.spawn(Box::new(move || runnable.run()));
+        self.worker_pool.spawn(Box::new(move || {
+            let _ = runnable.run();
+        }));
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
@@ -548,7 +551,7 @@ impl PlatformWindow for AndroidWindowHandle {
         state
             .renderer
             .as_ref()
-            .map(|r| r.sprite_atlas().clone())
+            .map(|r| Arc::clone(r.sprite_atlas()) as Arc<dyn PlatformAtlas>)
             .unwrap_or_else(|| Arc::clone(&state.fallback_atlas))
     }
 

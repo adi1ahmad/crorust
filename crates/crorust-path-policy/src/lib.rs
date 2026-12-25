@@ -253,36 +253,66 @@ pub fn resolve_contained_path(
     rel_target: &Path,
     hops: &mut usize,
 ) -> Result<PathBuf, PathPolicyError> {
+    let empty = std::collections::HashMap::new();
+    resolve_contained_path_with_virtual_links(canonical_root, start_dir, rel_target, hops, &empty)
+}
+
+/// Resolves `start_dir` + `rel_target` step by step, following both virtual
+/// links (for platforms/phases where symlinks are not materialized on disk)
+/// and existing on-disk symlinks (up to `MAX_SYMLINK_HOPS`) before applying
+/// `..` so chained symlinks and loops cannot bypass containment.
+pub fn resolve_contained_path_with_virtual_links(
+    canonical_root: &Path,
+    start_dir: &Path,
+    rel_target: &Path,
+    hops: &mut usize,
+    virtual_links: &std::collections::HashMap<PathBuf, PathBuf>,
+) -> Result<PathBuf, PathPolicyError> {
     let mut current = start_dir.to_path_buf();
     for comp in rel_target.components() {
         match comp {
             Component::CurDir => {}
             Component::Normal(seg) => {
                 current.push(seg);
-                if let Ok(meta) = std::fs::symlink_metadata(&current) {
+                let link_dest = if let Some(target) = virtual_links.get(&current) {
+                    Some(target.clone())
+                } else if let Ok(meta) = std::fs::symlink_metadata(&current) {
                     if meta.file_type().is_symlink() {
-                        *hops += 1;
-                        if *hops > MAX_SYMLINK_HOPS {
-                            return Err(PathPolicyError::SymlinkLoop {
-                                path: current,
-                                max_hops: MAX_SYMLINK_HOPS,
-                            });
-                        }
-                        let link_dest =
-                            std::fs::read_link(&current).map_err(|source| PathPolicyError::Io {
+                        Some(std::fs::read_link(&current).map_err(|source| {
+                            PathPolicyError::Io {
                                 path: current.clone(),
                                 source,
-                            })?;
-                        if link_dest.is_absolute() {
-                            return Err(PathPolicyError::AbsoluteChainedSymlink {
-                                link: current,
-                                target: link_dest,
-                            });
-                        }
-                        let parent = current.parent().unwrap_or(canonical_root).to_path_buf();
-                        current =
-                            resolve_contained_path(canonical_root, &parent, &link_dest, hops)?;
+                            }
+                        })?)
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+
+                if let Some(link_dest) = link_dest {
+                    *hops += 1;
+                    if *hops > MAX_SYMLINK_HOPS {
+                        return Err(PathPolicyError::SymlinkLoop {
+                            path: current,
+                            max_hops: MAX_SYMLINK_HOPS,
+                        });
+                    }
+                    if link_dest.is_absolute() {
+                        return Err(PathPolicyError::AbsoluteChainedSymlink {
+                            link: current,
+                            target: link_dest,
+                        });
+                    }
+                    let parent = current.parent().unwrap_or(canonical_root).to_path_buf();
+                    current = resolve_contained_path_with_virtual_links(
+                        canonical_root,
+                        &parent,
+                        &link_dest,
+                        hops,
+                        virtual_links,
+                    )?;
                 }
             }
             Component::ParentDir => {
