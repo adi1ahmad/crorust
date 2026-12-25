@@ -555,6 +555,11 @@ fn test_authenticode_uses_rsa_encryption_oid_and_rejects_parent_pkcs1_arc() -> R
     let info: rasn_cms::ContentInfo = rasn::der::decode(&p7x[4..]).unwrap();
     let mut signed_data: rasn_cms::pkcs7_compat::SignedData =
         rasn::der::decode(info.content.as_bytes()).unwrap();
+    assert_eq!(
+        signed_data.version,
+        rasn::types::Integer::from(1),
+        "AppxSignature.p7x PKCS#7 SignedData.version must be 1 for Windows AppxSip.dll / MakeAppx"
+    );
     let mut signer = signed_data
         .signer_infos
         .to_vec()

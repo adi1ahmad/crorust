@@ -199,8 +199,11 @@ impl<'a> CmsSignedDataBuilder<'a> {
 
         // 9. Assemble SignedData:
         let mut sd_body = Vec::new();
-        // RFC 5652 §5.1: SignedData.version MUST be 3 when eContentType != id-data
-        let version_byte: u8 = if self.content_type_oid == OID_ID_DATA {
+        // RFC 5652 §5.1: SignedData.version MUST be 3 when eContentType != id-data.
+        // Exception: PKCS#7 v1.5 (RFC 2315, AttachedPkcs7RawAny) used by Windows Authenticode /
+        // MSIX AppxSignature.p7x MUST use version 1 (CMSG_SIGNED_DATA_PKCS_1_5_VERSION); Windows
+        // Crypt32 / AppxSip.dll / MakeAppx reject version 3 with 0x80092009 (CRYPT_E_NOT_FOUND).
+        let version_byte: u8 = if legacy_pkcs7_null || self.content_type_oid == OID_ID_DATA {
             1
         } else {
             3
@@ -1140,6 +1143,18 @@ mod tests {
             }
             .build_der(None)?;
             verify_cms_signed_data(&pkcs7_der, None)?;
+            // PKCS#7 v1.5 Authenticode SignedData.version MUST be 1 for Windows Crypt32 / MakeAppx.
+            let ci_body = strip_der_tlv_header(&pkcs7_der)?;
+            let (_, ci_rest) = split_next_der_tlv(ci_body)?;
+            let (exp0, _) = split_next_der_tlv(ci_rest)?;
+            let sd_tlv = strip_der_tlv_header(exp0)?;
+            let sd_body = strip_der_tlv_header(sd_tlv)?;
+            let (ver_tlv, _) = split_next_der_tlv(sd_body)?;
+            assert_eq!(
+                ver_tlv,
+                &[0x02, 0x01, 0x01],
+                "AttachedPkcs7RawAny SignedData.version must be 1 for Windows Authenticode"
+            );
         }
 
         // 4. Verify RFC 5758 §3.2: ECDSA signatureAlgorithm has NO NULL parameter (only OID)

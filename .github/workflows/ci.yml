@@ -303,7 +303,7 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
-          arguments: --all-features check
+          arguments: --all-features
 
       - name: Security advisory audit (cargo-audit)
         if: needs.changes.outputs.code == 'true'
@@ -380,7 +380,8 @@ jobs:
   tier1-tests-macos:
     name: "Tier 1: Tests (${{ needs.resolve-macos-runner.outputs.runner }})"
     needs: [changes, resolve-macos-runner]
-    if: needs.changes.outputs.code == 'true'
+    # !cancelled() prevents GitHub Actions' implicit success() from skipping this job when probe-macos-15 is skipped.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.resolve-macos-runner.result == 'success' && needs.changes.outputs.code == 'true' }}
     runs-on: ${{ needs.resolve-macos-runner.outputs.runner }}
     timeout-minutes: 25
     steps:
@@ -483,7 +484,7 @@ jobs:
   tier2-build-cli-macos:
     name: "Tier 2: Build CLI (${{ needs.resolve-macos-runner.outputs.runner }})"
     needs: [changes, resolve-macos-runner, tier1-tests-macos]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.resolve-macos-runner.result == 'success' && needs.tier1-tests-macos.result == 'success' && needs.changes.outputs.code == 'true' }}
     runs-on: ${{ needs.resolve-macos-runner.outputs.runner }}
     timeout-minutes: 35
     steps:
@@ -543,7 +544,7 @@ jobs:
   tier3-scaffolding-smoke-test-macos:
     name: "Tier 3: Scaffolding E2E Smoke Test (${{ needs.resolve-macos-runner.outputs.runner }})"
     needs: [changes, resolve-macos-runner, tier2-build-cli-macos]
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.resolve-macos-runner.result == 'success' && needs.tier2-build-cli-macos.result == 'success' && needs.changes.outputs.code == 'true' }}
     runs-on: ${{ needs.resolve-macos-runner.outputs.runner }}
     timeout-minutes: 25
     steps:
@@ -647,6 +648,7 @@ jobs:
   tier4-dogfood-macos:
     name: "Tier 4: Build (${{ needs.resolve-macos-runner.outputs.runner }} -> ${{ matrix.target-platform }}-${{ matrix.target-arch }})"
     needs: [changes, resolve-macos-runner, tier2-build-cli-macos]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.resolve-macos-runner.result == 'success' && needs.tier2-build-cli-macos.result == 'success' && needs.changes.outputs.code == 'true' }}
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -806,6 +808,7 @@ jobs:
   tier4_5-verify-linux-and-android-via-macos:
     name: "Tier 4.5: Native Verification (Linux AppImage + Android APK/AAB, via macos-arm64)"
     needs: [tier4-dogfood-macos]
+    if: ${{ !cancelled() && needs.tier4-dogfood-macos.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -854,6 +857,7 @@ jobs:
   tier4_5-verify-web-via-macos:
     name: "Tier 4.5: Native Verification (Web WASM + Chromium, via macos-arm64)"
     needs: [tier4-dogfood-macos]
+    if: ${{ !cancelled() && needs.tier4-dogfood-macos.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -903,6 +907,7 @@ jobs:
   tier4_5-verify-windows-via-macos:
     name: "Tier 4.5: Native Verification (Windows MSIX, via macos-arm64)"
     needs: [tier4-dogfood-macos]
+    if: ${{ !cancelled() && needs.tier4-dogfood-macos.result == 'success' }}
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -919,6 +924,7 @@ jobs:
   tier4_5-verify-apple-via-linux:
     name: "Tier 4.5: Native Verification (macOS/iOS Bundles, via linux-x64)"
     needs: [changes, resolve-macos-runner, tier4-dogfood-linux]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.resolve-macos-runner.result == 'success' && needs.tier4-dogfood-linux.result == 'success' }}
     runs-on: ${{ needs.resolve-macos-runner.outputs.runner }}
     timeout-minutes: 20
     steps:
@@ -935,6 +941,7 @@ jobs:
   tier4_5-verify-apple-via-windows:
     name: "Tier 4.5: Native Verification (macOS/iOS Bundles, via windows-x64)"
     needs: [changes, resolve-macos-runner, tier4-dogfood-windows]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.resolve-macos-runner.result == 'success' && needs.tier4-dogfood-windows.result == 'success' }}
     runs-on: ${{ needs.resolve-macos-runner.outputs.runner }}
     timeout-minutes: 20
     steps:
@@ -951,6 +958,7 @@ jobs:
   tier4_5-verify-apple-via-macos:
     name: "Tier 4.5: Native Verification (macOS/iOS Bundles, via macos-arm64)"
     needs: [changes, resolve-macos-runner, tier4-dogfood-macos]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.resolve-macos-runner.result == 'success' && needs.tier4-dogfood-macos.result == 'success' }}
     runs-on: ${{ needs.resolve-macos-runner.outputs.runner }}
     timeout-minutes: 20
     steps:

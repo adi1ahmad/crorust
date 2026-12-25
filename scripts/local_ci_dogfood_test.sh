@@ -267,6 +267,9 @@ run_doctor() {
     check_single_tool "File Utility" "file" "true" || all_good=false
     check_single_tool "Unzip Archive Tool" "unzip" "true" || all_good=false
     check_single_tool "Trunk (Web Bundler)" "trunk" "false" || true
+    check_single_tool "cargo-deny (Supply-Chain Check)" "cargo-deny" "false" || true
+    check_single_tool "cargo-audit (RustSec Audit)" "cargo-audit" "false" || true
+    check_single_tool "actionlint (Workflow Linter)" "actionlint" "false" || true
     if [ "$HOST_OS" = "linux" ]; then
         check_single_tool "Xvfb Headless Display" "xvfb-run" "false" || true
     fi
@@ -521,6 +524,142 @@ run_tier1() {
 
     run_step "T1" "Unit-test CI log analyzer script" \
         python3 -m unittest "${WORKSPACE_ROOT}/scripts/tests/test_analyze_ci_log.py"
+
+    run_step "T1" "Validate GitHub Actions workflow YAML & action inputs" \
+        python3 - <<'PY'
+import glob, sys, yaml
+
+errors = []
+for path in sorted(glob.glob(".github/workflows/*.yml")):
+    with open(path, "r", encoding="utf-8") as f:
+        doc = yaml.safe_load(f)
+    jobs = (doc or {}).get("jobs", {})
+    for job_id, job in jobs.items():
+        for step in (job or {}).get("steps", []):
+            uses = (step or {}).get("uses", "")
+            if uses.startswith("EmbarkStudios/cargo-deny-action"):
+                args = str((step.get("with") or {}).get("arguments", ""))
+                if "check" in args.split():
+                    errors.append(f"{path} job '{job_id}': cargo-deny-action 'arguments' must not include 'check' (command defaults to 'check')")
+if errors:
+    for e in errors:
+        print(f"FAIL: {e}", file=sys.stderr)
+    sys.exit(1)
+print("OK: GitHub Actions workflow YAML & cargo-deny-action inputs validated")
+PY
+
+    if command -v actionlint >/dev/null 2>&1; then
+        run_step "T1" "Lint GitHub Actions workflows (actionlint)" \
+            actionlint "${WORKSPACE_ROOT}"/.github/workflows/*.yml
+    else
+        log_warn "actionlint not installed; skipping deep GitHub Actions expression lint."
+    fi
+
+    run_step "T1" "Verify RUST_NIGHTLY parity with templates/crorust.ruxt/rust-toolchain.toml" \
+        bash -c '
+            set -euo pipefail
+            CI_NIGHTLY="$(grep -E "^  RUST_NIGHTLY:" .github/workflows/ci.yml | sed -E "s/.*RUST_NIGHTLY:[[:space:]]*([^[:space:]#]+).*/\1/")"
+            PINNED="$(grep -E "^channel[[:space:]]*=" templates/crorust.ruxt/rust-toolchain.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"
+            if [[ "$PINNED" != "$CI_NIGHTLY" ]]; then
+                echo "FAIL: ci.yml RUST_NIGHTLY ($CI_NIGHTLY) != templates/crorust.ruxt/rust-toolchain.toml ($PINNED)" >&2
+                exit 1
+            fi
+            echo "OK: RUST_NIGHTLY parity verified ($PINNED)"
+        '
+
+    run_step "T1" "Verify crates.io package includes template.tar.zst and all 7 template manifests" \
+        bash -c '
+            set -euo pipefail
+            PKG_LIST="$(cargo package --list --allow-dirty -p crorust)"
+            echo "$PKG_LIST" | grep -qx "assets/template.tar.zst"
+            for id in bevy dioxus gpui iced minimal showcase slint; do
+                echo "$PKG_LIST" | grep -qx "assets/template_manifests/${id}.toml"
+            done
+        '
+
+    run_step "T1" "Verify Cargo.lock hygiene (zero EOL / forbidden crates)" \
+        python3 - <<'PY'
+import sys, tomllib
+with open("Cargo.lock", "rb") as f:
+    lock = tomllib.load(f)
+pkgs = [(p["name"], p["version"]) for p in lock.get("package", [])]
+forbidden_names = {
+    "apple-codesign", "apple-dmg", "x509-certificate", "app-store-connect",
+    "fatfs", "gpt", "md5", "rsa",
+}
+forbidden_prefixes = ("aws-sdk-",)
+forbidden_major_minor = {
+    "reqwest": ("0.11.",),
+    "hyper": ("0.14.",),
+    "ring": ("0.16.",),
+    "rustls": ("0.20.", "0.21."),
+}
+violations = []
+for name, ver in pkgs:
+    if name in forbidden_names or name.startswith(forbidden_prefixes):
+        violations.append(f"{name} {ver}")
+    for prefix in forbidden_major_minor.get(name, ()):
+        if ver.startswith(prefix):
+            violations.append(f"{name} {ver}")
+if violations:
+    print("FAIL: Forbidden/EOL crates found in Cargo.lock:", file=sys.stderr)
+    for v in sorted(set(violations)):
+        print(f"  - {v}", file=sys.stderr)
+    sys.exit(1)
+print(f"OK: Cargo.lock hygiene verified ({len(pkgs)} packages, 0 violations)")
+PY
+
+    run_step "T1" "Verify workspace publish metadata (cargo publish --dry-run)" \
+        bash -c "set -euo pipefail; rm -rf '${WORKSPACE_ROOT}/.cache/target/publish-verify'; CARGO_TARGET_DIR='${WORKSPACE_ROOT}/.cache/target/publish-verify' cargo publish --workspace --dry-run --locked --allow-dirty"
+
+    run_step "T1" "Clippy --no-default-features (crorust, crorust-common, crorust-windows)" \
+        cargo clippy -p crorust -p crorust-common -p crorust-windows --no-default-features --locked -- -D warnings
+
+    run_step "T1" "Rustdoc --no-default-features (-D broken_intra_doc_links)" \
+        env RUSTDOCFLAGS="--html-in-header docs/mermaid-header.html -D warnings -D rustdoc::broken_intra_doc_links" \
+        cargo doc -p crorust --no-deps --no-default-features --locked
+
+    run_step "T1" "Check fuzz crate (fuzz/Cargo.toml)" \
+        cargo check --manifest-path "${WORKSPACE_ROOT}/fuzz/Cargo.toml" --locked
+
+    if command -v cargo-deny >/dev/null 2>&1; then
+        run_step "T1" "Supply-chain license & advisory check (cargo-deny)" \
+            cargo deny --all-features check
+    else
+        log_fail "cargo-deny is required for Tier 1 CI parity. Install with: cargo install --locked cargo-deny"
+        return 1
+    fi
+
+    if command -v cargo-audit >/dev/null 2>&1; then
+        run_step "T1" "Security advisory audit (cargo-audit across all lockfiles)" \
+            bash -c '
+                set -euo pipefail
+                cargo audit --deny unsound --deny yanked -f Cargo.lock
+                cargo audit --deny unsound --deny yanked -f fuzz/Cargo.lock
+                cargo audit --deny unsound --deny yanked -f templates/crorust.ruxt/Cargo.lock
+            '
+    else
+        log_fail "cargo-audit is required for Tier 1 CI parity. Install with: cargo install --locked cargo-audit"
+        return 1
+    fi
+
+    if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q "^1\.90"; then
+        run_step "T1" "MSRV 1.90 workspace check" \
+            cargo +1.90 check --workspace --all-targets --all-features --locked
+    else
+        log_warn "Rust 1.90 toolchain not installed; skipping MSRV 1.90 check (run 'rustup toolchain install 1.90')."
+    fi
+
+    if command -v nix >/dev/null 2>&1; then
+        run_step "T1" "Nix flake & legacy expression check" \
+            bash -c '
+                set -euo pipefail
+                nix flake check --no-build --all-systems
+                nix-instantiate --parse shell.nix default.nix nix/package.nix nix/wrapper.nix >/dev/null
+            '
+    else
+        log_warn "nix not installed; skipping Nix flake check."
+    fi
 }
 
 # ------------------------------------------------------------------------------
