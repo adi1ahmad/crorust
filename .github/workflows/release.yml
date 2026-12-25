@@ -31,8 +31,12 @@ jobs:
           RUNNER="${VAR_RUNNER:-macos-15}"
           case "${RUNNER}" in
             macos-15|macos-26) ;;
+            disabled|none|off|false)
+              echo "Notice: vars.MACOS_RUNNER is '${RUNNER}', but release builds require a macOS runner; falling back to 'macos-15'."
+              RUNNER="macos-15"
+              ;;
             *)
-              echo "FAIL: Unsupported macOS runner '${RUNNER}'. Allowed: macos-15, macos-26." >&2
+              echo "FAIL: Unsupported macOS runner '${RUNNER}'. Allowed: macos-15, macos-26, disabled." >&2
               exit 1
               ;;
           esac

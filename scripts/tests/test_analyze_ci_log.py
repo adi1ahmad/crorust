@@ -44,6 +44,19 @@ class AnalyzerTests(unittest.TestCase):
         self.assertEqual(e["category"], "Cancelled / timeout")
         self.assertEqual(e["failing_step"], "Build")
 
+    def test_runner_starvation_is_diagnosed_distinctly_from_build_timeout(self):
+        jobs = parse([
+            line(
+                "Tier 1: Tests (macos-15)",
+                "Set up job",
+                10,
+                "##[error]The job was not acquired by Runner of type hosted even after multiple attempts",
+            ),
+        ])
+        e = analyze.build(jobs, 10)[0]
+        self.assertEqual(e["status"], "failure")
+        self.assertEqual(e["category"], "Runner unavailable (capacity shortage)")
+
     def test_cc_rs_missing_tool_names_the_tool(self):
         jobs = parse([
             line("Tier 4: X", "UNKNOWN STEP", 1, "##[group]Run ./bin/crorust build"),

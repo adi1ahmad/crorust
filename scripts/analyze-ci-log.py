@@ -23,6 +23,9 @@ TS = re.compile(r"^\ufeff?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z ?(.*)$")
 
 # (regex on the cleaned failure window, category, advice). First match wins.
 DIAGNOSES = [
+    (r"The job was not acquired by Runner|no runner matching the specified labels|Waiting for a runner to pick up this job",
+     "Runner unavailable (capacity shortage)",
+     "GitHub Actions could not allocate a hosted runner (common during macOS runner shortages). Set repo variable MACOS_RUNNER=disabled or MACOS_RUNNER=macos-26 until capacity recovers."),
     (r"The operation was canceled|The run was canceled|exceeded the maximum execution time",
      "Cancelled / timeout",
      "Usually `timeout-minutes` was reached or the run was superseded. Check job duration against the limit; a cold cache is the common reason for slow builds."),
