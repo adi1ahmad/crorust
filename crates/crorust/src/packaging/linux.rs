@@ -1,31 +1,41 @@
-use super::{Deliverable, DeliverableKind, PackagingContext, PackagingOutput, PlatformPackager};
+use super::{
+    Deliverable, DeliverableKind, PackagingContext, PackagingOutput, PackagingReport,
+    PackagingRequest, PlatformPackager,
+};
 use crate::cargo::CompilationCrateKind;
 use crate::core::env::SessionExecutionContext;
+use crate::core::plan::SigningMaterial;
 use crate::core::target::{PackageFormat, TargetPlatform};
 use crate::packaging_cache::{IncrementalDecision, PackagingStamp};
 use anyhow::{Context, Result};
-use crorust_linux::{AppImageContainerBuilder, AppImageOptions};
+use crorust_linux::{
+    assemble_linux_package_with_options, AppImageOptions, LinuxPackageOptions, LinuxPackageSpec,
+};
 use std::path::{Path, PathBuf};
 
-/// Marker written into a fully populated `.AppDir` so incremental builds can trust the
-/// directory layout without re-deriving it from individual files.
-const APPDIR_SENTINEL: &str = ".appdir.complete";
+/// Marker written next to `<app>.AppDir` (`arch_dir/.<app>.appdir.complete`) so incremental
+/// builds can trust the directory layout without leaking a sentinel file into SquashFS.
+fn appdir_sentinel_path(arch_dir: &Path, app_name: &str) -> PathBuf {
+    arch_dir.join(format!(".{app_name}.appdir.complete"))
+}
 
-fn is_appdir_complete(appdir: &Path, app_name: &str) -> bool {
-    appdir.join(APPDIR_SENTINEL).is_file()
+fn is_appdir_complete(arch_dir: &Path, appdir: &Path, app_name: &str) -> bool {
+    appdir_sentinel_path(arch_dir, app_name).is_file()
         && appdir.join("AppRun").exists()
         && appdir.join(format!("{app_name}.desktop")).is_file()
 }
 
 /// A `FastPathBinaryOnly` decision is only valid when the existing `.AppDir` still has its
-/// complete layout (AppRun, desktop entry, and completion sentinel). Otherwise fall back to a
-/// full rebuild so deleted or partially populated AppDirs are recreated.
+/// complete layout (AppRun, desktop entry, and sibling completion sentinel). Otherwise fall
+/// back to a full rebuild so deleted or partially populated AppDirs are recreated.
 fn downgrade_fast_path_if_appdir_incomplete(
     decision: IncrementalDecision,
+    arch_dir: &Path,
     appdir: &Path,
     app_name: &str,
 ) -> IncrementalDecision {
-    if decision == IncrementalDecision::FastPathBinaryOnly && !is_appdir_complete(appdir, app_name)
+    if decision == IncrementalDecision::FastPathBinaryOnly
+        && !is_appdir_complete(arch_dir, appdir, app_name)
     {
         IncrementalDecision::FullRebuild
     } else {
@@ -60,6 +70,10 @@ impl LinuxPackager {
             "libstdc++.so.6",
             "ld-linux-x86-64.so.2",
             "ld-linux-aarch64.so.1",
+            "ld-musl-x86_64.so.1",
+            "ld-musl-aarch64.so.1",
+            "libc.musl-x86_64.so.1",
+            "libc.musl-aarch64.so.1",
             "linux-vdso.so.1",
         ]
         .into_iter()
@@ -88,15 +102,29 @@ impl LinuxPackager {
         shared_lib_paths
     }
 
+    fn arch_paths(
+        env: &SessionExecutionContext,
+        ctx: &PackagingContext,
+        target: crate::core::target::TargetCompilationUnit,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
+        let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
+            env.build_target().package_format(),
+        ));
+        let out_path = if env.build_target().package_format() == PackageFormat::Appimage {
+            arch_dir.join(format!("{}.AppImage", env.app_name()))
+        } else {
+            arch_dir.join(format!("{}.AppDir", env.app_name()))
+        };
+        (arch_dir, stamp_path, out_path)
+    }
+
     fn compute_arch_incremental(
         env: &SessionExecutionContext,
         ctx: &PackagingContext,
         target: crate::core::target::TargetCompilationUnit,
     ) -> Result<(IncrementalDecision, PackagingStamp, PathBuf)> {
-        let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
-        let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
-            env.build_target().package_format(),
-        ));
+        let (arch_dir, stamp_path, _) = Self::arch_paths(env, ctx, target);
 
         let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
         let cdylib = if ctx.has_cdylib {
@@ -118,7 +146,7 @@ impl LinuxPackager {
 
         let prev_stamp = PackagingStamp::load(&stamp_path);
         let project_assets = env.project_root_dir().join("assets");
-        let asset_dirs: Vec<std::path::PathBuf> = if project_assets.is_dir() {
+        let asset_dirs: Vec<PathBuf> = if project_assets.is_dir() {
             vec![project_assets]
         } else {
             Vec::new()
@@ -133,7 +161,8 @@ impl LinuxPackager {
         )?;
         let decision = current_stamp.evaluate(prev_stamp.as_ref(), &out_artifact);
         let appdir = arch_dir.join(format!("{}.AppDir", env.app_name()));
-        let decision = downgrade_fast_path_if_appdir_incomplete(decision, &appdir, env.app_name());
+        let decision =
+            downgrade_fast_path_if_appdir_incomplete(decision, &arch_dir, &appdir, env.app_name());
         Ok((decision, current_stamp, stamp_path))
     }
 }
@@ -154,6 +183,11 @@ impl PlatformPackager for LinuxPackager {
     ) -> Result<(IncrementalDecision, PackagingStamp)> {
         let targets: Vec<_> = env.build_target().iter_compile_targets().collect();
         anyhow::ensure!(!targets.is_empty(), "No Linux compile target configured");
+
+        if targets.len() == 1 {
+            let (decision, stamp, _) = Self::compute_arch_incremental(env, ctx, targets[0])?;
+            return Ok((decision, stamp));
+        }
 
         let mut all_skip = true;
         let mut first_stamp = None;
@@ -178,27 +212,63 @@ impl PlatformPackager for LinuxPackager {
         &self,
         env: &SessionExecutionContext,
         ctx: &PackagingContext,
-        _decision: IncrementalDecision,
-        _stamp: PackagingStamp,
+        decision: IncrementalDecision,
+        stamp: PackagingStamp,
+    ) -> Result<PackagingOutput> {
+        self.package_with_request(env, ctx, decision, stamp, None)
+    }
+
+    fn package_with_request(
+        &self,
+        env: &SessionExecutionContext,
+        ctx: &PackagingContext,
+        decision: IncrementalDecision,
+        stamp: PackagingStamp,
+        request: Option<&PackagingRequest<'_>>,
     ) -> Result<PackagingOutput> {
         let targets: Vec<_> = env.build_target().iter_compile_targets().collect();
         anyhow::ensure!(!targets.is_empty(), "No Linux compile target configured");
+        let single_target = targets.len() == 1;
+
+        let owned_signing;
+        let signing = match request {
+            Some(req) => req.signing,
+            None => {
+                owned_signing = SigningMaterial::from_build_target(env.build_target());
+                &owned_signing
+            }
+        };
+
+        let signing_timestamp = std::env::var("SOURCE_DATE_EPOCH")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        let preserve_squashfs = std::env::var_os("CRORUST_PRESERVE_SQUASHFS").is_some();
+        let appdir_only = env.build_target().package_format() == PackageFormat::Appdir;
 
         let mut primary_artifact: Option<PathBuf> = None;
         let mut auxiliary_artifacts: Vec<PathBuf> = Vec::new();
-        let mut deliverables: Vec<Deliverable> = Vec::new();
+        let mut report = PackagingReport::new();
 
         for (idx, target) in targets.into_iter().enumerate() {
-            let (decision, stamp, stamp_path) = Self::compute_arch_incremental(env, ctx, target)?;
-            let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
+            let (arch_dir, stamp_path, out_path) = Self::arch_paths(env, ctx, target);
+            let (arch_decision, arch_stamp) = if single_target {
+                (decision, stamp.clone())
+            } else {
+                let (d, s, _) = Self::compute_arch_incremental(env, ctx, target)?;
+                (d, s)
+            };
             std::fs::create_dir_all(&arch_dir)?;
 
-            let artifact = if decision == IncrementalDecision::SkipAll {
-                if env.build_target().package_format() == PackageFormat::Appimage {
-                    arch_dir.join(format!("{}.AppImage", env.app_name()))
-                } else {
-                    arch_dir.join(format!("{}.AppDir", env.app_name()))
-                }
+            let is_primary = idx == 0;
+            let kind = if is_primary {
+                DeliverableKind::PrimaryPackage
+            } else {
+                DeliverableKind::Auxiliary
+            };
+
+            let artifact = if arch_decision == IncrementalDecision::SkipAll {
+                report.push_deliverable(Deliverable::from_path(out_path.clone(), kind, is_primary));
+                out_path
             } else {
                 let main =
                     env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
@@ -212,106 +282,67 @@ impl PlatformPackager for LinuxPackager {
                     None
                 };
                 let shared_lib_paths = Self::resolve_shared_libs(&main, cdylib.as_deref());
+                let shared_lib_refs: Vec<&Path> =
+                    shared_lib_paths.iter().map(PathBuf::as_path).collect();
                 let project_assets = env.project_root_dir().join("assets");
+                let assets_dir = project_assets.is_dir().then_some(project_assets.as_path());
 
-                let mut appimage = if decision == IncrementalDecision::FastPathBinaryOnly {
-                    AppImageContainerBuilder::open_or_new(
-                        &arch_dir,
-                        env.app_name().to_string(),
-                        target.target_arch().to_string(),
-                    )?
-                } else {
-                    let app = AppImageContainerBuilder::new(
-                        &arch_dir,
-                        env.app_name().to_string(),
-                        target.target_arch().to_string(),
-                    )?;
-                    app.configure_apprun_entrypoint()?;
-                    app.generate_desktop_file()?;
-                    if let Some(icon) = env.app_icon_path() {
-                        app.install_icon(icon)?;
-                    }
-                    if project_assets.is_dir() {
-                        app.install_directory(&project_assets, Path::new("assets"))?;
-                    }
-                    app
-                };
-
-                appimage.install_file(&main, Path::new(env.app_name()))?;
-
-                let mut bundled_shared_libs = false;
-                for so_path in &shared_lib_paths {
-                    let fname = so_path
-                        .file_name()
-                        .context("Resolved Linux shared library path has no file name")?;
-                    appimage.install_file(so_path, &Path::new("usr").join("lib").join(fname))?;
-                    bundled_shared_libs = true;
-                }
-
-                if bundled_shared_libs {
-                    appimage.configure_apprun_wrapper()?;
-                } else if decision == IncrementalDecision::FastPathBinaryOnly {
-                    let stale_lib_dir = appimage.bundle_appdir().join("usr").join("lib");
-                    if stale_lib_dir.exists() {
-                        let _ = std::fs::remove_dir_all(&stale_lib_dir);
-                    }
-                    appimage.configure_apprun_entrypoint()?;
-                }
-
-                if decision == IncrementalDecision::FullRebuild {
-                    let appdir = appimage.bundle_appdir();
-                    std::fs::write(appdir.join(APPDIR_SENTINEL), b"ok").with_context(|| {
-                        format!(
-                            "Failed writing Linux AppDir completion sentinel in `{}`",
-                            appdir.display()
-                        )
-                    })?;
-                    let lock_name = format!("appdir-{}", env.app_name());
-                    crorust_common::with_file_lock(&arch_dir, &lock_name, || {
-                        appimage.commit_staged()
-                    })?;
-                }
-
-                let out_path = if env.build_target().package_format() == PackageFormat::Appimage {
-                    let out = arch_dir.join(format!("{}.AppImage", env.app_name()));
-                    let backend = env
-                        .build_target()
-                        .target_squashfs_backend()
-                        .or(env
-                            .manifest_config()
-                            .linux_platform_config()
-                            .squashfs_backend)
-                        .unwrap_or_default();
-                    let compression = env
+                let backend = env
+                    .build_target()
+                    .target_squashfs_backend()
+                    .or(env
                         .manifest_config()
                         .linux_platform_config()
-                        .compression
-                        .unwrap_or_default();
-                    let options = AppImageOptions {
-                        backend,
-                        compression,
-                    };
-                    appimage.build_with_options(
-                        &out,
-                        env.build_target().target_signer().cloned(),
-                        &options,
-                    )?;
-                    out
-                } else {
-                    arch_dir.join(format!("{}.AppDir", env.app_name()))
+                        .squashfs_backend)
+                    .unwrap_or_default();
+                let compression = env
+                    .manifest_config()
+                    .linux_platform_config()
+                    .compression
+                    .unwrap_or_default();
+                let appimage_opts = AppImageOptions {
+                    backend,
+                    compression,
+                    preserve_squashfs,
+                    signing_timestamp,
+                };
+                let arch_str = target.target_arch().to_string();
+
+                let spec = LinuxPackageSpec {
+                    application_name: env.app_name(),
+                    target_arch: &arch_str,
+                    binary_path: &main,
+                    icon_path: env.app_icon_path(),
+                    shared_libraries: &shared_lib_refs,
+                    desktop_file_content: None,
+                    output_path: &out_path,
+                    options: Some(appimage_opts),
+                    signing_identity: signing.identity.as_ref(),
+                };
+                let opts = LinuxPackageOptions {
+                    assets_dir,
+                    appdir_root: Some(&arch_dir),
+                    fast_path_binary_only: arch_decision == IncrementalDecision::FastPathBinaryOnly,
+                    appdir_only,
+                    preserve_squashfs,
+                    signing_timestamp,
                 };
 
-                stamp.save(&stamp_path)?;
-                out_path
+                let desc = assemble_linux_package_with_options(&spec, &opts)?;
+
+                let sentinel = appdir_sentinel_path(&arch_dir, env.app_name());
+                std::fs::write(&sentinel, b"ok").with_context(|| {
+                    format!(
+                        "Failed writing Linux AppDir completion sentinel at `{}`",
+                        sentinel.display()
+                    )
+                })?;
+
+                arch_stamp.save(&stamp_path)?;
+                report.push_descriptor(&desc, kind, is_primary);
+                desc.path
             };
 
-            let is_primary = idx == 0;
-            let kind = if is_primary {
-                DeliverableKind::PrimaryPackage
-            } else {
-                DeliverableKind::Auxiliary
-            };
-            deliverables.push(Deliverable::from_path(artifact.clone(), kind, is_primary));
             if is_primary {
                 primary_artifact = Some(artifact);
             } else {
@@ -319,12 +350,9 @@ impl PlatformPackager for LinuxPackager {
             }
         }
 
-        let mut output = PackagingOutput::single(primary_artifact.unwrap());
+        let mut output = PackagingOutput::single(primary_artifact.unwrap()).with_report(report);
         for aux in auxiliary_artifacts {
             output = output.with_auxiliary(aux);
-        }
-        for d in deliverables {
-            output = output.with_deliverable(d);
         }
         Ok(output)
     }
@@ -366,27 +394,18 @@ impl PlatformPackager for LinuxPackager {
             return Ok(());
         }
         if artifact.extension().and_then(|ext| ext.to_str()) == Some("AppImage") {
-            let mut file = std::fs::File::open(artifact).with_context(|| {
-                format!(
-                    "Failed opening AppImage `{}` for verification",
-                    artifact.display()
-                )
-            })?;
-            let mut magic = [0u8; 4];
-            std::io::Read::read_exact(&mut file, &mut magic).with_context(|| {
-                format!(
-                    "AppImage `{}` is truncated (fewer than 4 bytes)",
-                    artifact.display()
-                )
-            })?;
-            anyhow::ensure!(
-                &magic == b"\x7fELF",
-                "AppImage `{}` does not start with an ELF runtime stub",
-                artifact.display()
-            );
-            crorust_linux::appimage::verify_appimage_structure(artifact)?;
             if crorust_linux::appimage::appimage_has_embedded_signature(artifact)? {
-                crorust_linux::appimage::verify_appimage_integrity(artifact)?;
+                let report = crorust_linux::verify_appimage_authenticity(
+                    artifact,
+                    &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+                )?;
+                anyhow::ensure!(
+                    report.verified_integrity,
+                    "AppImage authenticity verification failed for {}",
+                    artifact.display()
+                );
+            } else {
+                crorust_linux::appimage::verify_appimage_structure(artifact)?;
             }
         }
         Ok(())
@@ -430,31 +449,34 @@ mod tests {
     fn test_incomplete_appdir_downgrades_fast_path_binary_only() {
         let tmp = tempfile::tempdir().unwrap();
         let app_name = "demo";
-        let appdir = tmp.path().join(format!("{app_name}.AppDir"));
+        let arch_dir = tmp.path();
+        let appdir = arch_dir.join(format!("{app_name}.AppDir"));
 
         // Missing AppDir entirely.
-        assert!(!is_appdir_complete(&appdir, app_name));
+        assert!(!is_appdir_complete(arch_dir, &appdir, app_name));
         assert_eq!(
             downgrade_fast_path_if_appdir_incomplete(
                 IncrementalDecision::FastPathBinaryOnly,
+                arch_dir,
                 &appdir,
                 app_name
             ),
             IncrementalDecision::FullRebuild
         );
 
-        // Populate a complete AppDir, then remove each required marker in turn.
+        // Populate a complete AppDir with sibling sentinel outside AppDir.
         std::fs::create_dir_all(&appdir).unwrap();
-        let sentinel = appdir.join(APPDIR_SENTINEL);
+        let sentinel = appdir_sentinel_path(arch_dir, app_name);
         let apprun = appdir.join("AppRun");
         let desktop = appdir.join(format!("{app_name}.desktop"));
         std::fs::write(&sentinel, b"ok").unwrap();
         std::fs::write(&apprun, b"#!/bin/sh\n").unwrap();
         std::fs::write(&desktop, b"[Desktop Entry]\n").unwrap();
-        assert!(is_appdir_complete(&appdir, app_name));
+        assert!(is_appdir_complete(arch_dir, &appdir, app_name));
         assert_eq!(
             downgrade_fast_path_if_appdir_incomplete(
                 IncrementalDecision::FastPathBinaryOnly,
+                arch_dir,
                 &appdir,
                 app_name
             ),
@@ -469,12 +491,13 @@ mod tests {
             let backup = path.with_extension("bak");
             std::fs::rename(path, &backup).unwrap();
             assert!(
-                !is_appdir_complete(&appdir, app_name),
+                !is_appdir_complete(arch_dir, &appdir, app_name),
                 "missing {label} must mark AppDir incomplete"
             );
             assert_eq!(
                 downgrade_fast_path_if_appdir_incomplete(
                     IncrementalDecision::FastPathBinaryOnly,
+                    arch_dir,
                     &appdir,
                     app_name
                 ),
@@ -488,6 +511,7 @@ mod tests {
         assert_eq!(
             downgrade_fast_path_if_appdir_incomplete(
                 IncrementalDecision::SkipAll,
+                arch_dir,
                 &tmp.path().join("missing"),
                 app_name
             ),

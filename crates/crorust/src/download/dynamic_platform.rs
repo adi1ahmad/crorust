@@ -7,6 +7,7 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const GOOGLE_REPO_XML_URL: &str = "https://dl.google.com/android/repository/repository2-1.xml";
@@ -29,10 +30,16 @@ pub struct PlatformResolutionCache {
 
 impl PlatformResolutionCache {
     pub fn load(path: &Path) -> Self {
-        if let Ok(content) = fs::read_to_string(path) {
-            toml::from_str(&content).unwrap_or_default()
-        } else {
-            Self::default()
+        match fs::read_to_string(path) {
+            Ok(content) => toml::from_str(&content).unwrap_or_else(|err| {
+                tracing::debug!(
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to parse cached dynamic platform TOML; ignoring stale cache"
+                );
+                Self::default()
+            }),
+            Err(_) => Self::default(),
         }
     }
 
@@ -112,9 +119,24 @@ impl<'a> GoogleSdkRepositoryClient<'a> {
                 )
             })?;
 
-        let xml_text = response.text().with_context(|| {
+        const MAX_REPO_XML_BYTES: usize = 16 * 1024 * 1024;
+        let mut xml_buf = Vec::new();
+        std::io::Read::take(response, (MAX_REPO_XML_BYTES + 1) as u64)
+            .read_to_end(&mut xml_buf)
+            .with_context(|| {
+                format!(
+                    "Failed to read repository manifest payload from {}",
+                    repo_url
+                )
+            })?;
+        anyhow::ensure!(
+            xml_buf.len() <= MAX_REPO_XML_BYTES,
+            "Repository manifest payload from {} exceeded 16 MiB safety limit",
+            repo_url
+        );
+        let xml_text = String::from_utf8(xml_buf).with_context(|| {
             format!(
-                "Failed to read repository manifest payload from {}",
+                "Repository manifest payload from {} is not valid UTF-8",
                 repo_url
             )
         })?;

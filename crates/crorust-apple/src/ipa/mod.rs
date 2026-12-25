@@ -1,5 +1,6 @@
 use crate::codesign::macho::is_macho_file;
 use anyhow::{Context, Result};
+use crorust_common::crypto::trust::{TrustPolicy, VerificationReport};
 use crorust_common::{ArchiveEntryOptions, BoundaryZipArchive};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -19,7 +20,7 @@ pub fn create_ipa(app_dir: &Path, out_ipa: &Path, app_name: &str) -> Result<()> 
         ),
         "Invalid IPA app_name `{app_name}`: must be a single normal path component without `.` or `..`"
     );
-    let executable_name = match read_bundle_executable(app_dir) {
+    let executable_name = match read_bundle_executable(app_dir)? {
         Some(name) => {
             crate::codesign::bundle::validate_bundle_executable_name(&name)?;
             name
@@ -45,7 +46,19 @@ pub fn create_ipa(app_dir: &Path, out_ipa: &Path, app_name: &str) -> Result<()> 
     }
     let exec_relpaths: Vec<&str> = exec_set.iter().map(String::as_str).collect();
 
-    let mut ipa = BoundaryZipArchive::new(out_ipa)?;
+    let parent = out_ipa.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("Failed creating IPA output directory {}", parent.display())
+        })?;
+        parent
+    };
+    let tmp = crorust_common::unique_temp_path(tmp_dir, ".ipa.tmp");
+    let mut guard = crorust_common::TempPathGuard::new(tmp.clone());
+
+    let mut ipa = BoundaryZipArchive::new(&tmp)?;
     let dest_in_zip = Path::new("Payload").join(format!("{base}.app"));
     ipa.add_directory_preserving_unix_metadata(
         app_dir,
@@ -60,18 +73,74 @@ pub fn create_ipa(app_dir: &Path, out_ipa: &Path, app_name: &str) -> Result<()> 
         )
     })?;
     ipa.finish()?;
+    crorust_common::atomic_replace_file(&tmp, out_ipa)?;
+    guard.disarm();
     Ok(())
 }
 
-fn read_bundle_executable(app_dir: &Path) -> Option<String> {
+/// Unpacks an `.ipa` archive into a bounded temporary directory and verifies the
+/// embedded `Payload/*.app` bundle signature and trust policy.
+pub fn verify_ipa_authenticity(
+    ipa_path: &Path,
+    policy: &TrustPolicy,
+) -> Result<VerificationReport> {
+    let tmp =
+        tempfile::tempdir().context("Failed creating temporary directory for IPA verification")?;
+    crorust_common::unpack_archive_stream_with_limits(
+        ipa_path,
+        tmp.path(),
+        0,
+        crorust_common::ArchiveExtractionLimits::DEFAULT,
+    )
+    .with_context(|| format!("Failed unpacking IPA archive `{}`", ipa_path.display()))?;
+
+    let payload_dir = tmp.path().join("Payload");
+    anyhow::ensure!(
+        payload_dir.is_dir(),
+        "IPA archive `{}` is missing required Payload/ directory",
+        ipa_path.display()
+    );
+
+    let mut app_dirs = Vec::new();
+    for entry in std::fs::read_dir(&payload_dir)
+        .with_context(|| format!("Failed reading Payload/ in {}", ipa_path.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() && path.extension().and_then(|e| e.to_str()) == Some("app") {
+            app_dirs.push(path);
+        }
+    }
+    anyhow::ensure!(
+        app_dirs.len() == 1,
+        "IPA archive `{}` must contain exactly one Payload/*.app bundle (found {})",
+        ipa_path.display(),
+        app_dirs.len()
+    );
+
+    let mut report = crate::codesign::verify_bundle(&app_dirs[0], policy)?;
+    report.artifact_path = ipa_path.to_path_buf();
+    Ok(report)
+}
+
+fn read_bundle_executable(app_dir: &Path) -> Result<Option<String>> {
     let plist_path = app_dir.join("Info.plist");
-    let value = plist::Value::from_file(plist_path).ok()?;
-    value
-        .as_dictionary()?
-        .get("CFBundleExecutable")?
-        .as_string()
+    let bytes = match std::fs::read(&plist_path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("Failed reading Info.plist at {}", plist_path.display()));
+        }
+    };
+    let value: plist::Value = plist::from_bytes(&bytes)
+        .with_context(|| format!("Failed parsing Info.plist at {}", plist_path.display()))?;
+    Ok(value
+        .as_dictionary()
+        .and_then(|d| d.get("CFBundleExecutable"))
+        .and_then(|v| v.as_string())
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(str::to_string))
 }
 
 #[cfg(test)]

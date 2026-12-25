@@ -224,22 +224,31 @@ impl YaaExtractor {
                 }
             }
 
-            let sanitized_target = rel_path.as_deref().and_then(|raw| {
-                let clean = raw.trim_start_matches("./").trim_start_matches('/');
-                if clean.is_empty()
-                    || Path::new(clean)
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    return None;
+            let sanitized_target = match rel_path.as_deref() {
+                Some(raw_path) => {
+                    let clean = crorust_path_policy::sanitize_relative_path(Path::new(raw_path))
+                        .map_err(|e| {
+                            anyhow::Error::new(PkgSecurityError(format!(
+                                "Unsafe YAA path `{raw_path}`: {e}"
+                            )))
+                        })?;
+                    if clean.as_os_str().is_empty() {
+                        None
+                    } else {
+                        let full = canonical_dest.join(clean);
+                        if !crorust_common::boundary_archive::is_path_contained(
+                            &full,
+                            &canonical_dest,
+                        ) {
+                            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                                "Unsafe YAA path `{raw_path}`: escapes destination root"
+                            ))));
+                        }
+                        Some(full)
+                    }
                 }
-                let full = canonical_dest.join(clean);
-                if crorust_common::boundary_archive::is_path_contained(&full, &canonical_dest) {
-                    Some(full)
-                } else {
-                    None
-                }
-            });
+                None => None,
+            };
 
             if let Some(target_path) = sanitized_target {
                 match entry_type {
@@ -413,12 +422,32 @@ impl YaaExtractor {
                     )?;
                     std::fs::create_dir_all(parent)?;
                 }
+                if !resolved_src.exists() {
+                    next_remaining.push((link_path, lnk_target));
+                    continue;
+                }
+                if resolved_src.is_dir()
+                    && crorust_common::symlink::is_descendant_of_source(&resolved_src, &link_path)?
+                {
+                    return Err(anyhow::Error::new(PkgSecurityError(format!(
+                        "Refusing ancestor-into-descendant YAA1 symlink directory copy `{}` -> `{}`",
+                        resolved_src.display(),
+                        link_path.display()
+                    ))));
+                }
+                let remaining_budget = tracker
+                    .remaining_total_bytes("YAA symlink copy")
+                    .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
+                let copied = measure_copy_bytes_within_budget(&resolved_src, remaining_budget)?;
                 match crorust_common::symlink::copy_symlink_entry(
                     &lnk_target,
                     &resolved_src,
                     &link_path,
                 ) {
                     Ok(()) => {
+                        tracker
+                            .record_bytes(copied, "YAA symlink copy")
+                            .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
                         created_links.push((lnk_target, link_path));
                         made_progress = true;
                     }
@@ -446,4 +475,40 @@ impl YaaExtractor {
 
         Ok(())
     }
+}
+
+fn measure_copy_bytes_within_budget(path: &Path, remaining_budget: u64) -> Result<u64> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_file() {
+        let len = meta.len();
+        if len > remaining_budget {
+            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                "YAA symlink copy fallback for '{}' ({len} bytes) exceeds remaining byte budget ({remaining_budget} bytes)",
+                path.display()
+            ))));
+        }
+        return Ok(len);
+    }
+    if meta.file_type().is_dir() {
+        let mut total: u64 = 0;
+        for entry in walkdir::WalkDir::new(path).follow_links(false) {
+            let entry = entry?;
+            if entry.file_type().is_file() {
+                let len = entry.metadata()?.len();
+                total = total.checked_add(len).ok_or_else(|| {
+                    anyhow::Error::new(PkgSecurityError(
+                        "YAA symlink copy fallback byte count overflow".into(),
+                    ))
+                })?;
+                if total > remaining_budget {
+                    return Err(anyhow::Error::new(PkgSecurityError(format!(
+                        "YAA symlink directory copy fallback for '{}' exceeds remaining byte budget ({remaining_budget} bytes)",
+                        path.display()
+                    ))));
+                }
+            }
+        }
+        return Ok(total);
+    }
+    Ok(0)
 }

@@ -165,10 +165,28 @@ pub fn generate_clang_vfs_overlay(
     yaml.push_str("  ]\n}\n");
 
     if let Some(parent) = out_yaml_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Failed creating parent directory `{}` for clang VFS overlay",
+                parent.display()
+            )
+        })?;
     }
-    std::fs::write(out_yaml_path, yaml)?;
+    std::fs::write(out_yaml_path, yaml).with_context(|| {
+        format!(
+            "Failed writing clang VFS overlay `{}`",
+            out_yaml_path.display()
+        )
+    })?;
     Ok(())
+}
+
+fn is_cross_device_rename_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::EXDEV) {
+        return true;
+    }
+    err.kind() == std::io::ErrorKind::CrossesDevices
 }
 
 fn copy_via_sibling_temp(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -193,9 +211,25 @@ fn copy_via_sibling_temp(src: &Path, dst: &Path) -> std::io::Result<()> {
     let _ = tmp_file.sync_all();
     drop(tmp_file);
 
-    std::fs::rename(&sibling_tmp, dst)?;
+    if cfg!(target_os = "windows") {
+        for attempt in 0..5 {
+            match std::fs::rename(&sibling_tmp, dst) {
+                Ok(()) => break,
+                Err(_) if attempt < 4 => {
+                    std::thread::sleep(std::time::Duration::from_millis(25 * (1 << attempt)));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    } else {
+        std::fs::rename(&sibling_tmp, dst)?;
+    }
     guard.disarm();
-    let _ = std::fs::remove_file(src);
+    if let Err(err) = std::fs::remove_file(src) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err);
+        }
+    }
     Ok(())
 }
 
@@ -228,7 +262,13 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> anyhow::Result<()> {
         Ok(())
     } else {
         std::fs::rename(src, dst)
-            .or_else(|_| copy_via_sibling_temp(src, dst))
+            .or_else(|err| {
+                if is_cross_device_rename_error(&err) {
+                    copy_via_sibling_temp(src, dst)
+                } else {
+                    Err(err)
+                }
+            })
             .with_context(|| {
                 format!(
                     "Failed atomic rename `{}` -> `{}`",

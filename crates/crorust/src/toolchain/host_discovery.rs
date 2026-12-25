@@ -729,6 +729,7 @@ pub fn locate_trunk() -> Option<LocatedTool> {
     None
 }
 
+#[cfg(any(target_os = "windows", test))]
 /// Inspects a Windows Kits 10 root directory (e.g. `C:\Program Files (x86)\Windows Kits\10`)
 /// and returns `(sdk_version, has_arm64_libs)` for the newest valid SDK version installed.
 pub fn detect_windows_sdk_in_kits_root(kits_root: &Path) -> Option<(String, bool)> {

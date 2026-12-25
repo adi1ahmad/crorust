@@ -1,9 +1,6 @@
 use anyhow::{Context, Result};
 use clap::Args;
-use crorust_common::{
-    unpack_archive_stream_with_limits, ArchiveExtractionLimits, TrustPolicy, TrustStatus,
-    VerificationReport,
-};
+use crorust_common::{TrustPolicy, TrustStatus, VerificationReport};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -58,47 +55,6 @@ pub fn build_trust_policy(args: &VerifyArgs) -> Result<TrustPolicy> {
     Ok(TrustPolicy::IntegrityOnly)
 }
 
-fn verify_ipa(path: &Path, policy: &TrustPolicy) -> Result<VerificationReport> {
-    let temp = tempfile::tempdir().context("Failed creating temporary directory for .ipa")?;
-    unpack_archive_stream_with_limits(
-        path,
-        temp.path(),
-        0,
-        ArchiveExtractionLimits::DEFAULT,
-    )
-    .with_context(|| format!("Failed unpacking .ipa archive {}", path.display()))?;
-
-    let payload_dir = temp.path().join("Payload");
-    anyhow::ensure!(
-        payload_dir.is_dir(),
-        "IPA archive {} is missing Payload/ directory",
-        path.display()
-    );
-    let mut app_bundles = Vec::new();
-    for entry in std::fs::read_dir(&payload_dir)? {
-        let entry = entry?;
-        let p = entry.path();
-        if p.is_dir() && p.extension().and_then(|s| s.to_str()) == Some("app") {
-            app_bundles.push(p);
-        }
-    }
-    anyhow::ensure!(
-        app_bundles.len() <= 1,
-        "IPA archive {} contains multiple Payload/*.app bundles ({})",
-        path.display(),
-        app_bundles.len()
-    );
-    let app_bundle = app_bundles.into_iter().next().with_context(|| {
-        format!(
-            "IPA archive {} does not contain a Payload/*.app bundle",
-            path.display()
-        )
-    })?;
-    let mut report = crorust_apple::verify_bundle(&app_bundle, policy)?;
-    report.artifact_path = path.to_path_buf();
-    Ok(report)
-}
-
 pub fn verify_artifact(path: &Path, policy: &TrustPolicy) -> Result<VerificationReport> {
     let ext = path
         .extension()
@@ -113,7 +69,7 @@ pub fn verify_artifact(path: &Path, policy: &TrustPolicy) -> Result<Verification
         "appimage" => crorust_linux::verify_appimage_authenticity(path, policy),
         "app" => crorust_apple::verify_bundle(path, policy),
         "dmg" => crorust_apple::verify_dmg_authenticity(path, policy),
-        "ipa" => verify_ipa(path, policy),
+        "ipa" => crorust_apple::ipa::verify_ipa_authenticity(path, policy),
         other => anyhow::bail!(
             "Unsupported artifact extension '.{other}' for `{}` (expected .apk, .aab, .msix, .AppImage, .app, .dmg, or .ipa)",
             path.display()

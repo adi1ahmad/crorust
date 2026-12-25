@@ -13,8 +13,10 @@ pub(crate) struct CompiledBytecodeBundle {
     pub(crate) resolved_deps: ResolvedArtifacts,
     pub(crate) dex_paths: Vec<PathBuf>,
     pub(crate) resource_symbols: Option<ResourceSymbols>,
+    pub(crate) resource_tree_ir: Option<crorust_android::ResourceTreeIr>,
     pub(crate) aar_files: BTreeMap<(String, String, String), (PathBuf, String)>,
     pub(crate) manifest: AndroidXmlManifestDescriptor,
+    pub(crate) maven_warnings: Vec<crorust_common::BuildWarning>,
 }
 
 #[cfg(test)]
@@ -55,30 +57,49 @@ pub(crate) fn prepare_bytecode_and_resources(
     let has_user_kotlin =
         crate::android::compiler::dirs_have_source_extensions(&kotlin_dirs, &["kt", "java"]);
 
-    let (dex_paths, mut resource_symbols): (Vec<PathBuf>, Option<ResourceSymbols>) =
-        if has_user_kotlin
-            || !resolved_deps.classpath_jars.is_empty()
-            || !resolved_deps.r_txt_files.is_empty()
-            || app_res_dir.is_dir()
-        {
-            let compiler = AndroidBytecodeCompiler::new(env)?;
-            compiler.compile(
-                env.manifest_config().android_platform_config(),
-                &resolved_deps,
-            )?
+    let (dex_paths, mut resource_symbols, resource_tree_ir): (
+        Vec<PathBuf>,
+        Option<ResourceSymbols>,
+        Option<crorust_android::ResourceTreeIr>,
+    ) = if has_user_kotlin
+        || !resolved_deps.classpath_jars.is_empty()
+        || !resolved_deps.r_txt_files.is_empty()
+        || !resolved_deps.res_dirs.is_empty()
+        || app_res_dir.is_dir()
+    {
+        let compiler = AndroidBytecodeCompiler::new(env)?;
+        let out = compiler.compile_for_packaging(
+            env.manifest_config().android_platform_config(),
+            &resolved_deps,
+            true,
+        )?;
+        (out.dex_paths, out.resource_symbols, out.resource_tree_ir)
+    } else {
+        (Vec::new(), None, None)
+    };
+
+    let (aar_strings, mut aar_files, resource_tree_ir) = if let Some(res_tree) = resource_tree_ir {
+        (
+            res_tree.string_values.clone(),
+            res_tree.file_resources.clone(),
+            Some(res_tree),
+        )
+    } else {
+        let mut all_res_dirs = resolved_deps.res_dirs.clone();
+        if app_res_dir.is_dir() {
+            all_res_dirs.push(app_res_dir);
+        }
+        if all_res_dirs.is_empty() {
+            (BTreeMap::new(), BTreeMap::new(), None)
         } else {
-            (Vec::new(), None)
-        };
-
-    // Merge topological AAR `res/` directories first, then project `res/` last (highest precedence).
-    let mut all_res_dirs = resolved_deps.res_dirs.clone();
-    if app_res_dir.is_dir() {
-        all_res_dirs.push(app_res_dir);
-    }
-
-    let res_tree = crorust_android::ResourceTreeIr::collect_res_dirs(&all_res_dirs)?;
-    let aar_strings = res_tree.string_values;
-    let aar_files = res_tree.file_resources;
+            let res_tree = crorust_android::ResourceTreeIr::collect_res_dirs(&all_res_dirs)?;
+            (
+                res_tree.string_values.clone(),
+                res_tree.file_resources.clone(),
+                Some(res_tree),
+            )
+        }
+    };
 
     let mut file_res_paths = BTreeMap::new();
     for (key, (_src, rel)) in &aar_files {
@@ -105,7 +126,6 @@ pub(crate) fn prepare_bytecode_and_resources(
         crorust_android::manifest::merge_manifests(&mut manifest, &resolved_deps.manifest_files)?;
     }
 
-    let mut aar_files = aar_files;
     let gen_res_dir = env
         .cargo_session()
         .target_directory()
@@ -141,12 +161,15 @@ pub(crate) fn prepare_bytecode_and_resources(
         )?;
     }
 
+    let maven_warnings = resolved_deps.warnings.clone();
     Ok(CompiledBytecodeBundle {
         resolved_deps,
         dex_paths,
         resource_symbols,
+        resource_tree_ir,
         aar_files,
         manifest,
+        maven_warnings,
     })
 }
 

@@ -618,6 +618,7 @@ pub fn read_jdk_version(jdk_root: &Path) -> Option<String> {
     None
 }
 
+#[cfg(any(test, feature = "unstable-internals"))]
 pub fn read_platform_tools_version(pt_root: &Path) -> Option<String> {
     let props_path = pt_root.join("source.properties");
     let content = std::fs::read_to_string(props_path).ok()?;
@@ -629,14 +630,6 @@ pub fn read_platform_tools_version(pt_root: &Path) -> Option<String> {
         }
     }
     None
-}
-
-pub fn is_version_compatible(actual: Option<&str>, expected: Option<&str>) -> bool {
-    match (actual, expected) {
-        (_, None) => true,
-        (Some(act), Some(exp)) => act == exp || act.starts_with(exp) || exp.starts_with(act),
-        (None, Some(_)) => false,
-    }
 }
 
 #[cfg(test)]

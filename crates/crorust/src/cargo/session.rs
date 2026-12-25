@@ -327,6 +327,14 @@ impl CargoWorkspaceSession {
         self.offline_mode_enabled
     }
 
+    pub fn active_cargo_features(&self) -> &[String] {
+        &self.active_cargo_features
+    }
+
+    pub fn disable_default_features(&self) -> bool {
+        self.disable_default_features
+    }
+
     pub fn detect_host_triple() -> &'static str {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         return "x86_64-unknown-linux-gnu";
@@ -384,26 +392,6 @@ impl CargoWorkspaceSession {
     #[inline]
     pub fn cargo_manifest_file_path(&self) -> PathBuf {
         self.package_source_root.join("Cargo.toml")
-    }
-
-    pub fn discover_example_artifacts(&self) -> Result<Vec<CompilationArtifact>> {
-        let mut list = Vec::new();
-        for file_path in
-            utils::discover_rust_source_stems(&self.package_root_path().join("examples"))?
-        {
-            list.push(CompilationArtifact::ExampleTarget(file_path));
-        }
-        Ok(list)
-    }
-
-    pub fn discover_binary_artifacts(&self) -> Result<Vec<CompilationArtifact>> {
-        let mut list = Vec::new();
-        for file_path in
-            utils::discover_rust_source_stems(&self.package_root_path().join("src").join("bin"))?
-        {
-            list.push(CompilationArtifact::PackageRoot(file_path));
-        }
-        Ok(list)
     }
 
     pub fn create_compilation_invocation(

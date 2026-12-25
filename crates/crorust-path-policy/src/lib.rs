@@ -11,6 +11,8 @@ use std::path::{Component, Path, PathBuf};
 /// Maximum number of on-disk symlink hops followed while resolving a relative link target.
 pub const MAX_SYMLINK_HOPS: usize = 40;
 
+pub mod elf_squashfs;
+
 /// Typed error returned by path policy validation and containment checks.
 #[allow(missing_docs)]
 #[derive(Debug)]
@@ -147,12 +149,87 @@ pub fn is_path_contained(candidate: &Path, root: &Path) -> bool {
     normalize_for_containment(candidate).starts_with(normalize_for_containment(root))
 }
 
+fn has_windows_drive_prefix(segment: &str) -> bool {
+    let b = segment.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Validates a single UTF-8 segment against cross-host traversal hazards (`\`, `C:`, `\0`).
+fn split_cross_host_segments<'a>(
+    raw: &'a str,
+    orig_path: &Path,
+    allow_leading_sep: bool,
+) -> Result<Vec<&'a str>, PathPolicyError> {
+    if raw.contains('\0') {
+        return Err(PathPolicyError::UnsafeComponent {
+            path: orig_path.to_path_buf(),
+        });
+    }
+    if !allow_leading_sep && (raw.starts_with('/') || raw.starts_with('\\')) {
+        return Err(PathPolicyError::EscapesRoot {
+            path: orig_path.to_path_buf(),
+            root: None,
+        });
+    }
+    let mut out = Vec::new();
+    for seg in raw.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(PathPolicyError::ParentTraversal {
+                path: orig_path.to_path_buf(),
+            });
+        }
+        if has_windows_drive_prefix(seg) {
+            return Err(PathPolicyError::PrefixNotAllowed {
+                path: orig_path.to_path_buf(),
+                prefix: seg[..2].to_string(),
+            });
+        }
+        out.push(seg);
+    }
+    Ok(out)
+}
+
 /// Validates that a TAR entry path is strictly relative with no `..`, root, or prefix components.
 pub fn validate_safe_relative_tar_path(path: &Path) -> Result<PathBuf, PathPolicyError> {
+    if let Some(raw_str) = path.to_str() {
+        let segs = split_cross_host_segments(raw_str, path, false).map_err(|err| match err {
+            PathPolicyError::ParentTraversal { .. } | PathPolicyError::PrefixNotAllowed { .. } => {
+                PathPolicyError::EscapesRoot {
+                    path: path.to_path_buf(),
+                    root: None,
+                }
+            }
+            other => other,
+        })?;
+        if segs.is_empty() {
+            return Err(PathPolicyError::EmptyPath {
+                path: path.to_path_buf(),
+            });
+        }
+        let mut clean = PathBuf::new();
+        for seg in segs {
+            clean.push(seg);
+        }
+        return Ok(clean);
+    }
     let mut clean = PathBuf::new();
     for comp in path.components() {
         match comp {
-            Component::Normal(seg) => clean.push(seg),
+            Component::Normal(seg) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    if seg.as_bytes().contains(&b'\\') || seg.as_bytes().contains(&0) {
+                        return Err(PathPolicyError::UnsafeComponent {
+                            path: path.to_path_buf(),
+                        });
+                    }
+                }
+                clean.push(seg);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(PathPolicyError::EscapesRoot {
@@ -176,11 +253,37 @@ pub fn validate_safe_relative_tar_path(path: &Path) -> Result<PathBuf, PathPolic
 /// Unlike [`validate_safe_relative_tar_path`], a root-only path such as `"/"` returns an empty
 /// `PathBuf` so callers like SquashFS root-node extraction can handle it as the root directory.
 pub fn sanitize_relative_path(raw: &Path) -> Result<PathBuf, PathPolicyError> {
+    if let Some(s) = raw.to_str() {
+        let segs = split_cross_host_segments(s, raw, true).map_err(|err| match err {
+            PathPolicyError::ParentTraversal { .. } | PathPolicyError::PrefixNotAllowed { .. } => {
+                PathPolicyError::UnsafeComponent {
+                    path: raw.to_path_buf(),
+                }
+            }
+            other => other,
+        })?;
+        let mut clean = PathBuf::new();
+        for seg in segs {
+            clean.push(seg);
+        }
+        return Ok(clean);
+    }
     let mut clean = PathBuf::new();
     for comp in raw.components() {
         match comp {
             Component::RootDir | Component::CurDir => {}
-            Component::Normal(part) => clean.push(part),
+            Component::Normal(part) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    if part.as_bytes().contains(&b'\\') || part.as_bytes().contains(&0) {
+                        return Err(PathPolicyError::UnsafeComponent {
+                            path: raw.to_path_buf(),
+                        });
+                    }
+                }
+                clean.push(part);
+            }
             Component::ParentDir | Component::Prefix(_) => {
                 return Err(PathPolicyError::UnsafeComponent {
                     path: raw.to_path_buf(),
@@ -194,6 +297,16 @@ pub fn sanitize_relative_path(raw: &Path) -> Result<PathBuf, PathPolicyError> {
 /// Normalizes a ZIP entry path into forward-slash-separated UTF-8 components, rejecting
 /// filesystem prefixes, `..` traversal, non-UTF-8 segments, and empty paths.
 pub fn normalize_zip_entry_path(dest: &Path) -> Result<String, PathPolicyError> {
+    if let Some(s) = dest.to_str() {
+        let segs = split_cross_host_segments(s, dest, true)?;
+        if segs.is_empty() {
+            return Err(PathPolicyError::EmptyPath {
+                path: dest.to_path_buf(),
+            });
+        }
+        return Ok(segs.join("/"));
+    }
+
     let mut path_components = Vec::new();
 
     for comp in dest.components() {
@@ -274,7 +387,10 @@ pub fn resolve_contained_path_with_virtual_links(
             Component::CurDir => {}
             Component::Normal(seg) => {
                 current.push(seg);
-                let link_dest = if let Some(target) = virtual_links.get(&current) {
+                let link_dest = if let Some(target) = virtual_links
+                    .get(&current)
+                    .or_else(|| virtual_links.get(normalize_for_containment(&current).as_ref()))
+                {
                     Some(target.clone())
                 } else if let Ok(meta) = std::fs::symlink_metadata(&current) {
                     if meta.file_type().is_symlink() {
@@ -429,5 +545,38 @@ mod tests {
                 Path::new("/work/out")
             ));
         }
+    }
+
+    #[test]
+    fn cross_host_backslash_drive_prefix_and_nul_rejected_on_all_oses() {
+        assert!(normalize_zip_entry_path(Path::new(r"lib\..\evil.so")).is_err());
+        assert!(normalize_zip_entry_path(Path::new("C:/Windows/evil.dll")).is_err());
+        assert!(normalize_zip_entry_path(Path::new("C:\\Windows\\evil.dll")).is_err());
+        assert!(normalize_zip_entry_path(Path::new("ok/file\0.txt")).is_err());
+        assert!(validate_safe_relative_tar_path(Path::new(r"..\escape")).is_err());
+        assert!(validate_safe_relative_tar_path(Path::new("D:/secret")).is_err());
+        assert!(sanitize_relative_path(Path::new(r"a\..\b")).is_err());
+        assert_eq!(
+            normalize_zip_entry_path(Path::new(r"a\b\c.txt")).unwrap(),
+            "a/b/c.txt"
+        );
+    }
+
+    #[test]
+    fn elf64_scanner_rejects_oob_section_and_shf_alloc_sig() {
+        use std::io::Cursor;
+        // Truncated header
+        assert!(
+            elf_squashfs::scan_elf64_appimage_layout(&mut Cursor::new(&[0u8; 32]), 32, false)
+                .is_err()
+        );
+        // Superblock validator rejects non-power-of-two block_size
+        let mut sb = [0u8; 96];
+        sb[0..4].copy_from_slice(b"hsqs");
+        sb[12..16].copy_from_slice(&3000u32.to_le_bytes());
+        sb[28..30].copy_from_slice(&4u16.to_le_bytes());
+        assert!(!elf_squashfs::is_valid_squashfs_v4_superblock(&sb));
+        sb[12..16].copy_from_slice(&131072u32.to_le_bytes());
+        assert!(elf_squashfs::is_valid_squashfs_v4_superblock(&sb));
     }
 }

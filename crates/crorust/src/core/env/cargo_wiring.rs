@@ -13,7 +13,7 @@ impl SessionExecutionContext {
         target_dir: &Path,
     ) -> Result<CargoCompilationEnvironment> {
         let mut builder = self
-            .cargo
+            .cargo_session()
             .create_compilation_invocation(target, target_dir)?
             .with_shim_dir(crate::cargo::tool_resolver::shim_dir_for_cache(
                 self.cache_directory(),
@@ -229,7 +229,7 @@ impl SessionExecutionContext {
         target: TargetCompilationUnit,
         crate_kind: CompilationCrateKind,
     ) -> Result<PathBuf> {
-        self.cargo
+        self.cargo_session()
             .resolve_compiled_artifact_path(target_dir, target, None, crate_kind)
     }
 }

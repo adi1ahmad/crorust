@@ -34,6 +34,7 @@ fn build_fixture_appimage(dir: &Path) -> std::path::PathBuf {
     let options = AppImageOptions {
         backend: SquashfsBackend::from_str("pure-rust").expect("backend"),
         compression: SquashfsCompression::from_str("gzip").expect("compression"),
+        ..Default::default()
     };
     app.build_with_options(&out, None, &options)
         .expect("build appimage");

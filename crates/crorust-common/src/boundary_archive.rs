@@ -359,10 +359,8 @@ impl AlignedArchiveSink<File> {
             }
             let ftype = item.file_type();
             if ftype.is_symlink() || ftype.is_file() {
-                let relative_name = disk_path
-                    .strip_prefix(source_dir)?
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel_path = disk_path.strip_prefix(source_dir)?;
+                let relative_name = normalize_zip_entry_path(rel_path)?;
                 let qualified_name = if prefix.is_empty() {
                     relative_name
                 } else {
@@ -527,10 +525,14 @@ impl<W: Write + Seek> AlignedArchiveSink<W> {
 
     fn record_written_entry(&mut self, entry_name: &str, written: u64) -> Result<()> {
         self.entry_count += 1;
+        // Account for both the 30-byte Local File Header + filename AND the 46-byte Central
+        // Directory Header + filename so cumulative_bytes matches start_entry_accounting (`[PERF-17]`).
+        let header_overhead = 30u64
+            .saturating_add(46)
+            .saturating_add((entry_name.len() as u64).saturating_mul(2));
         self.cumulative_bytes = self
             .cumulative_bytes
-            .saturating_add(30)
-            .saturating_add(entry_name.len() as u64)
+            .saturating_add(header_overhead)
             .saturating_add(written);
         if !self.allow_zip64 {
             anyhow::ensure!(
@@ -651,11 +653,8 @@ impl<W: Write + Seek> AlignedArchiveSink<W> {
                 (ft.is_file(), dent.path().to_path_buf())
             };
             if is_file {
-                let relative_name = dent
-                    .path()
-                    .strip_prefix(&canonical_root)?
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel_path = dent.path().strip_prefix(&canonical_root)?;
+                let relative_name = normalize_zip_entry_path(rel_path)?;
                 let qualified_name = if clean_prefix.is_empty() {
                     relative_name
                 } else {
@@ -720,7 +719,10 @@ pub fn unpack_archive_stream_with_limits(
     strip_components: usize,
     limits: ArchiveExtractionLimits,
 ) -> Result<()> {
-    let mut zip_reader = ZipArchive::new(File::open(archive_path)?)?;
+    let archive_file = File::open(archive_path)
+        .with_context(|| format!("Failed opening ZIP archive `{}`", archive_path.display()))?;
+    let mut zip_reader = ZipArchive::new(archive_file)
+        .with_context(|| format!("Failed parsing ZIP archive `{}`", archive_path.display()))?;
     let mut tracker = ExtractionLimitTracker::new(limits);
     tracker.check_entry_count(zip_reader.len(), "Archive")?;
     std::fs::create_dir_all(destination_dir).with_context(|| {
@@ -762,34 +764,13 @@ pub fn unpack_archive_stream_with_limits(
         // Security: Verify existing ancestor directories are strictly contained BEFORE
         // create_dir_all so a pre-existing escaping symlink cannot create directories outside root.
         if let Some(parent) = output_destination.parent() {
-            let mut existing = parent;
-            while std::fs::symlink_metadata(existing).is_err() {
-                match existing.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => existing = p,
-                    _ => break,
-                }
-            }
-            if let Ok(meta) = std::fs::symlink_metadata(existing) {
-                if meta.file_type().is_symlink() {
-                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                        "Zip Slip path traversal detected for '{name_string}' via pre-existing symlink ancestor `{}`",
-                        existing.display()
-                    ))));
-                }
-                let canon_existing = dunce::canonicalize(existing).with_context(|| {
-                    format!(
-                        "Failed to canonicalize existing ancestor `{}` during extraction",
-                        existing.display()
-                    )
-                })?;
-                if !is_path_contained(&canon_existing, &canonical_dest) {
-                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                        "Zip Slip path traversal detected for '{name_string}' via pre-existing symlink ancestor `{}`",
-                        canon_existing.display()
-                    ))));
-                }
-            }
-            std::fs::create_dir_all(parent)?;
+            ensure_no_symlink_ancestors(&canonical_dest, parent)?;
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed creating parent directory `{}` during extraction",
+                    parent.display()
+                )
+            })?;
             let canon_parent = dunce::canonicalize(parent).with_context(|| {
                 format!(
                     "Failed to canonicalize parent directory `{}` during extraction",
@@ -878,37 +859,7 @@ pub fn unpack_archive_stream_with_limits(
         }
     }
 
-    struct SymlinkRollbackGuard {
-        created: Vec<PathBuf>,
-        committed: bool,
-    }
-
-    impl SymlinkRollbackGuard {
-        fn new() -> Self {
-            Self {
-                created: Vec::new(),
-                committed: false,
-            }
-        }
-        fn record(&mut self, path: PathBuf) {
-            self.created.push(path);
-        }
-        fn commit(&mut self) {
-            self.committed = true;
-        }
-    }
-
-    impl Drop for SymlinkRollbackGuard {
-        fn drop(&mut self) {
-            if !self.committed {
-                for path in self.created.iter().rev() {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-        }
-    }
-
-    let mut rollback = SymlinkRollbackGuard::new();
+    let mut rollback = crate::symlink::SymlinkRollbackGuard::new();
     for (target_path, link_path) in &pending_symlinks {
         if let Ok(existing_meta) = std::fs::symlink_metadata(link_path) {
             if existing_meta.file_type().is_dir() {
@@ -941,6 +892,15 @@ pub fn unpack_archive_stream_with_limits(
         }
 
         if resolved_src.exists() {
+            if resolved_src.is_dir()
+                && crate::symlink::is_descendant_of_source(&resolved_src, link_path)?
+            {
+                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                    "Refusing ancestor-into-descendant ZIP symlink directory copy `{}` -> `{}`",
+                    resolved_src.display(),
+                    link_path.display()
+                ))));
+            }
             let remaining = tracker.remaining_total_bytes("ZIP symlink copy")?;
             let copy_bytes = measure_copy_bytes_within_budget(&resolved_src, remaining)?;
             crate::symlink::copy_symlink_entry(target_path, &resolved_src, link_path)?;
@@ -1138,7 +1098,10 @@ pub fn unpack_single_entry_secure(archive_path: &Path, entry_name: &str) -> Resu
             && !entry_name.split(['/', '\\']).any(|seg| seg == ".."),
         "Rejected unsafe archive entry path: '{entry_name}'"
     );
-    let mut reader = ZipArchive::new(File::open(archive_path)?)?;
+    let archive_file = File::open(archive_path)
+        .with_context(|| format!("Failed opening archive `{}`", archive_path.display()))?;
+    let mut reader = ZipArchive::new(archive_file)
+        .with_context(|| format!("Failed parsing ZIP archive `{}`", archive_path.display()))?;
     let mut entry = reader.by_name(entry_name).with_context(|| {
         format!(
             "entry '{entry_name}' not found in archive {}",
@@ -1185,21 +1148,39 @@ pub fn unpack_single_entry_to_file_secure(
             archive_path.display()
         )
     })?;
+    let is_symlink = entry
+        .unix_mode()
+        .is_some_and(|mode| (mode & 0o170000) == 0o120000);
     anyhow::ensure!(
-        !entry.is_dir(),
-        "Archive entry `{entry_name}` is a directory"
+        entry.is_file() && !is_symlink,
+        ArchiveSecurityError(format!(
+            "Archive entry `{entry_name}` is not a regular file"
+        ))
     );
     if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed creating parent directory `{}`", parent.display()))?;
     }
+    let mut rollback = crate::TempPathGuard::new(dest_path.to_path_buf());
     let mut limited = entry.take(max_bytes.saturating_add(1));
-    let mut out = crate::fs::create_file_nofollow(dest_path)?;
-    let copied = std::io::copy(&mut limited, &mut out)?;
-    anyhow::ensure!(
-        copied <= max_bytes,
-        "Archive entry `{entry_name}` exceeds max_bytes budget ({max_bytes} bytes)"
-    );
-    out.sync_all()?;
+    let copied = {
+        let mut out = crate::fs::create_file_nofollow(dest_path)?;
+        let copied = std::io::copy(&mut limited, &mut out).with_context(|| {
+            format!(
+                "Failed extracting `{entry_name}` to `{}`",
+                dest_path.display()
+            )
+        })?;
+        if copied > max_bytes {
+            drop(out);
+            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                "Archive entry `{entry_name}` exceeds max_bytes budget ({max_bytes} bytes)"
+            ))));
+        }
+        out.sync_all()?;
+        copied
+    };
+    rollback.disarm();
     Ok(copied)
 }
 
@@ -1211,13 +1192,15 @@ pub fn normalize_zip_entry_path(dest: &Path) -> Result<String> {
 pub struct BoundaryZipArchive(pub AlignedArchiveSink<std::fs::File>);
 
 impl BoundaryZipArchive {
+    #[deprecated(note = "use canonical BoundaryZipArchive::new")]
     pub fn open_or_create(path: &Path) -> Result<Self> {
         let sink = AlignedArchiveSink::new_path(path)?;
         Ok(Self(sink))
     }
 
     pub fn new(path: &Path) -> Result<Self> {
-        Self::open_or_create(path)
+        let sink = AlignedArchiveSink::new_path(path)?;
+        Ok(Self(sink))
     }
 
     pub fn from_file(file: File) -> Self {
@@ -1225,7 +1208,10 @@ impl BoundaryZipArchive {
     }
 
     pub fn append_file(mut file: File) -> Result<Self> {
-        let existing_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let existing_bytes = file
+            .metadata()
+            .with_context(|| "Failed reading ZIP archive metadata for append")?
+            .len();
         let existing_entries = ZipArchive::new(&mut file).map(|a| a.len()).unwrap_or(0);
         file.seek(std::io::SeekFrom::Start(0))?;
         Ok(Self(AlignedArchiveSink {
@@ -1242,7 +1228,10 @@ impl BoundaryZipArchive {
         let handle = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(path)?;
+            .open(path)
+            .with_context(|| {
+                format!("Failed opening ZIP archive `{}` for append", path.display())
+            })?;
         Self::append_file(handle)
     }
 
@@ -1305,7 +1294,7 @@ impl BoundaryZipArchive {
         dest: &Path,
         opts: ArchiveEntryOptions,
     ) -> Result<()> {
-        self.write_directory_entry(source, dest, opts)
+        self.0.write_directory_entry(source, dest, opts)
     }
 
     pub fn write_file_entry(
@@ -1317,6 +1306,7 @@ impl BoundaryZipArchive {
         self.0.write_file_entry(source, dest, opts)
     }
 
+    #[deprecated(note = "use canonical BoundaryZipArchive::add_directory")]
     pub fn write_directory_entry(
         &mut self,
         source: &Path,
@@ -1346,6 +1336,7 @@ impl BoundaryZipArchive {
         self.finalize_archive()
     }
 
+    #[deprecated(note = "use canonical BoundaryZipArchive::finish")]
     pub fn finish_into_inner(self) -> Result<File> {
         self.0.finalize()
     }
@@ -1934,6 +1925,44 @@ mod security_tests {
             std::fs::read(real_dest.join("sub/hello.txt"))?,
             b"hello-canon"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_unpack_single_entry_to_file_removes_partial_on_overflow_and_rejects_symlink(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let zip_path = dir.path().join("single.zip");
+        {
+            let f = File::create(&zip_path)?;
+            let mut writer = ZipWriter::new(f);
+            writer.start_file("big.bin", SimpleFileOptions::default())?;
+            writer.write_all(&[0x42; 256])?;
+            #[cfg(unix)]
+            {
+                let sym_opts = SimpleFileOptions::default().system(System::Unix);
+                writer.add_symlink("link.txt", "/etc/passwd", sym_opts)?;
+            }
+            writer.finish()?;
+        }
+
+        let out_big = dir.path().join("out_big.bin");
+        let err = unpack_single_entry_to_file_secure(&zip_path, "big.bin", &out_big, 64)
+            .expect_err("overflowing entry must fail");
+        assert!(err.to_string().contains("exceeds max_bytes budget"));
+        assert!(
+            !out_big.exists(),
+            "partial output file must be rolled back on overflow"
+        );
+
+        #[cfg(unix)]
+        {
+            let out_sym = dir.path().join("out_sym.txt");
+            let sym_err = unpack_single_entry_to_file_secure(&zip_path, "link.txt", &out_sym, 1024)
+                .expect_err("ZIP symlink entry must be rejected");
+            assert!(sym_err.to_string().contains("not a regular file"));
+            assert!(!out_sym.exists());
+        }
         Ok(())
     }
 }

@@ -67,6 +67,7 @@ pub struct GradleConfig {
     pub enabled: Option<bool>,
     pub version: Option<String>,
     pub distribution_url: Option<String>,
+    pub distribution_sha256: Option<String>,
     pub jvm_args: Option<String>,
 }
 

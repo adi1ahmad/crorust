@@ -384,7 +384,9 @@ impl<D: Download> DependencyProvider<SolverPackage, SemverVersion>
                     if !is_not_found_error(&err) {
                         return Err(err.into());
                     }
-                    tracing::warn!("POM descriptor not found for {coord} {version}: {err}");
+                    let msg = format!("POM descriptor not found for {coord} {version}: {err}");
+                    tracing::warn!("{msg}");
+                    self.client.push_warning("MVN_POM_NOT_FOUND", msg, None);
                     return Ok(Dependencies::Known(deps));
                 }
             }
@@ -425,10 +427,13 @@ impl<D: Download> DependencyProvider<SolverPackage, SemverVersion>
             let mut range = match dep.range() {
                 Ok(r) => r,
                 Err(err) => {
-                    tracing::warn!(
+                    let msg = format!(
                         "Skipping dependency {:?} with invalid range: {err}",
                         child_coord
                     );
+                    tracing::warn!("{msg}");
+                    self.client
+                        .push_warning("MVN_INVALID_DEPENDENCY_RANGE", msg, None);
                     continue;
                 }
             };
@@ -438,10 +443,13 @@ impl<D: Download> DependencyProvider<SolverPackage, SemverVersion>
                         range = range.intersection(&rejected.negate());
                     }
                     Err(err) => {
-                        tracing::warn!(
+                        let msg = format!(
                             "Ignoring unparseable Gradle reject `{rej}` on {:?}: {err}",
                             child_coord
                         );
+                        tracing::warn!("{msg}");
+                        self.client
+                            .push_warning("MVN_INVALID_GRADLE_REJECT", msg, None);
                     }
                 }
             }

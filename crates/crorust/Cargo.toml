@@ -35,6 +35,7 @@ crorust-apple.workspace = true
 crorust-common = { workspace = true, default-features = true, features = ["tar"] }
 crorust-linux.workspace = true
 crorust-mvn.workspace = true
+crorust-path-policy.workspace = true
 crorust-windows.workspace = true
 dirs.workspace = true
 dunce.workspace = true

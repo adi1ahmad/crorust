@@ -108,10 +108,6 @@ impl XWinManager {
         Self::with_cache_dir_and_arch(env.cache_directory(), &version, arch, is_offline)
     }
 
-    pub fn with_cache_dir(cache_dir: &Path, version: &str, is_offline: bool) -> Self {
-        Self::with_cache_dir_and_arch(cache_dir, version, default_host_xwin_arch(), is_offline)
-    }
-
     pub fn with_cache_dir_and_arch(
         cache_dir: &Path,
         version: &str,
@@ -127,18 +123,6 @@ impl XWinManager {
             arch: arch.to_string(),
             is_offline,
         }
-    }
-
-    pub fn target_directory(&self) -> &Path {
-        &self.target_dir
-    }
-
-    pub fn version(&self) -> &str {
-        &self.version
-    }
-
-    pub fn arch(&self) -> &str {
-        &self.arch
     }
 
     pub fn is_installed(&self) -> bool {

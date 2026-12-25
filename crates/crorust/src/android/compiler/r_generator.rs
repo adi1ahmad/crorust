@@ -115,14 +115,15 @@ impl RClassGenerator {
         let mut parsed_packages: Vec<(String, Vec<String>, BTreeSet<String>)> = Vec::new();
         let mut all_known_styleables: BTreeSet<String> = BTreeSet::new();
 
-        for (pkg, r_txt_path) in r_txt_files {
-            let content = match std::fs::read_to_string(r_txt_path) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!("Failed reading R.txt at `{}`: {}", r_txt_path.display(), e);
-                    continue;
-                }
-            };
+        let mut sorted_r_txt: Vec<&(String, PathBuf)> = r_txt_files.iter().collect();
+        sorted_r_txt.sort_by(|(pkg_a, path_a), (pkg_b, path_b)| {
+            pkg_a.cmp(pkg_b).then_with(|| path_a.cmp(path_b))
+        });
+
+        for (pkg, r_txt_path) in sorted_r_txt {
+            let content = std::fs::read_to_string(r_txt_path).with_context(|| {
+                format!("Failed reading R.txt at `{}`", r_txt_path.display())
+            })?;
 
             let mut pkg_styleables = BTreeSet::new();
             let mut lines = Vec::new();
@@ -404,6 +405,7 @@ impl RClassGenerator {
         Ok(id_map)
     }
 
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub fn export_resource_symbols(&self) -> Result<crorust_android::ResourceSymbols> {
         self.export_resource_symbols_with_ir(None)
     }
@@ -542,6 +544,7 @@ impl RClassGenerator {
         self.root_styleable_indices = root_indices;
     }
 
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub fn write_sources(&mut self, out_dir: &Path, root_package: &str) -> Result<Vec<PathBuf>> {
         let id_map = self.assign_resource_ids()?;
         self.resolve_styleables(&id_map);
@@ -596,6 +599,7 @@ impl RClassGenerator {
         Ok(java_files)
     }
 
+    #[cfg(any(test, feature = "unstable-internals"))]
     fn write_single_r_java(
         &self,
         out_dir: &Path,

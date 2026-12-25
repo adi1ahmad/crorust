@@ -12,67 +12,77 @@ impl SessionExecutionContext {
             if normalized.is_absolute() {
                 normalized
             } else {
-                self.cargo.package_root_path().join(normalized)
+                self.cargo_session().package_root_path().join(normalized)
             }
         })
     }
 
     pub fn locate_android_sdk(&self) -> PathBuf {
-        if let Some(sdk) = self.resolve_configured_path(
-            self.manifest_config()
-                .android_platform_config()
-                .sdk
-                .as_deref(),
-        ) {
-            if sdk.exists() {
-                return dunce::simplified(&sdk).to_path_buf();
-            }
-        }
-        if self.host_sdk_discovery_enabled() {
-            if let Ok(path) = std::env::var("ANDROID_HOME").map(PathBuf::from) {
-                if path.exists() {
-                    return dunce::simplified(&path).to_path_buf();
-                }
-            }
-            if let Ok(path) = std::env::var("ANDROID_SDK_ROOT").map(PathBuf::from) {
-                if path.exists() {
-                    return dunce::simplified(&path).to_path_buf();
-                }
-            }
-            let candidates: Vec<Option<PathBuf>> = if cfg!(target_os = "macos") {
-                vec![
-                    dirs::home_dir().map(|h| h.join("Library").join("Android").join("sdk")),
-                    Some(PathBuf::from("/opt/homebrew/share/android-sdk")),
-                    Some(PathBuf::from("/usr/local/share/android-sdk")),
-                ]
-            } else if cfg!(target_os = "windows") {
-                vec![
-                    dirs::data_local_dir().map(|d| d.join("Android").join("Sdk")),
-                    dirs::home_dir()
-                        .map(|h| h.join("AppData").join("Local").join("Android").join("Sdk")),
-                    std::env::var("ProgramFiles")
-                        .ok()
-                        .map(|p| PathBuf::from(p).join("Android").join("android-sdk")),
-                    std::env::var("ProgramFiles(x86)")
-                        .ok()
-                        .map(|p| PathBuf::from(p).join("Android").join("android-sdk")),
-                ]
-            } else {
-                vec![
-                    dirs::home_dir().map(|h| h.join("Android").join("Sdk")),
-                    Some(PathBuf::from("/opt/android-sdk")),
-                    Some(PathBuf::from("/usr/lib/android-sdk")),
-                    Some(PathBuf::from("/opt/android-sdk-linux")),
-                ]
-            };
+        let tier1 = self
+            .resolve_configured_path(
+                self.manifest_config()
+                    .android_platform_config()
+                    .sdk
+                    .as_deref(),
+            )
+            .filter(|sdk| sdk.exists())
+            .map(|sdk| dunce::simplified(&sdk).to_path_buf());
 
-            for candidate in candidates.into_iter().flatten() {
-                if candidate.exists() {
-                    return dunce::simplified(&candidate).to_path_buf();
+        let cached_root = self.resolve_android_sdk();
+        let tier3 = has_complete_android_platform(&cached_root)
+            .then(|| dunce::simplified(&cached_root).to_path_buf());
+
+        resolve_four_tier(
+            tier1,
+            &["CRORUST_ANDROID_SDK"],
+            tier3,
+            || {
+                if let Ok(path) = std::env::var("ANDROID_HOME").map(PathBuf::from) {
+                    if path.exists() {
+                        return Some(dunce::simplified(&path).to_path_buf());
+                    }
                 }
-            }
-        }
-        self.resolve_android_sdk()
+                if let Ok(path) = std::env::var("ANDROID_SDK_ROOT").map(PathBuf::from) {
+                    if path.exists() {
+                        return Some(dunce::simplified(&path).to_path_buf());
+                    }
+                }
+                let candidates: Vec<Option<PathBuf>> = if cfg!(target_os = "macos") {
+                    vec![
+                        dirs::home_dir().map(|h| h.join("Library").join("Android").join("sdk")),
+                        Some(PathBuf::from("/opt/homebrew/share/android-sdk")),
+                        Some(PathBuf::from("/usr/local/share/android-sdk")),
+                    ]
+                } else if cfg!(target_os = "windows") {
+                    vec![
+                        dirs::data_local_dir().map(|d| d.join("Android").join("Sdk")),
+                        dirs::home_dir()
+                            .map(|h| h.join("AppData").join("Local").join("Android").join("Sdk")),
+                        std::env::var("ProgramFiles")
+                            .ok()
+                            .map(|p| PathBuf::from(p).join("Android").join("android-sdk")),
+                        std::env::var("ProgramFiles(x86)")
+                            .ok()
+                            .map(|p| PathBuf::from(p).join("Android").join("android-sdk")),
+                    ]
+                } else {
+                    vec![
+                        dirs::home_dir().map(|h| h.join("Android").join("Sdk")),
+                        Some(PathBuf::from("/opt/android-sdk")),
+                        Some(PathBuf::from("/usr/lib/android-sdk")),
+                        Some(PathBuf::from("/opt/android-sdk-linux")),
+                    ]
+                };
+
+                candidates
+                    .into_iter()
+                    .flatten()
+                    .find(|c| c.exists())
+                    .map(|c| dunce::simplified(&c).to_path_buf())
+            },
+            cached_root,
+            self.host_sdk_discovery_enabled(),
+        )
     }
 
     pub fn resolve_android_jar(&self) -> PathBuf {
@@ -100,61 +110,66 @@ impl SessionExecutionContext {
 
     pub fn resolve_windows_sdk(&self) -> PathBuf {
         let windows_cfg = self.manifest_config().windows_platform_config();
+        let tier1 = self
+            .resolve_configured_path(windows_cfg.sdk.as_deref())
+            .filter(|sdk| sdk.exists())
+            .map(|sdk| dunce::simplified(&sdk).to_path_buf());
 
-        if let Some(sdk) = self.resolve_configured_path(windows_cfg.sdk.as_deref()) {
-            if sdk.exists() {
-                return dunce::simplified(&sdk).to_path_buf();
-            }
-        }
-        if let Some(artifact) = crate::toolchain::catalog::ToolCatalog::get_sysroot("Windows.sdk") {
-            let catalog_path = self
-                .cache_directory()
-                .join("sysroots")
-                .join(artifact.name.as_ref())
-                .join(artifact.version.as_ref());
-            if catalog_path.exists() {
-                return dunce::simplified(&catalog_path).to_path_buf();
-            }
-        }
         let versioned_win_sdk = self
             .cache_directory()
             .join("sysroots")
             .join("Windows.sdk")
             .join(windows_cfg.sdk_version());
-        if versioned_win_sdk.exists() {
-            return dunce::simplified(&versioned_win_sdk).to_path_buf();
-        }
 
-        let structured = self.cache_directory().join("sysroots").join("Windows.sdk");
-        if structured.join("crt").exists() {
-            return dunce::simplified(&structured).to_path_buf();
-        }
-
-        // If structured has versioned subdirectories, locate an installed SDK subfolder,
-        // skipping hidden staging directories (e.g. `.xwin-staging-<pid>`).
-        if let Ok(entries) = std::fs::read_dir(&structured) {
-            let mut candidates: Vec<PathBuf> = entries
-                .flatten()
-                .filter_map(|entry| {
-                    let name = entry.file_name();
-                    if name.to_string_lossy().starts_with('.') {
-                        return None;
-                    }
-                    let p = entry.path();
-                    let is_valid = p.is_dir()
-                        && (p.join(".complete").is_file()
-                            || (p.join("crt").join("include").is_dir()
-                                && p.join("sdk").join("include").is_dir()));
-                    is_valid.then_some(p)
-                })
-                .collect();
-            candidates.sort();
-            if let Some(best) = candidates.pop() {
-                return dunce::simplified(&best).to_path_buf();
+        let tier3 = {
+            let mut found = None;
+            if has_complete_marker(&versioned_win_sdk) {
+                found = Some(dunce::simplified(&versioned_win_sdk).to_path_buf());
+            } else if let Some(artifact) =
+                crate::toolchain::catalog::ToolCatalog::get_sysroot("Windows.sdk")
+            {
+                let catalog_path = self
+                    .cache_directory()
+                    .join("sysroots")
+                    .join(artifact.name.as_ref())
+                    .join(artifact.version.as_ref());
+                if has_complete_marker(&catalog_path) {
+                    found = Some(dunce::simplified(&catalog_path).to_path_buf());
+                }
             }
-        }
+            if found.is_none() {
+                let structured = self.cache_directory().join("sysroots").join("Windows.sdk");
+                if has_complete_marker(&structured) {
+                    found = Some(dunce::simplified(&structured).to_path_buf());
+                } else if let Ok(entries) = std::fs::read_dir(&structured) {
+                    let mut candidates: Vec<PathBuf> = entries
+                        .flatten()
+                        .filter_map(|entry| {
+                            let name = entry.file_name();
+                            if name.to_string_lossy().starts_with('.') {
+                                return None;
+                            }
+                            let p = entry.path();
+                            (p.is_dir() && has_complete_marker(&p)).then_some(p)
+                        })
+                        .collect();
+                    candidates.sort();
+                    if let Some(best) = candidates.pop() {
+                        found = Some(dunce::simplified(&best).to_path_buf());
+                    }
+                }
+            }
+            found
+        };
 
-        dunce::simplified(&versioned_win_sdk).to_path_buf()
+        resolve_four_tier(
+            tier1,
+            &["CRORUST_WINDOWS_SDK"],
+            tier3,
+            || None,
+            dunce::simplified(&versioned_win_sdk).to_path_buf(),
+            self.host_sdk_discovery_enabled(),
+        )
     }
 
     pub const DEFAULT_MACOS_SDK_VERSION: &'static str = "14.0";
@@ -228,82 +243,97 @@ impl SessionExecutionContext {
         let android_cfg = self.manifest_config().android_platform_config();
         let expected_version = android_cfg.ndk_version.as_deref();
 
-        if let Some(ndk) = self.resolve_configured_path(android_cfg.ndk.as_deref()) {
-            if ndk.exists()
-                && crate::toolchain::catalog::is_ndk_version_compatible(&ndk, expected_version)
-            {
-                return resolve_ndk_sysroot(&ndk);
-            }
-        }
-
-        let has_custom_override = self
-            .manifest_config()
-            .toolchain()
-            .get_android_ndk_override()
-            .is_some();
-
-        if let Some(ndk_version) = expected_version {
-            if !has_custom_override && self.host_sdk_discovery_enabled() {
-                let local_sdk_ndk = self.locate_android_sdk().join("ndk").join(ndk_version);
-                if local_sdk_ndk.exists() {
-                    return resolve_ndk_sysroot(&local_sdk_ndk);
-                }
-            }
-
-            let namespaced_ndk = self
-                .cache_directory()
-                .join("tools")
-                .join(host_triple)
-                .join("ndk")
-                .join(ndk_version);
-            if namespaced_ndk.exists() {
-                return resolve_ndk_sysroot(&namespaced_ndk);
-            }
-        }
-
-        if !has_custom_override && self.host_sdk_discovery_enabled() {
-            if let Ok(ndk) = std::env::var("ANDROID_NDK_HOME")
-                .or_else(|_| std::env::var("NDK_HOME"))
-                .map(PathBuf::from)
-            {
-                if ndk.exists()
-                    && crate::toolchain::catalog::is_ndk_version_compatible(&ndk, expected_version)
-                {
-                    return resolve_ndk_sysroot(&ndk);
-                }
-            }
-        }
+        let tier1 = self
+            .resolve_configured_path(android_cfg.ndk.as_deref())
+            .filter(|ndk| {
+                ndk.exists()
+                    && crate::toolchain::catalog::is_ndk_version_compatible(ndk, expected_version)
+            })
+            .map(|ndk| resolve_ndk_sysroot(&ndk));
 
         let catalog_ndk = crate::toolchain::catalog::ToolCatalog::get_ndk();
-        let catalog_namespaced = self
-            .cache_directory()
-            .join("tools")
-            .join(host_triple)
-            .join("ndk")
-            .join(catalog_ndk.version.as_ref());
-        if catalog_namespaced.exists() {
-            return resolve_ndk_sysroot(&catalog_namespaced);
-        }
-
-        let default_namespaced = self
-            .cache_directory()
-            .join("tools")
-            .join(host_triple)
-            .join("ndk")
-            .join("default");
-        if default_namespaced.exists() {
-            return resolve_ndk_sysroot(&default_namespaced);
-        }
-
-        if let Some(ndk_version) = expected_version {
+        let ndk_cache_dir = |ver: &str| {
             self.cache_directory()
                 .join("tools")
                 .join(host_triple)
                 .join("ndk")
-                .join(ndk_version)
+                .join(ver)
+        };
+
+        let tier3 = {
+            let mut found = None;
+            if let Some(ver) = expected_version {
+                let candidate = ndk_cache_dir(ver);
+                if candidate.join(".complete").is_file() {
+                    found = Some(resolve_ndk_sysroot(&candidate));
+                }
+            }
+            if found.is_none() {
+                let catalog_namespaced = ndk_cache_dir(catalog_ndk.version.as_ref());
+                if catalog_namespaced.join(".complete").is_file()
+                    && crate::toolchain::catalog::is_ndk_version_compatible(
+                        &catalog_namespaced,
+                        expected_version,
+                    )
+                {
+                    found = Some(resolve_ndk_sysroot(&catalog_namespaced));
+                }
+            }
+            if found.is_none() {
+                let default_namespaced = ndk_cache_dir("default");
+                if default_namespaced.join(".complete").is_file()
+                    && crate::toolchain::catalog::is_ndk_version_compatible(
+                        &default_namespaced,
+                        expected_version,
+                    )
+                {
+                    found = Some(resolve_ndk_sysroot(&default_namespaced));
+                }
+            }
+            found
+        };
+
+        let fallback = if let Some(ndk_version) = expected_version {
+            ndk_cache_dir(ndk_version)
         } else {
-            catalog_namespaced
-        }
+            ndk_cache_dir(catalog_ndk.version.as_ref())
+        };
+
+        let resolved = resolve_four_tier(
+            tier1,
+            &[
+                "CRORUST_ANDROID_NDK",
+                "ANDROID_NDK_ROOT",
+                "ANDROID_NDK_HOME",
+                "NDK_HOME",
+            ],
+            tier3,
+            || {
+                if let Some(ndk_version) = expected_version {
+                    let local_sdk_ndk = self.locate_android_sdk().join("ndk").join(ndk_version);
+                    if local_sdk_ndk.exists() {
+                        return Some(resolve_ndk_sysroot(&local_sdk_ndk));
+                    }
+                } else {
+                    let ndk_parent = self.locate_android_sdk().join("ndk");
+                    if let Ok(entries) = std::fs::read_dir(&ndk_parent) {
+                        let mut dirs: Vec<PathBuf> = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| p.is_dir())
+                            .collect();
+                        dirs.sort();
+                        if let Some(best) = dirs.pop() {
+                            return Some(resolve_ndk_sysroot(&best));
+                        }
+                    }
+                }
+                None
+            },
+            fallback,
+            self.host_sdk_discovery_enabled(),
+        );
+        resolve_ndk_sysroot(&resolved)
     }
 
     pub fn locate_java_jdk(&self) -> Option<PathBuf> {
@@ -415,18 +445,11 @@ impl SessionExecutionContext {
     }
 
     pub fn resolve_ios_simulator_sdk(&self) -> PathBuf {
-        if let Some(env_sdk) =
-            env_override_apple_sdk("CRORUST_IOS_SIMULATOR_SDK", "IPHONESIMULATOR_SDK_PATH")
-        {
-            return env_sdk;
-        }
-        if let Some(sdk) = self
+        let tier1 = self
             .resolve_configured_path(self.manifest_config().ios_platform_config().sdk.as_deref())
-        {
-            if sdk.exists() && !looks_like_iphoneos_device_sdk(&sdk) {
-                return dunce::simplified(&sdk).to_path_buf();
-            }
-        }
+            .filter(|sdk| sdk.exists() && !looks_like_iphoneos_device_sdk(sdk))
+            .map(|sdk| dunce::simplified(&sdk).to_path_buf());
+
         let requested_ver = self
             .manifest_config()
             .ios_platform_config()
@@ -441,22 +464,20 @@ impl SessionExecutionContext {
             requested_ver,
             default_ver.as_ref(),
         );
-        if cached.join(".complete").is_file() || cached.join("SDKSettings.json").is_file() {
-            return cached;
-        }
-        let has_custom_override = self
-            .manifest_config()
-            .toolchain()
-            .get_ios_simulator_sdk_override()
-            .is_some();
-        if !has_custom_override && self.host_sdk_discovery_enabled() {
-            if let Some(host_sdk) =
+        let tier3 = (cached.join(".complete").is_file() || cached.join("SDKSettings.json").is_file())
+            .then(|| cached.clone());
+
+        resolve_four_tier(
+            tier1,
+            &["CRORUST_IOS_SIMULATOR_SDK", "IPHONESIMULATOR_SDK_PATH"],
+            tier3,
+            || {
                 crate::toolchain::apple_discovery::AppleSdkDiscovery::locate_ios_simulator_sdk()
-            {
-                return dunce::simplified(&host_sdk).to_path_buf();
-            }
-        }
-        cached
+                    .map(|p| dunce::simplified(&p).to_path_buf())
+            },
+            cached,
+            self.host_sdk_discovery_enabled(),
+        )
     }
 
     pub fn resolve_developer_disk_image(&self, major: u32, minor: u32) -> PathBuf {
@@ -545,6 +566,70 @@ impl SessionExecutionContext {
             None
         }
     }
+}
+
+fn resolve_four_tier(
+    tier1_manifest: Option<PathBuf>,
+    tier2_env_vars: &[&str],
+    tier3_cache_candidate: Option<PathBuf>,
+    tier4_host_discovery: impl FnOnce() -> Option<PathBuf>,
+    fallback: PathBuf,
+    host_discovery_enabled: bool,
+) -> PathBuf {
+    // Tier 1: Explicit manifest.toml path
+    if let Some(p) = tier1_manifest {
+        return p;
+    }
+    // Tier 2: Explicit environment variable override
+    for var in tier2_env_vars {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+    }
+    // Tier 3: Hermetic crorust cache (caller validates `.complete` / `.complete.<arch>`)
+    if let Some(cached) = tier3_cache_candidate {
+        return cached;
+    }
+    // Tier 4: Host OS discovery (only when CRORUST_DISABLE_HOST_SDK_DISCOVERY is unset)
+    if host_discovery_enabled {
+        if let Some(host) = tier4_host_discovery() {
+            return host;
+        }
+    }
+    fallback
+}
+
+fn has_complete_marker(dir: &Path) -> bool {
+    if dir.join(".complete").is_file() {
+        return true;
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(".complete."))
+                && entry.path().is_file()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_complete_android_platform(sdk_root: &Path) -> bool {
+    let platforms_dir = sdk_root.join("platforms");
+    let Ok(entries) = std::fs::read_dir(&platforms_dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let p = entry.path();
+        p.is_dir() && (p.join(".complete").is_file() || p.join("android.jar").is_file())
+    })
 }
 
 fn resolve_cached_apple_sysroot_in(

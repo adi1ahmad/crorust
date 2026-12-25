@@ -65,9 +65,9 @@ A Type 2 AppImage is an ELF executable that embeds its own compressed SquashFS f
 ### How the Runtime Stub Extracts and Runs the Payload
 When a user launches `MyApp.AppImage`:
 1. The pure-Rust `crorust-runtime-stub` executable starts.
-2. It parses its own ELF64 section/program headers dynamically to find the exact byte offset where the ELF stub ends and verifies the SquashFS superblock (`hsqs`) at that offset.
+2. It parses its own ELF64 section/program headers via `crorust_path_policy::elf_squashfs` to find the exact byte offset where the ELF stub ends and verifies the SquashFS superblock (`hsqs`) at that offset.
 3. Without requiring FUSE kernel modules, it extracts the embedded SquashFS payload via pure-Rust `backhand` into a temporary directory (`<temp_dir>/.mount_<pid>_<nonce:016x>_<attempt>`).
-4. It sets environment variables (`APPDIR`, `APPIMAGE`, `ARGV0`, `OWD`, `PATH`), forwards `SIGINT`/`SIGTERM`/`SIGHUP`, and executes `AppRun`.
+4. It sets environment variables (`APPDIR`, `APPIMAGE`, `ARGV0`, `OWD`), forwards `SIGINT`/`SIGTERM`/`SIGHUP`, and executes `AppRun`.
 5. When the application exits, the RAII guard removes the temporary directory cleanly.
 
 ---

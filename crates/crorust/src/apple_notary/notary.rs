@@ -333,18 +333,23 @@ fn fetch_submission_logs(
     let parsed: SubmissionLogsResponse =
         serde_json::from_str(&text).context("Failed parsing Notary v2 /logs JSON")?;
     let log_url = parsed.data.attributes.developer_log_url.trim();
-    let is_loopback_http = log_url.starts_with("http://127.0.0.1")
-        || log_url.starts_with("http://[::1]")
-        || log_url.starts_with("http://localhost");
+    let parsed_log_url = reqwest::Url::parse(log_url)
+        .with_context(|| format!("Invalid developerLogUrl `{log_url}`"))?;
+    let allowed = match parsed_log_url.scheme() {
+        "https" => true,
+        #[cfg(test)]
+        "http" => matches!(
+            parsed_log_url.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        ),
+        _ => false,
+    };
     anyhow::ensure!(
-        log_url.starts_with("https://") || is_loopback_http,
-        "Refusing non-HTTPS Notary v2 developerLogUrl: `{log_url}`"
+        allowed,
+        "Refusing non-HTTPS Notary v2 developerLogUrl `{log_url}`"
     );
     remaining_timeout(deadline, MAX_SINGLE_API_CALL_TIMEOUT, "developerLogUrl")?;
-    let no_redirect_client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("Failed building no-redirect HTTP client for developerLogUrl")?;
+    let no_redirect_client = create_s3_no_redirect_http_client()?;
     let log_resp = send_with_retry_until(
         retry_policy,
         Some(deadline),
@@ -384,8 +389,12 @@ fn prepare_upload_artifact(
         .context("Artifact path has no valid filename")?;
 
     if artifact_path.is_dir() {
+        let parent_dir = artifact_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let (tmp_file, tmp_zip) =
-            crorust_common::fs::create_temp_file_nofollow(&std::env::temp_dir(), "crorust-notary")?;
+            crorust_common::fs::create_temp_file_nofollow(parent_dir, "crorust-notary")?;
         let guard = TempPathGuard::new(tmp_zip.clone());
 
         let mut zip = BoundaryZipArchive::from_file(tmp_file);
@@ -510,6 +519,62 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "stalled socket took too long: {elapsed:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_notary_developer_log_url_rejects_http_prefix_spoof() -> Result<()> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let client = crate::download::http::create_hardened_http_client()?;
+        let retry_policy = RetryPolicy {
+            max_attempts: 1,
+            ..RetryPolicy::default()
+        };
+
+        for spoofed_url in [
+            "http://127.0.0.1.attacker.com/log.json",
+            "http://localhost.evil.com/log.json",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let addr = listener.local_addr()?;
+
+            let server_handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let body = format!(
+                        r#"{{"data":{{"id":"sub-1","type":"submissionLogs","attributes":{{"developerLogUrl":"{spoofed_url}"}}}}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+
+            let submissions_base = format!("http://{addr}/notary/v2/submissions");
+            let res = fetch_submission_logs(
+                &client,
+                &submissions_base,
+                "mock-jwt",
+                "sub-1",
+                retry_policy,
+                Instant::now() + Duration::from_secs(5),
+            );
+            let _ = server_handle.join();
+
+            let err = res.expect_err("spoofed HTTP developerLogUrl must be rejected");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("Refusing non-HTTPS Notary v2 developerLogUrl"),
+                "expected non-HTTPS rejection for `{spoofed_url}`, got: {msg}"
+            );
+        }
+
         Ok(())
     }
 }

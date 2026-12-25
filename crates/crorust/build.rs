@@ -96,10 +96,11 @@ fn parse_template_id(raw: &str, path: &Path) -> Result<String> {
                 let rest = rest.trim_start();
                 if let Some(val) = rest.strip_prefix('=') {
                     let val = val.trim();
-                    if let Some(stripped) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
-                    {
-                        if !stripped.is_empty() {
-                            return Ok(stripped.to_string());
+                    if let Some(after_open) = val.strip_prefix('"') {
+                        if let Some((quoted, _)) = after_open.split_once('"') {
+                            if !quoted.is_empty() {
+                                return Ok(quoted.to_string());
+                            }
                         }
                     }
                 }

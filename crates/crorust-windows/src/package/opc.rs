@@ -52,7 +52,7 @@ pub struct OverrideContentType {
 #[derive(Clone, Debug)]
 pub struct OpcContentTypesBuilder {
     extensions: BTreeMap<String, String>,
-    overrides: BTreeMap<String, String>,
+    overrides: BTreeMap<String, (String, String)>,
 }
 
 pub fn guess_opc_content_type(extension: &str) -> &'static str {
@@ -107,11 +107,29 @@ impl Default for OpcContentTypesBuilder {
 /// and non-ASCII UTF-8 bytes) using uppercase hex escapes.
 pub fn encode_opc_part_name(part_name: &str) -> String {
     let slash_norm = part_name.replace('\\', "/");
-    let mut out = String::with_capacity(slash_norm.len() + 1);
-    if !slash_norm.starts_with('/') {
+    let mut clean = slash_norm.as_str();
+    while let Some(rest) = clean.strip_prefix("./") {
+        clean = rest;
+    }
+    let mut out = String::with_capacity(clean.len() + 1);
+    if !clean.starts_with('/') {
         out.push('/');
     }
-    for &b in slash_norm.as_bytes() {
+    let bytes = clean.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push((bytes[i + 1] as char).to_ascii_uppercase());
+            out.push((bytes[i + 2] as char).to_ascii_uppercase());
+            i += 3;
+            continue;
+        }
         let is_unencoded = matches!(
             b,
             b'/' | b'A'..=b'Z'
@@ -141,6 +159,7 @@ pub fn encode_opc_part_name(part_name: &str) -> String {
             use std::fmt::Write;
             let _ = write!(&mut out, "%{b:02X}");
         }
+        i += 1;
     }
     out
 }
@@ -155,12 +174,7 @@ impl OpcContentTypesBuilder {
             self.register_extension(&default.extension, &default.content_type);
         }
         for ov in &manifest.overrides {
-            let part_name = if ov.part_name.starts_with('/') {
-                ov.part_name.clone()
-            } else {
-                encode_opc_part_name(&ov.part_name)
-            };
-            self.overrides.insert(part_name, ov.content_type.clone());
+            self.register_override(&ov.part_name, &ov.content_type);
         }
     }
 
@@ -175,7 +189,9 @@ impl OpcContentTypesBuilder {
 
     pub fn register_override(&mut self, part_name: &str, content_type: &str) {
         let encoded = encode_opc_part_name(part_name);
-        self.overrides.insert(encoded, content_type.to_string());
+        let key = encoded.to_ascii_lowercase();
+        self.overrides
+            .insert(key, (encoded, content_type.to_string()));
     }
 
     pub fn register_path(&mut self, path: &Path) {
@@ -222,7 +238,7 @@ impl OpcContentTypesBuilder {
 
         let overrides = self
             .overrides
-            .into_iter()
+            .into_values()
             .map(|(part_name, content_type)| OverrideContentType {
                 part_name,
                 content_type,

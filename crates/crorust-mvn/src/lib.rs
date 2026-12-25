@@ -67,7 +67,7 @@ pub use model::{
 pub use registry::{
     CachedMetadataEntry, Download, DownloadBatchItem, DownloadError, ExpectedChecksum,
     MavenMetadataDocument, PersistentMavenCache, ReleaseTimeline, RemoteArtifactRepository,
-    RepositoryClient, RepositoryHttpCredentials, ResolvedArtifact, GOOGLE_MAVEN,
+    RepositoryClient, RepositoryHttpCredentials, ResolutionOutput, ResolvedArtifact, GOOGLE_MAVEN,
     GRADLE_PLUGIN_PORTAL, MAVEN_CENTRAL,
 };
 

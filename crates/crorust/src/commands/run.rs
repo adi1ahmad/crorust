@@ -4,18 +4,6 @@ use crate::core::target::{TargetOpt, TargetPlatform};
 use anyhow::{Context, Result};
 use std::path::Path;
 
-pub fn resolve_web_dist_dir(
-    config: &WebPlatformConfig,
-    project_root: &Path,
-    default_platform_dist: &Path,
-) -> std::path::PathBuf {
-    if config.dist.is_some() {
-        crate::packaging::web::resolve_web_dist_dir(config, project_root)
-    } else {
-        default_platform_dist.to_path_buf()
-    }
-}
-
 pub fn build_trunk_serve_args(
     config: &WebPlatformConfig,
     is_release: bool,
@@ -281,7 +269,7 @@ mod tests {
 
         let empty_cfg = WebPlatformConfig::default();
         assert_eq!(
-            resolve_web_dist_dir(&empty_cfg, temp_dir.path(), &default_dist),
+            crate::packaging::web::resolve_web_dist_dir(&empty_cfg, temp_dir.path()),
             default_dist
         );
 
@@ -290,7 +278,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_web_dist_dir(&custom_rel, temp_dir.path(), &default_dist),
+            crate::packaging::web::resolve_web_dist_dir(&custom_rel, temp_dir.path()),
             temp_dir.path().join("custom_dist")
         );
     }

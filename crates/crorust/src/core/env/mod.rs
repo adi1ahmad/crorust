@@ -29,30 +29,28 @@ pub fn resolve_ndk_sysroot(path: &Path) -> PathBuf {
     dunce::simplified(path).to_path_buf()
 }
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AndroidSdkRoot(pub PathBuf);
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AndroidNdkRoot(pub PathBuf);
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AppleSdkSysroot(pub PathBuf);
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct WindowsSdkDirectory(pub PathBuf);
 
 pub struct SessionExecutionContext {
+    pub(crate) project: ResolvedProject,
+    pub(crate) plan: BuildPlan,
     pub(crate) build_target: SessionBuildTarget,
     pub(crate) build_dir: PathBuf,
     pub(crate) cache_dir: PathBuf,
-    pub(crate) cargo: CargoWorkspaceSession,
-    pub(crate) config: ManifestConfig,
-    pub(crate) name: String,
-    pub(crate) icon: Option<PathBuf>,
-    pub(crate) has_bin: bool,
-    pub(crate) has_lib: bool,
-    pub(crate) has_cdylib: bool,
-
     pub(crate) verbose: bool,
     pub(crate) offline: bool,
     pub(crate) skip_artifact_verification: bool,
@@ -76,45 +74,17 @@ impl SessionExecutionContext {
 
     pub fn new_with_mode(args: ProjectBuildArguments, mode: BuildMode) -> Result<Self> {
         let verbose = args.verbose;
-        let cli_offline = args.cargo.offline;
         let skip_artifact_verification = args.cargo.skip_artifact_verification;
-        let mut cargo = args.cargo.clone().cargo()?;
-
-        let raw_config = cargo.merged_manifest_config().clone();
-        let offline = cli_offline || raw_config.toolchain.is_offline_enforced();
-
-        let project_root = cargo
-            .workspace_root_path()
-            .unwrap_or_else(|| cargo.package_root_path());
-
-        let cache_dir = Self::resolve_cache_dir(project_root, &raw_config, &args.cargo);
-        std::fs::create_dir_all(&cache_dir).ok();
-
-        let build_dir = cargo.target_directory().join("crorust");
-
-        // Resolve target platform/environment (including iOS Device vs Simulator) before
-        // harmonizing manifest defaults so Info.plist and PackagingStamp reflect the true target.
-        let build_target = args.build_target.build_target_with_mode_and_cache(
-            &raw_config,
-            mode,
-            Some(&cache_dir),
-            offline,
-        )?;
-
-        cargo.set_offline(offline);
-        let resolved = ResolvedProject::resolve_with_cargo(cargo, &build_target)?;
+        let (project, build_target, cache_dir, offline) = ResolvedProject::from_args(&args, mode)?;
+        let build_dir = project.target_dir.join("crorust");
+        let plan = BuildPlan::from_resolved(&project, &build_target, cache_dir.clone(), offline);
 
         Ok(Self {
+            project,
+            plan,
             build_target,
             build_dir,
             cache_dir,
-            cargo: resolved.cargo,
-            config: resolved.config,
-            name: resolved.app_name,
-            icon: resolved.icon,
-            has_bin: resolved.has_bin,
-            has_lib: resolved.has_lib,
-            has_cdylib: resolved.has_cdylib,
             verbose,
             offline,
             skip_artifact_verification,
@@ -227,15 +197,15 @@ impl SessionExecutionContext {
     }
 
     pub fn app_name(&self) -> &str {
-        &self.name
+        &self.project.app_name
     }
 
     pub fn package_name(&self) -> &str {
-        self.cargo.package_identifier()
+        self.project.cargo.package_identifier()
     }
 
     pub fn bin_name(&self) -> Option<&str> {
-        self.cargo.selected_bin()
+        self.project.cargo.selected_bin()
     }
 
     pub fn build_target(&self) -> &SessionBuildTarget {
@@ -243,7 +213,7 @@ impl SessionExecutionContext {
     }
 
     pub fn build_plan(&self) -> BuildPlan {
-        BuildPlan::from_env(self)
+        self.plan.clone()
     }
 
     pub fn signing_material(&self) -> SigningMaterial {
@@ -251,15 +221,15 @@ impl SessionExecutionContext {
     }
 
     pub fn has_bin(&self) -> bool {
-        self.has_bin
+        self.project.has_bin
     }
 
     pub fn has_lib(&self) -> bool {
-        self.has_lib
+        self.project.has_lib
     }
 
     pub fn has_cdylib(&self) -> bool {
-        self.has_cdylib
+        self.project.has_cdylib
     }
 
     pub fn is_verbose(&self) -> bool {
@@ -267,7 +237,7 @@ impl SessionExecutionContext {
     }
 
     pub fn is_offline(&self) -> bool {
-        self.offline || self.config.toolchain.is_offline_enforced()
+        self.offline || self.project.config.toolchain.is_offline_enforced()
     }
 
     pub fn skip_artifact_verification(&self) -> bool {
@@ -275,7 +245,7 @@ impl SessionExecutionContext {
     }
 
     pub fn project_root_dir(&self) -> &Path {
-        self.cargo.package_root_path()
+        self.project.cargo.package_root_path()
     }
 
     pub fn build_directory(&self) -> &Path {
@@ -299,7 +269,7 @@ impl SessionExecutionContext {
     }
 
     pub fn host_triple(&self) -> &'static str {
-        self.cargo.host_triple()
+        self.project.cargo.host_triple()
     }
 
     pub fn optimization_directory(&self) -> PathBuf {
@@ -374,15 +344,15 @@ impl SessionExecutionContext {
     }
 
     pub fn app_icon_path(&self) -> Option<&Path> {
-        self.icon.as_deref()
+        self.project.icon.as_deref()
     }
 
     pub fn cargo_session(&self) -> &CargoWorkspaceSession {
-        &self.cargo
+        &self.project.cargo
     }
 
     pub fn manifest_config(&self) -> &ManifestConfig {
-        &self.config
+        &self.project.config
     }
 
     pub fn android_compile_sdk_version(&self) -> u32 {

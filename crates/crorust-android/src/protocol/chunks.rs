@@ -754,6 +754,10 @@ impl AndroidChunk {
                         }
                     }
 
+                    let max_entry_budget: usize = (chunk_size as usize)
+                        .saturating_mul(4)
+                        .max(64 * 1024 * 1024);
+                    let mut cumulative_entry_bytes: usize = 0;
                     let mut entries = vec![None; if entry_count > 0 { max_idx + 1 } else { 0 }];
                     for (idx, byte_offset) in sparse_items {
                         if let Some(abs_pos) = chunk_base
@@ -762,8 +766,14 @@ impl AndroidChunk {
                         {
                             if abs_pos < chunk_end {
                                 reader.seek(SeekFrom::Start(abs_pos))?;
-                                entries[idx] =
-                                    Some(ResourceTableEntry::read_bounded(reader, chunk_end)?);
+                                let entry = ResourceTableEntry::read_bounded(reader, chunk_end)?;
+                                cumulative_entry_bytes =
+                                    cumulative_entry_bytes.saturating_add(entry.encoded_byte_len());
+                                anyhow::ensure!(
+                                    cumulative_entry_bytes <= max_entry_budget,
+                                    "ARSC TableType sparse entry amplification exceeded limit ({cumulative_entry_bytes} > {max_entry_budget} bytes)"
+                                );
+                                entries[idx] = Some(entry);
                             }
                         }
                     }
@@ -776,6 +786,10 @@ impl AndroidChunk {
                         raw_offsets16.push(read_u16_le(reader)?);
                     }
 
+                    let max_entry_budget: usize = (chunk_size as usize)
+                        .saturating_mul(4)
+                        .max(64 * 1024 * 1024);
+                    let mut cumulative_entry_bytes: usize = 0;
                     let mut entries = Vec::with_capacity(cap);
                     for &off16 in &raw_offsets16 {
                         if off16 == 0xffff {
@@ -788,9 +802,15 @@ impl AndroidChunk {
                             {
                                 if abs_pos < chunk_end {
                                     reader.seek(SeekFrom::Start(abs_pos))?;
-                                    entries.push(Some(ResourceTableEntry::read_bounded(
-                                        reader, chunk_end,
-                                    )?));
+                                    let entry =
+                                        ResourceTableEntry::read_bounded(reader, chunk_end)?;
+                                    cumulative_entry_bytes = cumulative_entry_bytes
+                                        .saturating_add(entry.encoded_byte_len());
+                                    anyhow::ensure!(
+                                        cumulative_entry_bytes <= max_entry_budget,
+                                        "ARSC TableType offset16 entry amplification exceeded limit ({cumulative_entry_bytes} > {max_entry_budget} bytes)"
+                                    );
+                                    entries.push(Some(entry));
                                 } else {
                                     entries.push(None);
                                 }
@@ -809,6 +829,10 @@ impl AndroidChunk {
                         raw_offsets.push(read_u32_le(reader)?);
                     }
 
+                    let max_entry_budget: usize = (chunk_size as usize)
+                        .saturating_mul(4)
+                        .max(64 * 1024 * 1024);
+                    let mut cumulative_entry_bytes: usize = 0;
                     let mut entries = Vec::with_capacity(cap);
                     for &offset in &raw_offsets {
                         if offset == 0xffff_ffff {
@@ -819,9 +843,14 @@ impl AndroidChunk {
                         {
                             if abs_pos < chunk_end {
                                 reader.seek(SeekFrom::Start(abs_pos))?;
-                                entries.push(Some(ResourceTableEntry::read_bounded(
-                                    reader, chunk_end,
-                                )?));
+                                let entry = ResourceTableEntry::read_bounded(reader, chunk_end)?;
+                                cumulative_entry_bytes =
+                                    cumulative_entry_bytes.saturating_add(entry.encoded_byte_len());
+                                anyhow::ensure!(
+                                    cumulative_entry_bytes <= max_entry_budget,
+                                    "ARSC TableType entry amplification exceeded limit ({cumulative_entry_bytes} > {max_entry_budget} bytes)"
+                                );
+                                entries.push(Some(entry));
                             } else {
                                 entries.push(None);
                             }
@@ -831,6 +860,8 @@ impl AndroidChunk {
                     }
                     (raw_offsets, entries)
                 };
+
+                reader.seek(SeekFrom::Start(chunk_end))?;
 
                 Ok(Self::TableType(
                     ResourceTypeHeader {

@@ -223,6 +223,7 @@ pub(crate) fn compute_packaging_config_bytes_with_root(
     hasher.finalize().to_vec()
 }
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct PackagingContext {
     pub project_name: String,
@@ -274,6 +275,7 @@ impl PackagingContext {
     }
 }
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct PackagingOutput {
     pub primary_artifact: PathBuf,
@@ -310,6 +312,7 @@ impl PackagingOutput {
         self
     }
 
+    #[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
     pub fn set_verified(mut self, verified: bool) -> Self {
         self.verified = verified;
         self
@@ -317,6 +320,7 @@ impl PackagingOutput {
 }
 
 pub trait PlatformPackager: Send + Sync {
+    #[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
     fn name(&self) -> &'static str;
 
     fn target_platform(&self) -> TargetPlatform;
@@ -476,17 +480,33 @@ mod tests {
             android_rotation_min_sdk: None,
             allow_debug_signing: false,
         };
-        SessionExecutionContext {
-            build_target,
-            build_dir: project_root.join("target").join("crorust"),
-            cache_dir: project_root.join(".cache").join("crorust"),
+        let cache_dir = project_root.join(".cache").join("crorust");
+        let build_dir = project_root.join("target").join("crorust");
+        let project = crate::core::plan::ResolvedProject {
             cargo,
             config: crate::config::ManifestConfig::default(),
-            name: app_name.to_string(),
-            icon: None,
+            package_name: app_name.to_string(),
+            app_name: app_name.to_string(),
+            workspace_root: Some(project_root.to_path_buf()),
+            package_root: project_root.to_path_buf(),
+            target_dir: project_root.join("target"),
             has_bin: true,
             has_lib: false,
             has_cdylib: false,
+            icon: None,
+        };
+        let plan = crate::core::plan::BuildPlan::from_resolved(
+            &project,
+            &build_target,
+            cache_dir.clone(),
+            true,
+        );
+        SessionExecutionContext {
+            project,
+            plan,
+            build_target,
+            build_dir,
+            cache_dir,
             verbose: false,
             offline: true,
             skip_artifact_verification,

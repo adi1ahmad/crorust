@@ -107,6 +107,18 @@ pub fn send_with_retry_until<F>(
 where
     F: FnMut() -> std::result::Result<Response, reqwest::Error>,
 {
+    send_with_retry_until_fallible(policy, deadline, op_name, || Ok(send_fn()))
+}
+
+pub(crate) fn send_with_retry_until_fallible<F>(
+    policy: RetryPolicy,
+    deadline: Option<std::time::Instant>,
+    op_name: &str,
+    mut send_fn: F,
+) -> Result<Response>
+where
+    F: FnMut() -> Result<std::result::Result<Response, reqwest::Error>>,
+{
     let attempts = policy.max_attempts.max(1);
     for attempt in 0..attempts {
         if let Some(dl) = deadline {
@@ -118,7 +130,7 @@ where
             }
         }
         let is_last = attempt + 1 == attempts;
-        match send_fn() {
+        match send_fn()? {
             Ok(resp) => {
                 if !is_transient_status(resp.status()) || is_last {
                     return Ok(resp);

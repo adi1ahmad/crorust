@@ -110,10 +110,13 @@ Apple's kernel verifies thin and Universal (`arm64`/`x86_64`) executables by ins
 │ │   └── XML Entitlements plist (0xfade7171)            │
 │ ├── CSSLOT_DER_ENTITLEMENTS (0x0007)                   │
 │ │   └── DER Entitlements (0xfade7172)                  │
-│ ├── CSSLOT_SIGNATURESLOT (0x10000)                     │
-│ │   └── Canonical DER CMS / PKCS#7 Signature Envelope  │
-│ └── CSSLOT_TICKETSLOT (0x00010002)                     │
-│     └── Offline CloudKit Notarization Ticket           │
+│ └── CSSLOT_SIGNATURESLOT (0x10000)                     │
+│     └── Canonical DER CMS / PKCS#7 Signature Envelope  │
+├────────────────────────────────────────────────────────┤
+│ Offline CloudKit Notarization Stapling:                │
+│ ├── .app bundle -> <App>.app/Contents/CodeResources    │
+│ └── .dmg image  -> CSSLOT_TICKETSLOT (0x00010002) in   │
+│                    koly-referenced CS_SuperBlob        │
 └────────────────────────────────────────────────────────┘
 ```
 

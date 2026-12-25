@@ -5,7 +5,7 @@ use crorust_common::crypto::cms::TsaTransportCallback;
 use crorust_common::identity_keypair::IdentityKeypair;
 use sha2::{Digest, Sha256};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub struct DarwinPackageSpec<'a> {
@@ -26,6 +26,9 @@ pub struct DarwinPackageOptions<'a> {
     pub provisioning_profile_bytes: Option<&'a [u8]>,
     pub extra_resources: &'a [(&'a Path, &'a Path)],
     pub entitlements: Option<plist::Value>,
+    /// When true, opens an existing `.app` via `open_or_new` and reuses cached icons
+    /// instead of wiping and re-rasterizing the bundle (unifies full + incremental builds).
+    pub incremental_reuse: bool,
 }
 
 pub use crorust_common::PackageOutputDescriptor;
@@ -43,7 +46,12 @@ pub fn assemble_darwin_package_with_options(
     if metadata.bundle_name.is_none() && !spec.bundle_name.is_empty() {
         metadata.bundle_name = Some(spec.bundle_name.to_string());
     }
-    let mut bundle = AppleBundleContainer::new(spec.output_dir, metadata).with_context(|| {
+    let mut bundle = if opts.incremental_reuse {
+        AppleBundleContainer::open_or_new(spec.output_dir, metadata)
+    } else {
+        AppleBundleContainer::new(spec.output_dir, metadata)
+    }
+    .with_context(|| {
         format!(
             "failed to initialize Darwin app bundle at {}",
             spec.output_dir.display()
@@ -53,11 +61,26 @@ pub fn assemble_darwin_package_with_options(
     if let Some(cache_dir) = opts.icon_cache_dir {
         bundle.set_icon_cache_dir(cache_dir);
     }
+
+    // Install provisioning profile FIRST so profile-derived entitlements and team prefixes
+    // are populated before overlaying caller entitlements and explicit development flags.
+    if let Some(profile_bytes) = opts.provisioning_profile_bytes {
+        bundle.install_provisioning_profile(profile_bytes)?;
+    } else if let Some(profile_path) = spec.provisioning_profile {
+        let profile_bytes = std::fs::read(profile_path).with_context(|| {
+            format!(
+                "failed reading provisioning profile `{}`",
+                profile_path.display()
+            )
+        })?;
+        bundle.install_provisioning_profile(&profile_bytes)?;
+    }
+
+    if let Some(ref entitlements) = opts.entitlements {
+        bundle.overlay_entitlements(entitlements.clone());
+    }
     if let Some(is_dev) = opts.development_signing {
         bundle.set_development_signing(is_dev);
-    }
-    if let Some(ref entitlements) = opts.entitlements {
-        bundle.set_entitlements(entitlements.clone());
     }
 
     bundle
@@ -70,9 +93,13 @@ pub fn assemble_darwin_package_with_options(
         })?;
 
     if let Some(icon) = spec.icon_path {
-        bundle
-            .attach_application_icon(icon)
-            .with_context(|| format!("failed to add icon `{}` to bundle", icon.display()))?;
+        if opts.incremental_reuse && bundle.has_existing_icon() {
+            bundle.register_existing_icon();
+        } else {
+            bundle
+                .attach_application_icon(icon)
+                .with_context(|| format!("failed to add icon `{}` to bundle", icon.display()))?;
+        }
     }
 
     for framework in spec.frameworks {
@@ -88,29 +115,19 @@ pub fn assemble_darwin_package_with_options(
         bundle.install_resource_file(src, rel_dest)?;
     }
 
-    if let Some(profile_bytes) = opts.provisioning_profile_bytes {
-        bundle.install_provisioning_profile(profile_bytes)?;
-    } else if let Some(profile_path) = spec.provisioning_profile {
-        let profile_bytes = std::fs::read(profile_path).with_context(|| {
-            format!(
-                "failed reading provisioning profile `{}`",
-                profile_path.display()
-            )
-        })?;
-        bundle.install_provisioning_profile(&profile_bytes)?;
-    }
-
     bundle
         .finalize_bundle_with_tsa(spec.signing_identity.cloned(), tsa_client)
         .context("failed to codesign and finalize Darwin app bundle")?;
 
     let appdir = bundle.bundle_appdir().to_path_buf();
+    let (resource_root, _, is_macos, _) = crate::codesign::bundle::resolve_bundle_root(&appdir);
+    let exe_name = bundle
+        .property_list()
+        .executable_name
+        .as_deref()
+        .context("Bundle Info.plist missing CFBundleExecutable after finalization")?;
 
-    let mut hasher = Sha256::new();
     let mut total_size = 0u64;
-    let mut buffer = [0u8; 131072];
-
-    let mut entries: Vec<(String, PathBuf, bool)> = Vec::new();
     for entry in walkdir::WalkDir::new(&appdir).follow_links(false) {
         let entry = entry.with_context(|| {
             format!(
@@ -118,44 +135,48 @@ pub fn assemble_darwin_package_with_options(
                 appdir.display()
             )
         })?;
-        let ft = entry.file_type();
-        if ft.is_file() || ft.is_symlink() {
-            let path = entry.into_path();
-            let rel = path.strip_prefix(&appdir).unwrap_or(&path);
-            let normalized = rel.to_string_lossy().replace('\\', "/");
-            entries.push((normalized, path, ft.is_symlink()));
+        if entry.file_type().is_file() {
+            total_size += entry
+                .metadata()
+                .with_context(|| format!("failed reading metadata for {}", entry.path().display()))?
+                .len();
         }
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for (normalized, path, is_symlink) in entries {
-        if is_symlink {
-            hasher.update(b"L");
-            hasher.update(normalized.as_bytes());
-            hasher.update([0u8]);
-            let target = std::fs::read_link(&path).with_context(|| {
-                format!("failed reading symlink `{}` for hashing", path.display())
-            })?;
-            let target_norm = target.to_string_lossy().replace('\\', "/");
-            hasher.update(target_norm.as_bytes());
-            hasher.update([0u8]);
-            continue;
-        }
+    // [PERF-09]: Hash the sealed _CodeSignature/CodeResources and main Mach-O executable
+    // with length-prefixed framing rather than re-reading the entire .app tree single-threaded.
+    let code_resources_path = resource_root.join("_CodeSignature").join("CodeResources");
+    let main_exe_path = if is_macos {
+        resource_root.join("MacOS").join(exe_name)
+    } else {
+        resource_root.join(exe_name)
+    };
+
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 131072];
+    for sealed_path in [&code_resources_path, &main_exe_path] {
+        let rel = sealed_path.strip_prefix(&appdir).unwrap_or(sealed_path);
+        let normalized = rel.to_string_lossy().replace('\\', "/");
         hasher.update(b"F");
+        hasher.update((normalized.len() as u64).to_le_bytes());
         hasher.update(normalized.as_bytes());
-        hasher.update([0u8]);
-        let mut f = std::fs::File::open(&path).with_context(|| {
+
+        let mut f = std::fs::File::open(sealed_path).with_context(|| {
             format!(
-                "failed opening bundled file `{}` for hashing",
-                path.display()
+                "failed opening sealed bundle file `{}` for hashing",
+                sealed_path.display()
             )
         })?;
-        total_size += f.metadata()?.len();
+        let file_len = f
+            .metadata()
+            .with_context(|| format!("failed reading metadata for `{}`", sealed_path.display()))?
+            .len();
+        hasher.update(file_len.to_le_bytes());
         loop {
             let n = f.read(&mut buffer).with_context(|| {
                 format!(
-                    "failed reading bundled file `{}` for hashing",
-                    path.display()
+                    "failed reading sealed bundle file `{}` for hashing",
+                    sealed_path.display()
                 )
             })?;
             if n == 0 {
@@ -170,5 +191,6 @@ pub fn assemble_darwin_package_with_options(
         path: appdir,
         sha256: digest_hex,
         file_size_bytes: total_size,
+        warnings: Vec::new(),
     })
 }

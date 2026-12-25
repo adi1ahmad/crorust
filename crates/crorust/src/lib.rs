@@ -1,5 +1,4 @@
 #![allow(missing_docs)]
-#![cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 
 //! # crorust: Universal Cross-Compilation & Packaging Orchestrator
 //!
@@ -50,7 +49,7 @@ macro_rules! internal_mod {
 internal_mod!(android);
 internal_mod!(apple_notary);
 internal_mod!(cargo);
-pub mod cli;
+internal_mod!(cli);
 internal_mod!(commands);
 internal_mod!(config);
 internal_mod!(core);
@@ -63,14 +62,27 @@ internal_mod!(task);
 internal_mod!(toolchain);
 
 // Stable ADR-0006 public orchestration surface (available without `unstable-internals`).
+#[cfg(feature = "unstable-internals")]
 pub use crate::cli::TemplateCommands;
 pub use crate::commands::build::{build, build_with_services};
+#[cfg(feature = "unstable-internals")]
 pub use crate::commands::cache::CacheSubcommand;
+#[cfg(feature = "unstable-internals")]
 pub use crate::commands::cert::CertSubcommand;
+#[cfg(feature = "unstable-internals")]
 pub use crate::commands::devices::DevicesArgs;
+#[cfg(feature = "unstable-internals")]
 pub use crate::commands::i::IArgs;
+#[cfg(feature = "unstable-internals")]
 pub use crate::commands::template::TemplateVariant;
+#[cfg(feature = "unstable-internals")]
 pub use crate::commands::verify::VerifyArgs;
+
+/// Narrow CLI entrypoint for the `crorust` binary target (ADR-0006).
+pub fn run_cli() -> anyhow::Result<()> {
+    use clap::Parser;
+    cli::CliArguments::parse().run()
+}
 pub use crate::config::ManifestConfig;
 pub use crate::core::args::{
     BuildMode, CargoPipelineArguments, PlatformTargetArguments, ProjectBuildArguments,

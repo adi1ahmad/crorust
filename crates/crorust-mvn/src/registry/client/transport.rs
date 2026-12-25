@@ -1,6 +1,6 @@
 use super::{
-    extract_aar_classes_jar, is_not_found_error, verify_file_digest, ExpectedChecksum,
-    RemoteArtifactRepository, RepositoryClient, RepositoryHttpCredentials,
+    is_not_found_error, verify_file_digest, ExpectedChecksum, RemoteArtifactRepository,
+    RepositoryClient, RepositoryHttpCredentials,
 };
 use crate::model::coordinate::{MavenCoordinates, RemoteArtifactRef};
 use crate::registry::cache::CachedMetadataEntry;
@@ -131,10 +131,9 @@ pub trait Download: Send + Sync {
 }
 
 impl<D: Download> RepositoryClient<D> {
-    /// Runs a batch download while holding the same per-artifact lock sidecars that
-    /// `download_to_cache_locked` uses. Locks are taken in sorted order so two processes
-    /// fetching overlapping sets can never deadlock, and anything another process finished
-    /// while we waited is dropped from the batch instead of being downloaded twice.
+    /// Stages batch downloads into lock-free `.mvn-part` temporary files and acquires the
+    /// per-artifact lock sidecar only at atomic promotion into the cache. Anything another process
+    /// finished while we waited is skipped instead of being downloaded twice.
     pub(super) fn download_batch_locked(&self, items: &[DownloadBatchItem]) -> Result<()> {
         let mut staged: Vec<(&DownloadBatchItem, crorust_common::TempPathGuard)> = Vec::new();
 
@@ -330,10 +329,9 @@ impl<D: Download> RepositoryClient<D> {
             if self.refresh_dependencies {
                 need_fetch = true;
             } else if let Ok(guard) = self.persistent_cache.read() {
-                if let Some(entry) = guard.metadata_cache.get(&cache_key) {
-                    if is_stale_timestamp(entry.fetched_timestamp_utc) {
-                        need_fetch = true;
-                    }
+                match guard.metadata_cache.get(&cache_key) {
+                    Some(entry) if !is_stale_timestamp(entry.fetched_timestamp_utc) => {}
+                    _ => need_fetch = true,
                 }
             }
         }
@@ -449,7 +447,7 @@ impl<D: Download> RepositoryClient<D> {
                     repo.auth.as_ref(),
                     is_quiet,
                     expected_digest.as_ref(),
-                    false,
+                    force_refresh,
                 );
 
                 match download_res {
@@ -475,13 +473,6 @@ impl<D: Download> RepositoryClient<D> {
                 anyhow::bail!(
                     "404 Not Found: artifact not found across repositories: {artifact} ({packaging_ext})"
                 );
-            }
-        }
-
-        if packaging_ext == "aar" {
-            let unpacked_jar = self.safe_cache_path(&artifact.file_name("jar"))?;
-            if force_refresh || !unpacked_jar.exists() {
-                extract_aar_classes_jar(&local_path, &unpacked_jar)?;
             }
         }
 

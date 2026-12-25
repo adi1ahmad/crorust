@@ -4,7 +4,9 @@ use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufWriter, IsTerminal, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(test, feature = "unstable-internals"))]
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Typed download errors so callers (e.g. pinned Android platform fallback) can distinguish
@@ -47,8 +49,8 @@ impl std::fmt::Display for DownloadError {
 impl std::error::Error for DownloadError {}
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[cfg(any(test, feature = "unstable-internals"))]
 /// Generates a process-unique, thread-unique temporary part file path.
 pub fn generate_unique_part_path(dest_file: &Path) -> PathBuf {
     let ext = dest_file
@@ -84,16 +86,6 @@ pub fn create_hardened_http_client() -> Result<Client> {
         .context("Failed building hardened HTTP client")
 }
 
-/// Builds an HTTP client with an explicit connect and total request timeout.
-pub fn create_http_client_with_timeout(timeout: Duration) -> Result<Client> {
-    ensure_rustls_crypto_provider();
-    Client::builder()
-        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-        .timeout(timeout)
-        .build()
-        .context("Failed building HTTP client with custom timeout")
-}
-
 /// Verifies `path` against a 40-char SHA-1 or 64-char SHA-256 hex digest using streaming I/O.
 pub fn verify_file_digest_streaming(path: &Path, expected_hex: &str) -> Result<()> {
     let expected = expected_hex.trim();
@@ -109,7 +101,7 @@ pub fn verify_file_digest_streaming(path: &Path, expected_hex: &str) -> Result<(
             }
             hasher.update(&buf[..n]);
         }
-        let actual = format!("{:x}", hasher.finalize());
+        let actual = hex::encode(hasher.finalize());
         anyhow::ensure!(
             actual.eq_ignore_ascii_case(expected),
             "SHA-1 mismatch for {}: expected {expected}, got {actual}",
@@ -125,6 +117,29 @@ pub fn verify_file_digest_streaming(path: &Path, expected_hex: &str) -> Result<(
         );
         Ok(())
     }
+}
+
+/// Reads an HTTP response body up to `max_bytes`, failing if the response exceeds the cap.
+pub(crate) fn read_response_bytes_limited(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    if let Some(len) = resp.content_length() {
+        anyhow::ensure!(
+            len <= max_bytes as u64,
+            "{label} response size ({len} bytes) exceeds maximum allowed ({max_bytes} bytes)"
+        );
+    }
+    let mut buf = Vec::new();
+    resp.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("Failed reading {label} response body"))?;
+    anyhow::ensure!(
+        buf.len() <= max_bytes,
+        "{label} response exceeded maximum allowed size ({max_bytes} bytes)"
+    );
+    Ok(buf)
 }
 
 pub struct VerifiableDownload<'a> {
@@ -196,25 +211,62 @@ impl<'a> VerifiableDownload<'a> {
         pb.set_prefix(file_name);
         pb.set_message("fetching asset");
 
-        let mut req = client.get(self.url);
-        if let Some(auth) = auth {
-            match auth {
-                crorust_mvn::RepositoryHttpCredentials::Basic { username, password } => {
-                    req = req.basic_auth(username, Some(password.as_str()));
-                }
-                crorust_mvn::RepositoryHttpCredentials::Bearer { token } => {
-                    req = req.bearer_auth(token.as_str());
+        const RETRY_DELAYS_MS: [u64; 2] = [250, 750];
+        let mut attempt = 0usize;
+        let mut resp = loop {
+            let mut req = client.get(self.url);
+            if let Some(auth) = auth {
+                match auth {
+                    crorust_mvn::RepositoryHttpCredentials::Basic { username, password } => {
+                        req = req.basic_auth(username, Some(password.as_str()));
+                    }
+                    crorust_mvn::RepositoryHttpCredentials::Bearer { token } => {
+                        req = req.bearer_auth(token.as_str());
+                    }
                 }
             }
-        }
 
-        let mut resp = req.send()?;
-        if !resp.status().is_success() {
-            return Err(anyhow::Error::new(DownloadError::HttpStatus {
-                url: self.url.to_string(),
-                status: resp.status(),
-            }));
-        }
+            match req.send() {
+                Ok(r) if r.status().is_success() => break r,
+                Ok(r) => {
+                    let status = r.status();
+                    let retryable = matches!(status.as_u16(), 429 | 502 | 503 | 504);
+                    if retryable && attempt < RETRY_DELAYS_MS.len() {
+                        let delay = std::time::Duration::from_millis(RETRY_DELAYS_MS[attempt]);
+                        attempt += 1;
+                        tracing::warn!(
+                            url = %self.url,
+                            status = %status,
+                            attempt,
+                            "Transient HTTP status; retrying after {}ms",
+                            delay.as_millis()
+                        );
+                        std::thread::sleep(delay);
+                        continue;
+                    }
+                    return Err(anyhow::Error::new(DownloadError::HttpStatus {
+                        url: self.url.to_string(),
+                        status,
+                    }));
+                }
+                Err(err) => {
+                    if attempt < RETRY_DELAYS_MS.len() {
+                        let delay = std::time::Duration::from_millis(RETRY_DELAYS_MS[attempt]);
+                        attempt += 1;
+                        tracing::warn!(
+                            url = %self.url,
+                            error = %err,
+                            attempt,
+                            "HTTP transport error; retrying after {}ms",
+                            delay.as_millis()
+                        );
+                        std::thread::sleep(delay);
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+            }
+        };
 
         if let Some(len) = resp.content_length() {
             pb.set_length(len);
@@ -307,9 +359,9 @@ mod tests {
         // Known SHA-1 and SHA-256 of "hello crorust"
         let sha1_hex = {
             use sha1::{Digest as _, Sha1};
-            format!("{:x}", Sha1::digest(b"hello crorust"))
+            hex::encode(Sha1::digest(b"hello crorust"))
         };
-        let sha256_hex = format!("{:x}", Sha256::digest(b"hello crorust"));
+        let sha256_hex = hex::encode(Sha256::digest(b"hello crorust"));
         assert_eq!(sha1_hex.len(), 40);
         assert_eq!(sha256_hex.len(), 64);
 

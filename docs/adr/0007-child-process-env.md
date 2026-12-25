@@ -1,6 +1,6 @@
 # ADR-0007: Child-Process-Only Cargo `[env]` Synthesis Without Mutating Host `std::env`
 
-- **Status:** Accepted (Phase 2 Stage E)
+- **Status:** Implemented (Phase 2 Stage E; hardened in v0.0.4)
 - **Date:** 2026-12-24
 
 ## Context

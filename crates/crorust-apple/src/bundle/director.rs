@@ -45,7 +45,18 @@ impl AppBundleDirector {
 
         let appdir = output_dir.join(bundle_folder);
         if clean_existing {
-            let _ = std::fs::remove_dir_all(&appdir);
+            match std::fs::remove_dir_all(&appdir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed cleaning existing bundle directory {}",
+                            appdir.display()
+                        )
+                    });
+                }
+            }
         }
         std::fs::create_dir_all(&appdir).with_context(|| {
             format!("Failed to create bundle directory at {}", appdir.display())
@@ -134,6 +145,17 @@ impl AppBundleDirector {
         }
     }
 
+    pub fn has_existing_icon(&self) -> bool {
+        match self.platform {
+            DarwinPlatform::MacOs => self
+                .contents_dir()
+                .join("Resources")
+                .join("AppIcon.icns")
+                .is_file(),
+            DarwinPlatform::Ios => self.appdir.join("icon_1024x1024.png").is_file(),
+        }
+    }
+
     pub fn register_existing_icons(&mut self) {
         match self.platform {
             DarwinPlatform::Ios => {
@@ -215,14 +237,27 @@ impl AppBundleDirector {
         };
 
         let exe_dir = self.bundle_executable_dir();
-        std::fs::create_dir_all(&exe_dir)?;
+        std::fs::create_dir_all(&exe_dir)
+            .with_context(|| format!("Failed creating executable dir {}", exe_dir.display()))?;
         let destination = exe_dir.join(&target_name);
-        std::fs::copy(source_binary, &destination)?;
+        std::fs::copy(source_binary, &destination).with_context(|| {
+            format!(
+                "Failed copying executable {} -> {}",
+                source_binary.display(),
+                destination.display()
+            )
+        })?;
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(0o755))
+                .with_context(|| {
+                    format!(
+                        "Failed setting executable permissions on {}",
+                        destination.display()
+                    )
+                })?;
         }
 
         if self.plist.executable_name.is_none() {
@@ -363,6 +398,22 @@ impl AppBundleDirector {
         self.entitlements = Some(entitlements);
     }
 
+    /// Overlays caller-provided entitlements onto any entitlements already populated from an
+    /// embedded provisioning profile, preserving resolved `application-identifier` and
+    /// `com.apple.developer.team-identifier` keys unless explicitly overridden by `caller_ent`.
+    pub fn overlay_entitlements(&mut self, caller_ent: Value) {
+        match (&mut self.entitlements, caller_ent) {
+            (Some(Value::Dictionary(profile_dict)), Value::Dictionary(caller_dict)) => {
+                for (k, v) in caller_dict {
+                    profile_dict.insert(k, v);
+                }
+            }
+            (_, other) => {
+                self.entitlements = Some(other);
+            }
+        }
+    }
+
     pub fn entitlements(&self) -> Option<&Value> {
         self.entitlements.as_ref()
     }
@@ -392,7 +443,8 @@ impl AppBundleDirector {
         tsa_client: Option<TsaTransportCallback<'_>>,
     ) -> Result<()> {
         let contents = self.contents_dir();
-        std::fs::create_dir_all(&contents)?;
+        std::fs::create_dir_all(&contents)
+            .with_context(|| format!("Failed creating bundle directory {}", contents.display()))?;
 
         let plist_path = match self.platform {
             DarwinPlatform::MacOs => contents.join("Info.plist"),
@@ -402,7 +454,8 @@ impl AppBundleDirector {
 
         if matches!(self.platform, DarwinPlatform::MacOs) {
             let pkg_info = contents.join("PkgInfo");
-            std::fs::write(pkg_info, b"APPL????")?;
+            std::fs::write(&pkg_info, b"APPL????")
+                .with_context(|| format!("Failed writing PkgInfo at {}", pkg_info.display()))?;
         }
 
         let has_identity = signer.is_some();
@@ -462,6 +515,82 @@ impl AppBundleDirector {
         sign_bundle(&self.appdir, &opts, tsa_client)?;
 
         Ok(())
+    }
+
+    pub fn register_existing_icon(&mut self) {
+        self.register_existing_icons();
+    }
+
+    pub fn info(&self) -> &DarwinPropertyList {
+        self.property_list()
+    }
+
+    pub fn info_mut(&mut self) -> &mut DarwinPropertyList {
+        self.property_list_mut()
+    }
+
+    pub fn attach_application_icon(&mut self, path: &Path) -> Result<()> {
+        self.rasterize_and_attach_icon(path)
+    }
+
+    pub fn install_resource_file(&self, path: &Path, dest: &Path) -> Result<()> {
+        self.add_resource_file(path, dest)
+    }
+
+    pub fn install_resource_directory(&self, source: &Path, dest: &Path) -> Result<()> {
+        self.add_resource_dir(source, dest)
+    }
+
+    pub fn stage_executable_binary(&mut self, path: &Path) -> Result<()> {
+        self.stage_bundle_executable(path)
+    }
+
+    pub fn stage_framework(&self, path: &Path) -> Result<()> {
+        self.add_framework_or_dylib(path)
+    }
+
+    pub fn stage_library(&self, path: &Path) -> Result<()> {
+        self.add_framework_or_dylib(path)
+    }
+
+    pub fn install_provisioning_profile(&mut self, raw_profile: &[u8]) -> Result<()> {
+        self.write_embedded_provisioning_profile(raw_profile)
+    }
+
+    pub fn finalize_bundle(&self, signer: Option<IdentityKeypair>) -> Result<()> {
+        self.seal_and_sign(signer)
+    }
+
+    pub fn finalize_bundle_with_tsa(
+        &self,
+        signer: Option<IdentityKeypair>,
+        tsa_client: Option<TsaTransportCallback<'_>>,
+    ) -> Result<()> {
+        self.seal_and_sign_with_tsa(signer, tsa_client)
+    }
+
+    pub fn sign_dmg_archive(&self, path: &Path, signer: &IdentityKeypair) -> Result<()> {
+        self.sign_dmg_archive_with_tsa(path, signer, None)
+    }
+
+    pub fn sign_dmg_archive_with_tsa(
+        &self,
+        path: &Path,
+        signer: &IdentityKeypair,
+        tsa_client: Option<TsaTransportCallback<'_>>,
+    ) -> Result<()> {
+        let bundle_id = self
+            .plist
+            .bundle_identifier
+            .as_deref()
+            .context("CFBundleIdentifier must be set before signing DMG")?;
+        crate::dmg::sign_disk_image_with_tsa(
+            path,
+            signer,
+            bundle_id,
+            self.is_development,
+            tsa_client,
+        )
     }
 }
 

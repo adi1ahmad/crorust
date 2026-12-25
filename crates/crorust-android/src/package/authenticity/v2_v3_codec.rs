@@ -51,18 +51,6 @@ pub fn sign_apk_with_options(target_path: &Path, opts: &ApkSigningOptions) -> Re
     seal_apk_signing_block_with_options(target_path, opts)
 }
 
-/// Applies APK Signature Scheme v2/v3 (`APK Sig Block 42`) to an already-finalized APK archive
-/// without rewriting v1 `META-INF/*` entries.
-pub fn sign_apk_v2_only(target_path: &Path, identity: Option<&IdentityKeypair>) -> Result<()> {
-    let opts = ApkSigningOptions {
-        primary_signer: identity.cloned(),
-        min_sdk: 24,
-        scheme: AndroidSigningScheme::V2V3,
-        ..Default::default()
-    };
-    seal_apk_signing_block_with_options(target_path, &opts)
-}
-
 /// Applies the APK Signing Block (v2, v3.0, and/or v3.1) to an already-finalized APK archive
 /// without touching ZIP entries (used by `finalize_apk_with_options` and `repackage_libs_with_options`).
 pub fn seal_apk_signing_block_with_options(
@@ -515,23 +503,6 @@ pub fn inspect_signing_block_envelope<R: Read + Seek>(
     Ok(meta)
 }
 
-pub fn emit_signing_block<W: Write + Seek>(
-    w: &mut W,
-    hash: [u8; 32],
-    keypair: &IdentityKeypair,
-) -> Result<()> {
-    let digests = ApkContentDigests {
-        sha256: Some(hash),
-        sha512: None,
-    };
-    let (alg_id, alg) = select_apk_signing_algorithm(keypair, false);
-    let mut payload = Vec::new();
-    build_apk_v2_signature_block_multi(&digests, keypair, alg_id, alg, &[], &mut payload)?;
-    let block = assemble_signing_block_pairs(&[(APK_SIGNING_BLOCK_V2_ID, payload)], false)?;
-    w.write_all(&block)?;
-    Ok(())
-}
-
 pub(super) struct ParsedSignedData {
     pub certificates: Vec<Vec<u8>>,
     pub digests: Vec<(u32, Vec<u8>)>,
@@ -822,7 +793,13 @@ fn build_apk_v2_signature_block_multi(
     destination: &mut Vec<u8>,
 ) -> Result<()> {
     let digest_bytes = digests.digest_for_alg(alg_id)?;
-    let cert_der = keypair.leaf_certificate_der();
+    let chain = keypair.certificate_chain_der();
+    let certs: Vec<&[u8]> = if chain.is_empty() {
+        vec![keypair.leaf_certificate_der()]
+    } else {
+        chain.iter().map(|c| c.as_slice()).collect()
+    };
+    let certs_total_len: usize = certs.iter().map(|c| 4 + c.len()).sum();
 
     let mut signed_data = Vec::new();
     let digest_entry_size = 4 + 4 + digest_bytes.len() as u32;
@@ -832,9 +809,11 @@ fn build_apk_v2_signature_block_multi(
     write_u32_le(&mut signed_data, digest_bytes.len() as u32)?;
     signed_data.write_all(digest_bytes)?;
 
-    write_u32_le(&mut signed_data, (cert_der.len() + 4) as u32)?;
-    write_u32_le(&mut signed_data, cert_der.len() as u32)?;
-    signed_data.write_all(cert_der)?;
+    write_u32_le(&mut signed_data, certs_total_len as u32)?;
+    for cert_der in certs {
+        write_u32_le(&mut signed_data, cert_der.len() as u32)?;
+        signed_data.write_all(cert_der)?;
+    }
 
     write_additional_attributes(&mut signed_data, additional_attributes)?;
 
@@ -876,7 +855,13 @@ pub(super) fn build_apk_v3_signature_block(
     destination: &mut Vec<u8>,
 ) -> Result<()> {
     let digest_bytes = digests.digest_for_alg(alg_id)?;
-    let cert_der = keypair.leaf_certificate_der();
+    let chain = keypair.certificate_chain_der();
+    let certs: Vec<&[u8]> = if chain.is_empty() {
+        vec![keypair.leaf_certificate_der()]
+    } else {
+        chain.iter().map(|c| c.as_slice()).collect()
+    };
+    let certs_total_len: usize = certs.iter().map(|c| 4 + c.len()).sum();
 
     let mut signed_data = Vec::new();
     let digest_entry_size = 4 + 4 + digest_bytes.len() as u32;
@@ -886,9 +871,11 @@ pub(super) fn build_apk_v3_signature_block(
     write_u32_le(&mut signed_data, digest_bytes.len() as u32)?;
     signed_data.write_all(digest_bytes)?;
 
-    write_u32_le(&mut signed_data, (cert_der.len() + 4) as u32)?;
-    write_u32_le(&mut signed_data, cert_der.len() as u32)?;
-    signed_data.write_all(cert_der)?;
+    write_u32_le(&mut signed_data, certs_total_len as u32)?;
+    for cert_der in certs {
+        write_u32_le(&mut signed_data, cert_der.len() as u32)?;
+        signed_data.write_all(cert_der)?;
+    }
 
     write_u32_le(&mut signed_data, min_sdk)?;
     write_u32_le(&mut signed_data, max_sdk)?;

@@ -1,6 +1,6 @@
 # ADR-0003: `IntegrityVerifier` vs `TrustPolicy` & `VerificationReport` Split
 
-- **Status:** Accepted (Phase 2 Stage E)
+- **Status:** Implemented (Phase 2 Stage E; hardened in v0.0.4)
 - **Date:** 2026-12-24
 
 ## Context

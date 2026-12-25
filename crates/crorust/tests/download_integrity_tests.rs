@@ -439,3 +439,38 @@ fn test_tar_archive_with_symlinks_extracts_cleanly() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_fail_closed_download_gate_rejects_unpinned_custom_gradle_url() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let gradle = crorust::config::GradleConfig {
+        distribution_url: Some(
+            "https://services.gradle.org/distributions/gradle-8.10-bin.zip".to_string(),
+        ),
+        distribution_sha256: None,
+        ..Default::default()
+    };
+
+    let mgr = crorust::toolchain::ToolManager::with_cache_dir(
+        tmp.path().to_path_buf(),
+        "x86_64-unknown-linux-gnu",
+        None,
+        false,
+    )?;
+
+    let dest = tmp.path().join("gradle-out");
+    let err = mgr
+        .ensure_dynamic_zip(
+            "gradle-8.10",
+            gradle.distribution_url.as_deref().unwrap(),
+            &dest,
+            gradle.distribution_sha256.as_deref(),
+        )
+        .expect_err("unpinned custom Gradle distribution URL must fail closed");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(".sha256"),
+        "error must mention .sha256 sidecar or verification requirement, got: {msg}"
+    );
+    Ok(())
+}

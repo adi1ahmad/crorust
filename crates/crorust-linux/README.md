@@ -85,6 +85,7 @@ fn create_appimage() -> anyhow::Result<()> {
         options: Some(AppImageOptions {
             backend: SquashfsBackend::PureRust,
             compression: SquashfsCompression::Gzip,
+            ..Default::default()
         }),
         signing_identity: None,
     };

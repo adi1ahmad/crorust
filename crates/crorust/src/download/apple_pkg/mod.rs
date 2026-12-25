@@ -2,7 +2,7 @@
 //! the internal CPIO or YAA1 Payload into a macOS/iOS SDK sysroot layout.
 
 mod cpio;
-mod xar_pbzx;
+pub(crate) mod xar_pbzx;
 mod yaa;
 
 pub use cpio::CpioExtractor;

@@ -4,7 +4,8 @@ use crate::core::env::SessionExecutionContext;
 use crate::core::target::TargetPlatform;
 use crate::download::VerifiableDownload;
 use anyhow::{bail, Context, Result};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 pub mod registry;
 pub mod scaffold;
@@ -66,6 +67,16 @@ fn parse_sha256_for_asset(sums_content: &str, asset_name: &str) -> Option<String
     None
 }
 
+fn template_cache_root() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("CRORUST_CACHE_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    crate::SessionExecutionContext::global_cache_dir()
+}
+
 pub fn resolve_template_source(variant: TemplateVariant, offline: bool) -> Result<TemplateSource> {
     let id = variant.display_name();
 
@@ -83,7 +94,7 @@ pub fn resolve_template_source(variant: TemplateVariant, offline: bool) -> Resul
         return Ok(TemplateSource::Archive(local_cache_path));
     }
 
-    let global_cache_dir = crate::SessionExecutionContext::global_cache_dir().join("templates");
+    let global_cache_dir = template_cache_root().join("templates");
     let global_cache_path = global_cache_dir.join(&archive_name);
     if global_cache_path.is_file() {
         return Ok(TemplateSource::Archive(global_cache_path));
@@ -98,35 +109,56 @@ pub fn resolve_template_source(variant: TemplateVariant, offline: bool) -> Resul
         );
     }
 
-    // 3. Fetch pinned release SHA256SUMS.txt for exact `v{CARGO_PKG_VERSION}` tag (never `releases/latest`)
-    let asset_name = variant.archive_asset_name();
-    let base_url = format!("https://github.com/adi1ahmad/crorust/releases/download/v{version}");
-    let sums_url = format!("{base_url}/SHA256SUMS.txt");
-    let asset_url = format!("{base_url}/{asset_name}");
-
-    let client = crate::core::services::BuildServices::shared_http_client()?;
-    let sums_resp = client
-        .get(&sums_url)
-        .send()
-        .with_context(|| format!("Failed to fetch release checksums from {sums_url}"))?;
-    anyhow::ensure!(
-        sums_resp.status().is_success(),
-        "Failed to fetch {id} checksums from {sums_url} (HTTP {}). \
-         Ensure release tag v{version} has been published with {asset_name}.",
-        sums_resp.status()
-    );
-    let sums_text = sums_resp
-        .text()
-        .context("Failed to read SHA256SUMS.txt response body")?;
-
-    let expected_sha256 = parse_sha256_for_asset(&sums_text, &asset_name).with_context(|| {
-        format!("SHA256SUMS.txt at {sums_url} does not contain an entry for {asset_name}")
-    })?;
-
     std::fs::create_dir_all(&global_cache_dir)?;
-    VerifiableDownload::new(&asset_url, Some(&expected_sha256))
-        .download(&client, &global_cache_path)
-        .with_context(|| format!("Failed to download and verify {id} template from {asset_url}"))?;
+    let lock_name = format!("template-{id}-v{version}");
+    crorust_common::with_file_lock(&global_cache_dir, &lock_name, || {
+        if global_cache_path.is_file() {
+            return Ok(());
+        }
+
+        // 3. Fetch pinned release SHA256SUMS.txt for exact `v{CARGO_PKG_VERSION}` tag (never `releases/latest`)
+        let asset_name = variant.archive_asset_name();
+        let base_url =
+            format!("https://github.com/adi1ahmad/crorust/releases/download/v{version}");
+        let sums_url = format!("{base_url}/SHA256SUMS.txt");
+        let asset_url = format!("{base_url}/{asset_name}");
+
+        let client = crate::core::services::BuildServices::shared_http_client()?;
+        let sums_resp = client
+            .get(&sums_url)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .with_context(|| format!("Failed to fetch release checksums from {sums_url}"))?;
+        anyhow::ensure!(
+            sums_resp.status().is_success(),
+            "Failed to fetch {id} checksums from {sums_url} (HTTP {}). \
+             Ensure release tag v{version} has been published with {asset_name}.",
+            sums_resp.status()
+        );
+        const MAX_SUMS_BYTES: usize = 1024 * 1024;
+        let mut sums_buf = Vec::new();
+        std::io::Read::take(sums_resp, (MAX_SUMS_BYTES + 1) as u64)
+            .read_to_end(&mut sums_buf)
+            .context("Failed to read SHA256SUMS.txt response body")?;
+        anyhow::ensure!(
+            sums_buf.len() <= MAX_SUMS_BYTES,
+            "SHA256SUMS.txt response from {sums_url} exceeded 1 MiB safety limit"
+        );
+        let sums_text = String::from_utf8(sums_buf)
+            .context("SHA256SUMS.txt response is not valid UTF-8")?;
+
+        let expected_sha256 = parse_sha256_for_asset(&sums_text, &asset_name).with_context(|| {
+            format!("SHA256SUMS.txt at {sums_url} does not contain an entry for {asset_name}")
+        })?;
+
+        VerifiableDownload::new(&asset_url, Some(&expected_sha256))
+            .download(&client, &global_cache_path)
+            .with_context(|| {
+                format!("Failed to download and verify {id} template from {asset_url}")
+            })?;
+
+        Ok(())
+    })?;
 
     Ok(TemplateSource::Archive(global_cache_path))
 }
@@ -137,32 +169,33 @@ pub fn resolve_template_dir(variant: TemplateVariant, offline: bool) -> Result<P
     }
 
     let version = env!("CARGO_PKG_VERSION");
-    let cache_dir = dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from(".cache"))
-        .join("crorust/templates/extracted")
-        .join(variant.display_name());
+    let extracted_root = template_cache_root().join("templates/extracted");
+    let cache_dir = extracted_root
+        .join(variant.display_name())
+        .join(format!("v{version}"));
+    let lock_name = format!("template-extract-{}-v{version}", variant.display_name());
 
-    let marker = cache_dir.join(".extracted");
-    let marker_matches = std::fs::read_to_string(&marker)
-        .map(|s| s.trim() == version)
-        .unwrap_or(false);
-
-    if !marker_matches {
-        if cache_dir.exists() {
-            std::fs::remove_dir_all(&cache_dir)?;
-        }
-        std::fs::create_dir_all(&cache_dir)?;
-        if TemplateRegistry::get(variant).manifest.template.embedded {
-            scaffold::extract_raw_template_archive(&cache_dir)?;
-        } else {
-            match resolve_template_source(variant, offline)? {
-                TemplateSource::Directory(dir) => return Ok(dir),
-                TemplateSource::Archive(archive_path) => {
-                    scaffold::extract_zst_archive_file(&archive_path, &cache_dir)?;
-                }
+    if TemplateRegistry::get(variant).manifest.template.embedded {
+        crate::download::extract_atomic(
+            Path::new("embedded-minimal-template.tar.zst"),
+            &cache_dir,
+            &extracted_root,
+            &lock_name,
+            |_, staged| scaffold::extract_raw_template_archive(staged),
+        )?;
+    } else {
+        match resolve_template_source(variant, offline)? {
+            TemplateSource::Directory(dir) => return Ok(dir),
+            TemplateSource::Archive(archive_path) => {
+                crate::download::extract_atomic(
+                    &archive_path,
+                    &cache_dir,
+                    &extracted_root,
+                    &lock_name,
+                    scaffold::extract_zst_archive_file,
+                )?;
             }
         }
-        std::fs::write(marker, version.as_bytes())?;
     }
 
     Ok(cache_dir)
@@ -263,11 +296,14 @@ pub fn check(
 
     for platform in platforms {
         print!("  Checking platform [{platform}]... ");
-        let mut cmd = std::process::Command::new("cargo");
+        let mut cmd = crorust_common::create_platform_command("cargo");
         cmd.current_dir(&tmpl_dir);
 
         cmd.env_remove("RUSTUP_TOOLCHAIN");
         cmd.arg("check");
+        if offline {
+            cmd.arg("--offline");
+        }
 
         let (target_triple, entry_kind) = match platform {
             TargetPlatform::Web => (

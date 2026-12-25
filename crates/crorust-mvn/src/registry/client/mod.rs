@@ -82,6 +82,13 @@ pub const MAVEN_CENTRAL: &str = "https://repo1.maven.org/maven2";
 
 pub const GRADLE_PLUGIN_PORTAL: &str = "https://plugins.gradle.org/m2";
 
+/// Output of a detailed Maven dependency resolution including non-fatal warnings.
+#[derive(Clone, Debug)]
+pub struct ResolutionOutput {
+    pub artifacts: Vec<ResolvedArtifact>,
+    pub warnings: Vec<crorust_common::BuildWarning>,
+}
+
 /// Structured metadata for a resolved Maven artifact on disk.
 #[derive(Clone, Debug)]
 pub struct ResolvedArtifact {
@@ -118,6 +125,8 @@ pub struct RepositoryClient<D: Download> {
         RwLock<HashMap<(MavenCoordinates, SemverVersion), Arc<EffectivePom>>>,
     /// Persistent metadata cache backed by `<cache_dir>/cache.toml`
     pub(super) persistent_cache: RwLock<PersistentMavenCache>,
+    /// Non-fatal warnings accumulated during resolution
+    pub(super) warnings: RwLock<Vec<crorust_common::BuildWarning>>,
 }
 
 impl<D: Download> RepositoryClient<D> {
@@ -145,7 +154,23 @@ impl<D: Download> RepositoryClient<D> {
             artifact_repo: RwLock::new(HashMap::new()),
             effective_pom_cache: RwLock::new(HashMap::new()),
             persistent_cache: RwLock::new(persistent),
+            warnings: RwLock::new(Vec::new()),
         })
+    }
+
+    pub(super) fn push_warning(
+        &self,
+        code: &str,
+        message: impl Into<String>,
+        remediation: Option<&str>,
+    ) {
+        if let Ok(mut guard) = self.warnings.write() {
+            guard.push(crorust_common::BuildWarning {
+                code: code.to_string(),
+                message: message.into(),
+                remediation: remediation.map(str::to_string),
+            });
+        }
     }
 
     pub fn with_offline(mut self, offline: bool) -> Self {
@@ -234,13 +259,21 @@ impl<D: Download> RepositoryClient<D> {
             || group.starts_with("com.google.android.")
             || group.starts_with("android.arch.");
 
+        let has_custom = self.active_repositories.iter().any(|r| {
+            !r.url.contains("repo1.maven.org")
+                && !r.url.contains("maven.google.com")
+                && !r.url.contains("jcenter.bintray.com")
+        });
+
         let mut order: Vec<(usize, &RemoteArtifactRepository)> =
             self.active_repositories.iter().enumerate().collect();
 
-        if prefers_central {
-            order.sort_by_key(|(_, repo)| !repo.url.contains("repo1.maven.org"));
-        } else if prefers_google {
-            order.sort_by_key(|(_, repo)| !repo.url.contains("maven.google.com"));
+        if !has_custom {
+            if prefers_central {
+                order.sort_by_key(|(_, repo)| !repo.url.contains("repo1.maven.org"));
+            } else if prefers_google {
+                order.sort_by_key(|(_, repo)| !repo.url.contains("maven.google.com"));
+            }
         }
 
         order
@@ -378,6 +411,18 @@ impl<D: Download> RepositoryClient<D> {
         root_coordinate: MavenCoordinates,
         target_version: SemverVersion,
     ) -> Result<Vec<ResolvedArtifact>> {
+        self.resolve_detailed_with_warnings(root_coordinate, target_version)
+            .map(|out| out.artifacts)
+    }
+
+    pub fn resolve_detailed_with_warnings(
+        &self,
+        root_coordinate: MavenCoordinates,
+        target_version: SemverVersion,
+    ) -> Result<ResolutionOutput> {
+        if let Ok(mut guard) = self.warnings.write() {
+            guard.clear();
+        }
         let provider = ExclusionAwareProvider { client: self };
         let raw_solution = pubgrub::solver::resolve(
             &provider,
@@ -410,7 +455,6 @@ impl<D: Download> RepositoryClient<D> {
         // 1. Classify packages into already-cached vs needing download
         let mut download_items = Vec::new();
         let mut resolved_artifacts = Vec::with_capacity(reachable_scopes.len());
-        let mut aars_needing_unpack = Vec::new();
         let mut direct_dep_coords: HashMap<(String, String), Vec<(String, String)>> =
             HashMap::new();
         let mut pom_umbrella_deps: HashMap<(String, String), Vec<(String, String)>> =
@@ -504,13 +548,6 @@ impl<D: Download> RepositoryClient<D> {
                     download_items.push(item);
                 }
 
-                if packaging == "aar" {
-                    let unpacked_jar = self.safe_cache_path(&artifact_ref.file_name("jar"))?;
-                    if force_refresh || !unpacked_jar.exists() {
-                        aars_needing_unpack.push((local_path.clone(), unpacked_jar));
-                    }
-                }
-
                 resolved_artifacts.push(ResolvedArtifact {
                     coordinate: coord.clone(),
                     version: ver.clone(),
@@ -581,13 +618,10 @@ impl<D: Download> RepositoryClient<D> {
                             let artifact_ref = base_ref.with_classifier(classifier.as_deref());
                             let local_path =
                                 self.safe_cache_path(&artifact_ref.file_name(packaging))?;
-                            let existed_before = local_path.is_file();
                             self.artifact(artifact_ref, packaging)?;
-                            if !existed_before {
-                                // `self.artifact` already fetched and verified the winning repo's
-                                // sidecar checksum before committing `local_path`.
-                                fallback_verified_dests.insert(local_path);
-                            }
+                            // `self.artifact` already fetched and verified the winning repo's
+                            // sidecar checksum before committing `local_path` (including refreshed `-SNAPSHOT`s).
+                            fallback_verified_dests.insert(local_path);
                             if let Some(winning_idx) = self.get_artifact_repository(coord, ver) {
                                 if let Some(repo) = self.active_repositories.get(winning_idx) {
                                     let winning_url = self.resolve_artifact_url(
@@ -614,6 +648,7 @@ impl<D: Download> RepositoryClient<D> {
         // 2b. Verify expected sidecar checksums for batch-downloaded items and purge ALL corrupted
         // items before returning.
         let mut first_checksum_err: Option<anyhow::Error> = None;
+        let mut verified_sha256: HashMap<PathBuf, String> = HashMap::new();
         for item in &download_items {
             if fallback_verified_dests.contains(&item.dest) {
                 continue;
@@ -627,6 +662,8 @@ impl<D: Download> RepositoryClient<D> {
                             item.dest.display()
                         )));
                     }
+                } else if let ExpectedChecksum::Sha256(hex) = expected {
+                    verified_sha256.insert(item.dest.clone(), hex.clone());
                 }
             }
         }
@@ -635,7 +672,9 @@ impl<D: Download> RepositoryClient<D> {
         }
 
         for art in &mut resolved_artifacts {
-            if art.path.is_file() {
+            if let Some(hex) = verified_sha256.get(&art.path) {
+                art.sha256 = Some(hex.clone());
+            } else if art.path.is_file() {
                 let (digest, _) =
                     crorust_common::hash_file_streaming(&art.path).with_context(|| {
                         format!(
@@ -656,16 +695,6 @@ impl<D: Download> RepositoryClient<D> {
                     cache_path.display()
                 );
             }
-        }
-
-        // 3. Parallel extract classes.jar from newly downloaded AARs
-        if !aars_needing_unpack.is_empty() {
-            use rayon::prelude::*;
-            aars_needing_unpack
-                .par_iter()
-                .try_for_each(|(aar_path, target_jar)| {
-                    extract_aar_classes_jar(aar_path, target_jar)
-                })?;
         }
 
         let mut coord_to_indices: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
@@ -708,18 +737,29 @@ impl<D: Download> RepositoryClient<D> {
             "Resolved {} dependencies successfully",
             resolved_artifacts.len()
         );
-        Ok(resolved_artifacts)
+        let warnings = self
+            .warnings
+            .write()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        Ok(ResolutionOutput {
+            artifacts: resolved_artifacts,
+            warnings,
+        })
     }
 
     /// Materializes a previously resolved `MavenLockfile` directly from cache (or downloads
     /// missing artifacts using pinned SHA-256 verification) without querying `maven-metadata.xml`
     /// or re-running PubGrub.
     pub fn materialize_locked(&self, lockfile: &MavenLockfile) -> Result<Vec<ResolvedArtifact>> {
-        let mut download_items = Vec::new();
-        let mut resolved = Vec::with_capacity(lockfile.artifacts.len());
-        let mut aars_needing_unpack = Vec::new();
+        let mut sorted_locked: Vec<&crate::lockfile::LockedMavenArtifact> =
+            lockfile.artifacts.iter().collect();
+        sorted_locked.sort_by_key(|a| a.topo_order.unwrap_or(u32::MAX));
 
-        for locked in &lockfile.artifacts {
+        let mut download_items = Vec::new();
+        let mut resolved = Vec::with_capacity(sorted_locked.len());
+
+        for locked in sorted_locked {
             let coord = MavenCoordinates::new(&locked.group, &locked.name);
             let ver = SemverVersion::from_str(&locked.version)?;
             let artifact_ref =
@@ -761,12 +801,19 @@ impl<D: Download> RepositoryClient<D> {
                 );
 
                 let (url, auth) = if let Some(ref u) = locked.url {
-                    let matching_auth = self
+                    let matched_repo = self
                         .active_repositories
                         .iter()
                         .find(|r| url_matches_repo_prefix(u, &r.url))
-                        .and_then(|r| r.auth.clone());
-                    (u.clone(), matching_auth)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Lockfile URL `{u}` for {}:{}:{} does not match any configured Maven repository",
+                                locked.group,
+                                locked.name,
+                                locked.version
+                            )
+                        })?;
+                    (u.clone(), matched_repo.auth.clone())
                 } else {
                     ensure!(
                         !self.active_repositories.is_empty(),
@@ -783,13 +830,6 @@ impl<D: Download> RepositoryClient<D> {
                 let mut item = DownloadBatchItem::new(url, local_path.clone()).with_auth(auth);
                 item.expected_checksum = Some(ExpectedChecksum::Sha256(locked.sha256.clone()));
                 download_items.push(item);
-            }
-
-            if locked.packaging == "aar" {
-                let unpacked_jar = self.safe_cache_path(&artifact_ref.file_name("jar"))?;
-                if !unpacked_jar.exists() {
-                    aars_needing_unpack.push((local_path.clone(), unpacked_jar));
-                }
             }
 
             resolved.push(ResolvedArtifact {
@@ -892,15 +932,6 @@ impl<D: Download> RepositoryClient<D> {
             }
         }
 
-        if !aars_needing_unpack.is_empty() {
-            use rayon::prelude::*;
-            aars_needing_unpack
-                .par_iter()
-                .try_for_each(|(aar_path, target_jar)| {
-                    extract_aar_classes_jar(aar_path, target_jar)
-                })?;
-        }
-
         Ok(resolved)
     }
 
@@ -952,41 +983,6 @@ fn url_matches_repo_prefix(artifact_url: &str, repo_url: &str) -> bool {
     artifact_url
         .strip_prefix(repo_trimmed)
         .is_some_and(|rest| rest.starts_with('/'))
-}
-
-pub(super) fn extract_aar_classes_jar(aar_path: &Path, target_jar: &Path) -> Result<()> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    const MAX_AAR_CLASSES_JAR_BYTES: u64 = 256 * 1024 * 1024;
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_jar = target_jar.with_extension(format!("jar.tmp.{}.{}", std::process::id(), seq));
-    match crorust_common::unpack_single_entry_to_file_secure(
-        aar_path,
-        "classes.jar",
-        &tmp_jar,
-        MAX_AAR_CLASSES_JAR_BYTES,
-    ) {
-        Ok(_) => {
-            if let Err(err) = crorust_common::atomic_replace_file(&tmp_jar, target_jar) {
-                let _ = std::fs::remove_file(&tmp_jar);
-                return Err(err);
-            }
-            Ok(())
-        }
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp_jar);
-            let msg = format!("{err:#}");
-            if msg.contains("not found in archive") {
-                Ok(())
-            } else {
-                Err(err).with_context(|| {
-                    format!(
-                        "Failed inspecting AAR archive `{}` for classes.jar",
-                        aar_path.display()
-                    )
-                })
-            }
-        }
-    }
 }
 
 /// Orders resolved artifacts leaves-first (dependencies before dependents), breaking ties

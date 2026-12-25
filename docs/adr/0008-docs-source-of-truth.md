@@ -1,6 +1,6 @@
 # ADR-0008: Canonical `docs/` Source-of-Truth, Crate Mirrors, and Executable Doc Checks
 
-- **Status:** Accepted (Phase 2 Stage E)
+- **Status:** Implemented (Phase 2 Stage E; hardened in v0.0.4)
 - **Date:** 2026-12-24
 
 ## Context

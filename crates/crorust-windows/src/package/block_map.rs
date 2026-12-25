@@ -143,6 +143,21 @@ pub struct MsixBlockMapBuilder {
     files: Vec<BlockMapFile>,
 }
 
+fn normalize_block_map_path(dest: &Path) -> String {
+    let raw = dest.to_string_lossy().replace('/', "\\");
+    let mut clean = raw.as_str();
+    loop {
+        if let Some(rest) = clean.strip_prefix(".\\") {
+            clean = rest;
+        } else if let Some(rest) = clean.strip_prefix('\\') {
+            clean = rest;
+        } else {
+            break;
+        }
+    }
+    clean.to_string()
+}
+
 impl MsixBlockMapBuilder {
     pub fn new() -> Self {
         Self::new_with_algorithm(MsixDigestAlgorithm::Sha256)
@@ -166,7 +181,7 @@ impl MsixBlockMapBuilder {
         lfh_size: u32,
         blocks: Vec<BlockRecord>,
     ) {
-        let name = dest.to_string_lossy().replace('/', "\\");
+        let name = normalize_block_map_path(dest);
         self.files.push(BlockMapFile {
             name,
             size: uncompressed_size,
@@ -176,7 +191,7 @@ impl MsixBlockMapBuilder {
     }
 
     pub fn add_stored_entry(&mut self, dest: &Path, data: &[u8], lfh_size: u32) {
-        let name = dest.to_string_lossy().replace('/', "\\");
+        let name = normalize_block_map_path(dest);
         let alg = self.algorithm;
         let blocks = data
             .chunks(BLOCK_SIZE)
@@ -200,7 +215,7 @@ impl MsixBlockMapBuilder {
         lfh_size: u32,
         blocks: Vec<BlockRecord>,
     ) {
-        let name = dest.to_string_lossy().replace('/', "\\");
+        let name = normalize_block_map_path(dest);
         self.files.push(BlockMapFile {
             name,
             size: uncompressed_size,
@@ -231,7 +246,7 @@ pub(crate) fn read_full_chunk<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) 
     Ok(filled)
 }
 
-/// Streaming 64 KiB `Z_SYNC_FLUSH` raw-Deflate + `BlockRecord` encoder shared by
+/// Streaming 64 KiB `Z_FULL_FLUSH` raw-Deflate + `BlockRecord` encoder shared by
 /// in-memory block-map generation and streaming MSIX ZIP emission.
 pub(crate) struct SyncFlushBlockDeflator {
     compressor: flate2::Compress,

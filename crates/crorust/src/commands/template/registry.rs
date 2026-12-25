@@ -7,7 +7,6 @@
 use crate::commands::template::scaffold::TemplateVariant;
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::path::Path;
 use std::sync::OnceLock;
 
 /// Parsed representation of a template's `template.toml` descriptor.
@@ -96,13 +95,6 @@ impl TemplateManifest {
     pub fn from_toml_str(raw: &str, source_label: &str) -> Result<Self> {
         toml::from_str(raw)
             .with_context(|| format!("Failed to parse template descriptor '{source_label}'"))
-    }
-
-    pub fn from_dir(dir: &Path) -> Result<Self> {
-        let path = dir.join("template.toml");
-        let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("Missing template descriptor '{}'", path.display()))?;
-        Self::from_toml_str(&raw, &path.display().to_string())
     }
 }
 

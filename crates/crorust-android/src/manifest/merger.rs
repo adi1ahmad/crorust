@@ -9,7 +9,6 @@ use super::manifest_dom::{
 use anyhow::{Context, Result};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
-use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -1673,7 +1672,10 @@ fn merge_queries(target: &mut Vec<AndroidQueriesDescriptor>, incoming: AndroidQu
     }
 }
 
-pub(crate) fn extract_strings_from_xml(content: &str, strings: &mut BTreeMap<String, String>) {
+pub(crate) fn extract_strings_from_xml(
+    content: &str,
+    strings: &mut BTreeMap<String, String>,
+) -> Result<()> {
     let mut reader = Reader::from_str(content);
     let mut current_name: Option<String> = None;
     let mut current_text = String::new();
@@ -1718,52 +1720,18 @@ pub(crate) fn extract_strings_from_xml(content: &str, strings: &mut BTreeMap<Str
                 current_text.clear();
             }
             Ok(Event::Eof) => break,
-            _ => {}
+            Err(e) => return Err(anyhow::anyhow!("Malformed XML in values string table: {e}")),
+            Ok(_) => {}
         }
         buf.clear();
     }
-}
-
-fn parse_single_aar_strings(res_dir: &Path) -> Result<BTreeMap<String, String>> {
-    let mut strings = BTreeMap::new();
-    let values_dir = res_dir.join("values");
-    if !values_dir.is_dir() {
-        return Ok(strings);
-    }
-
-    let entries = match std::fs::read_dir(&values_dir) {
-        Ok(e) => e,
-        Err(_) => return Ok(strings),
-    };
-
-    for entry in entries.filter_map(|e| e.ok()) {
-        let path = entry.path();
-        if path.is_file() && path.extension().is_some_and(|ext| ext == "xml") {
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                extract_strings_from_xml(&content, &mut strings);
-            }
-        }
-    }
-
-    Ok(strings)
+    Ok(())
 }
 
 pub fn collect_aar_strings<P: AsRef<Path> + Sync>(
     res_dirs: &[P],
 ) -> Result<BTreeMap<String, String>> {
-    let string_maps: Vec<Result<BTreeMap<String, String>>> = res_dirs
-        .par_iter()
-        .map(|res_dir| parse_single_aar_strings(res_dir.as_ref()))
-        .collect();
-
-    let mut strings = BTreeMap::new();
-    for map_res in string_maps {
-        for (k, v) in map_res? {
-            strings.insert(k, v);
-        }
-    }
-
-    Ok(strings)
+    Ok(crate::resources::ResourceTreeIr::collect_res_dirs(res_dirs)?.string_values)
 }
 
 pub type AarFileResourceMap = BTreeMap<(String, String, String), (PathBuf, String)>;
@@ -1772,67 +1740,7 @@ pub type AarFileResourceMap = BTreeMap<(String, String, String), (PathBuf, Strin
 /// so density/qualifier variants (e.g. `drawable-hdpi/ic.png` vs `drawable-xhdpi/ic.png`) never
 /// overwrite each other. `qualifier` is `""` for unqualified folders such as `drawable/`.
 pub fn collect_aar_file_resources(res_dirs: &[impl AsRef<Path>]) -> Result<AarFileResourceMap> {
-    let mut files_map = BTreeMap::new();
-
-    for res_dir in res_dirs {
-        let res_path = res_dir.as_ref();
-        if !res_path.is_dir() {
-            continue;
-        }
-
-        let subdirs = match std::fs::read_dir(res_path) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-
-        let mut subdir_entries: Vec<_> = subdirs.filter_map(|e| e.ok()).collect();
-        subdir_entries.sort_by_key(|e| e.file_name());
-
-        for subdir_entry in subdir_entries {
-            let subdir_path = subdir_entry.path();
-            if !subdir_path.is_dir() {
-                continue;
-            }
-
-            let folder_name = subdir_entry.file_name().to_string_lossy().to_string();
-
-            if folder_name.starts_with("values") {
-                continue;
-            }
-
-            let (res_type, qualifier) = match folder_name.split_once('-') {
-                Some((t, q)) => (t.to_string(), q.to_string()),
-                None => (folder_name.clone(), String::new()),
-            };
-
-            let file_entries = match std::fs::read_dir(&subdir_path) {
-                Ok(fe) => fe,
-                Err(_) => continue,
-            };
-
-            let mut sorted_files: Vec<_> = file_entries.filter_map(|e| e.ok()).collect();
-            sorted_files.sort_by_key(|e| e.file_name());
-
-            for file_entry in sorted_files {
-                let file_path = file_entry.path();
-                if !file_path.is_file() {
-                    continue;
-                }
-
-                let file_name = file_entry.file_name().to_string_lossy().to_string();
-                let base_name =
-                    crate::resources::values_parser::strip_android_resource_extension(&file_name);
-
-                let apk_rel_path = format!("res/{}/{}", folder_name, file_name);
-                files_map.insert(
-                    (res_type.clone(), qualifier.clone(), base_name),
-                    (file_path, apk_rel_path),
-                );
-            }
-        }
-    }
-
-    Ok(files_map)
+    Ok(crate::resources::ResourceTreeIr::collect_res_dirs(res_dirs)?.file_resources)
 }
 
 #[cfg(test)]

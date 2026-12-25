@@ -293,7 +293,10 @@ impl MrmPriPackage {
         let mut magic = [0u8; 8];
         cur.read_exact(&mut magic)?;
         ensure!(
-            &magic == MRM_MAGIC_HEADER || &magic == b"mrm_pri0",
+            matches!(
+                &magic,
+                b"mrm_pri0" | b"mrm_pri1" | b"mrm_pri2" | b"mrm_pri3"
+            ),
             "Invalid MRM PRI header magic: {:?}",
             magic
         );
@@ -355,6 +358,10 @@ impl MrmPriPackage {
             let _qual = cur.read_u32::<LittleEndian>()?;
             let rel_off = cur.read_u32::<LittleEndian>()?;
             let sec_len = cur.read_u32::<LittleEndian>()?;
+            ensure!(
+                rel_off % 8 == 0 && sec_len % 8 == 0,
+                "MRM PRI section offset ({rel_off}) and length ({sec_len}) must be 8-byte aligned"
+            );
 
             let start = (section_data_offset as usize)
                 .checked_add(rel_off as usize)
@@ -421,14 +428,41 @@ impl MrmPriPackage {
             );
         }
 
-        // Validate [mrm_pridescex] header if present.
+        // Validate [mrm_pridescex] header and section counts/indices.
         let desc_bytes = *sections
             .get(SECTION_PRI_DESCRIPTOR)
             .context("MRM PRI missing [mrm_pridescex] section")?;
         ensure!(
-            desc_bytes.len() >= 16,
+            desc_bytes.len() >= 20,
             "MRM PRI [mrm_pridescex] section too short"
         );
+        {
+            let mut pcur = Cursor::new(desc_bytes);
+            let _pri_flags = pcur.read_u16::<LittleEndian>()?;
+            let _included_file_list_count = pcur.read_u16::<LittleEndian>()?;
+            let num_schemas = pcur.read_u16::<LittleEndian>()?;
+            let num_decision_infos = pcur.read_u16::<LittleEndian>()?;
+            let num_resource_maps = pcur.read_u16::<LittleEndian>()?;
+            let num_referenced_files = pcur.read_u16::<LittleEndian>()?;
+            let schema_idx = pcur.read_u16::<LittleEndian>()?;
+            let decn_idx = pcur.read_u16::<LittleEndian>()?;
+            let rmap_idx = pcur.read_u16::<LittleEndian>()?;
+            let data_idx = pcur.read_u16::<LittleEndian>()?;
+            ensure!(
+                num_schemas <= section_count
+                    && num_decision_infos <= section_count
+                    && num_resource_maps <= section_count
+                    && num_referenced_files <= section_count,
+                "MRM PRI [mrm_pridescex] section counts exceed total section_count ({section_count})"
+            );
+            ensure!(
+                schema_idx < section_count
+                    && decn_idx < section_count
+                    && rmap_idx < section_count
+                    && data_idx < section_count,
+                "MRM PRI [mrm_pridescex] section index out of bounds"
+            );
+        }
 
         // Parse [mrm_hschemaex]
         let hs_bytes = *sections
@@ -521,12 +555,20 @@ impl MrmPriPackage {
             let len = icur.read_u32::<LittleEndian>()? as usize;
             spans.push((off, len));
         }
+        const MAX_PRI_PATH_UTF16_UNITS: usize = 4096;
+        let max_decoded_bytes = (raw.len().saturating_mul(4)).min(MAX_PRI_BYTES as usize);
+        let mut total_decoded_bytes: usize = 0;
+
         let blob_base = icur.position() as usize;
         let mut decoded_paths = Vec::with_capacity(num_items.min(4096));
         for (off, len) in spans {
             ensure!(
                 len % 2 == 0,
                 "MRM PRI dataitem UTF-16LE slice has odd byte length ({len})"
+            );
+            ensure!(
+                len <= MAX_PRI_PATH_UTF16_UNITS * 2,
+                "MRM PRI dataitem UTF-16LE slice ({len} bytes) exceeds maximum path length"
             );
             let start = blob_base
                 .checked_add(off)
@@ -551,7 +593,15 @@ impl MrmPriPackage {
                 saw_nul,
                 "MRM PRI [mrm_dataitem] string missing trailing UTF-16LE NUL"
             );
-            decoded_paths.push(String::from_utf16(&u16s)?);
+            let decoded = String::from_utf16(&u16s)?;
+            total_decoded_bytes = total_decoded_bytes
+                .checked_add(decoded.len())
+                .context("MRM PRI decoded string budget overflow")?;
+            ensure!(
+                total_decoded_bytes <= max_decoded_bytes,
+                "MRM PRI decoded dataitem memory ({total_decoded_bytes} bytes) exceeds amplification cap ({max_decoded_bytes} bytes)"
+            );
+            decoded_paths.push(decoded);
         }
 
         // Parse [mrm_res_map2_]
@@ -589,6 +639,13 @@ impl MrmPriPackage {
                     .get(data_idx)
                     .context("MRM PRI dataitem index out of bounds")?
                     .clone();
+                total_decoded_bytes = total_decoded_bytes
+                    .checked_add(target_relative_path.len())
+                    .context("MRM PRI decoded candidate budget overflow")?;
+                ensure!(
+                    total_decoded_bytes <= max_decoded_bytes,
+                    "MRM PRI decoded candidate memory ({total_decoded_bytes} bytes) exceeds amplification cap ({max_decoded_bytes} bytes)"
+                );
                 variants.push(AssetVariantRecord {
                     qualifier_scale,
                     target_relative_path,
@@ -598,6 +655,13 @@ impl MrmPriPackage {
                 .get(item_idx)
                 .context("MRM PRI resource name index out of bounds")?
                 .clone();
+            total_decoded_bytes = total_decoded_bytes
+                .checked_add(res_name.len())
+                .context("MRM PRI decoded resource key budget overflow")?;
+            ensure!(
+                total_decoded_bytes <= max_decoded_bytes,
+                "MRM PRI decoded resource memory ({total_decoded_bytes} bytes) exceeds amplification cap ({max_decoded_bytes} bytes)"
+            );
             ensure!(
                 resources.insert(res_name, variants).is_none(),
                 "Duplicate MRM PRI resource key in [mrm_res_map2_]"
@@ -630,9 +694,14 @@ impl MrmPriPackageBuilder {
         variants: &[(u32, String)],
     ) {
         let normalized_scope = scope.replace('\\', "/");
-        let trimmed_scope = normalized_scope
-            .strip_prefix("Files/")
-            .unwrap_or(&normalized_scope);
+        let trimmed = normalized_scope.trim_matches('/');
+        let trimmed_scope = if trimmed.eq_ignore_ascii_case("Files") {
+            ""
+        } else if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("Files/") {
+            &trimmed[6..]
+        } else {
+            trimmed
+        };
         let key = if trimmed_scope.is_empty() {
             format!("Files/{item_name}")
         } else {

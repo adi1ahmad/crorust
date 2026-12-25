@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use std::io::Cursor;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 
 /// RAII guard for a running `idevicedebugserverproxy` child process.
 /// Ensures the proxy is terminated and reaped when the LLDB session ends or errors out.
@@ -190,7 +190,7 @@ impl AppleMobileDeviceBridge {
     }
 
     pub fn query_connected_devices(&self, devices: &mut Vec<TargetDevice>) -> Result<()> {
-        let output = Command::new(&self.device_id_tool)
+        let output = crorust_common::create_platform_command(&self.device_id_tool)
             .args(["-l", "-d"])
             .output()
             .context("Failed to query connected iOS devices via idevice_id")?;
@@ -297,7 +297,7 @@ impl AppleMobileDeviceBridge {
             .debug_server_proxy_tool
             .as_ref()
             .context("idevicedebugserverproxy executable not found on host PATH")?;
-        let child = Command::new(tool)
+        let child = crorust_common::create_platform_command(tool)
             .args(["--udid", udid, "--lldb", &port.to_string()])
             .stdin(Stdio::null())
             .spawn()
@@ -319,8 +319,50 @@ impl AppleMobileDeviceBridge {
             .context("App bundle has no valid parent directory")?;
 
         let sdk_path = env.resolve_ios_sdk();
-        let disk_app = path.join(env.app_name());
+        let (_ipa_guard, disk_app) = if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ipa"))
+        {
+            let ipa_extract_dir = crorust_common::unique_temp_path(work_dir, "crorust_ipa_debug");
+            let guard = crorust_common::TempPathGuard::new(ipa_extract_dir.clone());
+            crorust_common::unpack_archive_stream_with_strip(path, &ipa_extract_dir, 0)
+                .with_context(|| {
+                    format!(
+                        "Failed extracting `.ipa` bundle `{}` for LLDB symbol resolution",
+                        path.display()
+                    )
+                })?;
+            let payload_dir = ipa_extract_dir.join("Payload");
+            let mut found_app = None;
+            if payload_dir.is_dir() {
+                for entry in std::fs::read_dir(&payload_dir)? {
+                    let entry = entry?;
+                    let p = entry.path();
+                    if p.is_dir()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                    {
+                        found_app = Some(p);
+                        break;
+                    }
+                }
+            }
+            let app_bundle = found_app.with_context(|| {
+                format!(
+                    "No `.app` bundle found under `Payload/` inside `{}`",
+                    path.display()
+                )
+            })?;
+            (Some(guard), app_bundle.join(env.app_name()))
+        } else {
+            (None, path.join(env.app_name()))
+        };
+        let cmd_script_path = work_dir.join("crorust_lldb.cmd");
         let py_script_path = work_dir.join("crorust_lldb.py");
+        let _cmd_script_guard = crorust_common::TempPathGuard::new(cmd_script_path.clone());
+        let _py_script_guard = crorust_common::TempPathGuard::new(py_script_path.clone());
 
         let lldb_commands = format_lldb_script(
             &sdk_path,
@@ -330,16 +372,28 @@ impl AppleMobileDeviceBridge {
             &device_app_path,
         )?;
 
-        std::fs::write(work_dir.join("crorust_lldb.cmd"), lldb_commands)?;
+        std::fs::write(&cmd_script_path, lldb_commands)?;
         std::fs::write(&py_script_path, include_str!("../../../scripts/lldb.py"))?;
 
         let _proxy_guard = self.start_debug_server_proxy(udid, debug_port)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if std::net::TcpStream::connect(("127.0.0.1", debug_port)).is_ok() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!(
+                    "Timed out waiting for idevicedebugserverproxy to listen on 127.0.0.1:{debug_port}"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
 
         let lldb_bin =
             crate::cargo::tool_resolver::locate_readonly(&crate::cargo::tool_resolver::LLDB, &[])
                 .map(|t| t.path)
                 .unwrap_or_else(|| PathBuf::from("lldb"));
-        let status = Command::new(&lldb_bin)
+        let status = crorust_common::create_platform_command(&lldb_bin)
             .current_dir(work_dir)
             .args(["-s", "crorust_lldb.cmd"])
             .status()

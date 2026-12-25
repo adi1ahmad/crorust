@@ -1,6 +1,6 @@
-use anyhow::Result;
-use serde::ser::Serializer;
-use serde::{Deserialize, Serialize};
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use serde::Serialize;
 
 fn windows_appx_default_namespace() -> String {
     String::from("http://schemas.microsoft.com/appx/manifest/foundation/windows10")
@@ -21,61 +21,27 @@ fn windows_appx_ignorable_namespaces() -> String {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename = "Package", deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct WindowsPackageManifestDocument {
-    #[serde(
-        rename(serialize = "@xmlns"),
-        default = "windows_appx_default_namespace"
-    )]
+    #[serde(default = "windows_appx_default_namespace")]
     pub ns: String,
-    #[serde(
-        rename(serialize = "@xmlns:uap"),
-        default = "windows_appx_uap_namespace"
-    )]
+    #[serde(default = "windows_appx_uap_namespace")]
     pub ns_uap: String,
-    #[serde(
-        rename(serialize = "@xmlns:rescap"),
-        default = "windows_appx_rescap_namespace"
-    )]
+    #[serde(default = "windows_appx_rescap_namespace")]
     pub ns_rescap: String,
-    #[serde(
-        rename(serialize = "@IgnorableNamespaces"),
-        default = "windows_appx_ignorable_namespaces",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(default = "windows_appx_ignorable_namespaces")]
     pub ignorable_namespaces: String,
-    #[serde(rename(serialize = "Identity"), default)]
+    #[serde(default)]
     pub identity: PackageIdentityDescriptor,
-    #[serde(
-        rename(serialize = "Properties"),
-        default,
-        skip_serializing_if = "PackageDisplayProperties::is_empty"
-    )]
+    #[serde(default)]
     pub properties: PackageDisplayProperties,
-    #[serde(
-        rename(serialize = "Dependencies"),
-        default,
-        skip_serializing_if = "ManifestDependencyCollection::is_empty"
-    )]
+    #[serde(default)]
     pub dependencies: ManifestDependencyCollection,
-    #[serde(
-        rename(serialize = "Resources"),
-        default,
-        skip_serializing_if = "ManifestResourceCollection::is_empty"
-    )]
+    #[serde(default)]
     pub resources: ManifestResourceCollection,
-    #[serde(
-        rename(serialize = "Applications"),
-        default,
-        skip_serializing_if = "ManifestApplicationCollection::is_empty"
-    )]
+    #[serde(default)]
     pub applications: ManifestApplicationCollection,
-    #[serde(
-        rename(serialize = "Capabilities"),
-        default,
-        skip_serializing_if = "Vec::is_empty",
-        serialize_with = "serialize_manifest_capabilities"
-    )]
+    #[serde(default)]
     pub capabilities: Vec<ManifestCapability>,
 }
 
@@ -97,6 +63,46 @@ impl Default for WindowsPackageManifestDocument {
 }
 
 impl WindowsPackageManifestDocument {
+    /// Emits spec-compliant `AppxManifest.xml` via dedicated XML serialization DTOs.
+    pub fn to_xml_string(&self) -> Result<String> {
+        let xml_doc = AppxManifestXml::from(self);
+        let body = quick_xml::se::to_string(&xml_doc)
+            .context("Failed serializing AppxManifestXml to XML")?;
+        Ok(format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n{body}"
+        ))
+    }
+
+    /// Validates and defaults `Identity/@ProcessorArchitecture` and `Application/@Executable`.
+    pub fn normalize_for_target(
+        &mut self,
+        target_arch: &str,
+        default_executable: &str,
+    ) -> Result<()> {
+        let normalized_arch = match target_arch.to_ascii_lowercase().as_str() {
+            "x64" | "x86_64" => "x64",
+            "arm64" | "aarch64" => "arm64",
+            "x86" | "i686" => "x86",
+            "neutral" => "neutral",
+            other => anyhow::bail!("Unsupported MSIX ProcessorArchitecture `{other}`"),
+        };
+        if self
+            .identity
+            .processor_architecture
+            .as_deref()
+            .unwrap_or("")
+            .is_empty()
+        {
+            self.identity.processor_architecture = Some(normalized_arch.to_string());
+        }
+        if let Some(app) = self.applications.application.first_mut() {
+            if app.executable.as_deref().unwrap_or("").is_empty() {
+                app.executable = Some(default_executable.to_string());
+            }
+        }
+        Ok(())
+    }
+
     /// Overlays `other` on top of `self` using exhaustive struct destructuring so any
     /// newly added field triggers a compile-time error until its merge semantics are defined.
     pub fn merge(&mut self, other: Self) {
@@ -160,8 +166,19 @@ impl WindowsPackageManifestDocument {
                 self.capabilities.push(cap);
             }
         }
-        if !applications.is_empty() {
-            self.applications = applications;
+        for app in applications.application {
+            if let Some(app_id) = app.id.as_deref() {
+                if let Some(existing) = self
+                    .applications
+                    .application
+                    .iter_mut()
+                    .find(|e| e.id.as_deref() == Some(app_id))
+                {
+                    existing.merge(app);
+                    continue;
+                }
+            }
+            self.applications.application.push(app);
         }
     }
 }
@@ -169,22 +186,9 @@ impl WindowsPackageManifestDocument {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PackageIdentityDescriptor {
-    #[serde(rename(serialize = "@Name"), skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(
-        rename(serialize = "@Version"),
-        skip_serializing_if = "Option::is_none"
-    )]
     pub version: Option<String>,
-    #[serde(
-        rename(serialize = "@Publisher"),
-        skip_serializing_if = "Option::is_none"
-    )]
     pub publisher: Option<String>,
-    #[serde(
-        rename(serialize = "@ProcessorArchitecture"),
-        skip_serializing_if = "Option::is_none"
-    )]
     pub processor_architecture: Option<String>,
 }
 
@@ -215,22 +219,9 @@ impl PackageIdentityDescriptor {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PackageDisplayProperties {
-    #[serde(
-        rename(serialize = "DisplayName"),
-        skip_serializing_if = "Option::is_none"
-    )]
     pub display_name: Option<String>,
-    #[serde(
-        rename(serialize = "PublisherDisplayName"),
-        skip_serializing_if = "Option::is_none"
-    )]
     pub publisher_display_name: Option<String>,
-    #[serde(rename(serialize = "Logo"), skip_serializing_if = "Option::is_none")]
     pub logo: Option<String>,
-    #[serde(
-        rename(serialize = "Description"),
-        skip_serializing_if = "Option::is_none"
-    )]
     pub description: Option<String>,
 }
 
@@ -268,11 +259,7 @@ impl PackageDisplayProperties {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestResourceCollection {
-    #[serde(
-        rename(serialize = "Resource"),
-        default,
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default)]
     pub resource: Vec<ManifestResourceLanguage>,
 }
 
@@ -285,18 +272,13 @@ impl ManifestResourceCollection {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestResourceLanguage {
-    #[serde(rename(serialize = "@Language"), alias = "@Language")]
     pub language: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestDependencyCollection {
-    #[serde(
-        rename(serialize = "TargetDeviceFamily"),
-        default,
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default)]
     pub target_device_family: Vec<TargetPlatformFamilyConstraint>,
 }
 
@@ -309,11 +291,8 @@ impl ManifestDependencyCollection {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TargetPlatformFamilyConstraint {
-    #[serde(rename(serialize = "@Name"))]
     pub name: String,
-    #[serde(rename(serialize = "@MinVersion"))]
     pub min_version: String,
-    #[serde(rename(serialize = "@MaxVersionTested"))]
     pub max_version: String,
 }
 
@@ -327,76 +306,18 @@ impl Default for TargetPlatformFamilyConstraint {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManifestCapability {
-    #[serde(rename(deserialize = "capability"))]
     Capability { name: String },
-    #[serde(rename(deserialize = "restricted"))]
     Restricted { name: String },
-    #[serde(rename(deserialize = "device"))]
     Device { name: String },
-}
-
-fn serialize_manifest_capabilities<S>(
-    caps: &[ManifestCapability],
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    #[derive(Serialize)]
-    struct CapItem<'a> {
-        #[serde(rename = "@Name")]
-        name: &'a str,
-    }
-
-    #[derive(Serialize)]
-    struct CapGroup<'a> {
-        #[serde(rename = "Capability", default, skip_serializing_if = "Vec::is_empty")]
-        standard: Vec<CapItem<'a>>,
-        #[serde(
-            rename = "rescap:Capability",
-            default,
-            skip_serializing_if = "Vec::is_empty"
-        )]
-        restricted: Vec<CapItem<'a>>,
-        #[serde(
-            rename = "DeviceCapability",
-            default,
-            skip_serializing_if = "Vec::is_empty"
-        )]
-        device: Vec<CapItem<'a>>,
-    }
-
-    let mut standard = Vec::new();
-    let mut restricted = Vec::new();
-    let mut device = Vec::new();
-
-    for cap in caps {
-        match cap {
-            ManifestCapability::Capability { name } => standard.push(CapItem { name }),
-            ManifestCapability::Restricted { name } => restricted.push(CapItem { name }),
-            ManifestCapability::Device { name } => device.push(CapItem { name }),
-        }
-    }
-
-    CapGroup {
-        standard,
-        restricted,
-        device,
-    }
-    .serialize(serializer)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestApplicationCollection {
-    #[serde(
-        rename(serialize = "Application"),
-        default,
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default)]
     pub application: Vec<ManifestApplicationEntry>,
 }
 
@@ -409,53 +330,377 @@ impl ManifestApplicationCollection {
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestApplicationEntry {
-    #[serde(rename(serialize = "@Id"), skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    #[serde(
-        rename(serialize = "@Executable"),
-        skip_serializing_if = "Option::is_none"
-    )]
     pub executable: Option<String>,
-    #[serde(
-        rename(serialize = "@EntryPoint"),
-        skip_serializing_if = "Option::is_none"
-    )]
     pub entry_point: Option<String>,
-    #[serde(
-        rename(serialize = "uap:VisualElements"),
-        skip_serializing_if = "Option::is_none"
-    )]
     pub visual_elements: Option<ManifestVisualElements>,
+}
+
+impl ManifestApplicationEntry {
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            id,
+            executable,
+            entry_point,
+            visual_elements,
+        } = other;
+        if id.is_some() {
+            self.id = id;
+        }
+        if executable.is_some() {
+            self.executable = executable;
+        }
+        if entry_point.is_some() {
+            self.entry_point = entry_point;
+        }
+        match (&mut self.visual_elements, visual_elements) {
+            (Some(existing), Some(overlay)) => existing.merge(overlay),
+            (None, Some(overlay)) => self.visual_elements = Some(overlay),
+            (_, None) => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestVisualElements {
-    #[serde(
-        rename(serialize = "@DisplayName"),
-        skip_serializing_if = "Option::is_none"
-    )]
     pub display_name: Option<String>,
-    #[serde(
-        rename(serialize = "@Description"),
-        skip_serializing_if = "Option::is_none"
-    )]
     pub description: Option<String>,
-    #[serde(
-        rename(serialize = "@BackgroundColor"),
-        skip_serializing_if = "Option::is_none"
-    )]
     pub background_color: Option<String>,
-    #[serde(
-        rename(serialize = "@Square150x150Logo"),
-        skip_serializing_if = "Option::is_none"
-    )]
     pub square_150x150_logo: Option<String>,
+    pub square_44x44_logo: Option<String>,
+}
+
+impl ManifestVisualElements {
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            display_name,
+            description,
+            background_color,
+            square_150x150_logo,
+            square_44x44_logo,
+        } = other;
+        if display_name.is_some() {
+            self.display_name = display_name;
+        }
+        if description.is_some() {
+            self.description = description;
+        }
+        if background_color.is_some() {
+            self.background_color = background_color;
+        }
+        if square_150x150_logo.is_some() {
+            self.square_150x150_logo = square_150x150_logo;
+        }
+        if square_44x44_logo.is_some() {
+            self.square_44x44_logo = square_44x44_logo;
+        }
+    }
+}
+
+/// Depth-aware canonical `<Package><Identity Publisher="..."/></Package>` parser.
+pub fn extract_appx_manifest_publisher(xml_bytes: &[u8]) -> Result<String> {
+    let mut reader = quick_xml::Reader::from_reader(xml_bytes);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut depth: usize = 0;
+    let mut in_package = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Start(ref e)) => {
+                let name = e.local_name();
+                if depth == 0 && name.as_ref() == "Package" {
+                    in_package = true;
+                } else if depth == 1 && in_package && name.as_ref() == "Identity" {
+                    if let Some(pub_val) = read_publisher_attr(e)? {
+                        return Ok(pub_val);
+                    }
+                }
+                depth += 1;
+            }
+            Ok(quick_xml::events::Event::Empty(ref e)) => {
+                if depth == 1 && in_package && e.local_name().as_ref() == "Identity" {
+                    if let Some(pub_val) = read_publisher_attr(e)? {
+                        return Ok(pub_val);
+                    }
+                }
+            }
+            Ok(quick_xml::events::Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    in_package = false;
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) => break,
+            Err(e) => anyhow::bail!("Malformed AppxManifest.xml: {e}"),
+            _ => {}
+        }
+        buf.clear();
+    }
+    anyhow::bail!("AppxManifest.xml is missing <Package>/<Identity Publisher=\"...\"/>")
+}
+
+fn read_publisher_attr(e: &quick_xml::events::BytesStart<'_>) -> Result<Option<String>> {
+    for attr in e.attributes() {
+        let attr = attr.context("Malformed attribute in AppxManifest.xml Identity")?;
+        if attr.key.local_name().as_ref() == "Publisher" {
+            let publisher = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .context("Failed decoding Identity/@Publisher in AppxManifest.xml")?;
+            return Ok(Some(publisher.into_owned()));
+        }
+    }
+    Ok(None)
+}
+
+// --- Private XML Serialization DTOs ---
+
+#[derive(Serialize)]
+#[serde(rename = "Package")]
+struct AppxManifestXml<'a> {
+    #[serde(rename = "@xmlns")]
+    xmlns: &'a str,
+    #[serde(rename = "@xmlns:uap")]
+    xmlns_uap: &'a str,
+    #[serde(rename = "@xmlns:rescap")]
+    xmlns_rescap: &'a str,
+    #[serde(rename = "@IgnorableNamespaces", skip_serializing_if = "str::is_empty")]
+    ignorable_namespaces: &'a str,
+    #[serde(rename = "Identity")]
+    identity: AppxIdentityXml<'a>,
+    #[serde(rename = "Properties", skip_serializing_if = "Option::is_none")]
+    properties: Option<AppxPropertiesXml<'a>>,
+    #[serde(rename = "Dependencies", skip_serializing_if = "Option::is_none")]
+    dependencies: Option<AppxDependenciesXml<'a>>,
+    #[serde(rename = "Resources", skip_serializing_if = "Option::is_none")]
+    resources: Option<AppxResourcesXml<'a>>,
+    #[serde(rename = "Applications", skip_serializing_if = "Option::is_none")]
+    applications: Option<AppxApplicationsXml<'a>>,
+    #[serde(rename = "Capabilities", skip_serializing_if = "Option::is_none")]
+    capabilities: Option<AppxCapabilitiesXml<'a>>,
+}
+
+#[derive(Serialize)]
+struct AppxIdentityXml<'a> {
+    #[serde(rename = "@Name", skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(rename = "@Version", skip_serializing_if = "Option::is_none")]
+    version: Option<&'a str>,
+    #[serde(rename = "@Publisher", skip_serializing_if = "Option::is_none")]
+    publisher: Option<&'a str>,
     #[serde(
-        rename(serialize = "@Square44x44Logo"),
+        rename = "@ProcessorArchitecture",
         skip_serializing_if = "Option::is_none"
     )]
-    pub square_44x44_logo: Option<String>,
+    processor_architecture: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct AppxPropertiesXml<'a> {
+    #[serde(rename = "DisplayName", skip_serializing_if = "Option::is_none")]
+    display_name: Option<&'a str>,
+    #[serde(
+        rename = "PublisherDisplayName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    publisher_display_name: Option<&'a str>,
+    #[serde(rename = "Logo", skip_serializing_if = "Option::is_none")]
+    logo: Option<&'a str>,
+    #[serde(rename = "Description", skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct AppxDependenciesXml<'a> {
+    #[serde(rename = "TargetDeviceFamily")]
+    target_device_family: Vec<AppxTargetDeviceFamilyXml<'a>>,
+}
+
+#[derive(Serialize)]
+struct AppxTargetDeviceFamilyXml<'a> {
+    #[serde(rename = "@Name")]
+    name: &'a str,
+    #[serde(rename = "@MinVersion")]
+    min_version: &'a str,
+    #[serde(rename = "@MaxVersionTested")]
+    max_version: &'a str,
+}
+
+#[derive(Serialize)]
+struct AppxResourcesXml<'a> {
+    #[serde(rename = "Resource")]
+    resource: Vec<AppxResourceXml<'a>>,
+}
+
+#[derive(Serialize)]
+struct AppxResourceXml<'a> {
+    #[serde(rename = "@Language")]
+    language: &'a str,
+}
+
+#[derive(Serialize)]
+struct AppxApplicationsXml<'a> {
+    #[serde(rename = "Application")]
+    application: Vec<AppxApplicationXml<'a>>,
+}
+
+#[derive(Serialize)]
+struct AppxApplicationXml<'a> {
+    #[serde(rename = "@Id", skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(rename = "@Executable", skip_serializing_if = "Option::is_none")]
+    executable: Option<&'a str>,
+    #[serde(rename = "@EntryPoint", skip_serializing_if = "Option::is_none")]
+    entry_point: Option<&'a str>,
+    #[serde(rename = "uap:VisualElements", skip_serializing_if = "Option::is_none")]
+    visual_elements: Option<AppxVisualElementsXml<'a>>,
+}
+
+#[derive(Serialize)]
+struct AppxVisualElementsXml<'a> {
+    #[serde(rename = "@DisplayName", skip_serializing_if = "Option::is_none")]
+    display_name: Option<&'a str>,
+    #[serde(rename = "@Description", skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    #[serde(rename = "@BackgroundColor", skip_serializing_if = "Option::is_none")]
+    background_color: Option<&'a str>,
+    #[serde(rename = "@Square150x150Logo", skip_serializing_if = "Option::is_none")]
+    square_150x150_logo: Option<&'a str>,
+    #[serde(rename = "@Square44x44Logo", skip_serializing_if = "Option::is_none")]
+    square_44x44_logo: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct AppxCapabilitiesXml<'a> {
+    #[serde(rename = "Capability", skip_serializing_if = "Vec::is_empty")]
+    standard: Vec<AppxCapabilityItemXml<'a>>,
+    #[serde(rename = "rescap:Capability", skip_serializing_if = "Vec::is_empty")]
+    restricted: Vec<AppxCapabilityItemXml<'a>>,
+    #[serde(rename = "DeviceCapability", skip_serializing_if = "Vec::is_empty")]
+    device: Vec<AppxCapabilityItemXml<'a>>,
+}
+
+#[derive(Serialize)]
+struct AppxCapabilityItemXml<'a> {
+    #[serde(rename = "@Name")]
+    name: &'a str,
+}
+
+impl<'a> From<&'a WindowsPackageManifestDocument> for AppxManifestXml<'a> {
+    fn from(doc: &'a WindowsPackageManifestDocument) -> Self {
+        let properties = if doc.properties.is_empty() {
+            None
+        } else {
+            Some(AppxPropertiesXml {
+                display_name: doc.properties.display_name.as_deref(),
+                publisher_display_name: doc.properties.publisher_display_name.as_deref(),
+                logo: doc.properties.logo.as_deref(),
+                description: doc.properties.description.as_deref(),
+            })
+        };
+
+        let dependencies = if doc.dependencies.is_empty() {
+            None
+        } else {
+            Some(AppxDependenciesXml {
+                target_device_family: doc
+                    .dependencies
+                    .target_device_family
+                    .iter()
+                    .map(|t| AppxTargetDeviceFamilyXml {
+                        name: &t.name,
+                        min_version: &t.min_version,
+                        max_version: &t.max_version,
+                    })
+                    .collect(),
+            })
+        };
+
+        let resources = if doc.resources.is_empty() {
+            None
+        } else {
+            Some(AppxResourcesXml {
+                resource: doc
+                    .resources
+                    .resource
+                    .iter()
+                    .map(|r| AppxResourceXml {
+                        language: &r.language,
+                    })
+                    .collect(),
+            })
+        };
+
+        let applications = if doc.applications.is_empty() {
+            None
+        } else {
+            Some(AppxApplicationsXml {
+                application: doc
+                    .applications
+                    .application
+                    .iter()
+                    .map(|a| AppxApplicationXml {
+                        id: a.id.as_deref(),
+                        executable: a.executable.as_deref(),
+                        entry_point: a.entry_point.as_deref(),
+                        visual_elements: a.visual_elements.as_ref().map(|ve| {
+                            AppxVisualElementsXml {
+                                display_name: ve.display_name.as_deref(),
+                                description: ve.description.as_deref(),
+                                background_color: ve.background_color.as_deref(),
+                                square_150x150_logo: ve.square_150x150_logo.as_deref(),
+                                square_44x44_logo: ve.square_44x44_logo.as_deref(),
+                            }
+                        }),
+                    })
+                    .collect(),
+            })
+        };
+
+        let capabilities = if doc.capabilities.is_empty() {
+            None
+        } else {
+            let mut standard = Vec::new();
+            let mut restricted = Vec::new();
+            let mut device = Vec::new();
+            for cap in &doc.capabilities {
+                match cap {
+                    ManifestCapability::Capability { name } => {
+                        standard.push(AppxCapabilityItemXml { name });
+                    }
+                    ManifestCapability::Restricted { name } => {
+                        restricted.push(AppxCapabilityItemXml { name });
+                    }
+                    ManifestCapability::Device { name } => {
+                        device.push(AppxCapabilityItemXml { name });
+                    }
+                }
+            }
+            Some(AppxCapabilitiesXml {
+                standard,
+                restricted,
+                device,
+            })
+        };
+
+        Self {
+            xmlns: &doc.ns,
+            xmlns_uap: &doc.ns_uap,
+            xmlns_rescap: &doc.ns_rescap,
+            ignorable_namespaces: &doc.ignorable_namespaces,
+            identity: AppxIdentityXml {
+                name: doc.identity.name.as_deref(),
+                version: doc.identity.version.as_deref(),
+                publisher: doc.identity.publisher.as_deref(),
+                processor_architecture: doc.identity.processor_architecture.as_deref(),
+            },
+            properties,
+            dependencies,
+            resources,
+            applications,
+            capabilities,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -473,6 +718,18 @@ mod tests {
                     name: "Windows.Desktop".to_string(),
                     min_version: "10.0.17763.0".to_string(),
                     max_version: "10.0.22621.0".to_string(),
+                }],
+            },
+            applications: ManifestApplicationCollection {
+                application: vec![ManifestApplicationEntry {
+                    id: Some("App".to_string()),
+                    executable: Some("base.exe".to_string()),
+                    entry_point: Some("Windows.FullTrustApplication".to_string()),
+                    visual_elements: Some(ManifestVisualElements {
+                        display_name: Some("Base App".to_string()),
+                        background_color: Some("transparent".to_string()),
+                        ..Default::default()
+                    }),
                 }],
             },
             ..Default::default()
@@ -496,6 +753,18 @@ mod tests {
                     },
                 ],
             },
+            applications: ManifestApplicationCollection {
+                application: vec![ManifestApplicationEntry {
+                    id: Some("App".to_string()),
+                    executable: Some("overlay.exe".to_string()),
+                    entry_point: None,
+                    visual_elements: Some(ManifestVisualElements {
+                        display_name: Some("Overlay App".to_string()),
+                        description: Some("Overlay Desc".to_string()),
+                        ..Default::default()
+                    }),
+                }],
+            },
             ..Default::default()
         };
 
@@ -506,5 +775,66 @@ mod tests {
             base.dependencies.target_device_family[0].min_version,
             "10.0.19041.0"
         );
+        assert_eq!(base.applications.application.len(), 1);
+        let merged_app = &base.applications.application[0];
+        assert_eq!(merged_app.executable.as_deref(), Some("overlay.exe"));
+        assert_eq!(
+            merged_app.entry_point.as_deref(),
+            Some("Windows.FullTrustApplication")
+        );
+        let merged_ve = merged_app.visual_elements.as_ref().unwrap();
+        assert_eq!(merged_ve.display_name.as_deref(), Some("Overlay App"));
+        assert_eq!(merged_ve.description.as_deref(), Some("Overlay Desc"));
+        assert_eq!(merged_ve.background_color.as_deref(), Some("transparent"));
+    }
+
+    #[test]
+    fn test_manifest_toml_roundtrip_and_xml_emission() -> Result<()> {
+        let mut doc = WindowsPackageManifestDocument {
+            identity: PackageIdentityDescriptor {
+                name: Some("Contoso.App".to_string()),
+                version: Some("1.2.3.0".to_string()),
+                publisher: Some("CN=Contoso, O=Contoso Ltd, C=US".to_string()),
+                processor_architecture: None,
+            },
+            properties: PackageDisplayProperties {
+                display_name: Some("Contoso App".to_string()),
+                publisher_display_name: Some("Contoso".to_string()),
+                logo: Some("Assets\\StoreLogo.png".to_string()),
+                description: None,
+            },
+            capabilities: vec![
+                ManifestCapability::Capability {
+                    name: "internetClient".to_string(),
+                },
+                ManifestCapability::Restricted {
+                    name: "runFullTrust".to_string(),
+                },
+            ],
+            applications: ManifestApplicationCollection {
+                application: vec![ManifestApplicationEntry {
+                    id: Some("App".to_string()),
+                    executable: None,
+                    entry_point: Some("Windows.FullTrustApplication".to_string()),
+                    visual_elements: None,
+                }],
+            },
+            ..Default::default()
+        };
+        doc.normalize_for_target("x86_64", "contoso.exe")?;
+        assert_eq!(doc.identity.processor_architecture.as_deref(), Some("x64"));
+        assert_eq!(
+            doc.applications.application[0].executable.as_deref(),
+            Some("contoso.exe")
+        );
+
+        let toml_str = toml::to_string(&doc)?;
+        let roundtripped: WindowsPackageManifestDocument = toml::from_str(&toml_str)?;
+        assert_eq!(doc, roundtripped);
+
+        let xml = doc.to_xml_string()?;
+        let pub_dn = extract_appx_manifest_publisher(xml.as_bytes())?;
+        assert_eq!(pub_dn, "CN=Contoso, O=Contoso Ltd, C=US");
+        Ok(())
     }
 }

@@ -9,6 +9,7 @@ use tar::Archive;
 
 const TEMPLATE_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/template.tar.zst"));
 
+#[cfg(any(test, feature = "unstable-internals"))]
 /// Returns the deterministic `.tar.zst` bytes for `templates/minimal` embedded at build time.
 pub fn embedded_minimal_template_archive() -> &'static [u8] {
     TEMPLATE_ARCHIVE
@@ -42,6 +43,7 @@ impl TemplateVariant {
 
 #[derive(Debug, Clone)]
 pub struct ProjectNames {
+    #[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
     pub raw: String,
     pub kebab: String,
     pub snake: String,
@@ -224,19 +226,21 @@ pub fn init(path_or_name: &str, variant: TemplateVariant, offline: bool) -> Resu
         variant.display_name(),
         variant.in_tree_rel_dir()
     );
+    let engine = ScaffoldEngine::new_with_variant(&names, &target_dir, variant);
+    let source = if engine.manifest.template.embedded {
+        None
+    } else {
+        Some(super::resolve_template_source(variant, offline)?)
+    };
+
     fs::create_dir_all(&target_dir)
         .with_context(|| format!("Failed to create directory '{}'", target_dir.display()))?;
 
-    let engine = ScaffoldEngine::new_with_variant(&names, &target_dir, variant);
-    if engine.manifest.template.embedded {
-        engine.execute()?;
-    } else {
-        let source = super::resolve_template_source(variant, offline)?;
-        match source {
-            super::TemplateSource::Directory(dir) => engine.execute_from_dir(&dir)?,
-            super::TemplateSource::Archive(archive_path) => {
-                engine.execute_from_archive_file(&archive_path)?
-            }
+    match source {
+        None => engine.execute()?,
+        Some(super::TemplateSource::Directory(dir)) => engine.execute_from_dir(&dir)?,
+        Some(super::TemplateSource::Archive(archive_path)) => {
+            engine.execute_from_archive_file(&archive_path)?
         }
     }
 
@@ -269,6 +273,7 @@ pub struct ScaffoldEngine<'a> {
 }
 
 impl<'a> ScaffoldEngine<'a> {
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub fn new(names: &'a ProjectNames, root: &'a Path) -> Self {
         Self::new_with_variant(names, root, TemplateVariant::Minimal)
     }

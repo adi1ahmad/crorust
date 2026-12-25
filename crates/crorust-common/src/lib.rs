@@ -25,14 +25,17 @@
 //!
 //! ## Core Modules
 //! - `archive_directory`: Central directory search and EOCD record discovery.
-//! - `boundary_archive`: Alignment-aware ZIP sink injecting padding into extra fields.
+//! - `boundary_archive`: Page-aligned ZIP sink (`SimpleFileOptions::with_alignment`, `ZIP32_MAX_BYTES` guard) and bounded ZIP extraction (`ExtractionLimitTracker`).
+//! - [`crypto`]: Canonical DER/CMS signing & verification (`cms`, `pki`, `trust`, `tsa`, `identity_keypair`).
 //! - `elf_resolver`: Pure-Rust ELF parser querying `DT_NEEDED` dynamic library tags.
-//! - [`fs`]: Filesystem utilities, case-fold caching, and Clang YAML VFS overlay emission.
-//! - `identity_keypair`: RSA PKCS#1 v1.5 signer and self-signed X.509 certificate generation.
+//! - [`fs`]: Filesystem utilities, atomic temp-file replacement, case-fold caching, and Clang YAML VFS overlay emission.
+//! - `lock`: Advisory file locking (`fd-lock`) utilities.
 //! - [`path`]: Host and target executable path normalization.
-//! - `raster_transform`: Image resampling and canvas scaling.
+//! - [`process`]: Cross-platform subprocess command builder (`create_platform_command`).
+//! - `raster_transform`: Thread-safe Rayon-parallel image resampling and canvas scaling (`RasterResizer`).
 //! - [`mod@symlink`]: Cross-platform symlink creation with copy fallback for unprivileged Windows NTFS.
-//! - [`temp`]: RAII-guarded temporary path lifecycle manager.
+//! - `tar_archive`: Bounded TAR/Gzip/XZ/Zstd archive extraction.
+//! - [`temp`]: RAII-guarded temporary path lifecycle manager (`TempPathGuard`).
 //! - [`manual`]: In-depth architectural guide for shared CroRust primitives.
 //!
 //! Official Website: [crorust.com](https://crorust.com)
@@ -60,7 +63,6 @@ pub mod manual {
 #[doc = include_str!("../README.md")]
 mod readme_doctests {}
 pub mod path;
-pub mod portable;
 pub mod process;
 #[cfg(feature = "imaging")]
 pub mod raster_transform;
@@ -69,12 +71,38 @@ pub mod symlink;
 pub mod tar_archive;
 pub mod temp;
 
+/// Structured non-fatal warning emitted by any format packager or dependency resolver (ADR-0002).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "crypto", derive(serde::Serialize, serde::Deserialize))]
+pub struct BuildWarning {
+    pub code: String,
+    pub message: String,
+    pub remediation: Option<String>,
+}
+
 /// Canonical metadata describing a finalized distribution artifact emitted by any platform packager.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageOutputDescriptor {
     pub path: std::path::PathBuf,
     pub sha256: String,
     pub file_size_bytes: u64,
+    pub warnings: Vec<BuildWarning>,
+}
+
+impl PackageOutputDescriptor {
+    pub fn new(path: std::path::PathBuf, sha256: String, file_size_bytes: u64) -> Self {
+        Self {
+            path,
+            sha256,
+            file_size_bytes,
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn with_warnings(mut self, warnings: Vec<BuildWarning>) -> Self {
+        self.warnings = warnings;
+        self
+    }
 }
 
 #[cfg(feature = "archive")]
@@ -89,8 +117,9 @@ pub use boundary_archive::{
 };
 #[cfg(feature = "crypto")]
 pub use crypto::identity_keypair::{
-    extract_x509_name_rdns, parse_rfc4514_dn_to_rdns, verify_rsa_pkcs1_sha256, IdentityKeypair,
-    RawPublicKeyComponents, SigningKeyAlgorithm, DEFAULT_DEBUG_PEM,
+    extract_x509_name_rdns, parse_rfc4514_dn_to_rdns, rdns_match_windows_publisher,
+    verify_rsa_pkcs1_sha256, IdentityKeypair, RawPublicKeyComponents, SigningKeyAlgorithm,
+    DEFAULT_DEBUG_PEM,
 };
 #[cfg(feature = "crypto")]
 pub use crypto::trust::{
@@ -115,11 +144,12 @@ pub use path::{
     host_executable_name, is_path_contained, normalize_for_containment, platform_executable_name,
     sanitize_path,
 };
-pub use portable::assemble_portable;
 pub use process::create_platform_command;
 #[cfg(feature = "imaging")]
 pub use raster_transform::{RasterResizer, ResampleConfigurationBuilder, TransformConstraint};
-pub use symlink::{copy_dir_all, copy_symlink_entry, safe_symlink_or_copy, symlink};
+pub use symlink::{
+    copy_dir_all, copy_symlink_entry, safe_symlink_or_copy, symlink, SymlinkRollbackGuard,
+};
 pub use temp::TempPathGuard;
 
 #[cfg(feature = "archive")]

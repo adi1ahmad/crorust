@@ -1,5 +1,7 @@
 use crate::core::plan::SigningMaterial;
-use crate::core::target::TargetCompilationUnit;
+use crate::core::target::{PackageFormat, TargetCompilationUnit};
+use anyhow::{Context, Result};
+pub use crorust_common::BuildWarning;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +24,8 @@ pub struct Deliverable {
     pub sha256: Option<String>,
     pub size_bytes: u64,
     pub required: bool,
+    pub format: Option<PackageFormat>,
+    pub signing_summary: Option<String>,
 }
 
 impl Deliverable {
@@ -40,7 +44,30 @@ impl Deliverable {
             sha256,
             size_bytes,
             required,
+            format: None,
+            signing_summary: None,
         }
+    }
+
+    /// Computes SHA-256 and byte length for `path`, propagating I/O or hashing failures.
+    pub fn try_from_path(path: PathBuf, kind: DeliverableKind, required: bool) -> Result<Self> {
+        let (sha256, size_bytes) = if path.is_file() {
+            let (digest, size) = crorust_common::hash_file_streaming(&path).with_context(|| {
+                format!("Failed to hash deliverable `{}`", path.display())
+            })?;
+            (Some(digest), size)
+        } else {
+            (None, 0)
+        };
+        Ok(Self {
+            path,
+            kind,
+            sha256,
+            size_bytes,
+            required,
+            format: None,
+            signing_summary: None,
+        })
     }
 
     pub fn from_descriptor(
@@ -58,15 +85,20 @@ impl Deliverable {
             },
             size_bytes: desc.file_size_bytes,
             required,
+            format: None,
+            signing_summary: None,
         }
     }
-}
 
-#[derive(Debug, Clone, Serialize)]
-pub struct BuildWarning {
-    pub code: String,
-    pub message: String,
-    pub remediation: Option<String>,
+    pub fn with_format(mut self, format: PackageFormat) -> Self {
+        self.format = Some(format);
+        self
+    }
+
+    pub fn with_signing_summary(mut self, summary: impl Into<String>) -> Self {
+        self.signing_summary = Some(summary.into());
+        self
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -92,6 +124,21 @@ impl PackagingReport {
     pub fn push_warning(&mut self, warning: BuildWarning) {
         self.warnings.push(warning);
     }
+
+    pub fn extend_warnings(&mut self, warnings: impl IntoIterator<Item = BuildWarning>) {
+        self.warnings.extend(warnings);
+    }
+
+    pub fn push_descriptor(
+        &mut self,
+        desc: &crorust_common::PackageOutputDescriptor,
+        kind: DeliverableKind,
+        required: bool,
+    ) {
+        self.deliverables
+            .push(Deliverable::from_descriptor(desc, kind, required));
+        self.extend_warnings(desc.warnings.iter().cloned());
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -100,6 +147,7 @@ pub struct CompiledArtifacts {
     pub cdylib: Option<PathBuf>,
 }
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 pub struct PackagingRequest<'a> {
     pub compiled: BTreeMap<TargetCompilationUnit, CompiledArtifacts>,
     pub output_dir: &'a Path,

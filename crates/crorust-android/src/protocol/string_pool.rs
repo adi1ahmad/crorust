@@ -413,6 +413,10 @@ impl StringPoolBuilder {
 
         let mut strings = Vec::with_capacity(initial_cap);
         let mut index_cache = BTreeMap::new();
+        let max_decoded_bytes: usize = (chunk_size as usize)
+            .saturating_mul(4)
+            .max(64 * 1024 * 1024);
+        let mut cumulative_decoded_bytes: usize = 0;
 
         for (i, offset) in offsets.into_iter().enumerate() {
             let str_pos = absolute_strings_start
@@ -428,6 +432,11 @@ impl StringPoolBuilder {
             } else {
                 read_utf16_string(reader, chunk_end)?
             };
+            cumulative_decoded_bytes = cumulative_decoded_bytes.saturating_add(s.len());
+            ensure!(
+                cumulative_decoded_bytes <= max_decoded_bytes,
+                "ARSC/AXML string pool offset-aliasing amplification exceeded limit ({cumulative_decoded_bytes} > {max_decoded_bytes} bytes)"
+            );
             index_cache.insert(s.clone(), i as u32);
             strings.push(s);
         }

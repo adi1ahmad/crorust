@@ -27,11 +27,14 @@ fn resolve_linux_debug_executable(
 
 pub fn debug(env: &SessionExecutionContext) -> Result<()> {
     if let Some(device) = env.build_target().target_device() {
-        let target = TargetCompilationUnit::new(
-            device.platform()?,
-            device.arch()?,
-            env.build_target().optimization_profile(),
-        );
+        let target = match env.build_target().iter_compile_targets().next() {
+            Some(unit) => unit,
+            None => TargetCompilationUnit::new(
+                device.platform()?,
+                device.arch()?,
+                env.build_target().optimization_profile(),
+            ),
+        };
         let cargo_dir = env.build_directory().join("cargo");
         let executable = match target.target_platform() {
             TargetPlatform::Android => {

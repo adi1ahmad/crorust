@@ -148,6 +148,78 @@ pub fn safe_symlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Directory-aware RAII rollback guard shared by ZIP and TAR extractors (`[SMELL-14]`).
+/// Removes BOTH regular files/symlinks AND fallback-copied directories if extraction aborts.
+#[derive(Debug, Default)]
+pub struct SymlinkRollbackGuard {
+    created: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl SymlinkRollbackGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn record(&mut self, path: PathBuf) {
+        self.created.push(path);
+    }
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SymlinkRollbackGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for path in self.created.iter().rev() {
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                if meta.file_type().is_dir() {
+                    let _ = std::fs::remove_dir_all(path);
+                } else if std::fs::remove_file(path).is_err() {
+                    let _ = std::fs::remove_dir(path);
+                }
+            }
+        }
+    }
+}
+
+/// Checks whether `dest` (even when `dest` does not exist yet!) lies inside `source`
+/// by canonicalizing `dest`'s deepest existing ancestor (`[SEC-27]`).
+pub fn is_descendant_of_source(source: &Path, dest: &Path) -> Result<bool> {
+    let canon_source = dunce::canonicalize(source).with_context(|| {
+        format!(
+            "Failed canonicalizing symlink copy source `{}`",
+            source.display()
+        )
+    })?;
+    let mut probe = dest.to_path_buf();
+    let mut tail = Vec::new();
+    while !probe.exists() {
+        if let Some(name) = probe.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        if !probe.pop() {
+            break;
+        }
+    }
+    let mut resolved_dest = if probe.exists() {
+        dunce::canonicalize(&probe).unwrap_or(probe)
+    } else {
+        dest.to_path_buf()
+    };
+    for part in tail.into_iter().rev() {
+        resolved_dest.push(part);
+    }
+    Ok(crate::path::is_path_contained(
+        &resolved_dest,
+        &canon_source,
+    ))
+}
+
 pub fn copy_dir_all(source: &Path, dest: &Path) -> Result<()> {
     let mut active_sources = HashSet::new();
     let mut blocked_dests = HashSet::new();
@@ -172,16 +244,6 @@ fn copy_dir_all_guarded(
             );
             return Ok(());
         }
-        if let Ok(canon_dest) = dunce::canonicalize(dest) {
-            if crate::path::is_path_contained(&canon_dest, &canon_source) {
-                tracing::debug!(
-                    "Ancestor-to-descendant directory copy cycle prevented: `{}` -> `{}`",
-                    source.display(),
-                    dest.display()
-                );
-                return Ok(());
-            }
-        }
         if !active_sources.insert(norm_source.clone()) {
             tracing::debug!(
                 "Cyclic directory traversal prevented in copy_dir_all at `{}`",
@@ -194,13 +256,24 @@ fn copy_dir_all_guarded(
         None
     };
 
+    if is_descendant_of_source(source, dest)? {
+        anyhow::bail!(
+            "Refusing ancestor-into-descendant directory copy `{}` -> `{}`",
+            source.display(),
+            dest.display()
+        );
+    }
+
     let result = (|| -> Result<()> {
         // Snapshot source entries before creating `dest` so that if `dest` is inside `source`,
         // `dest` is never observed as a child entry of `source`.
-        let entries: Vec<std::fs::DirEntry> =
-            std::fs::read_dir(source)?.collect::<std::io::Result<Vec<_>>>()?;
+        let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(source)
+            .with_context(|| format!("Failed reading directory `{}`", source.display()))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("Failed iterating directory `{}`", source.display()))?;
 
-        std::fs::create_dir_all(dest)?;
+        std::fs::create_dir_all(dest)
+            .with_context(|| format!("Failed creating directory `{}`", dest.display()))?;
         if let Ok(canon_dest) = dunce::canonicalize(dest) {
             blocked_dests.insert(crate::path::normalize_for_containment(&canon_dest).into_owned());
         }
@@ -209,12 +282,20 @@ fn copy_dir_all_guarded(
             let file_name = entry.file_name();
             let src_child = source.join(&file_name);
             let dst_child = dest.join(&file_name);
-            let file_type = entry.file_type()?;
+            let file_type = entry.file_type().with_context(|| {
+                format!("Failed reading file type for `{}`", src_child.display())
+            })?;
 
             if file_type.is_dir() {
                 copy_dir_all_guarded(&src_child, &dst_child, active_sources, blocked_dests)?;
             } else if file_type.is_file() {
-                std::fs::copy(&src_child, &dst_child)?;
+                std::fs::copy(&src_child, &dst_child).with_context(|| {
+                    format!(
+                        "Failed copying `{}` to `{}`",
+                        src_child.display(),
+                        dst_child.display()
+                    )
+                })?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -389,32 +470,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_copy_dir_all_contained_dest_terminates_cleanly() -> Result<()> {
+    fn test_ancestor_into_descendant_dir_copy_rejected() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let src = dir.path().join("src");
         std::fs::create_dir_all(src.join("nested"))?;
         std::fs::write(src.join("root.txt"), b"root")?;
         std::fs::write(src.join("nested").join("child.txt"), b"child")?;
 
-        // Copying into a pre-existing descendant inside `src` must short-circuit without
-        // infinite recursion.
+        // Copying into a pre-existing descendant inside `src` must be rejected.
         let existing_descendant = src.join("nested").join("dest_existing");
         std::fs::create_dir_all(&existing_descendant)?;
-        copy_dir_all(&src, &existing_descendant)?;
+        let err_existing = copy_dir_all(&src, &existing_descendant)
+            .expect_err("ancestor-into-existing-descendant copy must be rejected");
+        assert!(err_existing
+            .to_string()
+            .contains("ancestor-into-descendant"));
 
-        // Copying into a non-existent descendant inside `src` snapshots entries first and
-        // never re-enters the newly created destination.
+        // Copying into a non-existent descendant inside `src` must also be rejected before
+        // creating `dest_fresh`.
         let fresh_descendant = src.join("dest_fresh");
-        copy_dir_all(&src, &fresh_descendant)?;
-        assert_eq!(std::fs::read(fresh_descendant.join("root.txt"))?, b"root");
-        assert_eq!(
-            std::fs::read(fresh_descendant.join("nested").join("child.txt"))?,
-            b"child"
-        );
-        assert!(
-            !fresh_descendant.join("dest_fresh").exists(),
-            "copy_dir_all must not recursively copy dest into itself"
-        );
+        let err_fresh = copy_dir_all(&src, &fresh_descendant)
+            .expect_err("ancestor-into-fresh-descendant copy must be rejected");
+        assert!(err_fresh.to_string().contains("ancestor-into-descendant"));
+        assert!(!fresh_descendant.exists());
         Ok(())
     }
 

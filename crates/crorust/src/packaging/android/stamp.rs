@@ -3,26 +3,34 @@
 use crate::cargo::CompilationCrateKind;
 use crate::core::env::SessionExecutionContext;
 use crate::packaging_cache::AndroidBytecodeStamp;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// Concatenates sorted `R.txt` symbol tables from unpacked AAR directories so
 /// bytecode stamp computation detects any resource-symbol changes deterministically.
-pub(crate) fn collect_unpacked_r_symbols(unpacked_aars_dir: &Path) -> String {
+pub(crate) fn collect_unpacked_r_symbols(unpacked_aars_dir: &Path) -> Result<String> {
     let mut r_concat = String::new();
     if unpacked_aars_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(unpacked_aars_dir) {
-            let mut paths: Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-            paths.sort();
-            for dir in paths {
-                let r_txt = dir.join("R.txt");
-                if let Ok(content) = std::fs::read_to_string(r_txt) {
-                    r_concat.push_str(&content);
-                }
+        let mut paths: Vec<_> = std::fs::read_dir(unpacked_aars_dir)
+            .with_context(|| {
+                format!(
+                    "Failed reading unpacked AAR directory `{}`",
+                    unpacked_aars_dir.display()
+                )
+            })?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        paths.sort();
+        for dir in paths {
+            let r_txt = dir.join("R.txt");
+            if r_txt.is_file() {
+                let content = std::fs::read_to_string(&r_txt)
+                    .with_context(|| format!("Failed reading R.txt at `{}`", r_txt.display()))?;
+                r_concat.push_str(&content);
             }
         }
     }
-    r_concat
+    Ok(r_concat)
 }
 
 /// Computes the canonical `AndroidBytecodeStamp` covering Kotlin/Java sources, project `res/`

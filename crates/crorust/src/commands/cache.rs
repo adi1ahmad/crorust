@@ -657,17 +657,55 @@ pub(crate) fn prune_cache_dir_with_max_age(base: &Path, max_age: std::time::Dura
         }
     }
 
-    let download_root = base.join("download");
-    if download_root.exists() {
-        if let Ok(entries) = std::fs::read_dir(&download_root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    let name = entry.file_name();
-                    if name.to_string_lossy().contains(".part-") && is_older_than(&path, max_age) {
-                        let _ = std::fs::remove_file(&path);
+    for dir_name in ["download", "downloads"] {
+        let download_root = base.join(dir_name);
+        if download_root.exists() {
+            if let Ok(entries) = std::fs::read_dir(&download_root) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() {
+                        let name = entry.file_name();
+                        if name.to_string_lossy().contains(".part-")
+                            && is_older_than(&path, max_age)
+                        {
+                            let _ = std::fs::remove_file(&path);
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    let win_sdk_dir = base.join("sysroots").join("Windows.sdk");
+    if win_sdk_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&win_sdk_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir()
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.starts_with(".xwin-staging-"))
+                    && is_older_than(&path, max_age)
+                {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
+    }
+
+    let maven_dir = base.join("maven");
+    if maven_dir.is_dir() {
+        for entry in walkdir::WalkDir::new(&maven_dir).into_iter().flatten() {
+            let path = entry.path();
+            if entry.file_type().is_file()
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.contains(".mvn-part"))
+                && is_older_than(path, max_age)
+            {
+                let _ = std::fs::remove_file(path);
             }
         }
     }

@@ -1,4 +1,5 @@
-use base64::prelude::*;
+mod common;
+
 use crorust_apple::codesign::blobs::{
     find_sha256_codedirectory, parse_code_directory, parse_superblob, CSSLOT_DER_ENTITLEMENTS,
     CSSLOT_ENTITLEMENTS, CSSLOT_REQUIREMENTS, CSSLOT_SIGNATURESLOT, CSSLOT_TICKETSLOT, CS_ADHOC,
@@ -19,27 +20,10 @@ use crorust_common::crypto::cms::{
 };
 use crorust_common::{IdentityKeypair, SigningKeyAlgorithm};
 use sha2::{Digest, Sha256};
-use std::io::Read;
 use tempfile::TempDir;
 
 fn get_minimal_macho_executable() -> Vec<u8> {
-    const GZIPPED_MACHO_B64: &str =
-        "H4sICEk302oAA3Rlc3RfbWFjaG9feDg2AO2Zz0sCQRTH3+yuJv1cqENRhy1C6qRCB+lU5JKSVESCBDFZriiogSlZ\
-        Jy8F3Tp2tP6SoKBj/0KXjuGpS0Q1szO26w+kWxTvA4+ZNzvzfe/N7mVnHt9ePvoAiAoACrNBZk+scwYGcCaYRZlR\
-        urm8au6YWxvQAekc6oDrhAnX2TaT213WG20LpO+RpsphSstWtexMa9czVKE34vI1t64GNbdLaaV4nCumaa6YOeyi\
-        F5R6Yd3xlR51UmplaaaUKljd88uOCr0ll6+61g8A7Ln1nP2Px9bXzEisqWUInSo4Prh8Aq3vZQagFuyR9zdMh8/j\
-        NY4zCxuinzRECJYfbLYtUaD3nvRiWIS0v7tA5agUyOf2A+mTfFo+n5R5xOMRLZEIRa5v6veLC43XWTZmvxKt37Y5\
-        Vh+fZ6it+n45L8iC+Fg7L31e109IRC+eH8x33g3d7t7ZezoFYm+bEryV+6Xx+GEQFpC58L5q10hA/1lYBEEQBEEQ\
-        BEEQBEH+IGOyJadbQKo60Qf7fJcEgJ9j8POEq8anTfPcCpaH9XNlZcj7K9kiCIIgCIIgCPIvIRQ8oBRSuSJM00KW\
-        WlXroFK2aNZKpa0S+FWoe123u3X5Q8JHRohz3+6zfXG7Ke5Gqa1Ju2hyvgCRA/R0eCAAAA==";
-
-    let clean_b64 = GZIPPED_MACHO_B64.replace([' ', '\n'], "");
-    let gzipped = BASE64_STANDARD.decode(clean_b64).expect("Valid base64");
-    let mut gz = flate2::read::GzDecoder::new(&gzipped[..]);
-    let mut decompressed = Vec::new();
-    gz.read_to_end(&mut decompressed)
-        .expect("Decompression succeeds");
-    decompressed
+    common::build_minimal_macho64_binary(2)
 }
 
 /// Builds a synthetic Universal/Fat Mach-O (32-bit or 64-bit header) wrapping two slices
@@ -577,7 +561,7 @@ fn test_verify_bundle_and_authenticity_rejects_tamper_unsealed_escape_and_nested
     // 1. Positive check under IntegrityOnly and PinnedFingerprints.
     let report = verify_bundle(&app_dir, &TrustPolicy::IntegrityOnly)?;
     assert!(report.verified_integrity);
-    assert_eq!(report.trust_status, TrustStatus::IntegrityOnly);
+    assert_eq!(report.trust_status, TrustStatus::DebugKey);
 
     let fp = hex::encode(Sha256::digest(signer.leaf_certificate_der()));
     let pinned_report = verify_bundle(&app_dir, &TrustPolicy::PinnedFingerprints(vec![fp]))?;

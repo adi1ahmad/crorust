@@ -126,6 +126,8 @@ pub struct IosPlatformConfig {
     pub assets_car: Option<PathBuf>,
     #[serde(default)]
     pub info: DarwinPropertyList,
+    #[serde(default)]
+    pub entitlements: Option<MacosEntitlementsConfig>,
 }
 
 impl IosPlatformConfig {

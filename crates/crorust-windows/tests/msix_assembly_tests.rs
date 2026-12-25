@@ -112,7 +112,9 @@ fn test_appx_manifest_emits_applications_before_capabilities() {
         name: "runFullTrust".into(),
     });
 
-    let xml = quick_xml::se::to_string(&manifest).expect("serialize AppxManifest.xml");
+    let xml = manifest
+        .to_xml_string()
+        .expect("serialize AppxManifest.xml");
     let pos_identity = xml.find("<Identity").expect("<Identity");
     let pos_properties = xml.find("<Properties>").expect("<Properties>");
     let pos_dependencies = xml.find("<Dependencies>").expect("<Dependencies>");

@@ -141,6 +141,7 @@ proptest! {
         let options = AppImageOptions {
             backend: SquashfsBackend::from_str("pure-rust").unwrap(),
             compression: SquashfsCompression::from_str("gzip").unwrap(),
+            ..Default::default()
         };
 
         let out_a = dir_a.path().join(format!("{name}.AppImage"));

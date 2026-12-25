@@ -340,13 +340,9 @@ fn verify_cms_signed_data_inner(
             "CMS encapContentInfo content must be [0] EXPLICIT"
         );
         let inner = strip_der_tlv_header(econtent_0)?;
-        if inner.first() == Some(&0x04) {
-            // RFC 5652 OCTET STRING
-            Some(strip_der_tlv_header(inner)?)
-        } else {
-            // PKCS#7 v1.5 RawAny (e.g. Authenticode SpcIndirectDataContent): digest inner value octets
-            Some(strip_der_tlv_header(inner)?)
-        }
+        // Both RFC 5652 OCTET STRING (0x04) and PKCS#7 v1.5 RawAny (e.g. Authenticode
+        // SpcIndirectDataContent) wrap the digested content octets in a single outer TLV header.
+        Some(strip_der_tlv_header(inner)?)
     };
 
     // Parse optional [0] IMPLICIT certificates and [1] IMPLICIT crls, then signerInfos SET.

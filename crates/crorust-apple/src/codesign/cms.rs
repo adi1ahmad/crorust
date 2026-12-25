@@ -209,14 +209,22 @@ pub(crate) fn evaluate_apple_cms_trust(
     if let Some(ref ts_der) = cms_signer.timestamp_token_der {
         let ts_verified = verify_tsa_token(ts_der, &cms_signer.signature_bytes, None, policy)
             .context("Embedded RFC 3161 TimeStampToken verification failed")?;
-        if ts_verified.gen_time_unix >= 0 {
+        // Only a trusted TSA timestamp may excuse an expired signing cert.
+        if ts_verified.tsa_trusted && ts_verified.gen_time_unix >= 0 {
             tsa_time = Some(UNIX_EPOCH + Duration::from_secs(ts_verified.gen_time_unix as u64));
         }
         timestamp = Some(ts_verified);
     }
 
     let trust_status = match policy {
-        TrustPolicy::IntegrityOnly => TrustStatus::IntegrityOnly,
+        TrustPolicy::IntegrityOnly => {
+            if is_default_debug_cert_der(&cms_signer.cert_der) {
+                diagnostics.push("Artifact is signed with built-in CroRust debug key".to_string());
+                TrustStatus::DebugKey
+            } else {
+                TrustStatus::IntegrityOnly
+            }
+        }
         TrustPolicy::PinnedFingerprints(allowed) => {
             if allowed
                 .iter()
@@ -244,12 +252,13 @@ pub(crate) fn evaluate_apple_cms_trust(
             } else {
                 &[]
             };
+            let effective_time = tsa_time.or(*check_time);
             match verify_x509_chain(
                 &cms_signer.cert_der,
                 intermediates,
                 roots_pem,
                 Some(OID_EKU_CODE_SIGNING),
-                check_time.or(tsa_time),
+                effective_time,
                 *clock_skew,
                 false,
             ) {

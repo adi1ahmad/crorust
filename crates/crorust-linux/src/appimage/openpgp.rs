@@ -289,32 +289,23 @@ fn encode_subpacket(sub_type: u8, data: &[u8]) -> Vec<u8> {
 
 /// Parses an ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` ECDSA signature into `(r, s)` big-endian bytes.
 fn parse_der_ecdsa_sig(der: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-    fn strip_tlv(buf: &[u8]) -> Result<(u8, &[u8], &[u8])> {
-        ensure!(buf.len() >= 2, "Truncated DER TLV in ECDSA signature");
-        let tag = buf[0];
-        let lb = buf[1];
-        let (h, v) = if (lb & 0x80) == 0 {
-            (2usize, lb as usize)
-        } else {
-            let n = (lb & 0x7F) as usize;
-            ensure!(n > 0 && n <= 2 && buf.len() >= 2 + n, "Invalid DER length");
-            let mut l = 0usize;
-            for &b in &buf[2..2 + n] {
-                l = (l << 8) | (b as usize);
-            }
-            (2 + n, l)
-        };
-        ensure!(buf.len() >= h + v, "DER TLV extends past ECDSA signature");
-        Ok((tag, &buf[h..h + v], &buf[h + v..]))
-    }
-    let (seq_tag, seq_body, _) = strip_tlv(der)?;
-    ensure!(seq_tag == 0x30, "ECDSA signature is not a DER SEQUENCE");
-    let (r_tag, r_raw, rest) = strip_tlv(seq_body)?;
-    let (s_tag, s_raw, _) = strip_tlv(rest)?;
+    use crorust_common::crypto::cms::{split_der_tlv, strip_der_tlv_header};
+    let (seq_tlv, seq_rest) = split_der_tlv(der)?;
     ensure!(
-        r_tag == 0x02 && s_tag == 0x02,
+        seq_rest.is_empty(),
+        "Trailing bytes after ECDSA DER SEQUENCE"
+    );
+    ensure!(seq_tlv[0] == 0x30, "ECDSA signature is not a DER SEQUENCE");
+    let seq_body = strip_der_tlv_header(seq_tlv)?;
+    let (r_tlv, rest) = split_der_tlv(seq_body)?;
+    let (s_tlv, tail) = split_der_tlv(rest)?;
+    ensure!(tail.is_empty(), "Trailing bytes inside ECDSA DER SEQUENCE");
+    ensure!(
+        r_tlv[0] == 0x02 && s_tlv[0] == 0x02,
         "ECDSA r/s must be DER INTEGERs"
     );
+    let r_raw = strip_der_tlv_header(r_tlv)?;
+    let s_raw = strip_der_tlv_header(s_tlv)?;
     let r = r_raw
         .iter()
         .position(|&b| b != 0)
@@ -438,16 +429,28 @@ pub fn build_openpgp_appimage_signatures(
     signer: &IdentityKeypair,
     sha256_hex_64: &str,
 ) -> Result<(String, String)> {
+    build_openpgp_appimage_signatures_with_timestamp(signer, sha256_hex_64, None)
+}
+
+/// Builds the ASCII-armored RFC 4880 OpenPGP v4 `.sig_key` and `.sha256_sig` blocks using an
+/// optional explicit Unix `creation_time` for reproducible builds (e.g. `SOURCE_DATE_EPOCH`).
+pub fn build_openpgp_appimage_signatures_with_timestamp(
+    signer: &IdentityKeypair,
+    sha256_hex_64: &str,
+    creation_time: Option<u32>,
+) -> Result<(String, String)> {
     ensure!(
         sha256_hex_64.len() == 64 && sha256_hex_64.bytes().all(|b| b.is_ascii_hexdigit()),
         "AppImage SHA-256 hex digest must be 64 ASCII hex characters"
     );
 
-    let now_u32 = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
-        .unwrap_or(1_700_000_000);
-    let creation_time = now_u32.saturating_sub(60);
+    let creation_time = creation_time.unwrap_or_else(|| {
+        let now_u32 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+            .unwrap_or(1_700_000_000);
+        now_u32.saturating_sub(60)
+    });
 
     let (pubkey_body, pub_alg, hash_alg, sign_alg) = build_pubkey_body(signer, creation_time)?;
     let fp = compute_v4_fingerprint(&pubkey_body);
@@ -539,15 +542,6 @@ pub fn build_openpgp_appimage_signatures(
     Ok((sha256_sig_armored, sig_key_armored))
 }
 
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        use std::fmt::Write;
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
 fn normalize_hex_fingerprint(fp: &str) -> String {
     fp.trim()
         .chars()
@@ -589,8 +583,43 @@ fn zero_ranges_for_sections(sec: &AppImageSigSections) -> Vec<(u64, u64)> {
 }
 
 /// Signs an assembled AppImage in place by zeroing `.sha256_sig`/`.sig_key` during streaming
-/// SHA-256, generating RFC 4880 OpenPGP v4 blocks, and patching both ELF sections in place.
+/// SHA-256, generating RFC 4880 OpenPGP v4 blocks, and atomically committing via a staged sibling.
 pub fn sign_appimage_in_place(appimage_path: &Path, signer: &IdentityKeypair) -> Result<()> {
+    sign_appimage_with_timestamp(appimage_path, signer, None)
+}
+
+/// Signs an assembled AppImage with an optional explicit OpenPGP creation timestamp, staging a
+/// sibling copy and committing atomically via `atomic_replace_file`.
+pub fn sign_appimage_with_timestamp(
+    appimage_path: &Path,
+    signer: &IdentityKeypair,
+    creation_time: Option<u32>,
+) -> Result<()> {
+    let parent = appimage_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staging_path = crorust_common::unique_temp_path(parent, ".appimage-sign-staging");
+    let mut staging_guard = crorust_common::TempPathGuard::new(staging_path.clone());
+    std::fs::copy(appimage_path, &staging_path).with_context(|| {
+        format!(
+            "Failed staging AppImage `{}` to `{}` for signing",
+            appimage_path.display(),
+            staging_path.display()
+        )
+    })?;
+
+    sign_appimage_staged_in_place(&staging_path, signer, creation_time)?;
+    crorust_common::atomic_replace_file(&staging_path, appimage_path)?;
+    staging_guard.disarm();
+    Ok(())
+}
+
+fn sign_appimage_staged_in_place(
+    appimage_path: &Path,
+    signer: &IdentityKeypair,
+    creation_time: Option<u32>,
+) -> Result<()> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -609,7 +638,7 @@ pub fn sign_appimage_in_place(appimage_path: &Path, signer: &IdentityKeypair) ->
         crorust_common::hash_file_streaming_zeroing_ranges(appimage_path, &zero_ranges)?;
 
     let (sha256_sig_armored, sig_key_armored) =
-        build_openpgp_appimage_signatures(signer, &sha256_hex)?;
+        build_openpgp_appimage_signatures_with_timestamp(signer, &sha256_hex, creation_time)?;
 
     ensure!(
         sha256_sig_armored.len() as u64 <= sections.sha256_sig.size,
@@ -746,6 +775,10 @@ pub struct VerifiedAppImageSignature {
     pub pubkey_body: Vec<u8>,
     pub spki_der: Vec<u8>,
     pub uid: Option<String>,
+    pub key_revoked: bool,
+    pub key_expired: bool,
+    pub sig_expired: bool,
+    pub policy_diagnostics: Vec<String>,
 }
 
 fn parse_subpackets(mut input: &[u8]) -> Result<Vec<(u8, bool, &[u8])>> {
@@ -834,6 +867,10 @@ pub struct VerifiedOpenPgpKey {
     pub rsa_modulus_len: Option<usize>,
     pub uid: String,
     pub key_expiration: Option<u32>,
+    pub key_revoked: bool,
+    pub self_cert_expired: bool,
+    pub key_expired: bool,
+    pub policy_diagnostics: Vec<String>,
 }
 
 fn verify_openpgp_v4_sig_mpis(
@@ -902,24 +939,43 @@ fn verify_openpgp_v4_sig_mpis(
     Ok(alg_label)
 }
 
+enum SelfIssuerMatch {
+    Matched,
+    Absent,
+    Mismatch,
+}
+
 fn subpackets_match_self_issuer(
     hashed: &[(u8, bool, &[u8])],
     unhashed: &[(u8, bool, &[u8])],
     fp: &[u8; 20],
-) -> bool {
+) -> SelfIssuerMatch {
+    let mut saw_issuer = false;
     for &(sub_type, _, data) in hashed.iter().chain(unhashed.iter()) {
         match sub_type {
-            16 if data != &fp[12..20] => return false,
-            33 if !(data.len() == 21 && data[0] == 4 && &data[1..21] == fp.as_slice()) => {
-                return false;
+            16 => {
+                saw_issuer = true;
+                if data != &fp[12..20] {
+                    return SelfIssuerMatch::Mismatch;
+                }
+            }
+            33 => {
+                saw_issuer = true;
+                if !(data.len() == 21 && data[0] == 4 && &data[1..21] == fp.as_slice()) {
+                    return SelfIssuerMatch::Mismatch;
+                }
             }
             _ => {}
         }
     }
-    true
+    if saw_issuer {
+        SelfIssuerMatch::Matched
+    } else {
+        SelfIssuerMatch::Absent
+    }
 }
 
-pub(crate) fn verify_transferable_public_key_packets(
+pub fn verify_transferable_public_key_packets_raw(
     key_packets: &[u8],
 ) -> Result<VerifiedOpenPgpKey> {
     let (key_tag, pubkey_body, mut key_rest) = decode_packet(key_packets)?;
@@ -950,11 +1006,14 @@ pub(crate) fn verify_transferable_public_key_packets(
         created: u32,
         key_expiration: Option<u32>,
         key_flags: Option<u8>,
+        sig_expired_at: Option<u64>,
     }
 
     let mut current_uid: Option<&[u8]> = None;
     let mut self_certs: Vec<VerifiedSelfCert<'_>> = Vec::new();
     let mut uid_revocations: Vec<(&[u8], u32)> = Vec::new();
+    let mut key_revoked = false;
+    let mut policy_diagnostics = Vec::new();
 
     while !key_rest.is_empty() {
         let (pkt_tag, pkt_body, next) = decode_packet(key_rest)?;
@@ -991,7 +1050,8 @@ pub(crate) fn verify_transferable_public_key_packets(
                 let hashed_subs = parse_subpackets(&pkt_body[6..hdr_end])?;
                 let unhashed_subs = parse_subpackets(&pkt_body[hdr_end + 2..left16_off])?;
 
-                if !subpackets_match_self_issuer(&hashed_subs, &unhashed_subs, &fp) {
+                let issuer_match = subpackets_match_self_issuer(&hashed_subs, &unhashed_subs, &fp);
+                if matches!(issuer_match, SelfIssuerMatch::Mismatch) {
                     continue;
                 }
 
@@ -1022,10 +1082,11 @@ pub(crate) fn verify_transferable_public_key_packets(
                             )
                             .is_ok()
                         {
-                            bail!(
+                            key_revoked = true;
+                            policy_diagnostics.push(format!(
                                 "OpenPGP public key `{}` has been revoked (0x20 key revocation)",
-                                bytes_to_hex(&fp)
-                            );
+                                hex::encode(fp)
+                            ));
                         }
                     }
                     0x10..=0x13 | 0x30 => {
@@ -1097,20 +1158,26 @@ pub(crate) fn verify_transferable_public_key_packets(
                         hash_input.extend_from_slice(&(v4_sig_hdr.len() as u32).to_be_bytes());
 
                         let actual_left16 = compute_left16(hash_alg, &hash_input)?;
-                        ensure!(
-                            actual_left16 == expected_left16,
-                            "OpenPGP self-certification left16 mismatch in public key block"
-                        );
-                        verify_openpgp_v4_sig_mpis(
+                        if actual_left16 != expected_left16 {
+                            if matches!(issuer_match, SelfIssuerMatch::Absent) {
+                                continue;
+                            }
+                            bail!("OpenPGP self-certification left16 mismatch in public key block");
+                        }
+                        if let Err(err) = verify_openpgp_v4_sig_mpis(
                             &parsed_pubkey,
                             sig_pub_alg,
                             hash_alg,
                             &hash_input,
                             sig_mpi_slice,
-                        )
-                        .context(
-                            "OpenPGP User ID self-certification signature verification failed",
-                        )?;
+                        ) {
+                            if matches!(issuer_match, SelfIssuerMatch::Absent) {
+                                continue;
+                            }
+                            return Err(err).context(
+                                "OpenPGP User ID self-certification signature verification failed",
+                            );
+                        }
 
                         let created = created.context(
                             "OpenPGP self-certification signature missing mandatory creation time subpacket (2)",
@@ -1119,18 +1186,16 @@ pub(crate) fn verify_transferable_public_key_packets(
                         if sig_type == 0x30 {
                             uid_revocations.push((uid_bytes, created));
                         } else {
-                            if let Some(se) = sig_exp.filter(|&e| e != 0) {
-                                let expires_at = (created as u64) + (se as u64);
-                                ensure!(
-                                    now_unix <= expires_at,
-                                    "OpenPGP self-certification signature expired at unix timestamp {expires_at}"
-                                );
-                            }
+                            let sig_expired_at = sig_exp
+                                .filter(|&e| e != 0)
+                                .map(|se| (created as u64) + (se as u64))
+                                .filter(|&expires_at| now_unix > expires_at);
                             self_certs.push(VerifiedSelfCert {
                                 uid_bytes,
                                 created,
                                 key_expiration: key_exp,
                                 key_flags,
+                                sig_expired_at,
                             });
                         }
                     }
@@ -1160,6 +1225,27 @@ pub(crate) fn verify_transferable_public_key_packets(
         );
     }
 
+    let self_cert_expired = if let Some(expires_at) = active_cert.sig_expired_at {
+        policy_diagnostics.push(format!(
+            "OpenPGP self-certification signature expired at unix timestamp {expires_at}"
+        ));
+        true
+    } else {
+        false
+    };
+
+    let mut key_expired = false;
+    if let Some(key_exp) = active_cert.key_expiration.filter(|&e| e != 0) {
+        let expires_at = (key_created as u64) + (key_exp as u64);
+        if now_unix > expires_at {
+            key_expired = true;
+            policy_diagnostics.push(format!(
+                "OpenPGP public key `{}` expired at unix timestamp {expires_at}",
+                hex::encode(fp)
+            ));
+        }
+    }
+
     Ok(VerifiedOpenPgpKey {
         fingerprint: fp,
         pub_alg: parsed_pubkey.pub_alg,
@@ -1169,7 +1255,23 @@ pub(crate) fn verify_transferable_public_key_packets(
         rsa_modulus_len: parsed_pubkey.rsa_modulus_len,
         uid: String::from_utf8_lossy(active_cert.uid_bytes).into_owned(),
         key_expiration: active_cert.key_expiration,
+        key_revoked,
+        self_cert_expired,
+        key_expired,
+        policy_diagnostics,
     })
+}
+
+pub(crate) fn verify_transferable_public_key_packets(
+    key_packets: &[u8],
+) -> Result<VerifiedOpenPgpKey> {
+    let verified = verify_transferable_public_key_packets_raw(key_packets)?;
+    ensure!(
+        !verified.key_revoked && !verified.self_cert_expired && !verified.key_expired,
+        "{}",
+        verified.policy_diagnostics.join("; ")
+    );
+    Ok(verified)
 }
 
 pub fn parse_and_verify_openpgp_transferable_key_armor(armor: &str) -> Result<VerifiedOpenPgpKey> {
@@ -1185,11 +1287,38 @@ pub fn verify_appimage_integrity(appimage_path: &Path) -> Result<VerifiedAppImag
 }
 
 pub fn verify_appimage_integrity_reader<R: Read + Seek>(
+    reader: R,
+    file_len: u64,
+) -> Result<VerifiedAppImageSignature> {
+    let verified = verify_appimage_integrity_reader_raw(reader, file_len)?;
+    ensure!(
+        !verified.key_revoked && !verified.key_expired && !verified.sig_expired,
+        "{}",
+        verified.policy_diagnostics.join("; ")
+    );
+    Ok(verified)
+}
+
+pub fn verify_appimage_integrity_reader_raw<R: Read + Seek>(
     mut reader: R,
     file_len: u64,
 ) -> Result<VerifiedAppImageSignature> {
-    crate::appimage::verify_appimage_structure_reader(&mut reader, file_len, "<reader>")?;
-    let sections = locate_appimage_sig_sections_reader(&mut reader, file_len)?;
+    let layout = crate::appimage::scan_elf64_appimage_layout(&mut reader, file_len, true)?;
+    crate::appimage::verify_appimage_structure_with_layout(
+        &mut reader,
+        file_len,
+        &layout,
+        "<reader>",
+    )?;
+    let sections = AppImageSigSections {
+        sha256_sig: layout
+            .sha256_sig
+            .context("AppImage runtime stub is missing `.sha256_sig` section")?,
+        sig_key: layout
+            .sig_key
+            .context("AppImage runtime stub is missing `.sig_key` section")?,
+        digest_md5: layout.digest_md5,
+    };
 
     let mut sig_raw = vec![0u8; sections.sha256_sig.size as usize];
     reader.seek(SeekFrom::Start(sections.sha256_sig.offset))?;
@@ -1219,10 +1348,14 @@ pub fn verify_appimage_integrity_reader<R: Read + Seek>(
     let sig_packets = ascii_dearmor(sig_str, "PGP SIGNATURE")?;
     let key_packets = ascii_dearmor(key_str, "PGP PUBLIC KEY BLOCK")?;
 
-    let verified_key = verify_transferable_public_key_packets(&key_packets)?;
+    let verified_key = verify_transferable_public_key_packets_raw(&key_packets)?;
     let fp = verified_key.fingerprint;
     let key_created = verified_key.key_created;
     let mut key_expiration = verified_key.key_expiration;
+    let key_revoked = verified_key.key_revoked;
+    let mut key_expired = verified_key.key_expired;
+    let mut sig_expired = verified_key.self_cert_expired;
+    let mut policy_diagnostics = verified_key.policy_diagnostics.clone();
     let parsed_pubkey = ParsedOpenPgpPubKey {
         spki_der: verified_key.spki_der.clone(),
         pub_alg: verified_key.pub_alg,
@@ -1347,17 +1480,21 @@ pub fn verify_appimage_integrity_reader<R: Read + Seek>(
             "OpenPGP signature has expiration subpacket (3) without creation time subpacket (2)",
         )?;
         let expires_at = (created as u64) + (sig_exp as u64);
-        ensure!(
-            now_unix <= expires_at,
-            "AppImage OpenPGP signature expired at unix timestamp {expires_at}"
-        );
+        if now_unix > expires_at {
+            sig_expired = true;
+            policy_diagnostics.push(format!(
+                "AppImage OpenPGP signature expired at unix timestamp {expires_at}"
+            ));
+        }
     }
     if let Some(key_exp) = key_expiration.filter(|&e| e != 0) {
         let expires_at = (key_created as u64) + (key_exp as u64);
-        ensure!(
-            now_unix <= expires_at,
-            "AppImage OpenPGP signing key expired at unix timestamp {expires_at}"
-        );
+        if now_unix > expires_at && !key_expired {
+            key_expired = true;
+            policy_diagnostics.push(format!(
+                "AppImage OpenPGP signing key expired at unix timestamp {expires_at}"
+            ));
+        }
     }
 
     let expected_left16 = [sig_body[left16_off], sig_body[left16_off + 1]];
@@ -1390,12 +1527,16 @@ pub fn verify_appimage_integrity_reader<R: Read + Seek>(
 
     Ok(VerifiedAppImageSignature {
         fingerprint: fp,
-        fingerprint_hex: bytes_to_hex(&fp),
-        spki_sha256_hex: bytes_to_hex(&sha256_bytes(&parsed_pubkey.spki_der)),
+        fingerprint_hex: hex::encode(fp),
+        spki_sha256_hex: hex::encode(sha256_bytes(&parsed_pubkey.spki_der)),
         key_algorithm: alg_label.to_string(),
         pubkey_body: verified_key.pubkey_body,
         spki_der: parsed_pubkey.spki_der,
         uid: Some(verified_key.uid),
+        key_revoked,
+        key_expired,
+        sig_expired,
+        policy_diagnostics,
     })
 }
 
@@ -1410,13 +1551,16 @@ pub fn verify_appimage_authenticity(
     appimage_path: &Path,
     policy: &TrustPolicy,
 ) -> Result<VerificationReport> {
-    crate::appimage::verify_appimage_structure(appimage_path)?;
-    let verified = verify_appimage_integrity(appimage_path)?;
+    let file = File::open(appimage_path)
+        .with_context(|| format!("Failed opening AppImage `{}`", appimage_path.display()))?;
+    let file_len = file.metadata()?.len();
+    let verified = verify_appimage_integrity_reader_raw(file, file_len)?;
 
     let mut diagnostics = vec![format!(
         "OpenPGP v4 fingerprint: {}",
         verified.fingerprint_hex
     )];
+    diagnostics.extend(verified.policy_diagnostics.iter().cloned());
     let subject_dn = verified
         .uid
         .clone()
@@ -1427,104 +1571,108 @@ pub fn verify_appimage_authenticity(
         key_algorithm: verified.key_algorithm.clone(),
     });
 
-    let trust_status = match policy {
-        TrustPolicy::IntegrityOnly => TrustStatus::IntegrityOnly,
-        TrustPolicy::PinnedFingerprints(allowed) => {
-            let matched = allowed.iter().any(|pin| {
-                let norm = normalize_hex_fingerprint(pin);
-                norm == verified.fingerprint_hex || norm == verified.spki_sha256_hex
-            });
-            if matched {
-                TrustStatus::Trusted
-            } else {
-                diagnostics.push(format!(
-                    "Signer fingerprint `{}` (SPKI SHA-256 `{}`) is not in pinned fingerprints",
-                    verified.fingerprint_hex, verified.spki_sha256_hex
-                ));
-                TrustStatus::Untrusted
+    let is_debug_key = verified.spki_der == IdentityKeypair::debug_identity().spki_der();
+    let lifecycle_invalid = verified.key_revoked || verified.key_expired || verified.sig_expired;
+
+    let trust_status = if lifecycle_invalid {
+        TrustStatus::Untrusted
+    } else if is_debug_key {
+        diagnostics.push("Signed with CroRust built-in debug identity".to_string());
+        TrustStatus::DebugKey
+    } else {
+        match policy {
+            TrustPolicy::IntegrityOnly => TrustStatus::IntegrityOnly,
+            TrustPolicy::PinnedFingerprints(allowed) => {
+                let matched = allowed.iter().any(|pin| {
+                    let norm = normalize_hex_fingerprint(pin);
+                    norm == verified.fingerprint_hex || norm == verified.spki_sha256_hex
+                });
+                if matched {
+                    TrustStatus::Trusted
+                } else {
+                    diagnostics.push(format!(
+                        "Signer fingerprint `{}` (SPKI SHA-256 `{}`) is not in pinned fingerprints",
+                        verified.fingerprint_hex, verified.spki_sha256_hex
+                    ));
+                    TrustStatus::Untrusted
+                }
             }
-        }
-        TrustPolicy::PinnedOpenPgpKeys {
-            armored_pubkeys,
-            allowed_fingerprints,
-        } => {
-            let now_unix = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let mut pinned_rejection: Option<String> = None;
-            let key_matched = if armored_pubkeys.is_empty() {
-                true
-            } else {
-                let mut found = false;
-                for armored in armored_pubkeys {
-                    let packets = ascii_dearmor(armored, "PGP PUBLIC KEY BLOCK")?;
-                    let (tag, body, _) = decode_packet(&packets)?;
-                    ensure!(
-                        tag == 6,
-                        "Pinned OpenPGP key block does not start with Tag 6 Public-Key packet"
-                    );
-                    if body == verified.pubkey_body.as_slice() {
-                        match verify_transferable_public_key_packets(&packets) {
-                            Ok(pinned_verified) => {
-                                if let Some(exp) =
-                                    pinned_verified.key_expiration.filter(|&e| e != 0)
-                                {
-                                    let expires_at =
-                                        (pinned_verified.key_created as u64) + (exp as u64);
-                                    if now_unix > expires_at {
+            TrustPolicy::PinnedOpenPgpKeys {
+                armored_pubkeys,
+                allowed_fingerprints,
+            } => {
+                let mut pinned_rejection: Option<String> = None;
+                let key_matched = if armored_pubkeys.is_empty() {
+                    true
+                } else {
+                    let mut found = false;
+                    for armored in armored_pubkeys {
+                        let packets = ascii_dearmor(armored, "PGP PUBLIC KEY BLOCK")?;
+                        let (tag, body, _) = decode_packet(&packets)?;
+                        ensure!(
+                            tag == 6,
+                            "Pinned OpenPGP key block does not start with Tag 6 Public-Key packet"
+                        );
+                        if body == verified.pubkey_body.as_slice() {
+                            match verify_transferable_public_key_packets_raw(&packets) {
+                                Ok(pinned_verified) => {
+                                    if pinned_verified.key_revoked
+                                        || pinned_verified.self_cert_expired
+                                        || pinned_verified.key_expired
+                                    {
                                         pinned_rejection = Some(format!(
-                                            "Pinned OpenPGP key `{}` expired at unix timestamp {expires_at}",
-                                            verified.fingerprint_hex
+                                            "Pinned OpenPGP key `{}` failed lifecycle check: {}",
+                                            verified.fingerprint_hex,
+                                            pinned_verified.policy_diagnostics.join("; ")
                                         ));
                                         break;
                                     }
+                                    found = true;
+                                    break;
                                 }
-                                found = true;
-                                break;
-                            }
-                            Err(err) => {
-                                pinned_rejection = Some(format!(
-                                    "Pinned OpenPGP key `{}` failed verification/revocation check: {err:#}",
-                                    verified.fingerprint_hex
-                                ));
-                                break;
+                                Err(err) => {
+                                    pinned_rejection = Some(format!(
+                                        "Pinned OpenPGP key `{}` failed verification/revocation check: {err:#}",
+                                        verified.fingerprint_hex
+                                    ));
+                                    break;
+                                }
                             }
                         }
                     }
+                    found
+                };
+                let fp_matched = if allowed_fingerprints.is_empty() {
+                    true
+                } else {
+                    allowed_fingerprints.iter().any(|pin| {
+                        let norm = normalize_hex_fingerprint(pin);
+                        norm == verified.fingerprint_hex || norm == verified.spki_sha256_hex
+                    })
+                };
+                if pinned_rejection.is_none()
+                    && (!armored_pubkeys.is_empty() || !allowed_fingerprints.is_empty())
+                    && key_matched
+                    && fp_matched
+                {
+                    TrustStatus::Trusted
+                } else {
+                    diagnostics.push(pinned_rejection.unwrap_or_else(|| {
+                        format!(
+                            "Signer OpenPGP key `{}` did not satisfy PinnedOpenPgpKeys policy",
+                            verified.fingerprint_hex
+                        )
+                    }));
+                    TrustStatus::Untrusted
                 }
-                found
-            };
-            let fp_matched = if allowed_fingerprints.is_empty() {
-                true
-            } else {
-                allowed_fingerprints.iter().any(|pin| {
-                    let norm = normalize_hex_fingerprint(pin);
-                    norm == verified.fingerprint_hex || norm == verified.spki_sha256_hex
-                })
-            };
-            if pinned_rejection.is_none()
-                && (!armored_pubkeys.is_empty() || !allowed_fingerprints.is_empty())
-                && key_matched
-                && fp_matched
-            {
-                TrustStatus::Trusted
-            } else {
-                diagnostics.push(pinned_rejection.unwrap_or_else(|| {
-                    format!(
-                        "Signer OpenPGP key `{}` did not satisfy PinnedOpenPgpKeys policy",
-                        verified.fingerprint_hex
-                    )
-                }));
+            }
+            TrustPolicy::X509TrustStore { .. } => {
+                diagnostics.push(
+                    "AppImage OpenPGP signatures cannot be verified against an X509TrustStore; use PinnedOpenPgpKeys or PinnedFingerprints"
+                        .to_string(),
+                );
                 TrustStatus::Untrusted
             }
-        }
-        TrustPolicy::X509TrustStore { .. } => {
-            diagnostics.push(
-                "AppImage OpenPGP signatures cannot be verified against an X509TrustStore; use PinnedOpenPgpKeys or PinnedFingerprints"
-                    .to_string(),
-            );
-            TrustStatus::Untrusted
         }
     };
 
@@ -1779,7 +1927,8 @@ mod tests {
         let err = locate_appimage_sig_sections(&mut f)
             .expect_err("duplicate .digest_md5 must be rejected");
         assert!(
-            err.to_string().contains("Duplicate `.digest_md5`"),
+            err.to_string().to_lowercase().contains("duplicate")
+                && err.to_string().contains(".digest_md5"),
             "unexpected error: {err:#}"
         );
 
@@ -1815,7 +1964,7 @@ mod tests {
         let err = locate_appimage_sig_sections(&mut f)
             .expect_err(".digest_md5 overlapping ELF header must be rejected");
         assert!(
-            err.to_string().contains("overlaps ELF64 header"),
+            err.to_string().contains("overlaps"),
             "unexpected error: {err:#}"
         );
 
@@ -1892,14 +2041,31 @@ mod tests {
         );
 
         // 4. Expired signature (subpacket 2 = 1000, subpacket 3 = 10)
+        let zero_ranges = zero_ranges_for_sections(&secs);
+        let (sha256_hex, _) =
+            crorust_common::hash_file_streaming_zeroing_ranges(&appimage, &zero_ranges)?;
         let mut expired_subs = Vec::new();
         expired_subs.extend_from_slice(&encode_subpacket(2, &1000u32.to_be_bytes()));
         expired_subs.extend_from_slice(&encode_subpacket(3, &10u32.to_be_bytes()));
-        let mut expired_body = vec![4u8, 0x00, sig_body[2], sig_body[3]];
-        expired_body.extend_from_slice(&(expired_subs.len() as u16).to_be_bytes());
-        expired_body.extend_from_slice(&expired_subs);
+        let mut expired_hdr = vec![4u8, 0x00, sig_body[2], sig_body[3]];
+        expired_hdr.extend_from_slice(&(expired_subs.len() as u16).to_be_bytes());
+        expired_hdr.extend_from_slice(&expired_subs);
+        let mut exp_hash_input = Vec::with_capacity(64 + expired_hdr.len() + 6);
+        exp_hash_input.extend_from_slice(sha256_hex.as_bytes());
+        exp_hash_input.extend_from_slice(&expired_hdr);
+        exp_hash_input.extend_from_slice(&[0x04, 0xFF]);
+        exp_hash_input.extend_from_slice(&(expired_hdr.len() as u32).to_be_bytes());
+        let exp_left16 = compute_left16(PGP_HASH_SHA256, &exp_hash_input)?;
+        let exp_mpis = sign_openpgp_payload(
+            &signer,
+            PGP_ALG_ECDSA,
+            SigningKeyAlgorithm::EcdsaP256Sha256,
+            &exp_hash_input,
+        )?;
+        let mut expired_body = expired_hdr;
         expired_body.extend_from_slice(&0u16.to_be_bytes()); // unhashed_len = 0
-        expired_body.extend_from_slice(&[0u8; 6]); // left16 + dummy MPI
+        expired_body.extend_from_slice(&exp_left16);
+        expired_body.extend_from_slice(&exp_mpis);
         let armored_expired = ascii_armor("PGP SIGNATURE", &encode_packet(2, &expired_body));
         let mut patched = vec![0u8; secs.sha256_sig.size as usize];
         patched[..armored_expired.len()].copy_from_slice(armored_expired.as_bytes());
@@ -2203,6 +2369,171 @@ mod tests {
             err.to_string().contains("PT_LOAD"),
             "unexpected error: {err:#}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_appimage_authenticity_expired_and_revoked_return_ok_untrusted() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let signer = IdentityKeypair::test_ecdsa_p256_identity();
+
+        // 1. Revoked embedded .sig_key: mathematical integrity passes, TrustStatus::Untrusted.
+        let revoked_app = tmp.path().join("revoked.AppImage");
+        build_synthetic_appimage(&revoked_app, Some(&signer))?;
+        let (sig_key_span, orig_packets) = read_sig_key_packets(&revoked_app)?;
+        let (_, pk_body, _) = decode_packet(&orig_packets)?;
+        let now_u32 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32;
+        let fp = compute_v4_fingerprint(pk_body);
+        let mut fp_sub = vec![0x04];
+        fp_sub.extend_from_slice(&fp);
+        let mut rev_hashed = Vec::new();
+        rev_hashed.extend_from_slice(&encode_subpacket(2, &now_u32.to_be_bytes()));
+        rev_hashed.extend_from_slice(&encode_subpacket(33, &fp_sub));
+
+        let mut rev_hdr = vec![4, 0x20, PGP_ALG_ECDSA, PGP_HASH_SHA256];
+        rev_hdr.extend_from_slice(&(rev_hashed.len() as u16).to_be_bytes());
+        rev_hdr.extend_from_slice(&rev_hashed);
+
+        let mut rev_hash_input = Vec::new();
+        rev_hash_input.push(0x99);
+        rev_hash_input.extend_from_slice(&(pk_body.len() as u16).to_be_bytes());
+        rev_hash_input.extend_from_slice(pk_body);
+        rev_hash_input.extend_from_slice(&rev_hdr);
+        rev_hash_input.extend_from_slice(&[0x04, 0xFF]);
+        rev_hash_input.extend_from_slice(&(rev_hdr.len() as u32).to_be_bytes());
+
+        let rev_left16 = compute_left16(PGP_HASH_SHA256, &rev_hash_input)?;
+        let rev_mpis = sign_openpgp_payload(
+            &signer,
+            PGP_ALG_ECDSA,
+            SigningKeyAlgorithm::EcdsaP256Sha256,
+            &rev_hash_input,
+        )?;
+        let mut rev_body = rev_hdr;
+        rev_body.extend_from_slice(&0u16.to_be_bytes());
+        rev_body.extend_from_slice(&rev_left16);
+        rev_body.extend_from_slice(&rev_mpis);
+
+        let mut revoked_pkts = orig_packets.clone();
+        revoked_pkts.extend_from_slice(&encode_packet(2, &rev_body));
+        let revoked_armored = ascii_armor("PGP PUBLIC KEY BLOCK", &revoked_pkts);
+        let mut key_patch = vec![0u8; sig_key_span.size as usize];
+        key_patch[..revoked_armored.len()].copy_from_slice(revoked_armored.as_bytes());
+        {
+            let mut f = OpenOptions::new().write(true).open(&revoked_app)?;
+            f.seek(SeekFrom::Start(sig_key_span.offset))?;
+            f.write_all(&key_patch)?;
+        }
+
+        let rev_report = verify_appimage_authenticity(&revoked_app, &TrustPolicy::IntegrityOnly)?;
+        assert!(rev_report.verified_integrity);
+        assert_eq!(rev_report.trust_status, TrustStatus::Untrusted);
+        assert!(
+            rev_report.diagnostics.iter().any(|d| d.contains("revoked")),
+            "expected revocation diagnostic, got: {:?}",
+            rev_report.diagnostics
+        );
+
+        // 2. Cryptographically valid but expired detached signature: TrustStatus::Untrusted.
+        let expired_app = tmp.path().join("expired.AppImage");
+        build_synthetic_appimage(&expired_app, Some(&signer))?;
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&expired_app)?;
+        let secs = locate_appimage_sig_sections(&mut f)?;
+        let zero_ranges = zero_ranges_for_sections(&secs);
+        let (sha256_hex, _) =
+            crorust_common::hash_file_streaming_zeroing_ranges(&expired_app, &zero_ranges)?;
+
+        let mut exp_hashed = Vec::new();
+        exp_hashed.extend_from_slice(&encode_subpacket(2, &1000u32.to_be_bytes()));
+        exp_hashed.extend_from_slice(&encode_subpacket(3, &10u32.to_be_bytes()));
+        exp_hashed.extend_from_slice(&encode_subpacket(33, &fp_sub));
+
+        let mut exp_hdr = vec![4u8, 0x00, PGP_ALG_ECDSA, PGP_HASH_SHA256];
+        exp_hdr.extend_from_slice(&(exp_hashed.len() as u16).to_be_bytes());
+        exp_hdr.extend_from_slice(&exp_hashed);
+
+        let mut exp_hash_input = Vec::with_capacity(64 + exp_hdr.len() + 6);
+        exp_hash_input.extend_from_slice(sha256_hex.as_bytes());
+        exp_hash_input.extend_from_slice(&exp_hdr);
+        exp_hash_input.extend_from_slice(&[0x04, 0xFF]);
+        exp_hash_input.extend_from_slice(&(exp_hdr.len() as u32).to_be_bytes());
+
+        let exp_left16 = compute_left16(PGP_HASH_SHA256, &exp_hash_input)?;
+        let exp_mpis = sign_openpgp_payload(
+            &signer,
+            PGP_ALG_ECDSA,
+            SigningKeyAlgorithm::EcdsaP256Sha256,
+            &exp_hash_input,
+        )?;
+        let mut exp_body = exp_hdr;
+        exp_body.extend_from_slice(&0u16.to_be_bytes());
+        exp_body.extend_from_slice(&exp_left16);
+        exp_body.extend_from_slice(&exp_mpis);
+
+        let exp_armored = ascii_armor("PGP SIGNATURE", &encode_packet(2, &exp_body));
+        let mut sig_patch = vec![0u8; secs.sha256_sig.size as usize];
+        sig_patch[..exp_armored.len()].copy_from_slice(exp_armored.as_bytes());
+        f.seek(SeekFrom::Start(secs.sha256_sig.offset))?;
+        f.write_all(&sig_patch)?;
+        f.flush()?;
+
+        let exp_report = verify_appimage_authenticity(&expired_app, &TrustPolicy::IntegrityOnly)?;
+        assert!(exp_report.verified_integrity);
+        assert_eq!(exp_report.trust_status, TrustStatus::Untrusted);
+        assert!(
+            exp_report.diagnostics.iter().any(|d| d.contains("expired")),
+            "expected expiration diagnostic, got: {:?}",
+            exp_report.diagnostics
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_appimage_authenticity_detects_debug_key() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let appimage = tmp.path().join("debug.AppImage");
+        let debug_signer = IdentityKeypair::debug_identity();
+        build_synthetic_appimage(&appimage, Some(debug_signer))?;
+
+        let report = verify_appimage_authenticity(&appimage, &TrustPolicy::IntegrityOnly)?;
+        assert!(report.verified_integrity);
+        assert_eq!(report.trust_status, TrustStatus::DebugKey);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("debug identity")),
+            "expected debug identity diagnostic, got: {:?}",
+            report.diagnostics
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_signed_appimage_reproducible_with_explicit_timestamp() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let app_a = tmp.path().join("repro-a.AppImage");
+        let app_b = tmp.path().join("repro-b.AppImage");
+        build_synthetic_appimage(&app_a, None)?;
+        std::fs::copy(&app_a, &app_b)?;
+
+        let signer = IdentityKeypair::debug_identity();
+        sign_appimage_with_timestamp(&app_a, signer, Some(1_700_000_000))?;
+        sign_appimage_with_timestamp(&app_b, signer, Some(1_700_000_000))?;
+
+        let (hash_a, _) = crorust_common::hash_file_streaming(&app_a)?;
+        let (hash_b, _) = crorust_common::hash_file_streaming(&app_b)?;
+        assert_eq!(
+            hash_a, hash_b,
+            "AppImages signed with identical explicit timestamps must be byte-for-byte reproducible"
+        );
+        verify_appimage_signature(&app_a)?;
         Ok(())
     }
 }

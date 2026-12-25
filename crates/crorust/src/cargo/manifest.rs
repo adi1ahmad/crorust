@@ -202,6 +202,7 @@ pub struct CargoPackageSection {
     pub description: Option<WorkspaceInheritable<String>>,
     #[serde(rename = "default-run")]
     pub default_run: Option<String>,
+    pub autobins: Option<bool>,
 }
 
 #[cfg(test)]

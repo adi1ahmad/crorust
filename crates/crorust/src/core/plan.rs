@@ -1,3 +1,4 @@
+use super::args::{BuildMode, ProjectBuildArguments};
 use super::env::SessionExecutionContext;
 use super::target::{
     AppStore, PackageFormat, SessionBuildTarget, TargetCompilationUnit, TargetOpt, TargetPlatform,
@@ -70,6 +71,25 @@ pub struct BuildPlan {
     pub signing: SigningPolicy,
     pub cache_dir: PathBuf,
     pub offline: bool,
+    pub required_sdks: Vec<String>,
+    pub planned_outputs: Vec<PathBuf>,
+}
+
+fn required_sdks_for_platform(platform: TargetPlatform) -> Vec<String> {
+    match platform {
+        TargetPlatform::Android => vec![
+            "android-sdk".to_string(),
+            "android-ndk".to_string(),
+            "jdk-17".to_string(),
+            "kotlinc".to_string(),
+            "r8".to_string(),
+        ],
+        TargetPlatform::Windows => vec!["windows-sdk".to_string()],
+        TargetPlatform::Macos => vec!["macos-sdk".to_string()],
+        TargetPlatform::Ios => vec!["ios-sdk".to_string(), "ios-simulator-sdk".to_string()],
+        TargetPlatform::Linux => vec!["linux-sysroot".to_string()],
+        TargetPlatform::Web => Vec::new(),
+    }
 }
 
 impl BuildPlan {
@@ -79,9 +99,10 @@ impl BuildPlan {
         cache_dir: PathBuf,
         offline: bool,
     ) -> Self {
+        let platform = build_target.target_platform();
         Self {
             package_name,
-            platform: build_target.target_platform(),
+            platform,
             format: build_target.package_format(),
             opt: build_target.optimization_profile(),
             store: build_target.target_store().unwrap_or(AppStore::Sideload),
@@ -89,12 +110,50 @@ impl BuildPlan {
             signing: SigningPolicy::from_build_target(build_target),
             cache_dir,
             offline,
+            required_sdks: required_sdks_for_platform(platform),
+            planned_outputs: Vec::new(),
         }
     }
 
+    pub fn from_resolved(
+        project: &ResolvedProject,
+        build_target: &SessionBuildTarget,
+        cache_dir: PathBuf,
+        offline: bool,
+    ) -> Self {
+        let mut plan = Self::from_parts(
+            project.package_name.clone(),
+            build_target,
+            cache_dir,
+            offline,
+        );
+        let fmt = build_target.package_format();
+        let target_platform = build_target.target_platform();
+        let build_dir = project.target_dir.join("crorust");
+        let platform_dir = build_dir
+            .join(build_target.optimization_profile().to_string())
+            .join(target_platform.to_string());
+        let base_destination = if fmt.allows_multiarch_payload() {
+            platform_dir.clone()
+        } else if target_platform == TargetPlatform::Web {
+            crate::packaging::web::resolve_web_dist_dir(&project.config.web, &project.package_root)
+        } else if let Some(active_spec) = build_target.iter_compile_targets().next() {
+            platform_dir.join(active_spec.target_arch().to_string())
+        } else {
+            platform_dir.clone()
+        };
+        let primary = base_destination.join(format!("{}.{}", project.app_name, fmt.file_extension()));
+        plan.planned_outputs.push(primary);
+        if matches!(fmt, PackageFormat::Dmg | PackageFormat::Ipa) {
+            plan.planned_outputs
+                .push(base_destination.join(format!("{}.app", project.app_name)));
+        }
+        plan
+    }
+
     pub fn from_env(env: &SessionExecutionContext) -> Self {
-        Self::from_parts(
-            env.package_name().to_string(),
+        Self::from_resolved(
+            &env.project,
             env.build_target(),
             env.cache_directory().to_path_buf(),
             env.is_offline(),
@@ -137,6 +196,35 @@ pub struct ResolvedProject {
 }
 
 impl ResolvedProject {
+    /// Purely resolves the Cargo workspace, cache directory path (without creating directories
+    /// on disk), target build configuration, and harmonized `ManifestConfig`.
+    pub fn from_args(
+        args: &ProjectBuildArguments,
+        mode: BuildMode,
+    ) -> Result<(ResolvedProject, SessionBuildTarget, PathBuf, bool)> {
+        let cli_offline = args.cargo.offline;
+        let mut cargo = args.cargo.clone().cargo()?;
+
+        let raw_config = cargo.merged_manifest_config().clone();
+        let offline = cli_offline || raw_config.toolchain.is_offline_enforced();
+
+        let project_root = cargo
+            .workspace_root_path()
+            .unwrap_or_else(|| cargo.package_root_path());
+
+        let cache_dir =
+            SessionExecutionContext::resolve_cache_dir(project_root, &raw_config, &args.cargo);
+
+        let build_target = args
+            .build_target
+            .clone()
+            .build_target_with_mode_and_cache(&raw_config, mode, Some(&cache_dir), offline)?;
+
+        cargo.set_offline(offline);
+        let resolved = Self::resolve_with_cargo(cargo, &build_target)?;
+        Ok((resolved, build_target, cache_dir, offline))
+    }
+
     pub fn resolve_with_cargo(
         cargo: CargoWorkspaceSession,
         build_target: &SessionBuildTarget,

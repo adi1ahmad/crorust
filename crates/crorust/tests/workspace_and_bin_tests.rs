@@ -643,3 +643,41 @@ fn test_project_flag_conflicts_with_manifest_path() {
         "--project and --manifest-path must be mutually exclusive"
     );
 }
+
+#[test]
+fn test_resolved_project_and_build_plan_do_not_mutate_filesystem() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let root = dunce::canonicalize(dir.path())?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"pure-plan-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    fs::write(root.join("src/main.rs"), "fn main() {}")?;
+
+    let non_existent_cache = root.join("never-created-cache");
+    assert!(!non_existent_cache.exists());
+
+    let args = crorust::ProjectBuildArguments::try_parse_from([
+        "crorust",
+        "--platform",
+        "linux",
+        "--arch",
+        "x64",
+        "--manifest-path",
+        root.join("Cargo.toml").to_str().unwrap(),
+        "--cache-dir",
+        non_existent_cache.to_str().unwrap(),
+    ])?;
+
+    let (resolved, build_target, cache_dir, offline) =
+        crorust::ResolvedProject::from_args(&args, crorust::BuildMode::Build)?;
+    let plan = crorust::BuildPlan::from_resolved(&resolved, &build_target, cache_dir, offline);
+
+    assert_eq!(plan.package_name, "pure-plan-app");
+    assert!(
+        !non_existent_cache.exists(),
+        "ResolvedProject::from_args + BuildPlan::from_resolved must not create cache_dir on disk"
+    );
+    Ok(())
+}

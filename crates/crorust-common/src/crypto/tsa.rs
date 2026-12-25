@@ -133,10 +133,10 @@ pub fn build_timestamp_request(digest_oid: &[u32], digest: &[u8], nonce: u64) ->
 /// `grantedWithMods (1)`, verifies `TSTInfo.messageImprint` and `TSTInfo.nonce`, and returns
 /// the extracted `TimeStampToken` (`ContentInfo` DER).
 ///
-/// In `v0.0.3` this validates the RFC 3161 response structure, the message-imprint digest, the
-/// request nonce, and the self-consistency of the embedded CMS `SignedData` signature (verified
-/// against the certificate carried in the token itself). It does **not** validate a trusted TSA
-/// root chain, the `id-kp-timeStamping` Extended Key Usage, or `genTime` bounds; those
+/// Validates the RFC 3161 response structure, the message-imprint digest, the request nonce,
+/// and the self-consistency of the embedded CMS `SignedData` signature (verified against the
+/// certificate carried in the token itself). It does **not** validate a trusted TSA root chain,
+/// the `id-kp-timeStamping` Extended Key Usage, or X.509 chain validity at `genTime`; those
 /// authenticity checks are enforced via `verify_tsa_token(&token_der, &expected_digest, expected_nonce, &trust_policy)`.
 pub fn parse_and_verify_timestamp_response(
     resp_der: &[u8],
@@ -419,8 +419,13 @@ pub fn verify_tsa_token(
 ) -> Result<VerifiedTimestamp> {
     let verified_cms = match verify_cms_signed_data_detailed(token_der, None, false) {
         Ok(v) => v,
-        Err(strict_err) => verify_cms_signed_data_detailed(token_der, None, true)
-            .map_err(|_| strict_err.context("TimeStampToken CMS signature verification failed"))?,
+        Err(strict_err) => verify_cms_signed_data_detailed(token_der, None, true).map_err(
+            |fallback_err| {
+                anyhow::anyhow!(
+                    "TimeStampToken CMS signature verification failed (strict: {strict_err:#}; sha1-fallback: {fallback_err:#})"
+                )
+            },
+        )?,
     };
 
     let tst_info_der = extract_tst_info_from_token(token_der)?;
@@ -473,12 +478,17 @@ pub fn verify_tsa_token(
                 .filter(|c| c.as_slice() != verified_cms.cert_der.as_slice())
                 .cloned()
                 .collect();
+            let tsa_eval_time = if gen_time_unix >= 0 {
+                Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(gen_time_unix as u64))
+            } else {
+                *check_time
+            };
             let chain_ok = verify_x509_chain(
                 &verified_cms.cert_der,
                 &intermediates,
                 roots_pem,
                 Some(OID_EKU_TIME_STAMPING),
-                *check_time,
+                tsa_eval_time,
                 *clock_skew,
                 true,
             );
@@ -944,7 +954,7 @@ mod tests {
             &[bc_ca, ku_ca],
             &ca_key,
         )?;
-        let ca_pem = pem::encode(&pem::Pem::new("CERTIFICATE", ca_der)).into_bytes();
+        let ca_pem = super::super::encode_pem_block("CERTIFICATE", &ca_der).into_bytes();
 
         let build_tsa_id = |with_eku: bool, eku_crit: bool| -> Result<IdentityKeypair> {
             let mut exts = vec![encode_extension(
@@ -971,8 +981,8 @@ mod tests {
             )?;
             let bundle = format!(
                 "{}\n{}",
-                pem::encode(&pem::Pem::new("CERTIFICATE", tsa_der)),
-                pem::encode(&pem::Pem::new("PRIVATE KEY", tsa_key.clone()))
+                super::super::encode_pem_block("CERTIFICATE", &tsa_der),
+                super::super::encode_pem_block("PRIVATE KEY", &tsa_key)
             );
             IdentityKeypair::new(&bundle)
         };
@@ -1135,6 +1145,111 @@ mod tests {
         tst_body.extend_from_slice(&encode_der_tlv(0xA1, &ext));
         let tst = encode_der_tlv(0x30, &tst_body);
         assert!(verify_tst_info_inner(&tst, None, Some(sig_bytes), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_tsa_token_succeeds_after_tsa_leaf_expiry_using_gentime() -> Result<()> {
+        use crate::crypto::cms::{
+            encode_cms_attribute, CmsContentMode, CmsSignedDataBuilder, RsaCmsSigOidMode,
+        };
+        use crate::crypto::identity_keypair::{IdentityKeypair, SigningKeyAlgorithm};
+        use crate::crypto::trust::test_pki::{
+            build_signed_x509_cert, encode_extension, encode_x509_name_cn,
+            generate_p256_pkcs8_and_spki,
+        };
+
+        let (root_key, root_spki) = generate_p256_pkcs8_and_spki()?;
+        let (tsa_key, tsa_spki) = generate_p256_pkcs8_and_spki()?;
+
+        let root_name = encode_x509_name_cn("TSA Test Root")?;
+        let tsa_name = encode_x509_name_cn("TSA Test Leaf")?;
+
+        let ca_exts = vec![
+            encode_extension(&[2, 5, 29, 19], true, &[0x30, 0x03, 0x01, 0x01, 0xFF])?,
+            encode_extension(&[2, 5, 29, 15], true, &[0x03, 0x02, 0x01, 0x06])?,
+        ];
+        let root_der = build_signed_x509_cert(
+            1,
+            &root_name,
+            &root_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &root_spki,
+            &ca_exts,
+            &root_key,
+        )?;
+        let root_pem = super::super::encode_pem_block("CERTIFICATE", &root_der).into_bytes();
+
+        let ku_tsa = encode_extension(&[2, 5, 29, 15], true, &[0x03, 0x02, 0x07, 0x80])?;
+        let eku_tsa = encode_extension(
+            &[2, 5, 29, 37],
+            true,
+            &encode_der_tlv(0x30, &encode_oid_der(OID_EKU_TIME_STAMPING)?),
+        )?;
+        // TSA leaf expires in 2027-01-01
+        let tsa_der = build_signed_x509_cert(
+            2,
+            &root_name,
+            &tsa_name,
+            b"240101000000Z",
+            b"270101000000Z",
+            &tsa_spki,
+            &[ku_tsa, eku_tsa],
+            &root_key,
+        )?;
+        let tsa_pem = format!(
+            "{}\n{}",
+            super::super::encode_pem_block("PRIVATE KEY", &tsa_key),
+            super::super::encode_pem_block("CERTIFICATE", &tsa_der)
+        );
+        let tsa_kp = IdentityKeypair::new(&tsa_pem)?;
+
+        let sig_bytes = b"outer-signature-bytes";
+        let digest = Sha256::digest(sig_bytes).to_vec();
+        let nonce = 99u64;
+        let mut tst_body = Vec::new();
+        tst_body.extend_from_slice(&[0x02, 0x01, 0x01]);
+        tst_body.extend_from_slice(&encode_oid_der(&[1, 2, 3, 4])?);
+        let hash_alg = encode_der_tlv(0x30, &encode_oid_der(OID_SHA256)?);
+        let hashed_msg = encode_der_tlv(0x04, &digest);
+        tst_body.extend_from_slice(&encode_der_tlv(0x30, &[hash_alg, hashed_msg].concat()));
+        tst_body.extend_from_slice(&[0x02, 0x01, 0x2A]);
+        // genTime is 2026-01-01 (within 2024..2027)
+        tst_body.extend_from_slice(&encode_der_tlv(0x18, b"20260101000000Z"));
+        tst_body.extend_from_slice(&encode_u64_integer_der(nonce));
+        let tst = encode_der_tlv(0x30, &tst_body);
+
+        let cert_hash = Sha256::digest(&tsa_der).to_vec();
+        let ess_cert_v2 = encode_der_tlv(0x30, &encode_der_tlv(0x04, &cert_hash));
+        let signing_cert_v2 = encode_der_tlv(0x30, &encode_der_tlv(0x30, &ess_cert_v2));
+        let ess_attr = encode_cms_attribute(OID_ESS_SIGNING_CERT_V2, &signing_cert_v2)?;
+
+        let token_der = CmsSignedDataBuilder {
+            signer: &tsa_kp,
+            algorithm: SigningKeyAlgorithm::EcdsaP256Sha256,
+            content_type_oid: OID_ID_CT_TST_INFO,
+            content_mode: CmsContentMode::AttachedRfc5652OctetString { data: &tst },
+            rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
+            extra_signed_attrs: Vec::new(),
+            timestamp_attr_oid: None,
+        }
+        .build_der_with_extras(None, &[ess_attr], &[])?;
+
+        // Check time is 2030 (long AFTER the TSA leaf expired in 2027)
+        let post_expiry_check_time =
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_893_456_000);
+        let policy = TrustPolicy::X509TrustStore {
+            roots_pem: vec![root_pem],
+            require_publisher_match: false,
+            check_time: Some(post_expiry_check_time),
+            clock_skew: std::time::Duration::from_secs(60),
+        };
+        let verified = verify_tsa_token(&token_der, sig_bytes, Some(nonce), &policy)?;
+        assert!(
+            verified.tsa_trusted,
+            "TSA token must remain trusted after TSA leaf expiry when evaluated at genTime"
+        );
         Ok(())
     }
 }

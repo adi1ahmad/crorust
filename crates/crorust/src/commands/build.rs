@@ -165,11 +165,32 @@ pub fn build_with_services(
         let mut cached_report = PackagingReport::new();
         let out = env.output_path();
         if out.exists() {
-            cached_report.push_deliverable(crate::packaging::Deliverable::from_path(
-                out,
-                crate::packaging::DeliverableKind::PrimaryPackage,
-                true,
-            ));
+            cached_report.push_deliverable(
+                crate::packaging::Deliverable::from_path(
+                    out.clone(),
+                    crate::packaging::DeliverableKind::PrimaryPackage,
+                    true,
+                )
+                .with_format(plan.format),
+            );
+        }
+        if matches!(
+            plan.format,
+            crate::core::target::PackageFormat::Dmg | crate::core::target::PackageFormat::Ipa
+        ) {
+            if let Some(parent) = out.parent() {
+                let app_bundle = parent.join(format!("{}.app", env.app_name()));
+                if app_bundle.exists() {
+                    cached_report.push_deliverable(
+                        crate::packaging::Deliverable::from_path(
+                            app_bundle,
+                            crate::packaging::DeliverableKind::AppBundle,
+                            false,
+                        )
+                        .with_format(crate::core::target::PackageFormat::Appbundle),
+                    );
+                }
+            }
         }
         cached_report
     };

@@ -1,4 +1,4 @@
-//! Final APK/AAB archive assembly, fast-path binary repackaging, and Gradle legacy dispatch.
+//! Thin Android APK/AAB assembly adapter delegating to `crorust_android`, plus Gradle fallback.
 
 use super::bytecode::CompiledBytecodeBundle;
 use super::native_libs::collect_cached_aar_native_libs;
@@ -6,102 +6,19 @@ use super::stamp::{
     collect_compiled_cdylib_paths, collect_unpacked_r_symbols, compute_android_bytecode_stamp,
 };
 use crate::core::env::SessionExecutionContext;
+use crate::core::plan::SigningMaterial;
 use crate::core::target::{PackageFormat, TargetOpt};
 use crate::packaging::PackagingContext;
 use crate::packaging_cache::PackagingStamp;
 use anyhow::{Context, Result};
 use crorust_android::{
-    Aab, AndroidAbi, AndroidPackageContainer, AndroidSigningScheme, ApkSigningOptions,
+    AndroidAbi, AndroidFullPackageSpec, AndroidOutputFormat, AndroidPayloadSource,
+    AndroidRepackageSpec, AndroidResourceInput, AndroidSigningScheme, ApkSigningOptions,
     SigningCertificateLineage,
 };
-use crorust_common::{ArchiveEntryOptions, IdentityKeypair};
+use crorust_common::{IdentityKeypair, PackageOutputDescriptor, TempPathGuard};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-
-/// Result of compiling a single AAR plain-text XML resource for APK packaging.
-#[derive(Debug)]
-struct CompiledApkXmlResource {
-    /// Compiled binary AXML bytes for the primary resource (or the original bytes when the
-    /// source was already binary AXML).
-    primary_axml: Vec<u8>,
-    /// Synthetic sibling resources extracted from inline `<aapt:attr>` elements, as
-    /// `(synthetic_base_name, compiled_axml_bytes)` pairs.
-    synthetic_siblings: Vec<(String, Vec<u8>)>,
-}
-
-/// Reads and compiles an AAR XML resource for inclusion in an APK.
-///
-/// Pre-compiled binary AXML is passed through untouched. Plain-text XML is split on inline
-/// `<aapt:attr>` elements and compiled to AXML, with every failure surfaced as a contextual
-/// error instead of silently falling back to storing raw plaintext XML in the APK.
-fn compile_apk_xml_resource(
-    src_path: &Path,
-    res_type: &str,
-    base_name: &str,
-    res_table: &crorust_android::ResourceCatalogTable,
-    resource_symbols: Option<&crorust_android::ResourceSymbols>,
-) -> Result<CompiledApkXmlResource> {
-    let raw_bytes = std::fs::read(src_path).with_context(|| {
-        format!(
-            "Failed reading XML resource `{}` for APK compilation",
-            src_path.display()
-        )
-    })?;
-    if crorust_android::is_binary_axml(&raw_bytes) {
-        return Ok(CompiledApkXmlResource {
-            primary_axml: raw_bytes,
-            synthetic_siblings: Vec::new(),
-        });
-    }
-
-    let xml_content = String::from_utf8(raw_bytes).with_context(|| {
-        format!(
-            "Non-UTF8 XML resource `{}` for APK compilation",
-            src_path.display()
-        )
-    })?;
-    let split = crorust_android::split_aapt_inline_attrs(&xml_content, res_type, base_name)
-        .with_context(|| {
-            format!(
-                "Failed splitting inline aapt attributes in XML resource `{}` for APK",
-                src_path.display()
-            )
-        })?;
-    let primary_axml = crorust_android::compile_xml_resource_for_apk(
-        split.primary_xml.as_bytes(),
-        res_table,
-        resource_symbols,
-        crorust_android::manifest::typed_values::Strictness::Permissive,
-    )
-    .with_context(|| {
-        format!(
-            "Failed compiling XML resource `{}` to AXML for APK",
-            src_path.display()
-        )
-    })?;
-
-    let mut synthetic_siblings = Vec::with_capacity(split.synthetic_siblings.len());
-    for (sib_name, sib_xml) in split.synthetic_siblings {
-        let sib_axml = crorust_android::compile_xml_resource_for_apk(
-            sib_xml.as_bytes(),
-            res_table,
-            resource_symbols,
-            crorust_android::manifest::typed_values::Strictness::Permissive,
-        )
-        .with_context(|| {
-            format!(
-                "Failed compiling synthetic XML sibling `{sib_name}` from `{}` to AXML for APK",
-                src_path.display()
-            )
-        })?;
-        synthetic_siblings.push((sib_name, sib_axml));
-    }
-
-    Ok(CompiledApkXmlResource {
-        primary_axml,
-        synthetic_siblings,
-    })
-}
 
 /// Dispatches legacy Gradle-based APK/AAB synthesis when `android.use_gradle` is enabled.
 pub(crate) fn assemble_via_gradle(
@@ -119,9 +36,10 @@ pub(crate) fn repackage_fast_path(
     env: &SessionExecutionContext,
     out: &Path,
     mut libraries: Vec<(AndroidAbi, PathBuf)>,
+    signing: &SigningMaterial,
     stamp: &PackagingStamp,
     stamp_path: &Path,
-) -> Result<()> {
+) -> Result<PackageOutputDescriptor> {
     tracing::debug!(
         "Fast-path Android repackaging: cloning non-lib APK entries and updating native libraries"
     );
@@ -146,36 +64,19 @@ pub(crate) fn repackage_fast_path(
         .android_platform_config()
         .resolved_sdk_levels()
         .min_sdk;
-    let signing_opts = resolve_apk_signing_options(env, min_sdk)?;
-    AndroidPackageContainer::repackage_libs_with_options(
-        out,
-        &libraries,
-        &signing_opts,
-        crorust_android::ANDROID_SO_ALIGNMENT,
-        env.build_target().optimization_profile() != TargetOpt::Debug,
-    )?;
+    let signing_opts = resolve_apk_signing_options(env, min_sdk, signing)?;
+    let spec = AndroidRepackageSpec {
+        apk_path: out,
+        native_libraries: &libraries,
+        signing_options: &signing_opts,
+        alignment: crorust_android::ANDROID_SO_ALIGNMENT,
+    };
+    let desc = crorust_android::repackage_android_libraries(&spec)?;
     stamp.save(stamp_path)?;
-    Ok(())
+    Ok(desc)
 }
 
-/// Assembles a full Android App Bundle (`.aab`) or Android Package (`.apk`).
-pub(crate) fn assemble_full_package(
-    env: &SessionExecutionContext,
-    ctx: &PackagingContext,
-    out: &Path,
-    libraries: &[(AndroidAbi, PathBuf)],
-    bundle: CompiledBytecodeBundle,
-    prev_stamp: &PackagingStamp,
-    stamp_path: &Path,
-) -> Result<()> {
-    if env.build_target().package_format() == PackageFormat::Aab {
-        assemble_aab(env, out, libraries, bundle)
-    } else {
-        assemble_apk(env, ctx, out, libraries, bundle, prev_stamp, stamp_path)
-    }
-}
-
-fn ensure_release_not_debuggable(
+pub(crate) fn ensure_release_not_debuggable(
     env: &SessionExecutionContext,
     manifest: &crorust_android::AndroidXmlManifestDescriptor,
 ) -> Result<()> {
@@ -192,344 +93,155 @@ fn ensure_release_not_debuggable(
     Ok(())
 }
 
-fn assemble_aab(
-    env: &SessionExecutionContext,
-    out: &Path,
-    libraries: &[(AndroidAbi, PathBuf)],
-    bundle: CompiledBytecodeBundle,
-) -> Result<()> {
-    let CompiledBytecodeBundle {
-        resolved_deps,
-        dex_paths,
-        resource_symbols,
-        aar_files,
-        manifest,
-    } = bundle;
-
-    ensure_release_not_debuggable(env, &manifest)?;
-
-    let mut aab = Aab::new(out.to_path_buf(), manifest)?;
-    aab.add_bundle_config()?;
-    aab.add_manifest_with_symbols(resource_symbols.as_ref())?;
-    aab.add_resources(env.app_icon_path(), resource_symbols.as_ref())?;
-
-    if !aar_files.is_empty() {
-        let mut res_table = crorust_android::ResourceCatalogTable::default();
-        res_table.import_apk(&env.resolve_android_jar())?;
-        for ((res_type, _qual, base_name), (src_path, apk_rel_path)) in &aar_files {
-            let dest = Path::new(apk_rel_path);
-            if !is_raw_res_path(apk_rel_path) && src_path.extension().is_some_and(|e| e == "xml") {
-                let raw_bytes = std::fs::read(src_path).with_context(|| {
-                    format!(
-                        "Failed reading XML resource `{}` for AAB compilation",
-                        src_path.display()
-                    )
-                })?;
-                if crorust_android::is_binary_axml(&raw_bytes) {
-                    let proto_bytes = crorust_android::compile_xml_resource_for_aab(
-                        &raw_bytes,
-                        &res_table,
-                        resource_symbols.as_ref(),
-                    )?;
-                    aab.add_resource_bytes(dest, proto_bytes)?;
-                } else {
-                    let xml_content = String::from_utf8(raw_bytes).with_context(|| {
-                        format!(
-                            "Non-UTF8 XML resource `{}` for AAB compilation",
-                            src_path.display()
-                        )
-                    })?;
-                    let split = crorust_android::split_aapt_inline_attrs(
-                        &xml_content,
-                        res_type,
-                        base_name,
-                    )?;
-                    let proto_bytes = crorust_android::aab::proto::encode_xml_resource_proto(
-                        &split.primary_xml,
-                        &res_table,
-                        resource_symbols.as_ref(),
-                    )
-                    .with_context(|| {
-                        format!(
-                            "Failed compiling XML resource `{}` to proto-XML for AAB",
-                            src_path.display()
-                        )
-                    })?;
-                    aab.add_resource_bytes(dest, proto_bytes)?;
-                    let folder = apk_rel_path
-                        .strip_prefix("res/")
-                        .and_then(|r| r.split_once('/'))
-                        .map(|(f, _)| f)
-                        .unwrap_or(res_type.as_str());
-                    for (sib_name, sib_xml) in split.synthetic_siblings {
-                        let sib_proto = crorust_android::aab::proto::encode_xml_resource_proto(
-                            &sib_xml,
-                            &res_table,
-                            resource_symbols.as_ref(),
-                        )?;
-                        let sib_dest = format!("res/{folder}/{sib_name}.xml");
-                        aab.add_resource_bytes(Path::new(&sib_dest), sib_proto)?;
-                    }
-                }
-                continue;
-            }
-            if !is_raw_res_path(apk_rel_path) && apk_rel_path.ends_with(".9.png") {
-                let raw_png = std::fs::read(src_path).with_context(|| {
-                    format!(
-                        "Failed reading 9-patch PNG `{}` for AAB",
-                        src_path.display()
-                    )
-                })?;
-                let crunched =
-                    crorust_android::crunch_nine_patch_png(&raw_png).with_context(|| {
-                        format!("Failed crunching 9-patch PNG `{}`", src_path.display())
-                    })?;
-                aab.add_resource_bytes(dest, crunched)?;
-                continue;
-            }
-            aab.add_resource_file(src_path, dest)?;
-        }
-    }
-
-    for (idx, dex_path) in dex_paths.iter().enumerate() {
-        aab.add_dex(dex_path, idx)?;
-    }
-
-    for asset in &env.manifest_config().android_platform_config().assets {
-        let path = env
-            .cargo_session()
-            .package_root_path()
-            .join(asset.source_path());
-
-        if !asset.is_optional_asset() || path.exists() {
-            let dest_rel = match asset.destination_target() {
-                Some(t) => t.to_path_buf(),
-                None => {
-                    let is_root_dir =
-                        path.is_dir() && path.file_name().is_some_and(|n| n == "assets");
-                    if is_root_dir {
-                        PathBuf::from("")
-                    } else {
-                        PathBuf::from(path.file_name().context("Invalid asset path")?)
-                    }
-                }
-            };
-            if path.is_file() {
-                aab.add_asset(&path, &dest_rel)?;
-            } else if path.is_dir() {
-                for entry in walkdir::WalkDir::new(&path)
-                    .into_iter()
-                    .filter_map(|e| e.ok())
-                {
-                    if entry.path().is_file() {
-                        let rel = entry.path().strip_prefix(&path)?;
-                        aab.add_asset(entry.path(), &dest_rel.join(rel))?;
-                    }
-                }
-            }
-        }
-    }
-
-    for aar_asset_dir in &resolved_deps.asset_dirs {
-        if aar_asset_dir.is_dir() {
-            for entry in walkdir::WalkDir::new(aar_asset_dir)
-                .into_iter()
-                .filter_map(|e| e.ok())
-            {
-                if entry.path().is_file() {
-                    let rel = entry.path().strip_prefix(aar_asset_dir)?;
-                    aab.add_asset(entry.path(), rel)?;
-                }
-            }
-        }
-    }
-
-    for (target, lib) in libraries {
-        aab.add_lib(target.as_str(), lib)?;
-    }
-
-    aab.finish(env.build_target().target_signer().cloned())?;
-    Ok(())
-}
-
-fn assemble_apk(
+/// Assembles a full Android App Bundle (`.aab`) or Android Package (`.apk`) via `crorust_android`.
+pub(crate) fn assemble_full_package(
     env: &SessionExecutionContext,
     ctx: &PackagingContext,
     out: &Path,
     libraries: &[(AndroidAbi, PathBuf)],
     bundle: CompiledBytecodeBundle,
+    signing: &SigningMaterial,
     prev_stamp: &PackagingStamp,
-    stamp_path: &Path,
-) -> Result<()> {
+) -> Result<PackageOutputDescriptor> {
     let CompiledBytecodeBundle {
         resolved_deps,
         dex_paths,
         resource_symbols,
+        resource_tree_ir,
         aar_files,
         manifest,
+        maven_warnings,
     } = bundle;
 
     ensure_release_not_debuggable(env, &manifest)?;
 
-    let project_asset_roots: Vec<PathBuf> = env
-        .manifest_config()
-        .android_platform_config()
-        .assets
-        .iter()
-        .map(|a| {
-            env.cargo_session()
-                .package_root_path()
-                .join(a.source_path())
-        })
-        .collect();
-
-    let default_theme =
-        resolve_apk_default_theme(manifest.application.theme.as_deref()).map(str::to_string);
-    let mut apk = AndroidPackageContainer::new(
-        out.to_path_buf(),
-        manifest,
-        env.build_target().optimization_profile() != TargetOpt::Debug,
-    )?;
-    apk.set_icon_cache_dir(env.icon_cache_dir());
-    apk.bundle_resources_with_symbols(
-        env.app_icon_path(),
-        &env.resolve_android_jar(),
-        default_theme.as_deref(),
-        resource_symbols.as_ref(),
-    )?;
-
-    let mut res_table = crorust_android::ResourceCatalogTable::default();
-    res_table.import_apk(&env.resolve_android_jar())?;
-
-    for ((res_type, _qual, base_name), (src_path, apk_rel_path)) in &aar_files {
-        let dest = Path::new(apk_rel_path);
-        if !is_raw_res_path(apk_rel_path) && src_path.extension().is_some_and(|e| e == "xml") {
-            let compiled = compile_apk_xml_resource(
-                src_path,
-                res_type,
-                base_name,
-                &res_table,
-                resource_symbols.as_ref(),
-            )?;
-            apk.add_raw_file(
-                dest,
-                ArchiveEntryOptions::Compressed,
-                &compiled.primary_axml,
-            )
-            .with_context(|| {
-                format!(
-                    "Failed adding compiled XML resource `{}` to APK",
-                    dest.display()
-                )
-            })?;
-            let folder = apk_rel_path
-                .strip_prefix("res/")
-                .and_then(|r| r.split_once('/'))
-                .map(|(f, _)| f)
-                .unwrap_or(res_type.as_str());
-            for (sib_name, sib_axml) in compiled.synthetic_siblings {
-                let sib_dest = format!("res/{folder}/{sib_name}.xml");
-                apk.add_raw_file(
-                    Path::new(&sib_dest),
-                    ArchiveEntryOptions::Compressed,
-                    &sib_axml,
-                )
-                .with_context(|| {
-                    format!(
-                        "Failed adding compiled XML sibling `{sib_dest}` from `{}` to APK",
-                        src_path.display()
-                    )
-                })?;
-            }
-            continue;
-        }
-        if !is_raw_res_path(apk_rel_path) && apk_rel_path.ends_with(".9.png") {
-            let raw_png = std::fs::read(src_path).with_context(|| {
-                format!(
-                    "Failed reading 9-patch PNG `{}` for APK",
-                    src_path.display()
-                )
-            })?;
-            let crunched = crorust_android::crunch_nine_patch_png(&raw_png).with_context(|| {
-                format!("Failed crunching 9-patch PNG `{}`", src_path.display())
-            })?;
-            apk.add_raw_file(dest, ArchiveEntryOptions::Compressed, &crunched)
-                .with_context(|| {
-                    format!("Failed adding crunched 9-patch `{}` to APK", dest.display())
-                })?;
-            continue;
-        }
-        apk.add_file_at(src_path, dest, ArchiveEntryOptions::Compressed)
-            .with_context(|| {
-                format!("Failed adding AAR resource `{}` to APK", src_path.display())
-            })?;
-    }
-
-    for dex_path in &dex_paths {
-        apk.bundle_dex(dex_path)?;
-    }
-
-    for asset in &env.manifest_config().android_platform_config().assets {
-        let path = env
-            .cargo_session()
-            .package_root_path()
-            .join(asset.source_path());
-
-        if !asset.is_optional_asset() || path.exists() {
-            let dest_rel = match asset.destination_target() {
-                Some(t) => t.to_path_buf(),
-                None => {
-                    let is_root_dir =
-                        path.is_dir() && path.file_name().is_some_and(|n| n == "assets");
-                    if is_root_dir {
-                        PathBuf::from("")
-                    } else {
-                        PathBuf::from(path.file_name().context("Invalid asset path")?)
-                    }
-                }
-            };
-            apk.add_asset_with_dest(
-                &path,
-                &dest_rel,
-                asset.entry_alignment().into_archive_entry_options(),
-            )?;
-        }
-    }
-
-    for aar_asset_dir in &resolved_deps.asset_dirs {
-        apk.add_asset_with_dest(
-            aar_asset_dir,
-            Path::new(""),
-            ArchiveEntryOptions::Compressed,
-        )?;
-    }
-
-    for (target_abi, library_file) in libraries {
-        apk.bundle_shared_library(*target_abi, library_file)?;
-    }
+    let format = if env.build_target().package_format() == PackageFormat::Aab {
+        AndroidOutputFormat::Aab
+    } else {
+        AndroidOutputFormat::Apk
+    };
 
     let min_sdk = env
         .manifest_config()
         .android_platform_config()
         .resolved_sdk_levels()
         .min_sdk;
-    let signing_opts = resolve_apk_signing_options(env, min_sdk)?;
-    apk.finalize_apk_with_options(&signing_opts)?;
+    let signing_opts = resolve_apk_signing_options(env, min_sdk, signing)?;
+    let android_jar = env.resolve_android_jar();
+    let icon_cache_dir = env.icon_cache_dir();
+    let default_theme =
+        resolve_apk_default_theme(manifest.application.theme.as_deref()).map(str::to_string);
 
-    let unpacked_aars_dir = ctx.platform_dir.join("unpacked_aars");
-    let final_r_concat = collect_unpacked_r_symbols(&unpacked_aars_dir);
-    let lib_paths = collect_compiled_cdylib_paths(env, &ctx.cargo_dir);
-    let final_dex_stamp = compute_android_bytecode_stamp(env, &final_r_concat)?;
-    let post_stamp = PackagingStamp::compute_incremental(
-        &ctx.config_bytes,
-        env.app_icon_path(),
-        &project_asset_roots,
-        &lib_paths,
-        Some(final_dex_stamp.fingerprint()?),
-        Some(prev_stamp),
-    )?;
-    post_stamp.save(stamp_path)?;
-    Ok(())
+    let dex_inputs: Vec<AndroidPayloadSource<'_>> = dex_paths
+        .iter()
+        .map(|p| AndroidPayloadSource::File(p.as_path()))
+        .collect();
+    let native_libraries: Vec<(String, AndroidPayloadSource<'_>)> = libraries
+        .iter()
+        .map(|(abi, p)| (abi.to_string(), AndroidPayloadSource::File(p.as_path())))
+        .collect();
+    let resource_inputs: Vec<AndroidResourceInput<'_>> = aar_files
+        .values()
+        .map(|(src_path, apk_rel_path)| AndroidResourceInput {
+            archive_rel_path: apk_rel_path.clone(),
+            source_path: src_path.as_path(),
+            package_name: None,
+        })
+        .collect();
+
+    let staged_assets_dir = ctx.platform_dir.join("staged_assets");
+    if staged_assets_dir.exists() {
+        let _ = std::fs::remove_dir_all(&staged_assets_dir);
+    }
+    let _staged_guard = TempPathGuard::new(staged_assets_dir.clone());
+    let mut has_staged_assets = false;
+    let mut direct_asset_dirs: Vec<PathBuf> = Vec::new();
+    let mut project_asset_roots: Vec<PathBuf> = Vec::new();
+
+    for asset in &env.manifest_config().android_platform_config().assets {
+        let path = env
+            .cargo_session()
+            .package_root_path()
+            .join(asset.source_path());
+        project_asset_roots.push(path.clone());
+        if asset.is_optional_asset() && !path.exists() {
+            continue;
+        }
+        anyhow::ensure!(
+            path.exists(),
+            "Configured Android asset `{}` does not exist",
+            path.display()
+        );
+        let is_root_dir = path.is_dir()
+            && asset.destination_target().is_none()
+            && path.file_name().is_some_and(|n| n == "assets");
+        if is_root_dir {
+            direct_asset_dirs.push(path);
+        } else {
+            let dest_rel = match asset.destination_target() {
+                Some(t) => t.to_path_buf(),
+                None => PathBuf::from(path.file_name().context("Invalid asset path")?),
+            };
+            let dest_full = staged_assets_dir.join(&dest_rel);
+            if path.is_dir() {
+                crorust_common::copy_dir_all(&path, &dest_full)?;
+            } else {
+                if let Some(parent) = dest_full.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&path, &dest_full)?;
+            }
+            has_staged_assets = true;
+        }
+    }
+
+    let mut asset_dir_refs: Vec<&Path> = direct_asset_dirs.iter().map(PathBuf::as_path).collect();
+    if has_staged_assets {
+        asset_dir_refs.push(staged_assets_dir.as_path());
+    }
+    for dir in &resolved_deps.asset_dirs {
+        asset_dir_refs.push(dir.as_path());
+    }
+
+    let spec = AndroidFullPackageSpec {
+        format,
+        manifest: &manifest,
+        dex_inputs: &dex_inputs,
+        native_libraries: &native_libraries,
+        resource_inputs: &resource_inputs,
+        assets_dirs: &asset_dir_refs,
+        resource_symbols: resource_symbols.as_ref(),
+        resource_tree_ir: resource_tree_ir.as_ref(),
+        android_jar: Some(android_jar.as_path()),
+        framework_table: None,
+        icon_path: env.app_icon_path(),
+        icon_cache_dir: Some(icon_cache_dir.as_path()),
+        theme: default_theme.as_deref(),
+        signing_options: &signing_opts,
+        output_path: out,
+    };
+
+    let mut desc = crorust_android::assemble_android_package_full(&spec)?;
+    desc.warnings.extend(maven_warnings);
+
+    if format == AndroidOutputFormat::Apk {
+        let unpacked_aars_dir = ctx.platform_dir.join("unpacked_aars");
+        let final_r_concat = collect_unpacked_r_symbols(&unpacked_aars_dir)?;
+        let lib_paths = collect_compiled_cdylib_paths(env, &ctx.cargo_dir);
+        let final_dex_stamp = compute_android_bytecode_stamp(env, &final_r_concat)?;
+        let post_stamp = PackagingStamp::compute_incremental(
+            &ctx.config_bytes,
+            env.app_icon_path(),
+            &project_asset_roots,
+            &lib_paths,
+            Some(final_dex_stamp.fingerprint()?),
+            Some(prev_stamp),
+        )?;
+        let stamp_path = ctx.platform_dir.join(PackagingStamp::FILE_NAME);
+        post_stamp.save(&stamp_path)?;
+    }
+
+    Ok(desc)
 }
 
 /// Resolves the theme name to pass to `AndroidPackageContainer::bundle_resources_with_symbols`.
@@ -549,10 +261,11 @@ pub fn resolve_apk_default_theme(configured_theme: Option<&str>) -> Option<&str>
     }
 }
 
-/// Resolves `ApkSigningOptions` from CLI overrides and `[android.signing]` config.
-fn resolve_apk_signing_options(
+/// Resolves `ApkSigningOptions` from `SigningMaterial`, CLI overrides, and `[android.signing]` config.
+pub(crate) fn resolve_apk_signing_options(
     env: &SessionExecutionContext,
     min_sdk: u32,
+    signing: &SigningMaterial,
 ) -> Result<ApkSigningOptions> {
     let target = env.build_target();
     let project_root = env.cargo_session().package_root_path();
@@ -587,7 +300,10 @@ fn resolve_apk_signing_options(
         .unwrap_or(AndroidSigningScheme::Auto);
 
     Ok(ApkSigningOptions {
-        primary_signer: target.target_signer().cloned(),
+        primary_signer: signing
+            .identity
+            .clone()
+            .or_else(|| target.target_signer().cloned()),
         legacy_v2_signer,
         lineage,
         min_sdk,
@@ -596,60 +312,4 @@ fn resolve_apk_signing_options(
         rotation_min_sdk: target.android_rotation_min_sdk(),
         explicit_algorithm_override: None,
     })
-}
-
-/// Returns true for Android `res/raw/` and `res/raw-<config>/` resource paths,
-/// which must be stored verbatim without AXML/proto-XML compilation.
-fn is_raw_res_path(apk_rel_path: &str) -> bool {
-    apk_rel_path.starts_with("res/raw/") || apk_rel_path.starts_with("res/raw-")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_compile_apk_xml_resource_rejects_malformed_xml() {
-        let tmp = tempfile::tempdir().unwrap();
-        let layout_dir = tmp.path().join("res").join("layout");
-        std::fs::create_dir_all(&layout_dir).unwrap();
-        let broken = layout_dir.join("broken.xml");
-        // Unclosed root element: a plain-text XML resource that must not be stored verbatim.
-        std::fs::write(
-            &broken,
-            b"<LinearLayout xmlns:android=\"http://schemas.android.com/apk/res/android\">",
-        )
-        .unwrap();
-
-        let res_table = crorust_android::ResourceCatalogTable::default();
-        let err = compile_apk_xml_resource(&broken, "layout", "broken", &res_table, None)
-            .expect_err("malformed AAR XML must fail APK compilation");
-        let message = format!("{err:#}");
-        assert!(
-            message.contains("broken.xml"),
-            "error must name the offending resource, got: {message}"
-        );
-        assert!(
-            message.contains("Failed compiling XML resource")
-                || message.contains("Failed splitting inline aapt attributes"),
-            "error must explain the XML compile failure, got: {message}"
-        );
-    }
-
-    #[test]
-    fn test_compile_apk_xml_resource_preserves_binary_axml_fast_path() {
-        let tmp = tempfile::tempdir().unwrap();
-        let layout_dir = tmp.path().join("res").join("layout");
-        std::fs::create_dir_all(&layout_dir).unwrap();
-        let binary = layout_dir.join("precompiled.xml");
-        // AXML magic: RES_XML_TYPE (0x0003) followed by a placeholder payload.
-        let raw = [0x03u8, 0x00, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef];
-        std::fs::write(&binary, raw).unwrap();
-
-        let res_table = crorust_android::ResourceCatalogTable::default();
-        let compiled = compile_apk_xml_resource(&binary, "layout", "precompiled", &res_table, None)
-            .expect("binary AXML must pass through without recompilation");
-        assert_eq!(compiled.primary_axml, raw);
-        assert!(compiled.synthetic_siblings.is_empty());
-    }
 }

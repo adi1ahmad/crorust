@@ -63,7 +63,7 @@ pub use dmg::{
     create_disk_image, sign_disk_image, sign_disk_image_with_tsa, verify_dmg_archive,
     verify_dmg_authenticity, verify_dmg_authenticity_reader,
 };
-pub use ipa::create_ipa;
+pub use ipa::{create_ipa, verify_ipa_authenticity};
 pub use plist::DarwinPropertyList;
 
 #[cfg(test)]
@@ -73,27 +73,8 @@ mod tests {
     use image::{ImageBuffer, Rgba};
     use std::path::Path;
 
-    fn extract_file_name_str(path: &Path) -> Result<&str> {
-        let name = path.file_name().ok_or_else(|| {
-            anyhow::anyhow!("Path has no valid filename component: '{}'", path.display())
-        })?;
-        name.to_str()
-            .ok_or_else(|| anyhow::anyhow!("Filename is not valid UTF-8: '{}'", path.display()))
-    }
-
     #[test]
-    fn test_extract_file_name_and_executable_validation() {
-        assert_eq!(
-            extract_file_name_str(Path::new("target/debug/my_app")).unwrap(),
-            "my_app"
-        );
-
-        for invalid in ["", "/", ".", "path/to/.."] {
-            let p = Path::new(invalid);
-            let is_err = p.file_name().is_none() || p.file_name().unwrap().is_empty();
-            assert!(is_err, "Expected invalid path for `{invalid}`");
-        }
-
+    fn test_stage_empty_executable_path_rejected() {
         let temp = tempfile::tempdir().unwrap();
         let info = DarwinPropertyList {
             bundle_name: Some("TestApp".to_string()),

@@ -8,13 +8,14 @@ use crate::protocol::chunk_stream::ResourceValueType;
 use crate::protocol::chunks::AndroidChunk;
 use crate::resources::symbol_catalog::ResourceSymbols;
 use crate::resources::table_compiler::{
-    compile_mipmap_resources, compile_resources, ResourceCatalogTable,
+    compile_mipmap_resources, compile_resources_with_framework, ResourceCatalogTable,
 };
 use crate::utils::AndroidAbi;
 use anyhow::{bail, Context, Result};
 use crorust_common::{
-    normalize_zip_entry_path, ArchiveEntryOptions, BoundaryZipArchive, Certificate,
-    IdentityKeypair, RasterResizer, TransformConstraint,
+    atomic_replace_file, hash_file_streaming, normalize_zip_entry_path, unique_temp_path,
+    ArchiveEntryOptions, BoundaryZipArchive, BuildWarning, Certificate, IdentityKeypair,
+    PackageOutputDescriptor, RasterResizer, TempPathGuard, TransformConstraint,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -73,6 +74,8 @@ impl<'a> AxmlElement<'a> {
 pub struct AndroidPackageContainer {
     manifest: AndroidXmlManifestDescriptor,
     path: PathBuf,
+    staged_path: PathBuf,
+    staged_guard: TempPathGuard,
     zip: BoundaryZipArchive,
     icon_cache_dir: Option<PathBuf>,
     entry_digests: BTreeMap<String, [u8; 32]>,
@@ -84,11 +87,25 @@ impl AndroidPackageContainer {
         manifest: AndroidXmlManifestDescriptor,
         _compress: bool,
     ) -> Result<Self> {
-        let zip = BoundaryZipArchive::new(&path)
-            .with_context(|| format!("Failed creating APK archive `{}`", path.display()))?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Failed creating APK output directory `{}`",
+                parent.display()
+            )
+        })?;
+        let staged_path = unique_temp_path(parent, ".apk-build");
+        let staged_guard = TempPathGuard::new(staged_path.clone());
+        let zip = BoundaryZipArchive::new(&staged_path)
+            .with_context(|| format!("Failed creating staged APK `{}`", staged_path.display()))?;
         Ok(Self {
             manifest,
             path,
+            staged_path,
+            staged_guard,
             zip,
             icon_cache_dir: None,
             entry_digests: BTreeMap::new(),
@@ -136,8 +153,33 @@ impl AndroidPackageContainer {
         theme: Option<&str>,
         symbols: Option<&ResourceSymbols>,
     ) -> Result<()> {
+        self.bundle_resources_with_symbols_and_framework(
+            icon,
+            Some(android),
+            None,
+            theme,
+            symbols,
+        )?;
+        Ok(())
+    }
+
+    /// Reuses a caller-supplied `framework_table` when already loaded (avoiding a second
+    /// 40 MiB `android.jar` parse) and threads it into `compile_resources_with_framework`
+    /// so `@android:dimen/*`, `@android:integer/*`, etc. resolve cleanly.
+    pub fn bundle_resources_with_symbols_and_framework(
+        &mut self,
+        icon: Option<&Path>,
+        android: Option<&Path>,
+        framework_table: Option<&ResourceCatalogTable>,
+        theme: Option<&str>,
+        symbols: Option<&ResourceSymbols>,
+    ) -> Result<ResourceCatalogTable> {
         let mut table = ResourceCatalogTable::default();
-        table.import_apk(android)?;
+        if let Some(fw) = framework_table {
+            table.merge_from(fw);
+        } else if let Some(android_jar) = android {
+            table.import_apk(android_jar)?;
+        }
 
         let package = self
             .manifest
@@ -147,7 +189,8 @@ impl AndroidPackageContainer {
             .to_string();
 
         let icon_name = if icon.is_some() { Some("icon") } else { None };
-        let res_chunk = compile_resources(&package, icon_name, theme, symbols)?;
+        let res_chunk =
+            compile_resources_with_framework(&package, icon_name, theme, symbols, Some(&table))?;
 
         let mut buf = Vec::new();
         res_chunk.write(&mut buf)?;
@@ -203,7 +246,7 @@ impl AndroidPackageContainer {
         )?;
         self.record_bytes_digest(Path::new("AndroidManifest.xml"), &buf)?;
 
-        Ok(())
+        Ok(table)
     }
 
     pub fn add_raw_file(
@@ -259,7 +302,7 @@ impl AndroidPackageContainer {
         self.add_file_streaming(lib, &dest, ArchiveEntryOptions::Aligned(16384))
     }
 
-    pub fn finalize_apk(self, signer: Option<IdentityKeypair>) -> Result<()> {
+    pub fn finalize_apk(self, signer: Option<IdentityKeypair>) -> Result<PackageOutputDescriptor> {
         let min_sdk = self.manifest.sdk.min_sdk_version.unwrap_or(21);
         let opts = ApkSigningOptions {
             primary_signer: signer,
@@ -270,7 +313,18 @@ impl AndroidPackageContainer {
         self.finalize_apk_with_options(&opts)
     }
 
-    pub fn finalize_apk_with_options(mut self, opts: &ApkSigningOptions) -> Result<()> {
+    pub fn finalize_apk_with_options(
+        mut self,
+        opts: &ApkSigningOptions,
+    ) -> Result<PackageOutputDescriptor> {
+        let mut warnings = Vec::new();
+        if opts.primary_signer.is_none() {
+            warnings.push(BuildWarning {
+                code: "ANDROID_DEBUG_KEY_FALLBACK".to_string(),
+                message: "No production signing key configured; signed APK with built-in CroRust debug identity.".to_string(),
+                remediation: Some("Pass `--pem` / `--keystore` or set `CRORUST_PEM` for release distribution.".to_string()),
+            });
+        }
         if opts.should_sign_v1() {
             let v1_signer = opts.resolved_v1_signer();
             let jar_opts = opts.v1_jar_options();
@@ -285,8 +339,22 @@ impl AndroidPackageContainer {
             }
         }
         self.zip.finalize_archive()?;
-        seal_apk_signing_block_with_options(&self.path, opts)?;
-        Ok(())
+        seal_apk_signing_block_with_options(&self.staged_path, opts)?;
+        atomic_replace_file(&self.staged_path, &self.path).with_context(|| {
+            format!(
+                "Failed committing staged APK `{}` -> `{}`",
+                self.staged_path.display(),
+                self.path.display()
+            )
+        })?;
+        self.staged_guard.disarm();
+        let (sha256, file_size_bytes) = hash_file_streaming(&self.path)?;
+        Ok(PackageOutputDescriptor {
+            path: self.path,
+            sha256,
+            file_size_bytes,
+            warnings,
+        })
     }
 
     pub fn repackage_libs(
@@ -295,7 +363,7 @@ impl AndroidPackageContainer {
         signer: Option<IdentityKeypair>,
         alignment: u32,
         compress: bool,
-    ) -> Result<()> {
+    ) -> Result<PackageOutputDescriptor> {
         let has_existing_v1 = std::fs::File::open(apk_path)
             .ok()
             .and_then(|f| zip::ZipArchive::new(f).ok())
@@ -316,7 +384,15 @@ impl AndroidPackageContainer {
         opts: &ApkSigningOptions,
         alignment: u32,
         _compress: bool,
-    ) -> Result<()> {
+    ) -> Result<PackageOutputDescriptor> {
+        let mut warnings = Vec::new();
+        if opts.primary_signer.is_none() {
+            warnings.push(BuildWarning {
+                code: "ANDROID_DEBUG_KEY_FALLBACK".to_string(),
+                message: "No production signing key configured; signed APK with built-in CroRust debug identity.".to_string(),
+                remediation: Some("Pass `--pem` / `--keystore` or set `CRORUST_PEM` for release distribution.".to_string()),
+            });
+        }
         let sign_v1 = opts.should_sign_v1();
         let align_u16 = u16::try_from(alignment)
             .context("ZIP entry alignment exceeds u16::MAX (65535 bytes)")?;
@@ -381,7 +457,14 @@ impl AndroidPackageContainer {
                     if sign_v1 {
                         let mut entry = archive.by_index(i)?;
                         let mut hasher = Sha256::new();
-                        std::io::copy(&mut entry, &mut hasher)?;
+                        let mut buf = [0u8; 64 * 1024];
+                        loop {
+                            let n = std::io::Read::read(&mut entry, &mut buf)?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                        }
                         let mut out = [0u8; 32];
                         out.copy_from_slice(&hasher.finalize());
                         entry_digests.insert(name.clone(), out);
@@ -439,7 +522,13 @@ impl AndroidPackageContainer {
         crorust_common::atomic_replace_file(&staging_path, apk_path)?;
         staging_guard.disarm();
 
-        Ok(())
+        let (sha256, file_size_bytes) = hash_file_streaming(apk_path)?;
+        Ok(PackageOutputDescriptor {
+            path: apk_path.to_path_buf(),
+            sha256,
+            file_size_bytes,
+            warnings,
+        })
     }
 
     pub fn sign_apk_target(path: &Path, signer: Option<IdentityKeypair>) -> Result<()> {

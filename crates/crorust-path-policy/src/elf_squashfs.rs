@@ -1,0 +1,363 @@
+use std::io::{Read, Seek, SeekFrom};
+
+pub const SHF_ALLOC: u64 = 0x2;
+pub const SHT_PROGBITS: u32 = 1;
+pub const SHT_NOBITS: u32 = 8;
+pub const PT_LOAD: u32 = 1;
+pub const MAX_SIG_SECTION_BYTES: u64 = 1024 * 1024;
+pub const MAX_POST_ELF_PADDING: u64 = 64 * 1024;
+pub const SQUASHFS_SUPERBLOCK_SIZE: u64 = 96;
+pub const SQUASHFS_MAGIC: [u8; 4] = *b"hsqs";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElfSectionSpan {
+    pub offset: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElfAppImageLayout {
+    pub image_end: u64,
+    pub machine: u16,
+    pub sha256_sig: Option<ElfSectionSpan>,
+    pub sig_key: Option<ElfSectionSpan>,
+    pub digest_md5: Option<ElfSectionSpan>,
+}
+
+fn spans_overlap(a: ElfSectionSpan, b: ElfSectionSpan) -> bool {
+    if a.size == 0 || b.size == 0 {
+        return false;
+    }
+    let a_end = a.offset.saturating_add(a.size);
+    let b_end = b.offset.saturating_add(b.size);
+    a.offset < b_end && b.offset < a_end
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+}
+
+/// Scans an ELF64 little-endian AppImage runtime header, bounds-checking EVERY program header,
+/// section header, `.shstrtab`, and section span against `file_len` (`[SEC-18]`).
+/// When `require_sig_sections` is true, validates `.sha256_sig`, `.sig_key`, and optional
+/// `.digest_md5` are `SHT_PROGBITS`, non-`SHF_ALLOC`, `<= 1 MiB`, unique, and disjoint from all
+/// headers, `PT_LOAD` segments, and other sections.
+pub fn scan_elf64_appimage_layout<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    require_sig_sections: bool,
+) -> Result<ElfAppImageLayout, String> {
+    if file_len < 64 {
+        return Err("file too small to contain an ELF64 header".into());
+    }
+    reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let mut ehdr = [0u8; 64];
+    reader.read_exact(&mut ehdr).map_err(|e| e.to_string())?;
+    if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+        return Err("not a valid ELF64 little-endian binary".into());
+    }
+    let machine = read_u16_le(&ehdr, 18);
+    let e_phoff = read_u64_le(&ehdr, 32);
+    let e_shoff = read_u64_le(&ehdr, 40);
+    let e_phentsize = read_u16_le(&ehdr, 54) as u64;
+    let e_phnum = read_u16_le(&ehdr, 56) as u64;
+    let e_shentsize = read_u16_le(&ehdr, 58) as u64;
+    let e_shnum = read_u16_le(&ehdr, 60) as u64;
+    let e_shstrndx = read_u16_le(&ehdr, 62) as u64;
+
+    if (e_shoff != 0 && e_shnum == 0) || e_phnum == 0xFFFF || e_shstrndx == 0xFFFF {
+        return Err("extended ELF64 section/program numbering is not supported".into());
+    }
+
+    let mut image_end: u64 = 64;
+    let mut pt_load_spans = Vec::new();
+    let mut ph_table_span = ElfSectionSpan { offset: 0, size: 0 };
+
+    if e_phoff != 0 && e_phnum != 0 {
+        if e_phentsize < 56 {
+            return Err(format!("invalid ELF64 e_phentsize: {e_phentsize}"));
+        }
+        let ph_total = e_phnum
+            .checked_mul(e_phentsize)
+            .ok_or("ph table overflow")?;
+        let ph_end = e_phoff.checked_add(ph_total).ok_or("ph end overflow")?;
+        if ph_end > file_len {
+            return Err("ELF64 program header table exceeds file length".into());
+        }
+        ph_table_span = ElfSectionSpan {
+            offset: e_phoff,
+            size: ph_total,
+        };
+        image_end = image_end.max(ph_end);
+
+        let mut ph_buf = [0u8; 56];
+        for i in 0..e_phnum {
+            let off = e_phoff + i * e_phentsize;
+            reader
+                .seek(SeekFrom::Start(off))
+                .map_err(|e| e.to_string())?;
+            reader.read_exact(&mut ph_buf).map_err(|e| e.to_string())?;
+            let p_type = read_u32_le(&ph_buf, 0);
+            let p_offset = read_u64_le(&ph_buf, 8);
+            let p_filesz = read_u64_le(&ph_buf, 32);
+            let seg_end = p_offset
+                .checked_add(p_filesz)
+                .ok_or("PT segment overflow")?;
+            if p_filesz > 0 {
+                if seg_end > file_len {
+                    return Err("ELF64 program segment exceeds file length".into());
+                }
+                image_end = image_end.max(seg_end);
+                if p_type == PT_LOAD {
+                    pt_load_spans.push(ElfSectionSpan {
+                        offset: p_offset,
+                        size: p_filesz,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut sha256_sig = None;
+    let mut sig_key = None;
+    let mut digest_md5 = None;
+    let mut shdr_span = ElfSectionSpan { offset: 0, size: 0 };
+    let mut strtab_span = ElfSectionSpan { offset: 0, size: 0 };
+    let mut non_sig_spans = Vec::new();
+
+    if e_shoff != 0 && e_shnum != 0 {
+        if e_shentsize < 64 {
+            return Err(format!("invalid ELF64 e_shentsize: {e_shentsize}"));
+        }
+        let sh_total = e_shnum
+            .checked_mul(e_shentsize)
+            .ok_or("sh table overflow")?;
+        let sh_end = e_shoff.checked_add(sh_total).ok_or("sh end overflow")?;
+        if sh_end > file_len {
+            return Err("ELF64 section header table exceeds file length".into());
+        }
+        shdr_span = ElfSectionSpan {
+            offset: e_shoff,
+            size: sh_total,
+        };
+        image_end = image_end.max(sh_end);
+
+        // Read .shstrtab if valid and bounded
+        let strtab: Vec<u8> = if e_shstrndx < e_shnum {
+            let str_hdr_off = e_shoff + e_shstrndx * e_shentsize;
+            reader
+                .seek(SeekFrom::Start(str_hdr_off))
+                .map_err(|e| e.to_string())?;
+            let mut sh = [0u8; 64];
+            reader.read_exact(&mut sh).map_err(|e| e.to_string())?;
+            let st_type = read_u32_le(&sh, 4);
+            let st_off = read_u64_le(&sh, 24);
+            let st_size = read_u64_le(&sh, 32);
+            if st_type == SHT_NOBITS {
+                return Err("ELF64 .shstrtab cannot be SHT_NOBITS".into());
+            }
+            let st_end = st_off.checked_add(st_size).ok_or(".shstrtab overflow")?;
+            if st_end > file_len || st_size > MAX_SIG_SECTION_BYTES {
+                return Err("ELF64 .shstrtab out of bounds or exceeds 1 MiB cap".into());
+            }
+            strtab_span = ElfSectionSpan {
+                offset: st_off,
+                size: st_size,
+            };
+            let mut buf = vec![0u8; st_size as usize];
+            reader
+                .seek(SeekFrom::Start(st_off))
+                .map_err(|e| e.to_string())?;
+            reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+            buf
+        } else if require_sig_sections {
+            return Err("ELF64 e_shstrndx out of bounds".into());
+        } else {
+            Vec::new()
+        };
+
+        let mut sh = [0u8; 64];
+        for idx in 0..e_shnum {
+            let hdr_off = e_shoff + idx * e_shentsize;
+            reader
+                .seek(SeekFrom::Start(hdr_off))
+                .map_err(|e| e.to_string())?;
+            reader.read_exact(&mut sh).map_err(|e| e.to_string())?;
+            let sh_name = read_u32_le(&sh, 0) as usize;
+            let sh_type = read_u32_le(&sh, 4);
+            let sh_flags = read_u64_le(&sh, 8);
+            let sh_offset = read_u64_le(&sh, 24);
+            let sh_size = read_u64_le(&sh, 32);
+
+            if sh_type != SHT_NOBITS && sh_size > 0 {
+                let sec_end = sh_offset.checked_add(sh_size).ok_or("section overflow")?;
+                if sec_end > file_len {
+                    return Err(format!("ELF64 section {idx} exceeds file length"));
+                }
+                image_end = image_end.max(sec_end);
+            }
+
+            let name_opt = strtab.get(sh_name..).and_then(|tail| {
+                let nul = tail.iter().position(|&b| b == 0)?;
+                std::str::from_utf8(&tail[..nul]).ok()
+            });
+
+            if let Some(name @ (".sha256_sig" | ".sig_key" | ".digest_md5")) = name_opt {
+                if sh_type != SHT_PROGBITS {
+                    return Err(format!("ELF64 section {name} must be SHT_PROGBITS"));
+                }
+                if (sh_flags & SHF_ALLOC) != 0 {
+                    return Err(format!("ELF64 section {name} must not have SHF_ALLOC set"));
+                }
+                if sh_size > MAX_SIG_SECTION_BYTES {
+                    return Err(format!("ELF64 section {name} exceeds 1 MiB cap"));
+                }
+                let span = ElfSectionSpan {
+                    offset: sh_offset,
+                    size: sh_size,
+                };
+                let slot = match name {
+                    ".sha256_sig" => &mut sha256_sig,
+                    ".sig_key" => &mut sig_key,
+                    _ => &mut digest_md5,
+                };
+                if slot.is_some() {
+                    return Err(format!("duplicate ELF64 section {name}"));
+                }
+                *slot = Some(span);
+            } else if sh_type != SHT_NOBITS && sh_size > 0 {
+                non_sig_spans.push(ElfSectionSpan {
+                    offset: sh_offset,
+                    size: sh_size,
+                });
+            }
+        }
+    }
+
+    if require_sig_sections {
+        let s_sig = sha256_sig.ok_or("missing ELF64 .sha256_sig section")?;
+        let s_key = sig_key.ok_or("missing ELF64 .sig_key section")?;
+        let mut sig_spans = vec![s_sig, s_key];
+        if let Some(s_md5) = digest_md5 {
+            sig_spans.push(s_md5);
+        }
+        let ehdr_span = ElfSectionSpan {
+            offset: 0,
+            size: 64,
+        };
+        for (i, &a) in sig_spans.iter().enumerate() {
+            if a.offset.saturating_add(a.size) > image_end {
+                return Err("ELF64 signature section extends beyond ELF image_end".into());
+            }
+            for &b in sig_spans.iter().skip(i + 1) {
+                if spans_overlap(a, b) {
+                    return Err("ELF64 signature sections overlap each other".into());
+                }
+            }
+            for &forbidden in &[ehdr_span, ph_table_span, shdr_span, strtab_span] {
+                if spans_overlap(a, forbidden) {
+                    return Err("ELF64 signature section overlaps ELF metadata table".into());
+                }
+            }
+            for &seg in &pt_load_spans {
+                if spans_overlap(a, seg) {
+                    return Err("ELF64 signature section overlaps PT_LOAD segment".into());
+                }
+            }
+            for &other in &non_sig_spans {
+                if spans_overlap(a, other) {
+                    return Err("ELF64 signature section overlaps non-signature section".into());
+                }
+            }
+        }
+    }
+
+    Ok(ElfAppImageLayout {
+        image_end,
+        machine,
+        sha256_sig,
+        sig_key,
+        digest_md5,
+    })
+}
+
+/// Reads a single named non-`SHF_ALLOC` section from an ELF64 reader with full bounds checks
+/// and strips trailing NUL padding bytes (`[SEC-18]`).
+pub fn read_elf64_section_trimmed<R: Read + Seek>(
+    reader: &mut R,
+    file_len: u64,
+    target_name: &str,
+) -> Result<Vec<u8>, String> {
+    let layout = scan_elf64_appimage_layout(reader, file_len, false)?;
+    let span = match target_name {
+        ".sha256_sig" => layout.sha256_sig,
+        ".sig_key" => layout.sig_key,
+        ".digest_md5" => layout.digest_md5,
+        _ => return Err(format!("unsupported ELF64 section query `{target_name}`")),
+    }
+    .ok_or_else(|| format!("ELF64 section `{target_name}` not found"))?;
+    let mut data = vec![0u8; span.size as usize];
+    reader
+        .seek(SeekFrom::Start(span.offset))
+        .map_err(|e| e.to_string())?;
+    reader.read_exact(&mut data).map_err(|e| e.to_string())?;
+    while data.last() == Some(&0) {
+        data.pop();
+    }
+    Ok(data)
+}
+
+/// Validates a 96-byte SquashFS v4.0 superblock (magic `hsqs`, version 4.0, power-of-2 block size 4K..1M).
+pub fn is_valid_squashfs_v4_superblock(sb: &[u8; 96]) -> bool {
+    if sb[0..4] != SQUASHFS_MAGIC {
+        return false;
+    }
+    let block_size = read_u32_le(sb, 12);
+    let major = read_u16_le(sb, 28);
+    let minor = read_u16_le(sb, 30);
+    major == 4
+        && minor == 0
+        && block_size.is_power_of_two()
+        && (4096..=1_048_576).contains(&block_size)
+}
+
+/// Locates SquashFS v4.0 payload at `elf_end` or within a bounded 64 KiB post-ELF padding window
+/// using a single sequential read (zero redundant seeks, `[PERF-16]`).
+pub fn locate_squashfs_v4_offset<R: Read + Seek>(
+    reader: &mut R,
+    elf_end: u64,
+    file_len: u64,
+) -> Result<u64, String> {
+    if elf_end
+        .checked_add(SQUASHFS_SUPERBLOCK_SIZE)
+        .is_none_or(|e| e > file_len)
+    {
+        return Err("no room for SquashFS v4 superblock after ELF64 image".into());
+    }
+    let scan_end = file_len.min(
+        elf_end
+            .saturating_add(MAX_POST_ELF_PADDING)
+            .saturating_add(SQUASHFS_SUPERBLOCK_SIZE),
+    );
+    let scan_len = (scan_end - elf_end) as usize;
+    reader
+        .seek(SeekFrom::Start(elf_end))
+        .map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; scan_len];
+    reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+    for rel in 0..=buf.len().saturating_sub(96) {
+        if buf[rel..rel + 4] == SQUASHFS_MAGIC {
+            let sb: &[u8; 96] = buf[rel..rel + 96].try_into().unwrap();
+            if is_valid_squashfs_v4_superblock(sb) {
+                return Ok(elf_end + rel as u64);
+            }
+        }
+    }
+    Err("SquashFS v4 superblock not found within 64 KiB post-ELF window".into())
+}

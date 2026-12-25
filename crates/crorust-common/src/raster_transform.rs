@@ -26,7 +26,7 @@ impl RasterResizer {
                 path.display()
             )
         })?;
-        let source_hash = format!("{:x}", Sha256::digest(&raw_bytes));
+        let source_hash = hex::encode(Sha256::digest(&raw_bytes));
 
         let reader = ImageReader::new(Cursor::new(&raw_bytes))
             .with_guessed_format()
@@ -223,12 +223,17 @@ impl RasterResizer {
                     offset_x as i64,
                     offset_y as i64,
                 );
-                surface.write_to(writer, ImageFormat::Png)?;
+                let mut surface_img = DynamicImage::ImageRgba8(surface);
+                if self.optimized {
+                    Self::compact_pixel_depth(&mut surface_img);
+                }
+                surface_img.write_to(writer, ImageFormat::Png)?;
             }
             Ok(())
         })
     }
 
+    #[deprecated(note = "use canonical RasterResizer::generate_resampled_variant")]
     pub fn write_variant<W: Write + Seek>(
         &self,
         writer: &mut W,

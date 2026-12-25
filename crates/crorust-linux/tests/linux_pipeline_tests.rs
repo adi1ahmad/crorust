@@ -28,6 +28,7 @@ fn test_assemble_linux_package_end_to_end() {
         options: Some(AppImageOptions {
             backend: SquashfsBackend::PureRust,
             compression: SquashfsCompression::Gzip,
+            ..Default::default()
         }),
         signing_identity: None,
     };
@@ -80,6 +81,7 @@ fn test_appimage_openpgp_v4_signing_rsa_p256_p384_and_tamper_detection() {
             options: Some(AppImageOptions {
                 backend: SquashfsBackend::PureRust,
                 compression: SquashfsCompression::Gzip,
+                ..Default::default()
             }),
             signing_identity: Some(signer),
         };

@@ -5,6 +5,7 @@
 use anyhow::Result;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::io::Read;
 
 pub const APPLE_SUCATALOG_URLS: &[&str] = &[
     "https://swscan.apple.com/content/catalogs/others/index-15.merged-1.sucatalog",
@@ -18,6 +19,39 @@ pub const VERIFIED_FALLBACK_APPLE_SDK_URL: &str =
 pub const VERIFIED_FALLBACK_APPLE_SDK_SHA256: &str =
     "ba3453d62b3d2babf67f3a4a44e8073d6555c85f114856f4390a1f53bd76e24a";
 
+/// Pinned Apple Root CA (`CN=Apple Root CA`, SHA-256 `b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024`)
+/// used to anchor `<x-signature style="CMS">` chains on Apple Software Update `.pkg` downloads.
+pub const APPLE_SOFTWARE_UPDATE_ROOT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIEuzCCA6OgAwIBAgIBAjANBgkqhkiG9w0BAQUFADBiMQswCQYDVQQGEwJVUzET
+MBEGA1UEChMKQXBwbGUgSW5jLjEmMCQGA1UECxMdQXBwbGUgQ2VydGlmaWNhdGlv
+biBBdXRob3JpdHkxFjAUBgNVBAMTDUFwcGxlIFJvb3QgQ0EwHhcNMDYwNDI1MjE0
+MDM2WhcNMzUwMjA5MjE0MDM2WjBiMQswCQYDVQQGEwJVUzETMBEGA1UEChMKQXBw
+bGUgSW5jLjEmMCQGA1UECxMdQXBwbGUgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkx
+FjAUBgNVBAMTDUFwcGxlIFJvb3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAw
+ggEKAoIBAQDkkakJH5HbHkdQ6wXtXnmELes2oldMVeyLGYne+Uts9QerIjAC6Bg+
++FAJ039BqJj50cpmnCRrEdCju+QbKsMflZ56DKRHi1vUFjczy8QPTc4UadHJGXL1
+XQ7Vf1+b8iUDulWPTV0N8WQ1IxVLFVkds5T39pyez1C6wVhQZ48ItCD3y6wsIG9w
+tj8BMIy3Q88PnT3zK0koGsj+zrW5DtleHNbLPbU6rfQPDgCSC7EhFi501TwN22IW
+q6NxkkdTVcGvL0Gz+PvjcM3mo0xFfh9Ma1CWQYnEdGILEINBhzOKgbEwWOxaBDKM
+aLOPHd5lc/9nXmW8Sdh2nzMUZaF3lMktAgMBAAGjggF6MIIBdjAOBgNVHQ8BAf8E
+BAMCAQYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUK9BpR5R2Cf70a40uQKb3
+R01/CF4wHwYDVR0jBBgwFoAUK9BpR5R2Cf70a40uQKb3R01/CF4wggERBgNVHSAE
+ggEIMIIBBDCCAQAGCSqGSIb3Y2QFATCB8jAqBggrBgEFBQcCARYeaHR0cHM6Ly93
+d3cuYXBwbGUuY29tL2FwcGxlY2EvMIHDBggrBgEFBQcCAjCBthqBs1JlbGlhbmNl
+IG9uIHRoaXMgY2VydGlmaWNhdGUgYnkgYW55IHBhcnR5IGFzc3VtZXMgYWNjZXB0
+YW5jZSBvZiB0aGUgdGhlbiBhcHBsaWNhYmxlIHN0YW5kYXJkIHRlcm1zIGFuZCBj
+b25kaXRpb25zIG9mIHVzZSwgY2VydGlmaWNhdGUgcG9saWN5IGFuZCBjZXJ0aWZp
+Y2F0aW9uIHByYWN0aWNlIHN0YXRlbWVudHMuMA0GCSqGSIb3DQEBBQUAA4IBAQBc
+NplMLXi37Yyb3PN3m/J20ncwT8EfhYOFG5k9RzfyqZtAjizUsZAS2L70c5vu0mQP
+y3lPNNiiPvl4/2vIB+x9OYOLUyDTOMSxv5pPCmv/K/xZpwUJfBdAVhEedNO3iyM7
+R6PVbyTi69G3cN8PReEnyvFteO3ntRcXqNx+IjXKJdXZD9Zr1KIkIxH3oayPc4Fg
+xhtbCS+SsvhESPBgOJ4V9T0mZyCKM2r3DYLP3uujL/lTaltkwGMzd/c6ByxW69oP
+IQ7aunMZT7XZNn/Bh1XZp5m5MkL72NVxnn6hUrcbvZNCJBIqxw8dtk2cXmPIS4AX
+UKqK1drk/NAJBzewdXUh
+-----END CERTIFICATE-----
+";
+
 pub const MINIMUM_MACOS_SDK_PKG_SIZE_BYTES: u64 = 20_000_000; // 20 MB
 
 #[derive(Debug, Deserialize)]
@@ -30,6 +64,7 @@ pub struct SucatalogRoot {
 pub struct SucatalogProduct {
     #[serde(rename = "Packages")]
     pub packages: Option<Vec<SucatalogPackage>>,
+    #[allow(dead_code)]
     #[serde(rename = "ServerMetadataURL")]
     pub server_metadata_url: Option<String>,
 }
@@ -40,6 +75,7 @@ pub struct SucatalogPackage {
     pub url: String,
     #[serde(rename = "Size")]
     pub size: Option<u64>,
+    #[allow(dead_code)]
     #[serde(rename = "Digest")]
     pub digest: Option<String>,
 }
@@ -200,7 +236,13 @@ impl AppleCdnResolver {
                 .send()
             {
                 if resp.status().is_success() {
-                    if let Ok(bytes) = resp.bytes() {
+                    const MAX_SUCATALOG_BYTES: usize = 32 * 1024 * 1024;
+                    let mut bytes = Vec::new();
+                    if std::io::Read::take(resp, (MAX_SUCATALOG_BYTES + 1) as u64)
+                        .read_to_end(&mut bytes)
+                        .is_ok()
+                        && bytes.len() <= MAX_SUCATALOG_BYTES
+                    {
                         if let Ok(catalog) = plist::from_bytes::<SucatalogRoot>(&bytes) {
                             for (_prod_id, prod) in catalog.products {
                                 if let Some(packages) = prod.packages {
@@ -237,10 +279,5 @@ impl AppleCdnResolver {
             digest: Some(VERIFIED_FALLBACK_APPLE_SDK_SHA256.to_string()),
             expected_size: Some(58_513_026),
         })
-    }
-
-    /// Resolves the latest macOS SDK package URL from Apple's public catalog.
-    pub fn resolve_clt_sdk_package_url() -> Result<String> {
-        Ok(Self::resolve_clt_sdk_package()?.url)
     }
 }

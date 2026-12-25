@@ -11,7 +11,7 @@ pub use apk_container::{
 };
 pub use authenticity::{
     compute_apk_digest_parallel, compute_apk_digests_parallel, inspect_signing_block_envelope,
-    seal_apk_signing_block_with_options, sign_apk_file, sign_apk_v2_only, sign_apk_with_options,
+    seal_apk_signing_block_with_options, sign_apk_file, sign_apk_with_options,
     verify_apk_authenticity, verify_apk_signature, verify_apk_signature_reader,
     verify_apk_v1_and_v2, AndroidSigningScheme, ApkContentDigests, ApkSigningOptions,
     AuxiliarySigningRecord, SigningEnvelopeMetadata,
@@ -21,7 +21,9 @@ pub use boundary_align::{
     ANDROID_SO_ALIGNMENT,
 };
 pub use container::{
-    assemble_android_package, AndroidPackageSpec, NativeLibraryArtifact, PackageOutputDescriptor,
+    assemble_android_package, assemble_android_package_full, repackage_android_libraries,
+    AndroidFullPackageSpec, AndroidOutputFormat, AndroidPackageSpec, AndroidPayloadSource,
+    AndroidRepackageSpec, AndroidResourceInput, NativeLibraryArtifact, PackageOutputDescriptor,
 };
 pub use jar_sign::{verify_jar_authenticity, verify_jar_authenticity_reader};
 pub use lineage::{

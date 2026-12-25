@@ -28,3 +28,66 @@ pub use tsa::{
     verify_tsa_token, TimestampAttrOid, OID_EKU_TIME_STAMPING as OID_TSA_EKU_TIME_STAMPING,
     OID_ESS_SIGNING_CERT, OID_ESS_SIGNING_CERT_V2, OID_ID_CT_TST_INFO,
 };
+
+/// Decodes a single PEM block into `(label, der_bytes)`.
+pub(crate) fn decode_pem_block(input: &str) -> anyhow::Result<(String, Vec<u8>)> {
+    if let Ok((label, der)) = pem_rfc7468::decode_vec(input.as_bytes()) {
+        return Ok((label.to_string(), der));
+    }
+    // `pem-rfc7468` requires 64-char wrapped lines; normalize unwrapped or differently wrapped
+    // PEM bodies while preserving strict header/footer and Base64 validation.
+    let trimmed = input.trim();
+    let (label, after_begin) = trimmed
+        .strip_prefix("-----BEGIN ")
+        .and_then(|rest| rest.find("-----").map(|i| (&rest[..i], &rest[i + 5..])))
+        .ok_or_else(|| anyhow::anyhow!("Invalid PEM block: missing BEGIN header"))?;
+    let end_marker = format!("-----END {label}-----");
+    let body_end = after_begin
+        .find(&end_marker)
+        .ok_or_else(|| anyhow::anyhow!("Invalid PEM block: missing matching END footer"))?;
+    let compact_b64: String = after_begin[..body_end]
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let mut normalized = String::with_capacity(trimmed.len() + 16);
+    normalized.push_str("-----BEGIN ");
+    normalized.push_str(label);
+    normalized.push_str("-----\n");
+    for chunk in compact_b64.as_bytes().chunks(64) {
+        normalized.push_str(std::str::from_utf8(chunk)?);
+        normalized.push('\n');
+    }
+    normalized.push_str(&end_marker);
+    normalized.push('\n');
+    let (decoded_label, der) = pem_rfc7468::decode_vec(normalized.as_bytes())
+        .map_err(|e| anyhow::anyhow!("Invalid PEM block: {e}"))?;
+    Ok((decoded_label.to_string(), der))
+}
+
+/// Decodes all consecutive PEM blocks (e.g., PRIVATE KEY + leaf CERTIFICATE + intermediate CAs)
+/// from `input`, matching the multi-block behavior of `pem::parse_many`.
+pub(crate) fn decode_pem_blocks(input: &str) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+    let mut blocks = Vec::new();
+    let mut remaining = input;
+    while let Some(start) = remaining.find("-----BEGIN ") {
+        let slice = &remaining[start..];
+        let end_marker_start = slice
+            .find("-----END ")
+            .ok_or_else(|| anyhow::anyhow!("Unterminated PEM block (missing -----END ...)"))?;
+        let after_end_prefix = &slice[end_marker_start..];
+        let end_line_len = after_end_prefix
+            .find("-----")
+            .and_then(|_| after_end_prefix[9..].find("-----").map(|idx| 9 + idx + 5))
+            .ok_or_else(|| anyhow::anyhow!("Malformed PEM END delimiter"))?;
+        let block_str = &slice[..end_marker_start + end_line_len];
+        blocks.push(decode_pem_block(block_str)?);
+        remaining = &slice[end_marker_start + end_line_len..];
+    }
+    Ok(blocks)
+}
+
+#[cfg(test)]
+pub(crate) fn encode_pem_block(label: &str, der: &[u8]) -> String {
+    pem_rfc7468::encode_string(label, pem_rfc7468::LineEnding::LF, der)
+        .expect("PEM encoding must succeed")
+}

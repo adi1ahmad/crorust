@@ -260,6 +260,44 @@ fn sign_bundle_inner(
     };
     let main_info = sign_macho_file_with_opt_tsa(&main_exe_path, &main_opts, tsa_client)?;
 
+    // [QUAL-02]: When Versions/Current is a regular directory (Windows symlink-copy fallback),
+    // mirror _CodeSignature (and the signed main executable if present) back into Versions/Current
+    // so both Versions/<Active> and Versions/Current remain consistent.
+    if is_versioned_framework {
+        let current_dir = bundle_dir.join("Versions").join("Current");
+        let current_is_regular_dir = std::fs::symlink_metadata(&current_dir)
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false);
+        if current_is_regular_dir
+            && dunce::canonicalize(&current_dir).ok().as_ref() != Some(&resource_root)
+        {
+            let current_cs_dir = current_dir.join("_CodeSignature");
+            std::fs::create_dir_all(&current_cs_dir).with_context(|| {
+                format!(
+                    "Failed creating {} for Windows framework fallback",
+                    current_cs_dir.display()
+                )
+            })?;
+            std::fs::write(current_cs_dir.join("CodeResources"), &code_resources_xml)
+                .with_context(|| {
+                    format!(
+                        "Failed mirroring CodeResources into {}",
+                        current_cs_dir.display()
+                    )
+                })?;
+            let current_exe = current_dir.join(&main_exe_rel);
+            if current_exe.is_file() {
+                std::fs::copy(&main_exe_path, &current_exe).with_context(|| {
+                    format!(
+                        "Failed mirroring signed framework binary {} -> {}",
+                        main_exe_path.display(),
+                        current_exe.display()
+                    )
+                })?;
+            }
+        }
+    }
+
     Ok(main_info)
 }
 
@@ -289,12 +327,46 @@ pub(crate) fn resolve_bundle_root(bundle_dir: &Path) -> (PathBuf, PathBuf, bool,
     // Versioned macOS .framework (e.g. Foo.framework/Versions/Current/Resources/Info.plist).
     // Resolve Versions/Current so WalkDir(follow_links = false) traverses Versions/A instead
     // of stopping at the symlink itself.
-    let current = bundle_dir.join("Versions").join("Current");
+    let versions_dir = bundle_dir.join("Versions");
+    let current = versions_dir.join("Current");
     let fw_plist = current.join("Resources").join("Info.plist");
     if current.is_dir() && fw_plist.is_file() {
         let canonical_bundle =
             dunce::canonicalize(bundle_dir).unwrap_or_else(|_| bundle_dir.to_path_buf());
-        let resolved_root = dunce::canonicalize(&current).unwrap_or(current);
+        let current_is_symlink = std::fs::symlink_metadata(&current)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let resolved_root = if current_is_symlink {
+            dunce::canonicalize(&current).unwrap_or(current)
+        } else {
+            // Windows symlink-copy fallback: Versions/Current is a regular directory.
+            // Prefer Versions/A or the sole non-Current version directory if present.
+            let mut candidates = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&versions_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name != "Current"
+                        && entry.path().is_dir()
+                        && entry.path().join("Resources").join("Info.plist").is_file()
+                    {
+                        candidates.push(entry.path());
+                    }
+                }
+            }
+            let chosen = if versions_dir
+                .join("A")
+                .join("Resources")
+                .join("Info.plist")
+                .is_file()
+            {
+                versions_dir.join("A")
+            } else if candidates.len() == 1 {
+                candidates.into_iter().next().unwrap()
+            } else {
+                current
+            };
+            dunce::canonicalize(&chosen).unwrap_or(chosen)
+        };
         if crorust_common::is_path_contained(&resolved_root, &canonical_bundle) {
             let resolved_plist = resolved_root.join("Resources").join("Info.plist");
             return (resolved_root, resolved_plist, false, true);
@@ -384,11 +456,15 @@ fn verify_bundle_inner(
 
     let (resource_root, plist_path, is_macos, is_versioned_framework) =
         resolve_bundle_root(bundle_dir);
+    if is_macos {
+        ensure_not_symlink(&resource_root, "Contents directory")?;
+    }
     anyhow::ensure!(
         plist_path.is_file(),
         "Apple bundle is missing Info.plist: {}",
         plist_path.display()
     );
+    ensure_not_symlink(&plist_path, "Info.plist")?;
 
     let info = DarwinPropertyList::read_from_file(&plist_path)
         .with_context(|| format!("Failed reading Info.plist at {}", plist_path.display()))?;
@@ -443,12 +519,15 @@ fn verify_bundle_inner(
 
     // Verify special slots -1 (Info.plist) and -3 (_CodeSignature/CodeResources).
     let plist_hash = Sha256::digest(&plist_bytes);
-    let code_resources_path = resource_root.join("_CodeSignature").join("CodeResources");
+    let code_sig_dir = resource_root.join("_CodeSignature");
+    ensure_not_symlink(&code_sig_dir, "_CodeSignature directory")?;
+    let code_resources_path = code_sig_dir.join("CodeResources");
     anyhow::ensure!(
         code_resources_path.is_file(),
         "Apple bundle is missing _CodeSignature/CodeResources: {}",
         code_resources_path.display()
     );
+    ensure_not_symlink(&code_resources_path, "_CodeSignature/CodeResources")?;
     let code_resources_bytes = std::fs::read(&code_resources_path).with_context(|| {
         format!(
             "Failed reading CodeResources at {}",
@@ -456,6 +535,49 @@ fn verify_bundle_inner(
         )
     })?;
     let code_resources_hash = Sha256::digest(&code_resources_bytes);
+
+    if is_macos {
+        let stapled_ticket_path = resource_root.join("CodeResources");
+        if let Ok(ticket_meta) = std::fs::symlink_metadata(&stapled_ticket_path) {
+            anyhow::ensure!(
+                !ticket_meta.file_type().is_symlink() && ticket_meta.is_file(),
+                "Apple bundle Contents/CodeResources must be a regular file (not a symlink): {}",
+                stapled_ticket_path.display()
+            );
+            let ticket_bytes = std::fs::read(&stapled_ticket_path).with_context(|| {
+                format!(
+                    "Failed reading stapled ticket at {}",
+                    stapled_ticket_path.display()
+                )
+            })?;
+            let mut last_err = None;
+            let mut matched = false;
+            for cdhash in &main_cdhashes {
+                match crate::codesign::staple::validate_cloudkit_cms_ticket_with_policy(
+                    &ticket_bytes,
+                    Some(cdhash),
+                    policy,
+                ) {
+                    Ok(_) => {
+                        matched = true;
+                        break;
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if !matched {
+                return Err(last_err.unwrap_or_else(|| {
+                    anyhow::anyhow!("Bundle main executable has no CDHash for stapled ticket")
+                }))
+                .with_context(|| {
+                    format!(
+                        "Stapled CloudKit ticket validation failed for {}",
+                        stapled_ticket_path.display()
+                    )
+                });
+            }
+        }
+    }
 
     for (slice_idx, cd) in code_directories.iter().enumerate() {
         let expected_plist = cd
@@ -727,6 +849,8 @@ fn verify_bundle_inner(
         }
     } else if is_versioned_framework {
         let versions_dir = bundle_dir.join("Versions");
+        let canonical_resource_root =
+            dunce::canonicalize(&resource_root).unwrap_or_else(|_| resource_root.clone());
         let active_version_name = resource_root.file_name().map(|n| n.to_os_string());
         for child in std::fs::read_dir(bundle_dir)
             .with_context(|| format!("Failed reading framework root {}", bundle_dir.display()))?
@@ -742,6 +866,30 @@ fn verify_bundle_inner(
                 ft.is_symlink(),
                 "Unsealed extra entry at versioned framework root `{}`: `{name_str}`",
                 bundle_dir.display()
+            );
+            let target = std::fs::read_link(child.path()).with_context(|| {
+                format!(
+                    "Failed reading framework symlink target at {}",
+                    child.path().display()
+                )
+            })?;
+            anyhow::ensure!(
+                !target.is_absolute(),
+                "Versioned framework symlink `{}` must not use an absolute target `{}`",
+                child.path().display(),
+                target.display()
+            );
+            let resolved = dunce::canonicalize(child.path()).with_context(|| {
+                format!(
+                    "Failed resolving versioned framework symlink `{}`",
+                    child.path().display()
+                )
+            })?;
+            anyhow::ensure!(
+                crorust_common::is_path_contained(&resolved, &canonical_resource_root),
+                "Versioned framework symlink `{}` escapes active version root `{}`",
+                child.path().display(),
+                canonical_resource_root.display()
             );
         }
         for child in std::fs::read_dir(&versions_dir).with_context(|| {
@@ -764,4 +912,15 @@ fn verify_bundle_inner(
     }
 
     Ok((report, main_cdhashes, code_directories))
+}
+
+fn ensure_not_symlink(path: &Path, label: &str) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("Failed inspecting {label} at {}", path.display()))?;
+    anyhow::ensure!(
+        !meta.file_type().is_symlink(),
+        "Apple bundle {label} must not be a symlink: {}",
+        path.display()
+    );
+    Ok(())
 }

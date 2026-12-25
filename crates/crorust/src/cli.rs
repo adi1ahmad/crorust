@@ -338,6 +338,13 @@ impl CliSubcommand {
                 let report = commands::build_with_services(&env, &plan, &services)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    for w in &report.warnings {
+                        eprintln!("warning[{}]: {}", w.code, w.message);
+                        if let Some(ref rem) = w.remediation {
+                            eprintln!("  help: {rem}");
+                        }
+                    }
                 }
             }
             Self::Run { args, launch_args } => {

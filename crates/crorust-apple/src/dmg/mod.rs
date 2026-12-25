@@ -3,7 +3,7 @@ pub(crate) mod sign;
 pub(crate) mod udif;
 
 use anyhow::{bail, Context, Result};
-use crorust_common::crypto::cms::{verify_cms_signed_data_detailed, TsaTransportCallback};
+use crorust_common::crypto::cms::TsaTransportCallback;
 use crorust_common::crypto::trust::{TrustPolicy, TrustStatus, VerificationReport};
 use crorust_common::IdentityKeypair;
 use sha2::{Digest, Sha256};
@@ -12,16 +12,124 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::codesign::blobs::{
-    find_sha256_codedirectory, parse_code_directory, parse_superblob, CSMAGIC_BLOBWRAPPER,
-    CSSLOT_REQUIREMENTS, CSSLOT_SIGNATURESLOT,
+    find_sha256_codedirectory, parse_code_directory, parse_superblob_exact, CSMAGIC_BLOBWRAPPER,
+    CSSLOT_CODEDIRECTORY, CSSLOT_REQUIREMENTS, CSSLOT_SIGNATURESLOT, CSSLOT_TICKETSLOT,
 };
-use crate::codesign::cms::{
-    evaluate_apple_cms_trust, make_verification_report, verify_apple_cms_cdhash_attrs,
-};
+use crate::codesign::cms::{evaluate_apple_cms_trust, make_verification_report};
 use crate::codesign::staple::{KOLY_SIG_OFFSET_POS, KOLY_SIG_SIZE_POS, KOLY_SIZE};
 
 /// Safety limit for the embedded DMG `CS_SuperBlob` signature region.
 const MAX_DMG_SUPERBLOB_SIZE: u64 = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ParsedKolyTrailer {
+    pub raw: [u8; KOLY_SIZE],
+    pub data_fork_off: u64,
+    pub data_fork_len: u64,
+    pub xml_offset: u64,
+    pub xml_len: u64,
+    pub sig_offset: u64,
+    pub sig_size: u64,
+    pub csum_type: u32,
+    pub csum_size: u32,
+    pub csum_value: u32,
+}
+
+impl ParsedKolyTrailer {
+    pub(crate) fn from_bytes(raw: [u8; KOLY_SIZE], file_len: u64) -> Result<Self> {
+        anyhow::ensure!(
+            file_len >= KOLY_SIZE as u64,
+            "DMG is smaller than the 512-byte koly trailer"
+        );
+        anyhow::ensure!(
+            &raw[0..4] == b"koly",
+            "Invalid DMG trailer: expected 'koly' magic"
+        );
+        let version = u32::from_be_bytes(raw[4..8].try_into().unwrap());
+        let header_size = u32::from_be_bytes(raw[8..12].try_into().unwrap());
+        anyhow::ensure!(
+            version == 4 && header_size == KOLY_SIZE as u32,
+            "Unsupported DMG koly trailer (version={version}, header_size={header_size})"
+        );
+
+        let data_fork_off = u64::from_be_bytes(raw[24..32].try_into().unwrap());
+        let data_fork_len = u64::from_be_bytes(raw[32..40].try_into().unwrap());
+        let csum_type = u32::from_be_bytes(raw[80..84].try_into().unwrap());
+        let csum_size = u32::from_be_bytes(raw[84..88].try_into().unwrap());
+        let csum_value = u32::from_be_bytes(raw[88..92].try_into().unwrap());
+        let xml_offset = u64::from_be_bytes(raw[216..224].try_into().unwrap());
+        let xml_len = u64::from_be_bytes(raw[224..232].try_into().unwrap());
+        let sig_offset = u64::from_be_bytes(
+            raw[KOLY_SIG_OFFSET_POS..KOLY_SIG_OFFSET_POS + 8]
+                .try_into()
+                .unwrap(),
+        );
+        let sig_size = u64::from_be_bytes(
+            raw[KOLY_SIG_SIZE_POS..KOLY_SIG_SIZE_POS + 8]
+                .try_into()
+                .unwrap(),
+        );
+
+        let trailer_start = file_len - KOLY_SIZE as u64;
+        let data_end = data_fork_off
+            .checked_add(data_fork_len)
+            .context("DMG dataForkOffset + dataForkLength overflow")?;
+        anyhow::ensure!(
+            data_end <= trailer_start,
+            "DMG dataFork ({data_fork_off}..{data_end}) overlaps koly trailer"
+        );
+
+        if sig_offset == 0 && sig_size == 0 {
+            if xml_len > 0 {
+                let xml_end = xml_offset
+                    .checked_add(xml_len)
+                    .context("DMG xmlOffset + xmlLength overflow")?;
+                anyhow::ensure!(
+                    xml_offset >= data_end && xml_end <= trailer_start,
+                    "DMG xml ({xml_offset}..{xml_end}) out of bounds"
+                );
+            }
+        } else {
+            anyhow::ensure!(
+                sig_offset > 0 && sig_size >= 12,
+                "DMG has an incomplete code signature trailer (offset={sig_offset}, size={sig_size})"
+            );
+            anyhow::ensure!(
+                sig_size <= MAX_DMG_SUPERBLOB_SIZE,
+                "DMG code signature size ({sig_size} bytes) exceeds 64 MiB safety limit"
+            );
+            let sig_end = sig_offset
+                .checked_add(sig_size)
+                .context("DMG code signature offset + size overflow")?;
+            anyhow::ensure!(
+                sig_end == trailer_start,
+                "DMG code signature region ({sig_offset}..{sig_end}) must abut koly trailer at {trailer_start}"
+            );
+            if xml_len > 0 {
+                let xml_end = xml_offset
+                    .checked_add(xml_len)
+                    .context("DMG xmlOffset + xmlLength overflow")?;
+                anyhow::ensure!(
+                    xml_end <= sig_offset,
+                    "DMG xml ({xml_offset}..{xml_end}) overlaps code signature ({sig_offset})"
+                );
+            }
+        }
+
+        Ok(Self {
+            raw,
+            data_fork_off,
+            data_fork_len,
+            xml_offset,
+            xml_len,
+            sig_offset,
+            sig_size,
+            csum_type,
+            csum_size,
+            csum_value,
+        })
+    }
+}
 
 pub fn create_disk_image(app_dir: &Path, output_dmg: &Path, volume_name: &str) -> Result<()> {
     tracing::info!(
@@ -114,61 +222,20 @@ pub fn verify_dmg_authenticity_reader<R: Read + Seek>(
     let mut koly = [0u8; KOLY_SIZE];
     file.seek(SeekFrom::End(-(KOLY_SIZE as i64)))?;
     file.read_exact(&mut koly)?;
-    anyhow::ensure!(
-        &koly[0..4] == b"koly",
-        "Invalid DMG trailer for `{}`: expected 'koly' magic",
-        path.display()
-    );
-    let version = u32::from_be_bytes(koly[4..8].try_into().unwrap());
-    let header_size = u32::from_be_bytes(koly[8..12].try_into().unwrap());
-    anyhow::ensure!(
-        version == 4 && header_size == KOLY_SIZE as u32,
-        "Unsupported DMG koly trailer for `{}` (version={version}, header_size={header_size})",
-        path.display()
-    );
-
-    let sig_offset = u64::from_be_bytes(
-        koly[KOLY_SIG_OFFSET_POS..KOLY_SIG_OFFSET_POS + 8]
-            .try_into()
-            .unwrap(),
-    );
-    let sig_size = u64::from_be_bytes(
-        koly[KOLY_SIG_SIZE_POS..KOLY_SIG_SIZE_POS + 8]
-            .try_into()
-            .unwrap(),
-    );
-    let data_fork_off = u64::from_be_bytes(koly[24..32].try_into().unwrap());
-    let data_fork_len = u64::from_be_bytes(koly[32..40].try_into().unwrap());
-    let xml_offset = u64::from_be_bytes(koly[216..224].try_into().unwrap());
-    let xml_len = u64::from_be_bytes(koly[224..232].try_into().unwrap());
+    let parsed_koly = ParsedKolyTrailer::from_bytes(koly, file_len)?;
+    let sig_offset = parsed_koly.sig_offset;
+    let sig_size = parsed_koly.sig_size;
 
     if sig_offset == 0 && sig_size == 0 {
-        let data_end = data_fork_off
-            .checked_add(data_fork_len)
-            .context("DMG dataForkOffset + dataForkLength overflow")?;
-        anyhow::ensure!(
-            data_end <= file_len - KOLY_SIZE as u64,
-            "DMG `{}` dataFork ({data_fork_off}..{data_end}) overlaps koly trailer",
-            path.display()
-        );
-        if xml_len > 0 {
-            let xml_end = xml_offset
-                .checked_add(xml_len)
-                .context("DMG xmlOffset + xmlLength overflow")?;
-            anyhow::ensure!(
-                xml_offset >= data_end && xml_end <= file_len - KOLY_SIZE as u64,
-                "DMG `{}` xml ({xml_offset}..{xml_end}) out of bounds",
-                path.display()
-            );
-        }
-        let csum_type = u32::from_be_bytes(koly[80..84].try_into().unwrap());
-        let csum_size = u32::from_be_bytes(koly[84..88].try_into().unwrap());
-        if csum_type == 2 && csum_size == 32 && data_fork_len > 0 {
-            let expected_crc = u32::from_be_bytes(koly[88..92].try_into().unwrap());
-            file.seek(SeekFrom::Start(data_fork_off))?;
+        if parsed_koly.csum_type == 2
+            && parsed_koly.csum_size == 32
+            && parsed_koly.data_fork_len > 0
+        {
+            let expected_crc = parsed_koly.csum_value;
+            file.seek(SeekFrom::Start(parsed_koly.data_fork_off))?;
             let mut crc = flate2::Crc::new();
             let mut buf = [0u8; 64 * 1024];
-            let mut rem = data_fork_len;
+            let mut rem = parsed_koly.data_fork_len;
             while rem > 0 {
                 let n = rem.min(buf.len() as u64) as usize;
                 file.read_exact(&mut buf[..n])?;
@@ -198,45 +265,46 @@ pub fn verify_dmg_authenticity_reader<R: Read + Seek>(
         );
     }
 
-    anyhow::ensure!(
-        sig_offset > 0 && sig_size >= 12,
-        "DMG `{}` has an incomplete code signature trailer (offset={sig_offset}, size={sig_size})",
-        path.display()
-    );
-    anyhow::ensure!(
-        sig_size <= MAX_DMG_SUPERBLOB_SIZE,
-        "DMG `{}` code signature size ({sig_size} bytes) exceeds 64 MiB safety limit",
-        path.display()
-    );
-    let sig_end = sig_offset
-        .checked_add(sig_size)
-        .context("DMG code signature offset + size overflow")?;
-    anyhow::ensure!(
-        sig_end == file_len - KOLY_SIZE as u64,
-        "DMG `{}` code signature region ({sig_offset}..{sig_end}) must abut koly trailer at {}",
-        path.display(),
-        file_len - KOLY_SIZE as u64
-    );
-    if xml_len > 0 {
-        let xml_end = xml_offset
-            .checked_add(xml_len)
-            .context("DMG xmlOffset + xmlLength overflow")?;
-        anyhow::ensure!(
-            xml_end <= sig_offset,
-            "DMG `{}` xml ({xml_offset}..{xml_end}) overlaps code signature ({sig_offset})",
-            path.display()
-        );
-    }
-
     let sig_size_usize = usize::try_from(sig_size)
         .context("DMG code signature size exceeds platform address space")?;
     let mut superblob_bytes = vec![0u8; sig_size_usize];
     file.seek(SeekFrom::Start(sig_offset))?;
     file.read_exact(&mut superblob_bytes)?;
-    let entries = parse_superblob(&superblob_bytes).context("Invalid DMG CS_SuperBlob framing")?;
+    let entries =
+        parse_superblob_exact(&superblob_bytes).context("Invalid DMG CS_SuperBlob framing")?;
     let cd_blob = find_sha256_codedirectory(&entries)
         .context("DMG CS_SuperBlob is missing a SHA-256 CS_CodeDirectory")?;
     let cd = parse_code_directory(cd_blob)?;
+    let cdhash_full = Sha256::digest(cd_blob);
+    let mut cdhash_20 = [0u8; 20];
+    cdhash_20.copy_from_slice(&cdhash_full[..20]);
+
+    const ALLOWED_DMG_SLOTS: &[u32] = &[
+        CSSLOT_CODEDIRECTORY,
+        0x1000,
+        0x1001,
+        0x1002,
+        0x1003,
+        0x1004,
+        0x1005,
+        CSSLOT_REQUIREMENTS,
+        CSSLOT_SIGNATURESLOT,
+        CSSLOT_TICKETSLOT,
+    ];
+    for (slot, blob) in &entries {
+        anyhow::ensure!(
+            ALLOWED_DMG_SLOTS.contains(slot),
+            "DMG CS_SuperBlob contains unexpected unauthenticated slot 0x{slot:08x}"
+        );
+        if *slot == CSSLOT_TICKETSLOT {
+            anyhow::ensure!(blob.len() > 8, "Truncated CSSLOT_TICKETSLOT blob");
+            crate::codesign::staple::validate_cloudkit_cms_ticket_with_policy(
+                &blob[8..],
+                Some(&cdhash_20),
+                policy,
+            )?;
+        }
+    }
 
     // CodeDirectory hashes must cover the exact DMG prefix up to the signature region.
     anyhow::ensure!(
@@ -350,39 +418,21 @@ pub fn verify_dmg_authenticity_reader<R: Read + Seek>(
     );
     let slot0_cd_blob = entries
         .iter()
-        .find(|(slot, _)| *slot == crate::codesign::blobs::CSSLOT_CODEDIRECTORY)
+        .find(|(slot, _)| *slot == CSSLOT_CODEDIRECTORY)
         .map(|(_, b)| b.as_slice())
         .unwrap_or(cd_blob);
     let cms_der = &wrapper[8..];
-    if matches!(policy, TrustPolicy::IntegrityOnly) {
-        let cms_signer = verify_cms_signed_data_detailed(cms_der, Some(slot0_cd_blob), false)
+    let (trust_status, signer, timestamp, diagnostics) =
+        evaluate_apple_cms_trust(cms_der, slot0_cd_blob, cd_blob, policy)
             .context("DMG CMS SignedData verification failed over CS_CodeDirectory")?;
-        let signed_attrs = cms_signer
-            .signed_attrs_der
-            .as_deref()
-            .context("DMG CMS SignedData is missing required signedAttrs")?;
-        verify_apple_cms_cdhash_attrs(signed_attrs, cd_blob)?;
-        Ok(make_verification_report(
-            path,
-            true,
-            TrustStatus::IntegrityOnly,
-            None,
-            None,
-            Vec::new(),
-        ))
-    } else {
-        let (trust_status, signer, timestamp, diagnostics) =
-            evaluate_apple_cms_trust(cms_der, slot0_cd_blob, cd_blob, policy)
-                .context("DMG CMS SignedData verification failed over CS_CodeDirectory")?;
-        Ok(make_verification_report(
-            path,
-            true,
-            trust_status,
-            signer,
-            timestamp,
-            diagnostics,
-        ))
-    }
+    Ok(make_verification_report(
+        path,
+        true,
+        trust_status,
+        signer,
+        timestamp,
+        diagnostics,
+    ))
 }
 
 /// Feeds exactly `remaining` bytes from the current file position into `hasher` using a bounded

@@ -97,14 +97,6 @@ impl CargoWorkspaceConfig {
         None
     }
 
-    pub fn new(workspace: PathBuf) -> Result<Self> {
-        let manifest = Self::config_file_in_dir(&workspace)
-            .unwrap_or_else(|| workspace.join(".cargo/config.toml"));
-        let mut config = CargoTomlConfig::deserialize_cargo_toml(manifest)?;
-        config.anchor_to_dir(&workspace);
-        Ok(Self { config, workspace })
-    }
-
     pub fn locate_workspace_cargo_config(workspace: impl AsRef<Path>) -> Result<Option<Self>> {
         let home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
         Self::find_cargo_config_with_home(workspace, home.as_deref())

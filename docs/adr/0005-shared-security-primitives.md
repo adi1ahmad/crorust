@@ -1,6 +1,6 @@
 # ADR-0005: Consolidated Shared Security & Format Primitives
 
-- **Status:** Accepted (Phase 2 Stage E)
+- **Status:** Implemented (Phase 2 Stage E; hardened in v0.0.4)
 - **Date:** 2026-12-24
 
 ## Context
@@ -14,7 +14,7 @@ Consolidate five critical primitives into single canonical implementations share
 1. **Path Policy (`crorust-path-policy`):** All archive entry normalization, symlink hop containment (`resolve_contained_path`), and relative path sanitization (`sanitize_relative_path`, `validate_safe_relative_tar_path`) route through `crates/crorust-path-policy`, shared by `crorust-common` and `crorust-runtime-stub`.
 2. **Bounded Archive Extraction (`ExtractionLimitTracker`):** Defined in `crates/crorust-common/src/boundary_archive.rs` and enforced across ZIP (`boundary_archive.rs`), TAR (`tar_archive.rs`), CPIO (`apple_pkg/cpio.rs`), and YAA (`apple_pkg/yaa.rs`) to bound entry counts, individual file sizes, and total extracted bytes.
 3. **Strict CMS / DER Encoding & Verification (`crorust_common::crypto::cms`):** `CmsSignedDataBuilder`, `verify_cms_signed_data`, and strict DER TLV helpers serve as the single CMS/PKCS#7 implementation for Android JAR/AAB signing (`jar_sign.rs`), Apple CodeDirectory/DMG signing (`codesign/cms.rs`, `dmg/sign.rs`), CloudKit ticket validation (`codesign/staple.rs`), and Windows Authenticode (`security/authenticode.rs`).
-4. **MSIX Sync-Flush Deflate Engine (`crorust-windows`):** `stream_deflate_blocks_sync_flush` and `deflate_blocks_sync_flush_with_algorithm` in `crates/crorust-windows/src/package/block_map.rs` are shared by both `msix_zip.rs` and `msix_container.rs` so 64 KiB `Z_SYNC_FLUSH` block streams and `AppxBlockMap.xml` hashes never diverge.
+4. **MSIX Full-Flush Deflate Engine (`crorust-windows`):** `stream_deflate_blocks_sync_flush` and `deflate_blocks_sync_flush_with_algorithm` in `crates/crorust-windows/src/package/block_map.rs` are shared by both `msix_zip.rs` and `msix_container.rs` so 64 KiB `Z_FULL_FLUSH` (`FlushCompress::Full`) block streams and `AppxBlockMap.xml` hashes never diverge.
 5. **Android Manifest DOM Visitor (`ManifestDomVisitor`):** `AndroidXmlManifestDescriptor::visit_dom` in `crates/crorust-android/src/manifest/manifest_dom.rs` is the single canonical traversal feeding both `XmlWriterVisitor` (text/AXML) and `ProtoManifestVisitor` (AAB `aab/proto.rs`), guaranteeing APK/AAB manifest parity.
 
 ## Consequences

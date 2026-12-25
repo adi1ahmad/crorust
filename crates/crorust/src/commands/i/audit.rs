@@ -8,7 +8,6 @@ use crate::toolchain::host_discovery::{
     detect_host_linux_info, detect_host_windows_sdk, locate_adb_in_roots,
     locate_android_platform_jar, locate_gradle_in_roots, locate_java_jdk_in_roots,
     locate_kotlinc_in_roots, locate_managed_sysroot, locate_managed_tool_dir, locate_trunk,
-    ordered_cache_roots,
 };
 use anyhow::Result;
 use std::collections::HashSet;
@@ -246,6 +245,7 @@ impl SystemIEngine {
         println!("================================================================\n");
     }
 
+    #[cfg(test)]
     pub fn check_managed_tools(&self, cache_roots: &[PathBuf]) -> Vec<ToolStatus> {
         self.check_managed_tools_for_api(cache_roots, 35)
     }
@@ -407,12 +407,6 @@ impl SystemIEngine {
         });
 
         statuses
-    }
-
-    pub fn missing_required_tools(&self) -> Vec<&'static str> {
-        let project_root = crate::commands::cache::detect_project_root(None);
-        let roots = ordered_cache_roots(None, project_root.as_deref(), None);
-        self.missing_system_packages_in(&roots)
     }
 
     /// Returns tools that are genuinely missing across `PATH`, standard host directories,

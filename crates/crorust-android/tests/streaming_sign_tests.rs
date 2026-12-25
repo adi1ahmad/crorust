@@ -74,13 +74,50 @@ fn test_sign_apk_overwrites_existing_file() -> Result<()> {
     }
 
     let signer1 = IdentityKeypair::new(PEM)?;
-    AndroidPackageContainer::sign_apk_target(&apk_path, Some(signer1))?;
+    AndroidPackageContainer::sign_apk_target(&apk_path, Some(signer1.clone()))?;
+    let bytes_after_first_sign = std::fs::read(&apk_path)?;
+    let signer2 = IdentityKeypair::test_ecdsa_p256_identity();
+    use sha2::{Digest, Sha256};
+    let fp1 = hex::encode(Sha256::digest(signer1.leaf_certificate_der()));
+    let fp2 = hex::encode(Sha256::digest(signer2.leaf_certificate_der()));
 
-    let signer2 = IdentityKeypair::new(PEM)?;
-    AndroidPackageContainer::sign_apk_target(&apk_path, Some(signer2))?;
+    let report1 = crorust_android::verify_apk_authenticity(
+        &apk_path,
+        &crorust_common::crypto::trust::TrustPolicy::PinnedFingerprints(vec![fp1.clone()]),
+    )?;
+    assert!(report1.verified_integrity);
+    assert!(matches!(
+        report1.trust_status,
+        crorust_common::crypto::trust::TrustStatus::Trusted
+    ));
 
-    assert!(apk_path.exists());
-    let certs = AndroidPackageContainer::verify_apk_target(&apk_path)?;
-    assert!(!certs.is_empty());
+    AndroidPackageContainer::sign_apk_target(&apk_path, Some(signer2.clone()))?;
+    let bytes_after_second_sign = std::fs::read(&apk_path)?;
+
+    assert_ne!(
+        bytes_after_first_sign, bytes_after_second_sign,
+        "re-signing with a distinct keypair must mutate the APK signature block"
+    );
+    let report2 = crorust_android::verify_apk_authenticity(
+        &apk_path,
+        &crorust_common::crypto::trust::TrustPolicy::PinnedFingerprints(vec![fp2]),
+    )?;
+    assert!(report2.verified_integrity);
+    assert!(matches!(
+        report2.trust_status,
+        crorust_common::crypto::trust::TrustStatus::Trusted
+    ));
+    let wrong_report = crorust_android::verify_apk_authenticity(
+        &apk_path,
+        &crorust_common::crypto::trust::TrustPolicy::PinnedFingerprints(vec![fp1]),
+    );
+    assert!(
+        wrong_report.is_err()
+            || !matches!(
+                wrong_report.unwrap().trust_status,
+                crorust_common::crypto::trust::TrustStatus::Trusted
+            ),
+        "re-signed APK must not verify against the first signer's pinned certificate"
+    );
     Ok(())
 }

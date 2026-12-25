@@ -379,6 +379,7 @@ pub fn parse_certificate_summaries(bytes: &[u8]) -> Result<Vec<CertificateSummar
         .collect())
 }
 
+#[cfg(test)]
 pub fn parse_certificate_summary(bytes: &[u8]) -> Result<CertificateSummary> {
     parse_certificate_summaries(bytes)?
         .into_iter()
@@ -440,7 +441,7 @@ pub fn export_debug_certificate(platform: &str, out: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
 
-    std::fs::write(
+    crorust_common::write_secret_file(
         out,
         crorust_common::identity_keypair::DEFAULT_DEBUG_PEM.as_bytes(),
     )

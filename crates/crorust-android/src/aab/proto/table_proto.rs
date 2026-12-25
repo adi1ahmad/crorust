@@ -1,7 +1,5 @@
 use crate::manifest::typed_values::{compile_attr_value, CompiledAttrValue, Strictness};
-use crate::manifest::{
-    AndroidXmlManifestDescriptor, ManifestDomAttr, ManifestDomOptions, ManifestDomVisitor,
-};
+use crate::manifest::AndroidXmlManifestDescriptor;
 use crate::resources::attribute_index::{
     ATTR_WINDOW_ACTION_BAR, ATTR_WINDOW_ACTION_BAR_OVERLAY, ATTR_WINDOW_NO_TITLE,
 };
@@ -16,347 +14,8 @@ use crate::resources::ResourceSymbols;
 use anyhow::Result;
 use std::collections::BTreeMap;
 
-const ANDROID_NS_URI: &str = "http://schemas.android.com/apk/res/android";
-
-#[derive(Default, Debug, Clone)]
-pub struct ProtoWriter {
-    buf: Vec<u8>,
-}
-
-impl ProtoWriter {
-    pub fn new() -> Self {
-        Self { buf: Vec::new() }
-    }
-
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.buf
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.buf
-    }
-
-    pub fn write_varint(&mut self, mut val: u64) {
-        while val >= 0x80 {
-            self.buf.push(((val as u8) & 0x7f) | 0x80);
-            val >>= 7;
-        }
-        self.buf.push(val as u8);
-    }
-
-    pub fn write_tag(&mut self, field_number: u32, wire_type: u8) {
-        self.write_varint(((field_number as u64) << 3) | (wire_type as u64));
-    }
-
-    pub fn write_uint32(&mut self, field_number: u32, val: u32) {
-        self.write_tag(field_number, 0);
-        self.write_varint(val as u64);
-    }
-
-    pub fn write_int32(&mut self, field_number: u32, val: i32) {
-        self.write_tag(field_number, 0);
-        // Protobuf int32 wire type 0 sign-extends negative values to 64-bit (10-byte varint).
-        self.write_varint(val as i64 as u64);
-    }
-
-    pub fn write_bool(&mut self, field_number: u32, val: bool) {
-        self.write_tag(field_number, 0);
-        self.write_varint(if val { 1 } else { 0 });
-    }
-
-    pub fn write_float(&mut self, field_number: u32, val: f32) {
-        self.write_tag(field_number, 5);
-        self.buf.extend_from_slice(&val.to_le_bytes());
-    }
-
-    pub fn write_string(&mut self, field_number: u32, val: &str) {
-        self.write_tag(field_number, 2);
-        self.write_varint(val.len() as u64);
-        self.buf.extend_from_slice(val.as_bytes());
-    }
-
-    pub fn write_bytes(&mut self, field_number: u32, bytes: &[u8]) {
-        self.write_tag(field_number, 2);
-        self.write_varint(bytes.len() as u64);
-        self.buf.extend_from_slice(bytes);
-    }
-
-    pub fn write_message(&mut self, field_number: u32, submsg: &ProtoWriter) {
-        self.write_bytes(field_number, submsg.as_bytes());
-    }
-}
-
-// AOSP tools/aapt2/Resources.proto — message XmlElement field numbers:
-// 1 = namespace_declaration, 2 = namespace_uri, 3 = name, 4 = attribute, 5 = child
-const XML_ELEMENT_NAMESPACE_DECLARATION: u32 = 1;
-const XML_ELEMENT_NAME: u32 = 3;
-const XML_ELEMENT_ATTRIBUTE: u32 = 4;
-const XML_ELEMENT_CHILD: u32 = 5;
-
-fn write_plain_attr(elem: &mut ProtoWriter, name: &str, value: &str) {
-    let mut attr = ProtoWriter::new();
-    attr.write_string(2, name);
-    attr.write_string(3, value);
-    elem.write_message(XML_ELEMENT_ATTRIBUTE, &attr);
-}
-
-fn compiled_attr_to_proto_item(
-    value_str: &str,
-    compiled: CompiledAttrValue,
-    symbols: Option<&ResourceSymbols>,
-) -> Option<ProtoWriter> {
-    let mut item = ProtoWriter::new();
-    match compiled {
-        CompiledAttrValue::String(_) => {
-            // If it's a `@...` or `?attr/...` string that couldn't resolve in permissive mode,
-            // still emit `aapt.pb.Reference` with `name` (and fallback ID if any) for bundletool.
-            if let Some(stripped) = value_str.strip_prefix('@') {
-                let normalized = stripped.strip_prefix('+').unwrap_or(stripped);
-                let mut ref_msg = ProtoWriter::new();
-                if let Some(id_val) = resolve_proto_ref_id(value_str, symbols) {
-                    ref_msg.write_uint32(2, id_val);
-                }
-                ref_msg.write_string(3, normalized);
-                item.write_message(1, &ref_msg);
-                return Some(item);
-            }
-            if let Some(stripped) = value_str.strip_prefix('?') {
-                let mut ref_msg = ProtoWriter::new();
-                // aapt.pb.Reference.Type.ATTRIBUTE = 1
-                ref_msg.write_uint32(1, 1);
-                if let Some(id_val) = resolve_proto_ref_id(value_str, symbols) {
-                    ref_msg.write_uint32(2, id_val);
-                }
-                ref_msg.write_string(3, stripped);
-                item.write_message(1, &ref_msg);
-                return Some(item);
-            }
-            return None;
-        }
-        CompiledAttrValue::Reference(id) => {
-            let stripped = value_str.strip_prefix('@').unwrap_or(value_str);
-            let normalized = stripped.strip_prefix('+').unwrap_or(stripped);
-            let mut ref_msg = ProtoWriter::new();
-            ref_msg.write_uint32(2, id);
-            ref_msg.write_string(3, normalized);
-            item.write_message(1, &ref_msg);
-        }
-        CompiledAttrValue::Attribute(id) => {
-            let stripped = value_str.strip_prefix('?').unwrap_or(value_str);
-            let mut ref_msg = ProtoWriter::new();
-            // aapt.pb.Reference.Type.ATTRIBUTE = 1
-            ref_msg.write_uint32(1, 1);
-            ref_msg.write_uint32(2, id);
-            ref_msg.write_string(3, stripped);
-            item.write_message(1, &ref_msg);
-        }
-        CompiledAttrValue::NullUndefined => {
-            let mut prim = ProtoWriter::new();
-            prim.write_message(1, &ProtoWriter::new());
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::NullEmpty => {
-            let mut prim = ProtoWriter::new();
-            prim.write_message(2, &ProtoWriter::new());
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::Float(f) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_float(3, f);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::Dimension(d) => {
-            let mut prim = ProtoWriter::new();
-            // aapt.pb.Primitive.dimension_value = 13 (uint32 varint; field 4 is deprecated float)
-            prim.write_uint32(13, d);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::Fraction(f) => {
-            let mut prim = ProtoWriter::new();
-            // aapt.pb.Primitive.fraction_value = 14 (uint32 varint; field 5 is deprecated float)
-            prim.write_uint32(14, f);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::IntDec(v) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_int32(6, v);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::IntHex(v) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(7, v);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::IntBoolean(b) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_bool(8, b);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::ColorArgb8(c) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(9, c);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::ColorRgb8(c) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(10, c);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::ColorArgb4(c) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(11, c);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::ColorRgb4(c) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(12, c);
-            item.write_message(7, &prim);
-        }
-    }
-    Some(item)
-}
-
-fn build_compiled_item_for_attr(
-    name: &str,
-    value: &str,
-    res_table: &ResourceCatalogTable,
-    symbols: Option<&ResourceSymbols>,
-) -> Option<ProtoWriter> {
-    let compiled =
-        compile_attr_value(name, value, res_table, symbols, Strictness::Permissive).ok()?;
-    compiled_attr_to_proto_item(value, compiled, symbols)
-}
-
-fn wrap_element_as_child(parent_elem: &mut ProtoWriter, child_elem: &ProtoWriter) {
-    let mut child_node = ProtoWriter::new();
-    child_node.write_message(1, child_elem);
-    parent_elem.write_message(XML_ELEMENT_CHILD, &child_node);
-}
-
-pub fn encode_bundle_config() -> Result<Vec<u8>> {
-    let mut config = ProtoWriter::new();
-
-    let mut btool = ProtoWriter::new();
-    // android.bundle.Bundletool: field 1 is reserved; `string version = 2`
-    btool.write_string(2, "1.15.6");
-    config.write_message(1, &btool);
-
-    let mut optimizations = ProtoWriter::new();
-    let mut splits_config = ProtoWriter::new();
-
-    for dim in [1u32, 2, 3] {
-        let mut split_dim = ProtoWriter::new();
-        split_dim.write_uint32(1, dim);
-        split_dim.write_bool(2, false);
-        splits_config.write_message(1, &split_dim);
-    }
-    optimizations.write_message(1, &splits_config);
-    config.write_message(2, &optimizations);
-
-    let mut compression = ProtoWriter::new();
-    compression.write_string(1, "lib/**");
-    compression.write_string(1, "**/*.so");
-    config.write_message(3, &compression);
-
-    Ok(config.into_bytes())
-}
-
-pub fn encode_manifest_xml(manifest: &AndroidXmlManifestDescriptor) -> Result<Vec<u8>> {
-    encode_manifest_xml_with_symbols(manifest, None)
-}
-
-struct ProtoManifestVisitor<'a> {
-    symbols: Option<&'a ResourceSymbols>,
-    stack: Vec<ProtoWriter>,
-    root: Option<ProtoWriter>,
-}
-
-impl<'a> ProtoManifestVisitor<'a> {
-    fn new(symbols: Option<&'a ResourceSymbols>) -> Self {
-        Self {
-            symbols,
-            stack: Vec::new(),
-            root: None,
-        }
-    }
-}
-
-impl ManifestDomVisitor for ProtoManifestVisitor<'_> {
-    type Error = anyhow::Error;
-
-    fn start_element(
-        &mut self,
-        tag: &str,
-        namespaces: &[(&str, &str)],
-        attrs: &[ManifestDomAttr<'_>],
-        _has_children: bool,
-    ) -> Result<()> {
-        let mut elem = ProtoWriter::new();
-        elem.write_string(XML_ELEMENT_NAME, tag);
-
-        for &(prefix, uri) in namespaces {
-            let mut ns = ProtoWriter::new();
-            ns.write_string(1, prefix);
-            ns.write_string(2, uri);
-            elem.write_message(XML_ELEMENT_NAMESPACE_DECLARATION, &ns);
-        }
-
-        for attr in attrs {
-            if let Some(ns_uri) = attr.namespace {
-                let mut proto_attr = ProtoWriter::new();
-                proto_attr.write_string(1, ns_uri);
-                proto_attr.write_string(2, attr.name);
-                proto_attr.write_string(3, attr.value.as_ref());
-                if let Some(res_id) = attr.resource_id {
-                    proto_attr.write_uint32(5, res_id);
-                }
-                let table = ResourceCatalogTable::default();
-                if let Some(compiled) = build_compiled_item_for_attr(
-                    attr.name,
-                    attr.value.as_ref(),
-                    &table,
-                    self.symbols,
-                ) {
-                    // aapt.pb.XmlAttribute.compiled_item = 6
-                    proto_attr.write_message(6, &compiled);
-                }
-                elem.write_message(XML_ELEMENT_ATTRIBUTE, &proto_attr);
-            } else {
-                write_plain_attr(&mut elem, attr.name, attr.value.as_ref());
-            }
-        }
-
-        self.stack.push(elem);
-        Ok(())
-    }
-
-    fn end_element(&mut self, _tag: &str, _has_children: bool) -> Result<()> {
-        let elem = self
-            .stack
-            .pop()
-            .ok_or_else(|| anyhow::anyhow!("unbalanced manifest DOM element stack"))?;
-        if let Some(parent) = self.stack.last_mut() {
-            wrap_element_as_child(parent, &elem);
-        } else {
-            self.root = Some(elem);
-        }
-        Ok(())
-    }
-}
-
-pub fn encode_manifest_xml_with_symbols(
-    manifest: &AndroidXmlManifestDescriptor,
-    symbols: Option<&ResourceSymbols>,
-) -> Result<Vec<u8>> {
-    let mut visitor = ProtoManifestVisitor::new(symbols);
-    manifest.visit_dom(ManifestDomOptions::aab_proto(), &mut visitor)?;
-    let root_elem = visitor
-        .root
-        .ok_or_else(|| anyhow::anyhow!("manifest DOM visitor produced no root element"))?;
-    let mut root_node = ProtoWriter::new();
-    root_node.write_message(1, &root_elem);
-    Ok(root_node.into_bytes())
-}
+use super::wire::ProtoWriter;
+use super::xml_proto::compiled_attr_to_proto_item;
 
 fn write_string_entry(type_msg: &mut ProtoWriter, entry_idx: u32, name: &str, value: &str) {
     let mut entry = ProtoWriter::new();
@@ -441,17 +100,43 @@ fn write_icon_mipmap_entry(type_msg: &mut ProtoWriter, entry_idx: u32, name: &st
 
 fn compiled_value_to_proto_item_for_table(
     cv: &CompiledAttrValue,
+    raw_str: &str,
     symbols: Option<&ResourceSymbols>,
+    framework_table: Option<&ResourceCatalogTable>,
 ) -> ProtoWriter {
     let mut item = ProtoWriter::new();
     match cv {
-        CompiledAttrValue::String(s) => {
+        CompiledAttrValue::EscapedString(s) => {
             let mut sv = ProtoWriter::new();
             sv.write_string(1, s);
             item.write_message(2, &sv);
         }
+        CompiledAttrValue::String(s) => {
+            if let Some(stripped) = s.strip_prefix('@') {
+                let normalized = stripped.strip_prefix('+').unwrap_or(stripped);
+                let mut ref_msg = ProtoWriter::new();
+                if let Some(id_val) = resolve_proto_ref_id(s, symbols, framework_table) {
+                    ref_msg.write_uint32(2, id_val);
+                }
+                ref_msg.write_string(3, normalized);
+                item.write_message(1, &ref_msg);
+            } else if let Some(stripped) = s.strip_prefix('?') {
+                let normalized = stripped.strip_prefix('+').unwrap_or(stripped);
+                let mut ref_msg = ProtoWriter::new();
+                ref_msg.write_uint32(1, 1); // ATTRIBUTE
+                if let Some(id_val) = resolve_proto_ref_id(s, symbols, framework_table) {
+                    ref_msg.write_uint32(2, id_val);
+                }
+                ref_msg.write_string(3, normalized);
+                item.write_message(1, &ref_msg);
+            } else {
+                let mut sv = ProtoWriter::new();
+                sv.write_string(1, s);
+                item.write_message(2, &sv);
+            }
+        }
         other => {
-            if let Some(w) = compiled_attr_to_proto_item("", other.clone(), symbols) {
+            if let Some(w) = compiled_attr_to_proto_item(raw_str, other.clone(), symbols) {
                 return w;
             }
         }
@@ -465,8 +150,10 @@ fn write_ir_entry(
     name: &str,
     cfg_values: &BTreeMap<ResourceConfig, ResourceValueIr>,
     symbols: Option<&ResourceSymbols>,
+    framework_table: Option<&ResourceCatalogTable>,
 ) {
-    let empty_catalog = ResourceCatalogTable::default();
+    let fallback_catalog = ResourceCatalogTable::default();
+    let catalog = framework_table.unwrap_or(&fallback_catalog);
     let mut entry = ProtoWriter::new();
     let mut entry_id = ProtoWriter::new();
     entry_id.write_uint32(1, entry_idx);
@@ -485,7 +172,7 @@ fn write_ir_entry(
         let mut v = ProtoWriter::new();
         match val_ir {
             ResourceValueIr::Scalar(cv) => {
-                let item = compiled_value_to_proto_item_for_table(cv, symbols);
+                let item = compiled_value_to_proto_item_for_table(cv, "", symbols, framework_table);
                 v.write_message(4, &item);
             }
             ResourceValueIr::DeferredRef { raw, is_attr } => {
@@ -494,7 +181,7 @@ fn write_ir_entry(
                 if *is_attr {
                     ref_msg.write_uint32(1, 1); // ATTRIBUTE
                 }
-                if let Some(id_val) = resolve_proto_ref_id(raw, symbols) {
+                if let Some(id_val) = resolve_proto_ref_id(raw, symbols, framework_table) {
                     ref_msg.write_uint32(2, id_val);
                 }
                 let stripped = raw
@@ -532,12 +219,17 @@ fn write_ir_entry(
                     let compiled = compile_attr_value(
                         local_attr,
                         raw_val,
-                        &empty_catalog,
+                        catalog,
                         symbols,
                         Strictness::Permissive,
                     )
                     .unwrap_or_else(|_| CompiledAttrValue::String(raw_val.clone()));
-                    let item = compiled_value_to_proto_item_for_table(&compiled, symbols);
+                    let item = compiled_value_to_proto_item_for_table(
+                        &compiled,
+                        raw_val,
+                        symbols,
+                        framework_table,
+                    );
                     bag_map.insert(attr_id, item);
                 }
                 for (attr_id, item) in bag_map {
@@ -583,7 +275,12 @@ fn write_ir_entry(
                 let mut arr_msg = ProtoWriter::new();
                 for cv in items {
                     let mut elem = ProtoWriter::new();
-                    let item = compiled_value_to_proto_item_for_table(cv, symbols);
+                    let raw_s = match cv {
+                        CompiledAttrValue::String(s) => s.as_str(),
+                        _ => "",
+                    };
+                    let item =
+                        compiled_value_to_proto_item_for_table(cv, raw_s, symbols, framework_table);
                     elem.write_message(3, &item);
                     arr_msg.write_message(1, &elem);
                 }
@@ -681,6 +378,15 @@ pub fn encode_resource_table(
     manifest: &AndroidXmlManifestDescriptor,
     has_icon: bool,
     symbols: Option<&ResourceSymbols>,
+) -> Result<Vec<u8>> {
+    encode_resource_table_with_framework(manifest, has_icon, symbols, None)
+}
+
+pub fn encode_resource_table_with_framework(
+    manifest: &AndroidXmlManifestDescriptor,
+    has_icon: bool,
+    symbols: Option<&ResourceSymbols>,
+    framework_table: Option<&ResourceCatalogTable>,
 ) -> Result<Vec<u8>> {
     let mut table = ProtoWriter::new();
     let mut pkg = ProtoWriter::new();
@@ -869,7 +575,14 @@ pub fn encode_resource_table(
                     })
                 {
                     if !cfg_map.is_empty() {
-                        write_ir_entry(&mut type_msg, entry_idx, &res_name, cfg_map, Some(sym));
+                        write_ir_entry(
+                            &mut type_msg,
+                            entry_idx,
+                            &res_name,
+                            cfg_map,
+                            Some(sym),
+                            framework_table,
+                        );
                         continue;
                     }
                     write_typed_placeholder_entry(&mut type_msg, entry_idx, &res_type, &res_name);
@@ -897,10 +610,10 @@ pub fn encode_resource_table(
             pkg.write_message(3, &type_msg);
         }
     } else {
-        // Match `table_compiler.rs` fallback layout: attr (2), mipmap (3), style (4), string (5)
+        // Contiguous 1-based fallback layout: attr (1), mipmap (2, when has_icon), style (3), string (4)
         let mut attr_type = ProtoWriter::new();
         let mut attr_type_id = ProtoWriter::new();
-        attr_type_id.write_uint32(1, 2);
+        attr_type_id.write_uint32(1, 1);
         attr_type.write_message(1, &attr_type_id);
         attr_type.write_string(2, "attr");
         write_typed_placeholder_entry(&mut attr_type, 1, "attr", "windowActionBar");
@@ -911,7 +624,7 @@ pub fn encode_resource_table(
         if has_icon {
             let mut mipmap_type = ProtoWriter::new();
             let mut mipmap_type_id = ProtoWriter::new();
-            mipmap_type_id.write_uint32(1, 3);
+            mipmap_type_id.write_uint32(1, 2);
             mipmap_type.write_message(1, &mipmap_type_id);
             mipmap_type.write_string(2, "mipmap");
             write_icon_mipmap_entry(&mut mipmap_type, 0, "icon");
@@ -920,7 +633,7 @@ pub fn encode_resource_table(
 
         let mut style_type = ProtoWriter::new();
         let mut style_type_id = ProtoWriter::new();
-        style_type_id.write_uint32(1, 4);
+        style_type_id.write_uint32(1, 3);
         style_type.write_message(1, &style_type_id);
         style_type.write_string(2, "style");
         write_theme_style_entry(
@@ -931,16 +644,16 @@ pub fn encode_resource_table(
                 (ATTR_WINDOW_NO_TITLE, true),
                 (ATTR_WINDOW_ACTION_BAR, false),
                 (ATTR_WINDOW_ACTION_BAR_OVERLAY, false),
-                (0x7f02_0001, false),
-                (0x7f02_0002, true),
-                (0x7f02_0003, false),
+                (0x7f01_0001, false),
+                (0x7f01_0002, true),
+                (0x7f01_0003, false),
             ],
         );
         pkg.write_message(3, &style_type);
 
         let mut string_type = ProtoWriter::new();
         let mut string_type_id = ProtoWriter::new();
-        string_type_id.write_uint32(1, 5);
+        string_type_id.write_uint32(1, 4);
         string_type.write_message(1, &string_type_id);
         string_type.write_string(2, "string");
         write_string_entry(&mut string_type, 0, "app_name", app_name);
@@ -967,239 +680,23 @@ fn file_reference_type_for_path(rel_path: &str) -> u32 {
     }
 }
 
-/// Encodes an arbitrary Android XML resource file (e.g. from an unpacked AAR's `res/` tree)
-/// into `aapt.pb.XmlNode` protobuf wire format for AAB `base/res/.../*.xml` entries.
-pub fn encode_xml_resource_proto(
-    xml_content: &str,
-    res_table: &crate::resources::ResourceCatalogTable,
-    symbols: Option<&ResourceSymbols>,
-) -> Result<Vec<u8>> {
-    use quick_xml::events::Event;
-    use quick_xml::Reader;
-
-    struct Frame {
-        tag_name: String,
-        ns_uri: String,
-        ns_decls: Vec<(String, String)>,
-        attrs: Vec<(String, String, u32, String)>,
-        children: Vec<Vec<u8>>,
-        pending_text: String,
-    }
-
-    let flush_text = |frame: &mut Frame| {
-        if !frame.pending_text.trim().is_empty() {
-            let mut text_node = ProtoWriter::new();
-            // aapt.pb.XmlNode.text = 2
-            text_node.write_string(2, &frame.pending_text);
-            frame.children.push(text_node.into_bytes());
-        }
-        frame.pending_text.clear();
-    };
-
-    let mut reader = Reader::from_str(xml_content);
-    reader.config_mut().trim_text(false);
-
-    let mut stack: Vec<Frame> = Vec::new();
-    let mut ns_scopes: Vec<Vec<(String, String)>> = Vec::new();
-    let mut root_node_bytes: Option<Vec<u8>> = None;
-
-    let resolve_ns = |prefix: &str, scopes: &[Vec<(String, String)>]| -> String {
-        for scope in scopes.iter().rev() {
-            for (p, u) in scope {
-                if p == prefix {
-                    return u.clone();
-                }
-            }
-        }
-        if prefix == "android" {
-            ANDROID_NS_URI.to_string()
-        } else {
-            String::new()
-        }
-    };
-
-    let serialize_frame = |frame: Frame| -> Vec<u8> {
-        let mut elem = ProtoWriter::new();
-        for (prefix, uri) in &frame.ns_decls {
-            let mut decl = ProtoWriter::new();
-            decl.write_string(1, prefix);
-            decl.write_string(2, uri);
-            elem.write_message(XML_ELEMENT_NAMESPACE_DECLARATION, &decl);
-        }
-        if !frame.ns_uri.is_empty() {
-            elem.write_string(2, &frame.ns_uri);
-        }
-        elem.write_string(XML_ELEMENT_NAME, &frame.tag_name);
-        for (ns_uri, local_name, res_id, val) in &frame.attrs {
-            let mut attr = ProtoWriter::new();
-            if !ns_uri.is_empty() {
-                attr.write_string(1, ns_uri);
-            }
-            attr.write_string(2, local_name);
-            attr.write_string(3, val);
-            if *res_id != 0 {
-                attr.write_uint32(5, *res_id);
-            }
-            if let Some(compiled) = build_compiled_item_for_resource_xml_attr(
-                ns_uri, local_name, val, res_table, symbols,
-            ) {
-                attr.write_message(6, &compiled);
-            }
-            elem.write_message(XML_ELEMENT_ATTRIBUTE, &attr);
-        }
-        for child_bytes in &frame.children {
-            elem.write_bytes(XML_ELEMENT_CHILD, child_bytes);
-        }
-        let mut node = ProtoWriter::new();
-        // aapt.pb.XmlNode.element = 1
-        node.write_message(1, &elem);
-        node.into_bytes()
-    };
-
-    let parse_open = |e: &quick_xml::events::BytesStart<'_>,
-                      ns_scopes: &mut Vec<Vec<(String, String)>>|
-     -> Result<Frame> {
-        let mut ns_decls = Vec::new();
-        let mut raw_attrs = Vec::new();
-        for attr_res in e.attributes() {
-            let attr = attr_res?;
-            let key = attr.key.as_ref();
-            let val = attr
-                .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
-                .into_owned();
-            if let Some(prefix) = key.strip_prefix("xmlns:") {
-                ns_decls.push((prefix.to_string(), val));
-            } else if key == "xmlns" {
-                ns_decls.push((String::new(), val));
-            } else {
-                raw_attrs.push((key.to_string(), val));
-            }
-        }
-        ns_scopes.push(ns_decls.clone());
-
-        let qname = e.name().into_inner();
-        let (tag_ns_uri, tag_local) = if let Some((p, local)) = qname.split_once(':') {
-            (resolve_ns(p, ns_scopes), local.to_string())
-        } else {
-            (String::new(), qname.to_string())
-        };
-
-        let mut attrs = Vec::with_capacity(raw_attrs.len());
-        for (key, val) in raw_attrs {
-            let (attr_ns, local) = if let Some((p, local)) = key.split_once(':') {
-                (resolve_ns(p, ns_scopes), local.to_string())
-            } else {
-                (String::new(), key)
-            };
-            let is_app_res_ns = attr_ns == "http://schemas.android.com/apk/res-auto"
-                || attr_ns.starts_with("http://schemas.android.com/apk/res/");
-            let res_id = if attr_ns == ANDROID_NS_URI {
-                res_table.lookup_attribute_id(&local).unwrap_or(0)
-            } else if is_app_res_ns {
-                symbols
-                    .and_then(|s| s.id_map.get(&("attr".to_string(), local.clone())).copied())
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            attrs.push((attr_ns, local, res_id, val));
-        }
-
-        Ok(Frame {
-            tag_name: tag_local,
-            ns_uri: tag_ns_uri,
-            ns_decls,
-            attrs,
-            children: Vec::new(),
-            pending_text: String::new(),
-        })
-    };
-
-    loop {
-        match reader.read_event()? {
-            Event::Start(e) => {
-                if let Some(parent) = stack.last_mut() {
-                    flush_text(parent);
-                }
-                let frame = parse_open(&e, &mut ns_scopes)?;
-                stack.push(frame);
-            }
-            Event::Empty(e) => {
-                if let Some(parent) = stack.last_mut() {
-                    flush_text(parent);
-                }
-                let frame = parse_open(&e, &mut ns_scopes)?;
-                ns_scopes.pop();
-                let node_bytes = serialize_frame(frame);
-                if let Some(parent) = stack.last_mut() {
-                    parent.children.push(node_bytes);
-                } else {
-                    root_node_bytes = Some(node_bytes);
-                }
-            }
-            Event::End(_) => {
-                ns_scopes.pop();
-                if let Some(mut frame) = stack.pop() {
-                    flush_text(&mut frame);
-                    let node_bytes = serialize_frame(frame);
-                    if let Some(parent) = stack.last_mut() {
-                        parent.children.push(node_bytes);
-                    } else {
-                        root_node_bytes = Some(node_bytes);
-                    }
-                }
-            }
-            Event::Text(t) => {
-                if let Some(parent) = stack.last_mut() {
-                    parent.pending_text.push_str(&t.xml10_content());
-                }
-            }
-            Event::CData(t) => {
-                if let Some(parent) = stack.last_mut() {
-                    parent.pending_text.push_str(t.as_ref());
-                }
-            }
-            Event::GeneralRef(r) => {
-                if let Some(parent) = stack.last_mut() {
-                    if let Some(ch) = r.resolve_char_ref()? {
-                        parent.pending_text.push(ch);
-                    } else if let Some(ent) = quick_xml::escape::resolve_predefined_entity(&r) {
-                        parent.pending_text.push_str(ent);
-                    }
-                }
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-
-    root_node_bytes.ok_or_else(|| anyhow::anyhow!("XML resource contained no root element"))
-}
-
-fn build_compiled_item_for_resource_xml_attr(
-    ns_uri: &str,
-    local_name: &str,
+pub(super) fn resolve_proto_ref_id(
     val: &str,
-    res_table: &ResourceCatalogTable,
     symbols: Option<&ResourceSymbols>,
-) -> Option<ProtoWriter> {
-    // Only Android framework, res-auto/res/<pkg>, and unnamespaced attributes (e.g. style/layout)
-    // carry typed resource values; tools:* and other foreign namespaces stay raw strings.
-    let is_android_or_app_ns = ns_uri == ANDROID_NS_URI
-        || ns_uri == "http://schemas.android.com/apk/res-auto"
-        || ns_uri.starts_with("http://schemas.android.com/apk/res/");
-    if !ns_uri.is_empty() && !is_android_or_app_ns {
-        return None;
-    }
-    build_compiled_item_for_attr(local_name, val, res_table, symbols)
-}
-
-fn resolve_proto_ref_id(val: &str, symbols: Option<&ResourceSymbols>) -> Option<u32> {
+    framework_table: Option<&ResourceCatalogTable>,
+) -> Option<u32> {
     let stripped = val.strip_prefix('@').or_else(|| val.strip_prefix('?'))?;
     let stripped = stripped.strip_prefix('+').unwrap_or(stripped);
     if let Some(android_ref) = stripped.strip_prefix("android:") {
         let (res_type, res_name) = android_ref.split_once('/').unwrap_or(("attr", android_ref));
-        return crate::resources::attribute_index::lookup_framework_resource(res_type, res_name);
+        return crate::resources::attribute_index::lookup_framework_resource(res_type, res_name)
+            .or_else(|| {
+                framework_table.and_then(|t| {
+                    let ref_str = format!("android:{res_type}/{res_name}");
+                    let r = crate::resources::ResourceIdentifierReference::parse(&ref_str).ok()?;
+                    t.entry_by_ref(r).ok().map(|e| u32::from(e.id()))
+                })
+            });
     }
     let without_pkg = stripped
         .split_once(':')
@@ -1233,14 +730,14 @@ fn resolve_proto_ref_id(val: &str, symbols: Option<&ResourceSymbols>) -> Option<
         }
         None
     } else {
-        // Matches the `symbols == None` fallback type IDs in `encode_resource_table`.
+        // Matches the `symbols == None` fallback type IDs in `encode_resource_table_with_framework`.
         match (res_type, res_name) {
-            ("string", "app_name") => Some(0x7f05_0000),
-            ("mipmap", "icon") => Some(0x7f03_0000),
-            ("style", _) => Some(0x7f04_0000),
-            ("attr", "windowActionBar") => Some(0x7f02_0001),
-            ("attr", "windowNoTitle") => Some(0x7f02_0002),
-            ("attr", "windowActionBarOverlay") => Some(0x7f02_0003),
+            ("string", "app_name") => Some(0x7f04_0000),
+            ("mipmap", "icon") => Some(0x7f02_0000),
+            ("style", _) => Some(0x7f03_0000),
+            ("attr", "windowActionBar") => Some(0x7f01_0001),
+            ("attr", "windowNoTitle") => Some(0x7f01_0002),
+            ("attr", "windowActionBarOverlay") => Some(0x7f01_0003),
             _ => None,
         }
     }
@@ -1292,6 +789,8 @@ fn write_theme_style_entry(
 
 #[cfg(test)]
 mod tests {
+    use super::super::wire::XML_ELEMENT_ATTRIBUTE;
+    use super::super::xml_proto::encode_xml_resource_proto;
     use super::*;
     use crate::resources::values_parser::AttrDefIr;
 
@@ -1375,7 +874,7 @@ mod tests {
                 items,
             },
         );
-        write_ir_entry(&mut style_type, 0, "MyTheme", &style_cfg, None);
+        write_ir_entry(&mut style_type, 0, "MyTheme", &style_cfg, None, None);
         let type_fields = decode_fields(&style_type.into_bytes());
         let entry_fields = decode_fields(get_bytes(&type_fields, 3));
         let cfg_val_fields = decode_fields(get_bytes(&entry_fields, 6));
@@ -1432,7 +931,7 @@ mod tests {
                 symbols: sym_map,
             }),
         );
-        write_ir_entry(&mut attr_type, 0, "orientationMode", &attr_cfg, None);
+        write_ir_entry(&mut attr_type, 0, "orientationMode", &attr_cfg, None, None);
         let atf = decode_fields(&attr_type.into_bytes());
         let aef = decode_fields(get_bytes(&atf, 3));
         let acf = decode_fields(get_bytes(&aef, 6));
@@ -1486,7 +985,7 @@ mod tests {
                 items: vec![CompiledAttrValue::String("one".to_string())],
             },
         );
-        write_ir_entry(&mut arr_type, 0, "my_array", &arr_cfg, None);
+        write_ir_entry(&mut arr_type, 0, "my_array", &arr_cfg, None, None);
         let tf = decode_fields(&arr_type.into_bytes());
         let ef = decode_fields(get_bytes(&tf, 3));
         let cf = decode_fields(get_bytes(&ef, 6));
@@ -1505,7 +1004,7 @@ mod tests {
             ResourceConfig::default(),
             ResourceValueIr::Plurals { items: pl_items },
         );
-        write_ir_entry(&mut pl_type, 0, "my_plurals", &pl_cfg, None);
+        write_ir_entry(&mut pl_type, 0, "my_plurals", &pl_cfg, None, None);
         let ptf = decode_fields(&pl_type.into_bytes());
         let pef = decode_fields(get_bytes(&ptf, 3));
         let pcf = decode_fields(get_bytes(&pef, 6));

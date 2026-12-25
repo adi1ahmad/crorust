@@ -2,7 +2,7 @@ use super::config::CargoEnvEntry;
 use super::tool_resolver;
 use crate::{task, TargetCompilationUnit, TargetOpt, TargetPlatform};
 use anyhow::Result;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,6 +19,7 @@ pub struct CargoCompilationEnvironment {
     pub(super) output_dir: PathBuf,
     pub(super) extra_path_dirs: Vec<PathBuf>,
     pub(super) cargo_config_env: BTreeMap<String, CargoEnvEntry>,
+    pub(super) synthesized_keys: HashSet<String>,
 }
 
 impl CargoCompilationEnvironment {
@@ -89,6 +90,7 @@ impl CargoCompilationEnvironment {
             output_dir: output_dir.to_path_buf(),
             extra_path_dirs: Vec::new(),
             cargo_config_env: BTreeMap::new(),
+            synthesized_keys: HashSet::new(),
         })
     }
 
@@ -238,8 +240,10 @@ impl CargoCompilationEnvironment {
                 normalized_triple.to_uppercase(),
                 variable_suffix
             );
+            self.synthesized_keys.insert(key.clone());
             self.execution_command.env(key, value);
         } else {
+            self.synthesized_keys.insert(variable_suffix.to_string());
             self.execution_command.env(variable_suffix, value);
         }
     }
@@ -248,8 +252,11 @@ impl CargoCompilationEnvironment {
         if let Some(triple) = self.target_triple {
             let normalized_triple = triple.replace('-', "_");
             let key = format!("BINDGEN_EXTRA_CLANG_ARGS_{normalized_triple}");
+            self.synthesized_keys.insert(key.clone());
             self.execution_command.env(key, args_payload);
         } else {
+            self.synthesized_keys
+                .insert("BINDGEN_EXTRA_CLANG_ARGS".to_string());
             self.execution_command
                 .env("BINDGEN_EXTRA_CLANG_ARGS", args_payload);
         }
@@ -257,9 +264,11 @@ impl CargoCompilationEnvironment {
 
     pub fn export_triple_environment(&mut self, prefix: &str, value: &str) {
         if let Some(triple) = self.target_triple {
-            self.execution_command
-                .env(format!("{prefix}_{triple}"), value);
+            let key = format!("{prefix}_{triple}");
+            self.synthesized_keys.insert(key.clone());
+            self.execution_command.env(key, value);
         } else {
+            self.synthesized_keys.insert(prefix.to_string());
             self.execution_command.env(prefix, value);
         }
     }
@@ -405,7 +414,9 @@ impl CargoCompilationEnvironment {
     /// and `BINDGEN_EXTRA_CLANG_ARGS` onto the underlying Cargo `Command` before execution.
     pub fn finalize_environment(&mut self) -> Result<()> {
         for (key, entry) in &self.cargo_config_env {
-            if !entry.force && std::env::var_os(key).is_some() {
+            if !entry.force
+                && (self.synthesized_keys.contains(key) || std::env::var_os(key).is_some())
+            {
                 continue;
             }
             self.execution_command.env(key, &entry.value);

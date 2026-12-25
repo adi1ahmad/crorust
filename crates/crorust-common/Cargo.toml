@@ -22,10 +22,10 @@ workspace = true
 
 [features]
 default = ["archive", "crypto", "imaging", "elf", "lock"]
-archive = ["dep:zip", "dep:walkdir", "lock"]
+archive = ["dep:zip", "dep:walkdir"]
 tar = ["archive", "dep:tar"]
 lock = ["dep:fd-lock"]
-crypto = ["dep:ring", "dep:p384", "dep:pem", "dep:rasn", "dep:rasn-pkix", "dep:rasn-cms", "dep:zeroize", "dep:serde"]
+crypto = ["dep:ring", "dep:p384", "dep:pem-rfc7468", "dep:rasn", "dep:rasn-pkix", "dep:rasn-cms", "dep:zeroize", "dep:serde"]
 imaging = ["dep:image", "dep:rayon"]
 elf = []
 
@@ -43,7 +43,7 @@ tracing.workspace = true
 fd-lock = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 p384 = { workspace = true, optional = true }
-pem = { workspace = true, optional = true }
+pem-rfc7468 = { workspace = true, optional = true }
 rasn = { workspace = true, optional = true }
 rasn-cms = { workspace = true, optional = true }
 rasn-pkix = { workspace = true, optional = true }

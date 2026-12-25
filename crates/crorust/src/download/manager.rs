@@ -16,11 +16,11 @@ use zstd::Decoder;
 /// - In-flight downloads are SHA-256 hashed on the fly and staged atomically with `fd-lock`.
 pub struct ToolManager {
     cache_dir: PathBuf,
+    host_triple: String,
     mirror_url: Option<String>,
     is_offline: bool,
     skip_artifact_verification: bool,
     client: Client,
-    cache_tools_dir: PathBuf,
     cache_sysroots_dir: PathBuf,
     cache_download_dir: PathBuf,
 }
@@ -79,11 +79,11 @@ impl ToolManager {
 
         Ok(Self {
             cache_dir,
+            host_triple: host_triple.to_string(),
             mirror_url,
             is_offline,
             skip_artifact_verification: false,
             client,
-            cache_tools_dir,
             cache_sysroots_dir,
             cache_download_dir,
         })
@@ -107,6 +107,9 @@ impl ToolManager {
             ToolCategory::Ndk => {
                 Self::canonical_ndk_dir(cache_root, host_triple, artifact.version.as_ref())
             }
+            ToolCategory::PlatformTools if artifact.name.starts_with("platforms/android-") => {
+                cache_root.join("Android.sdk").join(artifact.name.as_ref())
+            }
             _ => cache_root
                 .join("tools")
                 .join(host_triple)
@@ -125,20 +128,7 @@ impl ToolManager {
     }
 
     pub fn canonical_install_dir(&self, artifact: &ToolArtifact) -> PathBuf {
-        match artifact.category {
-            ToolCategory::Sysroot => self
-                .cache_sysroots_dir
-                .join(artifact.name.as_ref())
-                .join(artifact.version.as_ref()),
-            ToolCategory::Ndk => self
-                .cache_tools_dir
-                .join("ndk")
-                .join(artifact.version.as_ref()),
-            _ => self
-                .cache_tools_dir
-                .join(artifact.name.as_ref())
-                .join(artifact.version.as_ref()),
-        }
+        Self::canonical_install_dir_for_root(&self.cache_dir, &self.host_triple, artifact)
     }
 
     /// Pure disk lookup for an installed catalog artifact without creating directories or HTTP clients.
@@ -256,18 +246,18 @@ impl ToolManager {
                         archive_file.display()
                     );
                 }
-                let expected_sha = if self.skip_artifact_verification || artifact.sha256.is_empty()
-                {
-                    if self.skip_artifact_verification {
-                        eprintln!(
-                            "\x1b[33m⚠️  [crorust] Supply Chain Notice: Verification bypassed for `{}` (--skip-artifact-verification active). Supply chain guarantees are reduced.\x1b[0m",
-                            artifact.name
-                        );
-                    }
-                    None
-                } else {
-                    Some(artifact.sha256.as_ref())
-                };
+                let expected_sha = resolve_verified_digest(
+                    &artifact.name,
+                    &download_url,
+                    Some(artifact.sha256.as_ref()),
+                    self.skip_artifact_verification,
+                )?;
+                if expected_sha.is_none() {
+                    eprintln!(
+                        "\x1b[33m⚠️  [crorust] Supply Chain Notice: Verification bypassed for `{}` (--skip-artifact-verification active). Supply chain guarantees are reduced.\x1b[0m",
+                        artifact.name
+                    );
+                }
                 let verifier = VerifiableDownload::new(&download_url, expected_sha);
                 verifier.download(&self.client, &archive_file)?;
             }
@@ -387,11 +377,8 @@ impl ToolManager {
         let lock_dir = self.cache_dir.join("locks");
         let archive_name = safe_archive_filename(url, name)?;
         let archive_file = self.cache_download_dir.join(&archive_name);
-        let expected_sha = if self.skip_artifact_verification {
-            None
-        } else {
-            expected_sha256.filter(|s| !s.is_empty())
-        };
+        let expected_sha =
+            resolve_verified_digest(name, url, expected_sha256, self.skip_artifact_verification)?;
 
         super::atomic::with_tool_lock(&lock_dir, &format!("download-{archive_name}"), || {
             if target_dir.join(".complete").exists() {
@@ -655,6 +642,34 @@ pub fn extract_any_archive_with_strip(
             staging_dir,
             strip,
         )
+    }
+}
+
+pub(crate) fn resolve_verified_digest<'a>(
+    label: &str,
+    url: &str,
+    sha256: Option<&'a str>,
+    skip_artifact_verification: bool,
+) -> anyhow::Result<Option<&'a str>> {
+    match sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(digest) => Ok(Some(digest)),
+        None if skip_artifact_verification => {
+            tracing::warn!(
+                "Skipping SHA-256 verification for {label} ({url}): --skip-artifact-verification enabled"
+            );
+            Ok(None)
+        }
+        None => {
+            let sidecar_hint = if url.starts_with("https://services.gradle.org/distributions/") {
+                format!(" Official checksum sidecar: {url}.sha256")
+            } else {
+                String::new()
+            };
+            anyhow::bail!(
+                "Refusing to download unverified {label} from `{url}` without a pinned SHA-256 digest.{sidecar_hint} \
+                 Pin `sha256` / `distribution_sha256` in manifest.toml or pass `--skip-artifact-verification`."
+            );
+        }
     }
 }
 

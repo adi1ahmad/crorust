@@ -186,9 +186,11 @@ impl<D: Download> RepositoryClient<D> {
                                 bom_imports.push((MavenCoordinates::new(&g, &n), bom_ver));
                             }
                             Err(err) => {
-                                tracing::warn!(
+                                let msg = format!(
                                     "Ignoring BOM import `{g}:{n}` with unparseable version `{bom_v_str}`: {err}"
                                 );
+                                tracing::warn!("{msg}");
+                                self.push_warning("MVN_BOM_VERSION_IGNORED", msg, None);
                             }
                         }
                     }
@@ -282,7 +284,8 @@ impl<D: Download> RepositoryClient<D> {
 
             // Interpolate direct <dependencies> and fill missing versions/scopes from managed_versions
             let mut dependencies = Vec::new();
-            let mut child_declared_coords: HashSet<(String, String)> = HashSet::new();
+            let mut child_declared_coords: HashSet<(String, String, String, String)> =
+                HashSet::new();
             for mut dep in raw_pom.dependencies.dependencies.clone() {
                 let g = interpolate_properties(&dep.group, &properties);
                 let n = interpolate_properties(&dep.name, &properties);
@@ -296,7 +299,15 @@ impl<D: Download> RepositoryClient<D> {
                     ex.group = interpolate_properties(&ex.group, &properties);
                     ex.name = interpolate_properties(&ex.name, &properties);
                 }
-                child_declared_coords.insert((g.clone(), n.clone()));
+                if let Some(ref c) = dep.classifier {
+                    dep.classifier = Some(interpolate_properties(c, &properties));
+                }
+                child_declared_coords.insert((
+                    g.clone(),
+                    n.clone(),
+                    norm_type(dep.artifact_type.as_deref()),
+                    norm_cls(dep.classifier.as_deref()),
+                ));
                 if dep.is_optional() {
                     continue;
                 }
@@ -308,9 +319,6 @@ impl<D: Download> RepositoryClient<D> {
                 if let Some(ref s) = dep.scope {
                     dep.scope = Some(interpolate_properties(s, &properties));
                 }
-                if let Some(ref c) = dep.classifier {
-                    dep.classifier = Some(interpolate_properties(c, &properties));
-                }
                 apply_managed(&mut dep, &managed_versions, false);
                 dependencies.push(dep);
             }
@@ -319,7 +327,12 @@ impl<D: Download> RepositoryClient<D> {
             // Child <dependencyManagement> overrides inherited parent dependency versions/scopes
             // even when the parent had an explicit version.
             for mut parent_dep in parent_dependencies {
-                let dep_key = (parent_dep.group.to_string(), parent_dep.name.to_string());
+                let dep_key = (
+                    parent_dep.group.to_string(),
+                    parent_dep.name.to_string(),
+                    norm_type(parent_dep.artifact_type.as_deref()),
+                    norm_cls(parent_dep.classifier.as_deref()),
+                );
                 if !child_declared_coords.contains(&dep_key) {
                     apply_managed(&mut parent_dep, &child_managed, true);
                     apply_managed(&mut parent_dep, &managed_versions, false);

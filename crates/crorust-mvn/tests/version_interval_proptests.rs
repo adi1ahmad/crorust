@@ -95,3 +95,18 @@ proptest! {
         prop_assert_eq!(soft.contains(&v_probe), probe >= bound);
     }
 }
+
+#[test]
+fn multi_interval_with_whitespace_and_french_brackets_parses() {
+    use crorust_mvn::model::gradle_module::GradleVersionConstraint;
+    let r = parse_version_constraint("[1.0, 2.0), [3.0, 4.0)").unwrap();
+    assert!(r.contains(&SemverVersion::from_str("1.5.0").unwrap()));
+    assert!(!r.contains(&SemverVersion::from_str("2.5.0").unwrap()));
+    assert!(r.contains(&SemverVersion::from_str("3.5.0").unwrap()));
+    assert!(parse_version_constraint("[1.0,2.0],").is_err());
+    let g = GradleVersionConstraint {
+        strictly: Some("]1.0,2.0[".into()),
+        ..Default::default()
+    };
+    assert_eq!(g.to_maven_version().as_deref(), Some("]1.0,2.0["));
+}

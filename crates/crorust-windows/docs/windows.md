@@ -24,12 +24,13 @@ flowchart TB
         Manifest["AppxManifest.xml<br/><i>Package identity & capabilities</i>"]
         PRI["resources.pri<br/><i>Optional experimental MRM PRI</i>"]
         Block["AppxBlockMap.xml<br/><i>64KB SHA-256 block hashing</i>"]
-        CT & Manifest & PRI & Exe --> Block
+        Manifest & PRI & Exe --> Block
     end
 
     subgraph Security["Authenticode Signing"]
         Auth["compute_authenticode_envelope<br/><i>PKCS#7 / CMS Envelope</i>"]
         Block --> Auth
+        CT -->|AXCT| Auth
         Cert --> Auth
         Auth --> P7X["AppxSignature.p7x"]
     end

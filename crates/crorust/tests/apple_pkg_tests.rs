@@ -842,3 +842,46 @@ fn test_xar_tampered_toc_and_tampered_payload_rejected() {
         "unexpected error: {err_payload:#}"
     );
 }
+
+#[test]
+fn test_yaa_rejects_parent_traversal_and_ancestor_symlink_copy() {
+    // 1. Parent traversal `../escape` must return Err, never silently skip.
+    let dir1 = tempdir().unwrap();
+    let trav_yaa = make_yaa_file_entry("../escape", b"evil");
+    let pkg1 = dir1.path().join("trav.pkg");
+    fs::write(&pkg1, make_xar_pkg(&trav_yaa)).unwrap();
+    let out1 = dir1.path().join("out1");
+    let err1 = crorust::toolchain::ApplePkgExtractor::extract_pkg(&pkg1, &out1)
+        .expect_err("YAA ../escape must be rejected");
+    assert!(
+        !dir1.path().join("escape").exists(),
+        "../escape must never be written outside destination: {err1:#}"
+    );
+
+    // 2. Ancestor symlink `sub -> ..` followed by `sub/escape.txt` must return Err.
+    let dir2 = tempdir().unwrap();
+    let mut sym_body = Vec::new();
+    sym_body.extend_from_slice(b"TYP1L");
+    sym_body.extend_from_slice(b"PATP");
+    sym_body.extend_from_slice(&(3u16).to_le_bytes());
+    sym_body.extend_from_slice(b"sub");
+    sym_body.extend_from_slice(b"LNKP");
+    sym_body.extend_from_slice(&(2u16).to_le_bytes());
+    sym_body.extend_from_slice(b"..");
+    let sym_hdr_len = (6 + sym_body.len()) as u16;
+    let mut yaa_stream = Vec::new();
+    yaa_stream.extend_from_slice(b"YAA1");
+    yaa_stream.extend_from_slice(&sym_hdr_len.to_le_bytes());
+    yaa_stream.extend_from_slice(&sym_body);
+    yaa_stream.extend_from_slice(&make_yaa_file_entry("sub/escape.txt", b"evil"));
+
+    let pkg2 = dir2.path().join("sym_anc.pkg");
+    fs::write(&pkg2, make_xar_pkg(&yaa_stream)).unwrap();
+    let out2 = dir2.path().join("out2");
+    let err2 = crorust::toolchain::ApplePkgExtractor::extract_pkg(&pkg2, &out2)
+        .expect_err("YAA write through escaping symlink ancestor must be rejected");
+    assert!(
+        !dir2.path().join("escape.txt").exists(),
+        "symlink ancestor write must never escape destination: {err2:#}"
+    );
+}

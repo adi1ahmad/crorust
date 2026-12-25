@@ -620,6 +620,7 @@ mod tests {
             version: WorkspaceInheritable::Value("1.2.3".to_string()),
             description: None,
             default_run: None,
+            autobins: None,
         }
     }
 

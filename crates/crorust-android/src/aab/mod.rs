@@ -6,10 +6,11 @@ use crate::package::apk_container::stream_file_into_zip_with_sha256;
 use crate::package::jar_sign::{
     generate_jar_signature_from_digests, is_jar_signature_file, JarSignOptions,
 };
-use crate::resources::ResourceSymbols;
+use crate::resources::{ResourceCatalogTable, ResourceSymbols};
 use anyhow::{Context, Result};
 use crorust_common::{
-    ArchiveEntryOptions, BoundaryZipArchive, IdentityKeypair, RasterResizer, TransformConstraint,
+    hash_file_streaming, ArchiveEntryOptions, BoundaryZipArchive, BuildWarning, IdentityKeypair,
+    PackageOutputDescriptor, RasterResizer, TransformConstraint,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -23,6 +24,7 @@ pub enum AabEntrySource {
 pub struct Aab {
     manifest: AndroidXmlManifestDescriptor,
     path: PathBuf,
+    icon_cache_dir: Option<PathBuf>,
     entries: BTreeMap<String, (AabEntrySource, ArchiveEntryOptions)>,
 }
 
@@ -31,8 +33,13 @@ impl Aab {
         Ok(Self {
             manifest,
             path,
+            icon_cache_dir: None,
             entries: BTreeMap::new(),
         })
+    }
+
+    pub fn set_icon_cache_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.icon_cache_dir = Some(dir.into());
     }
 
     pub fn add_bundle_config(&mut self) -> Result<()> {
@@ -68,17 +75,39 @@ impl Aab {
         icon: Option<&Path>,
         symbols: Option<&ResourceSymbols>,
     ) -> Result<()> {
+        self.add_resources_with_framework(icon, symbols, None, None)
+    }
+
+    pub fn add_resources_with_framework(
+        &mut self,
+        icon: Option<&Path>,
+        symbols: Option<&ResourceSymbols>,
+        framework_table: Option<&ResourceCatalogTable>,
+        theme: Option<&str>,
+    ) -> Result<()> {
         let has_icon = icon.is_some();
+        let mut manifest_changed = false;
         if has_icon && self.manifest.application.icon.is_none() {
             self.manifest.application.icon = Some("@mipmap/icon".to_string());
-            if self
+            manifest_changed = true;
+        }
+        if let Some(theme_name) = theme {
+            self.manifest.application.theme = Some(format!("@style/{theme_name}"));
+            manifest_changed = true;
+        }
+        if manifest_changed
+            && self
                 .entries
                 .contains_key("base/manifest/AndroidManifest.xml")
-            {
-                self.add_manifest_with_symbols(symbols)?;
-            }
+        {
+            self.add_manifest_with_symbols(symbols)?;
         }
-        let res_table_bytes = proto::encode_resource_table(&self.manifest, has_icon, symbols)?;
+        let res_table_bytes = proto::encode_resource_table_with_framework(
+            &self.manifest,
+            has_icon,
+            symbols,
+            framework_table,
+        )?;
         self.entries.insert(
             "base/resources.pb".to_string(),
             (
@@ -88,7 +117,11 @@ impl Aab {
         );
 
         if let Some(path) = icon {
-            let scaler = RasterResizer::open(path)?;
+            let mut scaler = RasterResizer::open(path)?;
+            if let Some(cache_dir) = &self.icon_cache_dir {
+                scaler.set_cache_dir(Some(cache_dir.clone()));
+            }
+            scaler.optimize();
             let pkg = self.manifest.package.as_deref().unwrap_or("app");
             let mipmap = crate::resources::compile_mipmap_resources(pkg, "icon")?;
             let variants: Vec<(String, u32)> = mipmap.variants().collect();
@@ -231,7 +264,15 @@ impl Aab {
         Ok(())
     }
 
-    pub fn finish(self, signer: Option<IdentityKeypair>) -> Result<()> {
+    pub fn finish(self, signer: Option<IdentityKeypair>) -> Result<PackageOutputDescriptor> {
+        let mut warnings = Vec::new();
+        if signer.is_none() {
+            warnings.push(BuildWarning {
+                code: "ANDROID_DEBUG_KEY_FALLBACK".to_string(),
+                message: "No production signing key configured; signed AAB with built-in CroRust debug identity.".to_string(),
+                remediation: Some("Pass `--pem` / `--keystore` or set `CRORUST_PEM` for release distribution.".to_string()),
+            });
+        }
         // Build into a sibling temporary archive and atomically publish it only after the
         // ZIP trailer (and JAR v1 signature entries) have been fully written. On failure the
         // guard removes the temporary file and any pre-existing final `.aab` remains intact.
@@ -311,7 +352,13 @@ impl Aab {
         })?;
         tmp_guard.disarm();
 
-        Ok(())
+        let (sha256, file_size_bytes) = hash_file_streaming(&self.path)?;
+        Ok(PackageOutputDescriptor {
+            path: self.path,
+            sha256,
+            file_size_bytes,
+            warnings,
+        })
     }
 }
 
@@ -398,7 +445,7 @@ mod tests {
         std::fs::write(&dex_file, b"dex\n035\0dummy_dex_bytecode")?;
         aab.add_dex(&dex_file, 0)?;
 
-        aab.finish(None)?;
+        let _desc = aab.finish(None)?;
 
         let file = File::open(&aab_path)?;
         let mut zip = ZipArchive::new(file)?;

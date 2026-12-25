@@ -37,6 +37,37 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Output of [`AndroidBytecodeCompiler::compile_for_packaging`].
+pub(crate) struct CompiledBytecodeOutput {
+    pub dex_paths: Vec<PathBuf>,
+    pub resource_symbols: Option<crorust_android::ResourceSymbols>,
+    pub resource_tree_ir: Option<crorust_android::ResourceTreeIr>,
+}
+
+/// Extracts the 1-based numeric index from a DEX filename (`classes.dex` -> 1, `classes2.dex` -> 2,
+/// `classes10.dex` -> 10) so multi-dex files sort numerically rather than lexicographically.
+fn dex_file_index(path: &Path) -> u32 {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if stem == "classes" {
+        1
+    } else if let Some(rest) = stem.strip_prefix("classes") {
+        rest.parse::<u32>().unwrap_or(u32::MAX)
+    } else {
+        u32::MAX
+    }
+}
+
+fn sort_dex_paths(paths: &mut [PathBuf]) {
+    paths.sort_by(|a, b| {
+        dex_file_index(a)
+            .cmp(&dex_file_index(b))
+            .then_with(|| a.cmp(b))
+    });
+}
+
 #[derive(Debug, Clone)]
 pub struct DesugarTools {
     pub desugar_json: PathBuf,
@@ -65,11 +96,12 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         })
     }
 
-    pub fn compile(
+    pub(crate) fn compile_for_packaging(
         &self,
         config: &AndroidPlatformConfig,
         artifacts: &ResolvedArtifacts,
-    ) -> Result<(Vec<PathBuf>, Option<crorust_android::ResourceSymbols>)> {
+        need_symbols_on_hit: bool,
+    ) -> Result<CompiledBytecodeOutput> {
         let pkg_root = self.env.cargo_session().package_root_path();
         let app_res_dir = pkg_root.join("res");
         let root_package = config.manifest.package.as_deref().unwrap_or("app");
@@ -83,9 +115,9 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         });
         let mut r_concat = String::new();
         for (_pkg, r_txt) in sorted_r_txt {
-            if let Ok(content) = std::fs::read_to_string(r_txt) {
-                r_concat.push_str(&content);
-            }
+            let content = std::fs::read_to_string(r_txt)
+                .with_context(|| format!("Failed reading R.txt at `{}`", r_txt.display()))?;
+            r_concat.push_str(&content);
         }
         let stamp = crate::packaging::android::compute_android_bytecode_stamp(self.env, &r_concat)?;
         let current_fp = stamp.fingerprint()?;
@@ -101,23 +133,28 @@ impl<'a> AndroidBytecodeCompiler<'a> {
                             cached_dex.push(path);
                         }
                     }
-                    cached_dex.sort();
+                    sort_dex_paths(&mut cached_dex);
                     if !cached_dex.is_empty() {
-                        let symbols = if has_resources {
-                            Some(build_resource_symbols(
+                        let (symbols, tree_ir) = if has_resources && need_symbols_on_hit {
+                            let (syms, tree) = build_resource_symbols_with_tree(
                                 artifacts,
                                 &app_res_dir,
                                 root_package,
-                            )?)
+                            )?;
+                            (Some(syms), tree)
                         } else {
-                            None
+                            (None, None)
                         };
                         tracing::debug!(
                             "AndroidBytecodeCompiler cache hit ({}); reusing {} DEX file(s)",
                             &current_fp[..8],
                             cached_dex.len()
                         );
-                        return Ok((cached_dex, symbols));
+                        return Ok(CompiledBytecodeOutput {
+                            dex_paths: cached_dex,
+                            resource_symbols: symbols,
+                            resource_tree_ir: tree_ir,
+                        });
                     }
                 }
             }
@@ -133,14 +170,15 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         }
         std::fs::create_dir_all(&self.dex_out_dir)?;
 
-        let symbols = if has_resources {
-            Some(self.generate_and_compile_r_classes_with_res(
+        let (symbols, tree_ir) = if has_resources {
+            let (syms, tree) = self.generate_and_compile_r_classes_with_tree(
                 artifacts,
                 &app_res_dir,
                 root_package,
-            )?)
+            )?;
+            (Some(syms), tree)
         } else {
-            None
+            (None, None)
         };
 
         let kotlin_src_dirs = self.env.android_kotlin_source_dirs();
@@ -152,25 +190,27 @@ impl<'a> AndroidBytecodeCompiler<'a> {
 
         let dex_files = self.compile_dex(config, artifacts)?;
         let _ = std::fs::write(&stamp_file, &current_fp);
-        Ok((dex_files, symbols))
+        Ok(CompiledBytecodeOutput {
+            dex_paths: dex_files,
+            resource_symbols: symbols,
+            resource_tree_ir: tree_ir,
+        })
     }
 
-    pub fn generate_and_compile_r_classes(
-        &self,
-        artifacts: &ResolvedArtifacts,
-        root_package: &str,
-    ) -> Result<crorust_android::ResourceSymbols> {
-        let app_res_dir = self.env.cargo_session().package_root_path().join("res");
-        self.generate_and_compile_r_classes_with_res(artifacts, &app_res_dir, root_package)
-    }
-
-    pub fn generate_and_compile_r_classes_with_res(
+    fn generate_and_compile_r_classes_with_tree(
         &self,
         artifacts: &ResolvedArtifacts,
         app_res_dir: &Path,
         root_package: &str,
-    ) -> Result<crorust_android::ResourceSymbols> {
-        let table_ir = build_merged_resource_table(artifacts, app_res_dir, root_package)?;
+    ) -> Result<(
+        crorust_android::ResourceSymbols,
+        Option<crorust_android::ResourceTreeIr>,
+    )> {
+        let (table_ir, tree_ir) =
+            match build_merged_resource_table(artifacts, app_res_dir, root_package)? {
+                Some((table, tree)) => (Some(table), Some(tree)),
+                None => (None, None),
+            };
         let mut generator = RClassGenerator::parse(&artifacts.r_txt_files)?;
         if let Some(ref ir) = table_ir {
             generator.merge_resource_table_ir(ir, root_package);
@@ -180,7 +220,7 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         generator.emit_bytecode(&self.classes_out_dir, root_package)?;
         tracing::info!("Synthesized R.class bytecode in pure Rust (bypassing javac)");
 
-        Ok(symbols)
+        Ok((symbols, tree_ir))
     }
 
     fn locate_jdk(&self) -> Result<PathBuf> {
@@ -460,7 +500,7 @@ impl<'a> AndroidBytecodeCompiler<'a> {
 
         let mut cmd = if use_r8_jar {
             let java_bin = self.locate_java_executable()?;
-            let mut c = Command::new(&java_bin);
+            let mut c = crorust_common::create_platform_command(&java_bin);
             self.synthesize_java_env(&mut c)?;
             c.arg("-Xmx2G");
             c.arg("-cp").arg(&r8_jar).arg("com.android.tools.r8.D8");
@@ -517,6 +557,7 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         // without stripping quotes or unescaping backslashes, so write tokens
         // verbatim rather than using JVM/javac @argfile quoting.
         let d8_argfile = self.env.target_platform_dir().join("d8.args");
+        let _d8_argfile_guard = crorust_common::TempPathGuard::new(d8_argfile.clone());
         let mut d8_argfile_contents = String::new();
         for tok in &d8_args {
             anyhow::ensure!(
@@ -539,9 +580,10 @@ impl<'a> AndroidBytecodeCompiler<'a> {
                 let _ = std::fs::remove_dir_all(&desugar_temp);
             }
             std::fs::create_dir_all(&desugar_temp)?;
+            let _desugar_temp_guard = crorust_common::TempPathGuard::new(desugar_temp.clone());
 
             let java_bin = self.locate_java_executable()?;
-            let mut l8_cmd = Command::new(&java_bin);
+            let mut l8_cmd = crorust_common::create_platform_command(&java_bin);
             self.synthesize_java_env(&mut l8_cmd)?;
             l8_cmd.arg("-Xmx2G");
             l8_cmd
@@ -576,11 +618,15 @@ impl<'a> AndroidBytecodeCompiler<'a> {
                     desugar_entries.push(path);
                 }
             }
-            desugar_entries.sort();
+            sort_dex_paths(&mut desugar_entries);
 
             for desugar_dex in desugar_entries {
                 existing_dex_count += 1;
-                let target_name = format!("classes{}.dex", existing_dex_count);
+                let target_name = if existing_dex_count == 1 {
+                    "classes.dex".to_string()
+                } else {
+                    format!("classes{}.dex", existing_dex_count)
+                };
                 std::fs::copy(&desugar_dex, self.dex_out_dir.join(target_name))?;
             }
         }
@@ -593,7 +639,7 @@ impl<'a> AndroidBytecodeCompiler<'a> {
                 dex_files.push(path);
             }
         }
-        dex_files.sort();
+        sort_dex_paths(&mut dex_files);
 
         anyhow::ensure!(
             !dex_files.is_empty(),
@@ -660,7 +706,12 @@ pub(crate) fn build_merged_resource_table(
     artifacts: &ResolvedArtifacts,
     app_res_dir: &Path,
     root_package: &str,
-) -> Result<Option<crorust_android::ResourceTableIr>> {
+) -> Result<
+    Option<(
+        crorust_android::ResourceTableIr,
+        crorust_android::ResourceTreeIr,
+    )>,
+> {
     let mut pkg_res_dirs: Vec<(String, PathBuf)> = Vec::new();
     for res_dir in &artifacts.res_dirs {
         let parent = res_dir.parent();
@@ -724,22 +775,40 @@ pub(crate) fn build_merged_resource_table(
         }
     }
 
-    Ok(Some(ir))
+    Ok(Some((ir, tree)))
 }
 
 /// Reconstructs `ResourceSymbols` (including full merged `ResourceTableIr`) from `R.txt` files
 /// and `res/` directories — used on `.dex_stamp` cache hits so cached builds never lose `values.xml`.
+#[cfg(test)]
 pub(crate) fn build_resource_symbols(
     artifacts: &ResolvedArtifacts,
     app_res_dir: &Path,
     root_package: &str,
 ) -> Result<crorust_android::ResourceSymbols> {
-    let table_ir = build_merged_resource_table(artifacts, app_res_dir, root_package)?;
+    let (symbols, _) = build_resource_symbols_with_tree(artifacts, app_res_dir, root_package)?;
+    Ok(symbols)
+}
+
+pub(crate) fn build_resource_symbols_with_tree(
+    artifacts: &ResolvedArtifacts,
+    app_res_dir: &Path,
+    root_package: &str,
+) -> Result<(
+    crorust_android::ResourceSymbols,
+    Option<crorust_android::ResourceTreeIr>,
+)> {
+    let (table_ir, tree_ir) =
+        match build_merged_resource_table(artifacts, app_res_dir, root_package)? {
+            Some((table, tree)) => (Some(table), Some(tree)),
+            None => (None, None),
+        };
     let mut generator = RClassGenerator::parse(&artifacts.r_txt_files)?;
     if let Some(ref ir) = table_ir {
         generator.merge_resource_table_ir(ir, root_package);
     }
-    generator.export_resource_symbols_with_ir(table_ir)
+    let symbols = generator.export_resource_symbols_with_ir(table_ir)?;
+    Ok((symbols, tree_ir))
 }
 
 /// Combines manifest dependencies with the contents of `crorust-mvn.lock` (when present)

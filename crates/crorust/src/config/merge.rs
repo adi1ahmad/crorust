@@ -181,6 +181,7 @@ fn merge_android(dst: &mut AndroidPlatformConfig, incoming: AndroidPlatformConfi
             enabled,
             version,
             distribution_url,
+            distribution_sha256,
             jvm_args,
         } = incoming_gradle;
         if enabled.is_some() {
@@ -191,6 +192,9 @@ fn merge_android(dst: &mut AndroidPlatformConfig, incoming: AndroidPlatformConfi
         }
         if distribution_url.is_some() {
             target.distribution_url = distribution_url;
+        }
+        if distribution_sha256.is_some() {
+            target.distribution_sha256 = distribution_sha256;
         }
         if jvm_args.is_some() {
             target.jvm_args = jvm_args;
@@ -309,6 +313,7 @@ fn merge_ios(dst: &mut IosPlatformConfig, incoming: IosPlatformConfig) {
         simulator,
         assets_car,
         info,
+        entitlements,
     } = incoming;
 
     if sdk.is_some() {
@@ -330,6 +335,11 @@ fn merge_ios(dst: &mut IosPlatformConfig, incoming: IosPlatformConfig) {
         dst.assets_car = assets_car;
     }
     dst.info.merge(info);
+    match (&mut dst.entitlements, entitlements) {
+        (Some(existing), Some(inc)) => merge_macos_entitlements(existing, inc),
+        (None, Some(inc)) => dst.entitlements = Some(inc),
+        (_, None) => {}
+    }
 }
 
 fn merge_macos_entitlements(

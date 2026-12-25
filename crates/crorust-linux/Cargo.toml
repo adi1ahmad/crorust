@@ -24,8 +24,12 @@ workspace = true
 anyhow.workspace = true
 backhand.workspace = true
 base64.workspace = true
-crorust-common = { workspace = true, features = ["crypto", "elf"] }
+crorust-common = { workspace = true, default-features = false, features = ["crypto", "elf", "lock"] }
+crorust-path-policy.workspace = true
+dunce.workspace = true
+hex.workspace = true
 serde.workspace = true
+tracing.workspace = true
 walkdir.workspace = true
 which.workspace = true
 

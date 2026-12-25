@@ -87,7 +87,8 @@ fn test_pubgrub_diamond_dependency_resolution() -> Result<()> {
         write_pom_and_jar(cache, "com.example", "common", ver, &[])?;
     }
 
-    let mut client = RepositoryClient::new(cache.to_path_buf(), OfflineFixtureDownloader)?;
+    let mut client =
+        RepositoryClient::new(cache.to_path_buf(), OfflineFixtureDownloader)?.with_offline(true);
     client.add_default_repositories();
 
     let pkg_root = MavenCoordinates::new("com.example", "root");
@@ -178,7 +179,8 @@ fn test_aar_resolution_with_and_without_classes_jar() -> Result<()> {
         false,
     )?;
 
-    let mut client = RepositoryClient::new(cache.to_path_buf(), OfflineFixtureDownloader)?;
+    let mut client =
+        RepositoryClient::new(cache.to_path_buf(), OfflineFixtureDownloader)?.with_offline(true);
     client.add_default_repositories();
 
     let root_pkg = MavenCoordinates::new("com.example", "app");
@@ -202,7 +204,7 @@ fn test_aar_resolution_with_and_without_classes_jar() -> Result<()> {
     assert!(file_names.contains(&"androidx.appcompat-appcompat-1.6.1.aar".to_string()));
     assert!(file_names.contains(&"androidx.lifecycle-lifecycle-runtime-ktx-2.11.0.aar".to_string()));
 
-    assert!(cache
+    assert!(!cache
         .join("androidx.appcompat-appcompat-1.6.1.jar")
         .exists());
 
@@ -232,6 +234,9 @@ impl Download for MockBatchDownloader {
                 crorust_common::ArchiveEntryOptions::Unaligned,
                 b"Mock Dalvik Bytecode",
             )?;
+        } else if url.ends_with("maven-metadata.xml") {
+            let meta_xml = "<metadata><groupId>test</groupId><artifactId>lib</artifactId><versioning><release>1.0.0</release><versions><version>1.0.0</version></versions></versioning></metadata>";
+            std::fs::write(dest, meta_xml)?;
         } else {
             std::fs::write(dest, b"Mock jar bytes")?;
         }
@@ -276,21 +281,17 @@ fn test_parallel_batch_artifact_download_and_aar_jar_extraction() -> Result<()> 
         "Must resolve at least one artifact"
     );
 
-    // Verify AAR artifact was retrieved
+    // Verify AAR artifact was retrieved without colliding `<coord>.jar` extraction
     let expected_aar = cache_dir.join("test-lib-1.0.0.aar");
     assert!(
         expected_aar.exists(),
         "AAR file must exist in cache directory"
     );
-
-    // Verify embedded classes.jar was extracted in parallel
-    let expected_classes_jar = cache_dir.join("test-lib-1.0.0.jar");
+    let colliding_jar = cache_dir.join("test-lib-1.0.0.jar");
     assert!(
-        expected_classes_jar.exists(),
-        "Embedded classes.jar must be extracted from AAR"
+        !colliding_jar.exists(),
+        "AAR resolution must not write a colliding `<group>-<name>-<ver>.jar` file"
     );
-    let extracted_content = std::fs::read_to_string(&expected_classes_jar)?;
-    assert_eq!(extracted_content, "Mock Dalvik Bytecode");
 
     Ok(())
 }
@@ -2039,7 +2040,7 @@ fn test_materialize_locked_falls_back_across_repositories_and_rejects_empty_sha2
     client.add_repository(repo0);
     client.add_repository(repo1);
 
-    let lockfile = MavenLockfile {
+    let lockfile = crorust_mvn::MavenLockfile {
         version: MAVEN_LOCKFILE_VERSION,
         root_fingerprint: "fp".to_string(),
         artifacts: vec![
@@ -2614,5 +2615,123 @@ fn test_snapshot_metadata_resolves_timestamped_artifact() -> Result<()> {
         Some("https://repo.example.test/com/acme/snap/1.0.0-SNAPSHOT/snap-1.0.0-20260101.120000-7.jar")
     );
     assert_eq!(std::fs::read(&res[0].path)?, b"PK_SNAP_TS");
+    Ok(())
+}
+
+#[test]
+fn test_materialize_locked_rejects_unconfigured_repo_url() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut client = RepositoryClient::new(
+        tmp.path().to_path_buf(),
+        InMemoryMavenRepo {
+            files: std::collections::HashMap::new(),
+        },
+    )?;
+    client.add_repository("https://trusted.example.test/maven2");
+
+    let lockfile = crorust_mvn::MavenLockfile {
+        version: crorust_mvn::MAVEN_LOCKFILE_VERSION,
+        root_fingerprint: "fp".to_string(),
+        artifacts: vec![crorust_mvn::LockedMavenArtifact {
+            group: "com.acme".to_string(),
+            name: "lib".to_string(),
+            version: "1.0.0".to_string(),
+            packaging: "jar".to_string(),
+            classifier: None,
+            scope: "compile".to_string(),
+            sha256: "a".repeat(64),
+            url: Some("https://evil.example.net/com/acme/lib/1.0.0/lib-1.0.0.jar".to_string()),
+            topo_order: Some(0),
+        }],
+    };
+
+    let err = client
+        .materialize_locked(&lockfile)
+        .expect_err("unconfigured lockfile host must be rejected");
+    assert!(
+        format!("{err:#}").contains("does not match any configured Maven repository"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_snapshot_refresh_overwrites_cached_pom() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    struct MutableRepo {
+        pom_body: Arc<Mutex<String>>,
+    }
+    impl Download for MutableRepo {
+        fn download(&self, url: &str, dest: &Path) -> Result<()> {
+            if let Some(p) = dest.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            if url.ends_with(".pom") {
+                std::fs::write(dest, self.pom_body.lock().unwrap().as_bytes())?;
+                Ok(())
+            } else if url.ends_with("maven-metadata.xml") {
+                std::fs::write(
+                    dest,
+                    "<metadata><groupId>com.acme</groupId><artifactId>snap</artifactId><versioning><versions><version>1.0.0-SNAPSHOT</version></versions></versioning></metadata>",
+                )?;
+                Ok(())
+            } else if url.ends_with(".jar") {
+                std::fs::write(dest, b"PK_SNAP_JAR")?;
+                Ok(())
+            } else {
+                anyhow::bail!("404: {url}")
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let pom_body = Arc::new(Mutex::new(
+        "<project><groupId>com.acme</groupId><artifactId>snap</artifactId><version>1.0.0-SNAPSHOT</version><properties><tag>v1</tag></properties></project>".to_string(),
+    ));
+    let mut client = RepositoryClient::new(
+        tmp.path().to_path_buf(),
+        MutableRepo {
+            pom_body: pom_body.clone(),
+        },
+    )?
+    .with_refresh_dependencies(true);
+    client.add_repository("https://repo.example.test/maven2");
+
+    let coord = MavenCoordinates::new("com.acme", "snap");
+    let ver = SemverVersion::from_str("1.0.0-SNAPSHOT")?;
+    let root = MavenCoordinates::new("com.app", "root");
+    let root_ver = SemverVersion::from_str("1.0.0")?;
+    client.add_package(
+        root.clone(),
+        root_ver.clone(),
+        vec![DependencyRequirement::from_str(
+            "com.acme:snap:[1.0.0-SNAPSHOT]",
+        )?],
+    )?;
+
+    let _ = client.resolve_detailed(root.clone(), root_ver.clone())?;
+    let cached_pom = tmp.path().join("com.acme-snap-1.0.0-SNAPSHOT.pom");
+    assert!(std::fs::read_to_string(&cached_pom)?.contains("<tag>v1</tag>"));
+
+    *pom_body.lock().unwrap() =
+        "<project><groupId>com.acme</groupId><artifactId>snap</artifactId><version>1.0.0-SNAPSHOT</version><properties><tag>v2</tag></properties></project>".to_string();
+    let mut client2 = RepositoryClient::new(
+        tmp.path().to_path_buf(),
+        MutableRepo {
+            pom_body: pom_body.clone(),
+        },
+    )?
+    .with_refresh_dependencies(true);
+    client2.add_repository("https://repo.example.test/maven2");
+    client2.add_package(
+        root.clone(),
+        root_ver.clone(),
+        vec![DependencyRequirement::from_str(
+            "com.acme:snap:[1.0.0-SNAPSHOT]",
+        )?],
+    )?;
+    let _ = client2.resolve_detailed(root, root_ver)?;
+    assert!(std::fs::read_to_string(&cached_pom)?.contains("<tag>v2</tag>"));
+    let _ = (coord, ver);
     Ok(())
 }

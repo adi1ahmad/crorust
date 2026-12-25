@@ -431,21 +431,31 @@ fn verify_apk_signature_detailed_reader<R: Read + Seek>(
                 );
             }
         }
+        for v30_signer in &v30.signers {
+            let accounted = v31.signers.iter().any(|v31_s| {
+                v31_s.leaf_cert_der == v30_signer.leaf_cert_der
+                    || v31_s.lineage.as_ref().is_some_and(|lin| {
+                        lin.nodes
+                            .iter()
+                            .any(|node| node.cert_der == v30_signer.leaf_cert_der)
+                    })
+            });
+            anyhow::ensure!(
+                accounted,
+                "APK contains an extra v3.0 signer certificate not accounted for in APK v3.1 continuity"
+            );
+        }
     }
 
     // 4. If v1 JAR signature metadata is present, verify its integrity, X-Android-APK-Signed
     //    downgrade protection, and signer identity continuity.
     let raw_reader = reader.into_inner();
     raw_reader.seek(SeekFrom::Start(0))?;
-    let has_v1 = zip::ZipArchive::new(&mut *raw_reader)
-        .ok()
-        .map(|a| {
-            a.file_names().any(|name| {
-                name.map(|n| n.eq_ignore_ascii_case("META-INF/MANIFEST.MF"))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false);
+    let archive = zip::ZipArchive::new(&mut *raw_reader)
+        .context("Failed parsing APK ZIP while checking v1 JAR signatures")?;
+    let has_v1 = archive
+        .file_names()
+        .any(|name| name.is_ok_and(|n| crate::package::jar_sign::is_jar_signature_file(&n)));
     if has_v1 {
         raw_reader.seek(SeekFrom::Start(0))?;
         verify_v1_continuity_reader(raw_reader, v2_res.as_ref(), v30_res.as_ref())?;
@@ -522,6 +532,16 @@ fn verify_v1_continuity_reader<R: Read + Seek>(
             matches_ancestor,
             "APK v1 signer certificate does not match APK v2/v3 ancestor signer certificate"
         );
+    }
+    if let Some(v2) = v2_res {
+        for v2_signer in &v2.signers {
+            anyhow::ensure!(
+                all_v1
+                    .iter()
+                    .any(|v1| v1.certificate_der.as_slice() == v2_signer.leaf_cert_der.as_slice()),
+                "APK v2 signer certificate is not represented in v1 JAR signers"
+            );
+        }
     }
     Ok(())
 }

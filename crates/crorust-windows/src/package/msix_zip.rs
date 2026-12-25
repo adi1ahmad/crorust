@@ -44,7 +44,7 @@ struct CentralDirRecord {
 /// Minimal, deterministic PKZIP writer for MSIX packages.
 ///
 /// Guarantees exact Local File Header sizes (`30 + name.len()`, zero extra fields)
-/// and supports writing pre-deflated `Z_SYNC_FLUSH` 64 KiB block streams required by
+/// and supports writing pre-deflated `Z_FULL_FLUSH` 64 KiB block streams required by
 /// Windows `AppxBlockMap.xml`.
 pub struct MsixZipWriter {
     file: BufWriter<File>,
@@ -148,7 +148,7 @@ impl MsixZipWriter {
         }
     }
 
-    /// Writes a pre-encoded entry (either raw Deflate with `Z_SYNC_FLUSH` or Stored)
+    /// Writes a pre-encoded entry (either raw Deflate with `Z_FULL_FLUSH` or Stored)
     /// and returns the exact `LfhSize` (`30 + name.len()`).
     pub fn write_raw_entry(
         &mut self,
@@ -235,7 +235,7 @@ impl MsixZipWriter {
     }
 
     /// Streams an entry directly from `reader` into the MSIX ZIP in 64 KiB chunks,
-    /// computing CRC32, block hashes, and optional `Z_SYNC_FLUSH` deflation on the fly
+    /// computing CRC32, block hashes, and optional `Z_FULL_FLUSH` deflation on the fly
     /// without buffering the entire file in RAM. Patches the Local File Header in place
     /// after streaming completes.
     pub fn write_streamed_entry<R: std::io::Read>(
@@ -483,25 +483,41 @@ impl MsixZipWriter {
             }
         } else {
             // Flush buffered writes before reading back the underlying File directly.
+            // Feed both SHA-256 and SHA-384 so `axpc_dirty` clears and `finish_into_file_with_digest`
+            // never performs a second full-file disk read.
             self.file.flush()?;
-            let inner = self.file.get_mut();
-            let payload_end = inner.stream_position()?;
-            inner.seek(SeekFrom::Start(0))?;
-            let mut reader = BufReader::with_capacity(128 * 1024, (&mut *inner).take(payload_end));
-            let axpc = match algorithm {
+            let payload_end = {
+                let inner = self.file.get_mut();
+                let payload_end = inner.stream_position()?;
+                inner.seek(SeekFrom::Start(0))?;
+                let mut reader =
+                    BufReader::with_capacity(128 * 1024, (&mut *inner).take(payload_end));
+                let mut sha256 = Sha256::new();
+                let mut sha384 = Sha384::new();
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = std::io::Read::read(&mut reader, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    sha256.update(&buf[..n]);
+                    sha384.update(&buf[..n]);
+                }
+                inner.seek(SeekFrom::Start(payload_end))?;
+                self.axpc_sha256 = sha256;
+                self.axpc_sha384 = sha384;
+                self.axpc_dirty = false;
+                payload_end
+            };
+            let _ = payload_end;
+            match algorithm {
                 super::block_map::MsixDigestAlgorithm::Sha256 => {
-                    let mut hasher = Sha256::new();
-                    std::io::copy(&mut reader, &mut hasher)?;
-                    hasher.finalize().to_vec()
+                    self.axpc_sha256.clone().finalize().to_vec()
                 }
                 super::block_map::MsixDigestAlgorithm::Sha384 => {
-                    let mut hasher = Sha384::new();
-                    std::io::copy(&mut reader, &mut hasher)?;
-                    hasher.finalize().to_vec()
+                    self.axpc_sha384.clone().finalize().to_vec()
                 }
-            };
-            inner.seek(SeekFrom::Start(payload_end))?;
-            axpc
+            }
         };
 
         let payload_end = self.file.stream_position()?;
@@ -563,7 +579,14 @@ impl MsixZipWriter {
             file.seek(SeekFrom::Start(0))?;
             let mut reader = BufReader::with_capacity(128 * 1024, &mut file);
             let mut hasher = sha2::Sha256::new();
-            std::io::copy(&mut reader, &mut hasher)?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = std::io::Read::read(&mut reader, &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
             encode_hex_lower(&hasher.finalize())
         };
 

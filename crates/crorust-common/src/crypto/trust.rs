@@ -160,7 +160,6 @@ pub fn verify_x509_chain(
             intermediates: &[(Certificate, Vec<u8>)],
             visited_hashes: &mut HashSet<[u8; 32]>,
             visits: &mut usize,
-            allow_legacy_sha1_sig: bool,
             diagnostics: &mut Vec<String>,
         ) -> Result<bool> {
             if chain.len() > MAX_CHAIN_DEPTH || *visits >= MAX_VISITS {
@@ -180,7 +179,7 @@ pub fn verify_x509_chain(
                         &current_cert,
                         &current_der,
                         root_cert,
-                        allow_legacy_sha1_sig,
+                        false,
                         diagnostics,
                     )
                     .is_ok()
@@ -204,7 +203,7 @@ pub fn verify_x509_chain(
                         &current_cert,
                         &current_der,
                         inter_cert,
-                        allow_legacy_sha1_sig,
+                        false,
                         diagnostics,
                     )
                     .is_ok()
@@ -217,12 +216,12 @@ pub fn verify_x509_chain(
                         intermediates,
                         visited_hashes,
                         visits,
-                        allow_legacy_sha1_sig,
                         diagnostics,
                     )? {
                         return Ok(true);
                     }
                     chain.pop();
+                    visited_hashes.remove(&inter_hash);
                 }
             }
 
@@ -235,7 +234,6 @@ pub fn verify_x509_chain(
             &intermediates,
             &mut visited_hashes,
             &mut visits,
-            allow_legacy_sha1_sig,
             &mut diagnostics,
         )? {
             let (current_cert, _) = chain.last().unwrap();
@@ -380,11 +378,11 @@ pub fn verify_x509_chain(
 fn parse_pem_or_der_certs(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     if let Ok(text) = std::str::from_utf8(bytes) {
         if text.contains("-----BEGIN CERTIFICATE-----") {
-            let certs: Vec<Vec<u8>> = pem::parse_many(text)
+            let certs: Vec<Vec<u8>> = super::decode_pem_blocks(text)
                 .context("Failed parsing PEM root certificates")?
                 .into_iter()
-                .filter(|b| b.tag() == "CERTIFICATE")
-                .map(|b| b.contents().to_vec())
+                .filter(|(tag, _)| tag == "CERTIFICATE")
+                .map(|(_, contents)| contents)
                 .collect();
             return Ok(certs);
         }
@@ -455,7 +453,7 @@ fn verify_cert_signature(
     cert: &Certificate,
     cert_der: &[u8],
     issuer: &Certificate,
-    allow_legacy_sha1_sig: bool,
+    allow_legacy_sha1_root_only: bool,
     diagnostics: &mut Vec<String>,
 ) -> Result<()> {
     anyhow::ensure!(
@@ -481,11 +479,11 @@ fn verify_cert_signature(
         .as_raw_slice();
 
     if sig_oid == OID_SHA1_WITH_RSA {
-        if !allow_legacy_sha1_sig {
+        if !allow_legacy_sha1_root_only {
             bail!("Rejected weak SHA-1-with-RSA X.509 signature");
         }
         diagnostics.push(format!(
-            "Legacy SHA-1 signature accepted on X.509 certificate '{}'",
+            "Legacy SHA-1 signature accepted on X.509 root anchor '{}'",
             format_x509_name_rfc4514(&cert.tbs_certificate.subject)
         ));
         ring::signature::UnparsedPublicKey::new(
@@ -517,6 +515,14 @@ fn verify_cert_signature(
                 (OID_SECP256R1, OID_ECDSA_WITH_SHA384) => &ring::signature::ECDSA_P256_SHA384_ASN1,
                 (OID_SECP384R1, OID_ECDSA_WITH_SHA256) => &ring::signature::ECDSA_P384_SHA256_ASN1,
                 (OID_SECP384R1, OID_ECDSA_WITH_SHA384) => &ring::signature::ECDSA_P384_SHA384_ASN1,
+                (OID_SECP384R1, OID_ECDSA_WITH_SHA512) => {
+                    return IdentityKeypair::verify_with_algorithm(
+                        &issuer_spki_der,
+                        SigningKeyAlgorithm::EcdsaP384Sha512,
+                        tbs_der,
+                        sig_bytes,
+                    );
+                }
                 _ => bail!(
                     "Unsupported ECDSA (curve, hash) combination: curve={issuer_curve_oid:?}, sig={sig_oid:?}"
                 ),
@@ -787,7 +793,7 @@ mod tests {
             &[bc_ca],
             &root_key,
         )?;
-        let root_pem = pem::encode(&pem::Pem::new("CERTIFICATE", root_der)).into_bytes();
+        let root_pem = super::super::encode_pem_block("CERTIFICATE", &root_der).into_bytes();
 
         let err = verify_x509_chain(
             debug_cert,
@@ -860,7 +866,7 @@ mod tests {
             &root_key,
         )?;
 
-        let root_pem = pem::encode(&pem::Pem::new("CERTIFICATE", root_der)).into_bytes();
+        let root_pem = super::super::encode_pem_block("CERTIFICATE", &root_der).into_bytes();
         let check_time = UNIX_EPOCH + Duration::from_secs(1_750_000_000); // 2025
 
         verify_x509_chain(
@@ -936,7 +942,7 @@ mod tests {
             ],
             &root_key,
         )?;
-        let root_pem = pem::encode(&pem::Pem::new("CERTIFICATE", root_der)).into_bytes();
+        let root_pem = super::super::encode_pem_block("CERTIFICATE", &root_der).into_bytes();
         let check_time = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
         let ku_leaf = encode_extension(OID_EXT_KEY_USAGE, true, &[0x03, 0x02, 0x07, 0x80])?;
         let eku_cs = encode_extension(
@@ -1138,6 +1144,106 @@ mod tests {
             false,
         )?;
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_x509_chain_backtracks_diamond_cross_signed_graph() -> Result<()> {
+        let (root_key, root_spki) = generate_p256_pkcs8_and_spki()?;
+        let (untrusted_key, _) = generate_p256_pkcs8_and_spki()?;
+        let (inter_a_key, inter_a_spki) = generate_p256_pkcs8_and_spki()?;
+        let (inter_b_key, inter_b_spki) = generate_p256_pkcs8_and_spki()?;
+        let (_, leaf_spki) = generate_p256_pkcs8_and_spki()?;
+
+        let root_name = encode_x509_name_cn("Diamond Trusted Root")?;
+        let untrusted_name = encode_x509_name_cn("Diamond Untrusted Root")?;
+        let inter_a_name = encode_x509_name_cn("Diamond Inter A")?;
+        let inter_b_name = encode_x509_name_cn("Diamond Inter B")?;
+        let leaf_name = encode_x509_name_cn("Diamond Leaf")?;
+
+        let ca_exts = vec![
+            encode_extension(
+                OID_EXT_BASIC_CONSTRAINTS,
+                true,
+                &[0x30, 0x03, 0x01, 0x01, 0xFF],
+            )?,
+            encode_extension(OID_EXT_KEY_USAGE, true, &[0x03, 0x02, 0x01, 0x06])?,
+        ];
+        let ku_leaf = encode_extension(OID_EXT_KEY_USAGE, true, &[0x03, 0x02, 0x07, 0x80])?;
+        let eku_cs = encode_extension(
+            OID_EXT_EXTENDED_KEY_USAGE,
+            false,
+            &encode_der_tlv(0x30, &encode_oid_der(OID_EKU_CODE_SIGNING)?),
+        )?;
+
+        let root_der = build_signed_x509_cert(
+            1,
+            &root_name,
+            &root_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &root_spki,
+            &ca_exts,
+            &root_key,
+        )?;
+        let root_pem = super::super::encode_pem_block("CERTIFICATE", &root_der).into_bytes();
+
+        // Shared Inter B signed by Untrusted Root (dead-end path 1) AND by Trusted Root (valid path 2)
+        let inter_b_untrusted = build_signed_x509_cert(
+            2,
+            &untrusted_name,
+            &inter_b_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &inter_b_spki,
+            &ca_exts,
+            &untrusted_key,
+        )?;
+        let inter_b_trusted = build_signed_x509_cert(
+            3,
+            &root_name,
+            &inter_b_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &inter_b_spki,
+            &ca_exts,
+            &root_key,
+        )?;
+        // Inter A1 (dead-end via inter_b_untrusted) and Inter A2 (valid via inter_b_trusted)
+        let inter_a_via_dead_end = build_signed_x509_cert(
+            4,
+            &inter_b_name,
+            &inter_a_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &inter_a_spki,
+            &ca_exts,
+            &inter_b_key,
+        )?;
+        let leaf = build_signed_x509_cert(
+            5,
+            &inter_a_name,
+            &leaf_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &leaf_spki,
+            &[ku_leaf, eku_cs],
+            &inter_a_key,
+        )?;
+
+        let check_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+        // `inter_b_untrusted` is listed first so DFS visits `inter_a_via_dead_end -> inter_b_untrusted`
+        // (fails), backtracks `visited_hashes`, and still explores `inter_b_trusted -> root`!
+        let diagnostics = verify_x509_chain(
+            &leaf,
+            &[inter_a_via_dead_end, inter_b_untrusted, inter_b_trusted],
+            &[root_pem],
+            Some(OID_EKU_CODE_SIGNING),
+            Some(check_time),
+            Duration::from_secs(60),
+            false,
+        )?;
+        assert!(diagnostics.is_empty());
         Ok(())
     }
 }

@@ -1,9 +1,13 @@
 use crate::config::AndroidDebugIdentityConfig;
 use crate::devices::{DeviceBackend, TargetDevice};
 use crate::toolchain::host_discovery::{
-    locate_adb_in_roots, ordered_cache_roots, LocatedTool, ToolSource,
+    locate_adb_in_roots, LocatedTool, ToolSource,
 };
-use crate::{SessionExecutionContext, TargetArch, TargetPlatform};
+#[cfg(test)]
+use super::ordered_cache_roots;
+use crate::{TargetArch, TargetPlatform};
+#[cfg(test)]
+use crate::SessionExecutionContext;
 use anyhow::{bail, Context, Result};
 use crorust_android::AndroidPackageContainer;
 use std::io::{BufRead, BufReader};
@@ -89,10 +93,12 @@ impl AndroidDebugBridgeController {
         &self.source
     }
 
+    #[cfg(test)]
     pub fn locate_adb_executable() -> Result<Self> {
         Self::locate_with_optional_env(None)
     }
 
+    #[cfg(test)]
     pub fn which() -> Result<Self> {
         Self::locate_adb_executable()
     }
@@ -152,6 +158,7 @@ impl AndroidDebugBridgeController {
         Self::locate_in_cache_roots(cache_roots)
     }
 
+    #[cfg(test)]
     pub fn locate_with_optional_env(env: Option<&SessionExecutionContext>) -> Result<Self> {
         let project_root = crate::commands::cache::detect_project_root(None);
         let mut roots = Vec::new();
@@ -165,7 +172,6 @@ impl AndroidDebugBridgeController {
         }
 
         if let Some(e) = env {
-            // Also check manifest-configured Android SDK if present
             let sdk_adb = e
                 .locate_android_sdk()
                 .join("platform-tools")
@@ -185,7 +191,7 @@ impl AndroidDebugBridgeController {
     }
 
     fn adb_cmd(&self, serial: &str) -> Command {
-        let mut cmd = Command::new(&self.path);
+        let mut cmd = crorust_common::create_platform_command(&self.path);
         cmd.args(["-s", serial]);
         cmd
     }
@@ -217,18 +223,13 @@ impl AndroidDebugBridgeController {
         Ok(cmd)
     }
 
-    pub fn query_connected_devices(&self, devices: &mut Vec<TargetDevice>) -> Result<()> {
-        let _ = self.query_connected_devices_with_warnings(devices)?;
-        Ok(())
-    }
-
     /// Runs `adb devices -l`, appending ready devices to `devices` and returning
     /// actionable warnings for non-ready devices (`unauthorized`, `offline`, `no permissions`, etc.).
     pub fn query_connected_devices_with_warnings(
         &self,
         devices: &mut Vec<TargetDevice>,
     ) -> Result<Vec<String>> {
-        let query_cmd = Command::new(&self.path)
+        let query_cmd = crorust_common::create_platform_command(&self.path)
             .args(["devices", "-l"])
             .output()
             .with_context(|| format!("Failed running '{} devices -l'", self.path.display()))?;
@@ -495,7 +496,7 @@ impl AndroidDebugBridgeController {
         const REMOTE_LLDB_SERVER: &str = "./lldb-server";
         self.push_file(serial, lldb_server)?;
 
-        let server_process = self
+        let mut server_process = self
             .shell_cmd(serial, None)?
             .args([
                 "cd",
@@ -505,20 +506,35 @@ impl AndroidDebugBridgeController {
                 "755",
                 REMOTE_LLDB_SERVER,
                 "&&",
+                "echo",
+                "$$",
+                "&&",
+                "exec",
                 REMOTE_LLDB_SERVER,
                 "platform",
                 "--listen",
-                "*:10086",
+                "127.0.0.1:10086",
                 "--server",
             ])
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .context("Failed to launch remote lldb-server on device")?;
+
+        let remote_pid = server_process.stdout.take().and_then(|stdout| {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(n) if n > 0 => line.trim().parse::<u32>().ok(),
+                _ => None,
+            }
+        });
 
         struct AdbDebugCleanup<'a> {
             adb: &'a AndroidDebugBridgeController,
             serial: &'a str,
             local_port: Option<u16>,
+            remote_pid: Option<u32>,
             server_process: std::process::Child,
         }
         impl Drop for AdbDebugCleanup<'_> {
@@ -532,8 +548,10 @@ impl AndroidDebugBridgeController {
                         .args(["forward", "--remove", &format!("tcp:{port}")])
                         .output();
                 }
-                if let Ok(mut cmd) = self.adb.shell_cmd(self.serial, None) {
-                    let _ = cmd.args(["pkill", "-f", "lldb-server"]).output();
+                if let Some(pid) = self.remote_pid {
+                    if let Ok(mut cmd) = self.adb.shell_cmd(self.serial, None) {
+                        let _ = cmd.args(["kill", "-TERM", &pid.to_string()]).output();
+                    }
                 }
             }
         }
@@ -541,6 +559,7 @@ impl AndroidDebugBridgeController {
             adb: self,
             serial,
             local_port: None,
+            remote_pid,
             server_process,
         };
 
@@ -552,7 +571,7 @@ impl AndroidDebugBridgeController {
             crate::cargo::tool_resolver::locate_readonly(&crate::cargo::tool_resolver::LLDB, &[])
                 .map(|t| t.path)
                 .unwrap_or_else(|| PathBuf::from("lldb"));
-        let lldb_session = Command::new(&lldb_bin)
+        let lldb_session = crorust_common::create_platform_command(&lldb_bin)
             .args([
                 "-O",
                 "platform select remote-android",

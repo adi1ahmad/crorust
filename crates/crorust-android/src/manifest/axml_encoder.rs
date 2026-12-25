@@ -50,6 +50,38 @@ impl XmlNamespace {
     }
 }
 
+/// Extracts `(ns_decls, raw_attrs)` from a `quick_xml` start element.
+/// `ns_decls` holds `(Some(prefix) | None, uri)`; `raw_attrs` holds `(Some(prefix) | None, local, value)`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn extract_xml_attr_events(
+    e: &quick_xml::events::BytesStart<'_>,
+) -> Result<(
+    Vec<(Option<String>, String)>,
+    Vec<(Option<String>, String, String)>,
+)> {
+    let mut ns_decls = Vec::new();
+    let mut raw_attrs = Vec::new();
+    for attr in e.attributes() {
+        let attr = attr?;
+        let key = attr.key.into_inner();
+        let val = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+            .into_owned();
+        if let Some(prefix) = key.strip_prefix("xmlns:") {
+            ns_decls.push((Some(prefix.to_string()), val));
+        } else if key == "xmlns" {
+            ns_decls.push((None, val));
+        } else {
+            let (prefix, local) = match key.split_once(':') {
+                Some((p, l)) => (Some(p.to_string()), l.to_string()),
+                None => (None, key.to_string()),
+            };
+            raw_attrs.push((prefix, local, val));
+        }
+    }
+    Ok((ns_decls, raw_attrs))
+}
+
 #[derive(Clone, Debug)]
 pub struct XmlAttribute {
     pub name: String,
@@ -198,34 +230,11 @@ impl XmlElement {
     where
         F: Fn(Option<&str>, &[Vec<XmlNamespace>]) -> Option<String>,
     {
-        let mut namespaces = Vec::new();
-        let mut raw_attrs = Vec::new();
-
-        for attr in e.attributes() {
-            let attr = attr?;
-            let key = attr.key.into_inner();
-            let val = attr
-                .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
-                .into_owned();
-
-            if let Some(prefix) = key.strip_prefix("xmlns:") {
-                namespaces.push(XmlNamespace {
-                    prefix: Some(prefix.to_string()),
-                    uri: val,
-                });
-            } else if key == "xmlns" {
-                namespaces.push(XmlNamespace {
-                    prefix: None,
-                    uri: val,
-                });
-            } else {
-                let (prefix, local) = match key.split_once(':') {
-                    Some((p, l)) => (Some(p.to_string()), l.to_string()),
-                    None => (None, key.to_string()),
-                };
-                raw_attrs.push((prefix, local, val));
-            }
-        }
+        let (ns_decls, raw_attrs) = extract_xml_attr_events(e)?;
+        let namespaces: Vec<XmlNamespace> = ns_decls
+            .into_iter()
+            .map(|(prefix, uri)| XmlNamespace { prefix, uri })
+            .collect();
 
         let mut active_ns = ns_stack.to_vec();
         active_ns.push(namespaces.clone());

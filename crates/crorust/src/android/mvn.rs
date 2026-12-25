@@ -32,6 +32,8 @@ pub struct ResolvedArtifacts {
     pub manifest_files: Vec<PathBuf>,
 
     pub r_txt_files: Vec<(String, PathBuf)>,
+
+    pub warnings: Vec<crorust_common::BuildWarning>,
 }
 
 pub struct AndroidMvnResolver<'a> {
@@ -122,10 +124,6 @@ impl<'a> AndroidMvnResolver<'a> {
         Ok(root_deps)
     }
 
-    pub fn resolve_and_unpack(&self, config: &AndroidPlatformConfig) -> Result<ResolvedArtifacts> {
-        self.resolve_and_unpack_with_kotlin(config, false)
-    }
-
     /// Resolves and unpacks Maven dependencies, injecting the pinned `kotlin-stdlib` root
     /// dependency whenever Kotlin sources are present even if `config.dependencies` is empty.
     pub fn resolve_and_unpack_with_kotlin(
@@ -144,30 +142,70 @@ impl<'a> AndroidMvnResolver<'a> {
         let mut maven = RepositoryClient::new(self.maven_cache_dir.clone(), download_mgr)?
             .with_offline(env.is_offline());
 
-        maven.add_repository(GOOGLE_MAVEN);
-        maven.add_repository(MAVEN_CENTRAL);
-
-        for repo in &config.repositories {
-            match repo {
-                RepositoryEntry::Standard { standard } => match standard.as_str() {
-                    "google" => maven.add_repository(GOOGLE_MAVEN),
-                    "mavenCentral" => maven.add_repository(MAVEN_CENTRAL),
-                    "gradlePluginPortal" => maven.add_repository(crorust_mvn::GRADLE_PLUGIN_PORTAL),
-                    unknown => {
-                        tracing::warn!(
-                            "Unrecognized standard repository `{unknown}` in android.repositories; ignoring"
-                        );
-                    }
-                },
-                RepositoryEntry::Maven {
-                    maven: url,
-                    username_env,
-                    password_env,
-                } => {
-                    if let (Some(u_var), Some(p_var)) = (username_env, password_env) {
-                        let user = std::env::var(u_var).unwrap_or_default();
-                        let pass = std::env::var(p_var).unwrap_or_default();
-                        if !user.is_empty() || !pass.is_empty() {
+        if config.repositories.is_empty() {
+            maven.add_repository(GOOGLE_MAVEN);
+            maven.add_repository(MAVEN_CENTRAL);
+        } else {
+            let mut has_google = false;
+            let mut has_central = false;
+            for repo in &config.repositories {
+                match repo {
+                    RepositoryEntry::Standard { standard } => match standard.as_str() {
+                        "google" => {
+                            has_google = true;
+                            maven.add_repository(GOOGLE_MAVEN);
+                        }
+                        "mavenCentral" => {
+                            has_central = true;
+                            maven.add_repository(MAVEN_CENTRAL);
+                        }
+                        "gradlePluginPortal" => {
+                            maven.add_repository(crorust_mvn::GRADLE_PLUGIN_PORTAL);
+                        }
+                        unknown => {
+                            tracing::warn!(
+                                "Unrecognized standard repository `{unknown}` in android.repositories; ignoring"
+                            );
+                        }
+                    },
+                    RepositoryEntry::Maven {
+                        maven: url,
+                        username_env,
+                        password_env,
+                    } => {
+                        if url.trim_end_matches('/') == GOOGLE_MAVEN.trim_end_matches('/') {
+                            has_google = true;
+                        }
+                        if url.trim_end_matches('/') == MAVEN_CENTRAL.trim_end_matches('/') {
+                            has_central = true;
+                        }
+                        if username_env.is_some() || password_env.is_some() {
+                            let u_var = username_env.as_deref().ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Maven repository `{url}` sets `password_env` without `username_env`"
+                                )
+                            })?;
+                            let p_var = password_env.as_deref().ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Maven repository `{url}` sets `username_env` without `password_env`"
+                                )
+                            })?;
+                            let user = std::env::var(u_var)
+                                .ok()
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "Maven repository `{url}` requires environment variable `{u_var}` for HTTP authentication, but it is unset or empty"
+                                    )
+                                })?;
+                            let pass = std::env::var(p_var)
+                                .ok()
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "Maven repository `{url}` requires environment variable `{p_var}` for HTTP authentication, but it is unset or empty"
+                                    )
+                                })?;
                             maven.add_repository_with_auth(
                                 url.clone(),
                                 RepositoryHttpCredentials::Basic {
@@ -175,11 +213,17 @@ impl<'a> AndroidMvnResolver<'a> {
                                     password: zeroize::Zeroizing::new(pass),
                                 },
                             );
-                            continue;
+                        } else {
+                            maven.add_repository(url.clone());
                         }
                     }
-                    maven.add_repository(url.clone());
                 }
+            }
+            if !has_google {
+                maven.add_repository(GOOGLE_MAVEN);
+            }
+            if !has_central {
+                maven.add_repository(MAVEN_CENTRAL);
             }
         }
 
@@ -199,7 +243,7 @@ impl<'a> AndroidMvnResolver<'a> {
             &root_exclusion_keys,
         );
 
-        let resolved = if let Some(locked) = crorust_mvn::MavenLockfile::load(&lockfile_path)?
+        let (resolved, maven_warnings) = if let Some(locked) = crorust_mvn::MavenLockfile::load(&lockfile_path)?
             .filter(|l| {
                 l.root_fingerprint == fingerprint
                     && l.artifacts
@@ -211,23 +255,26 @@ impl<'a> AndroidMvnResolver<'a> {
                 "Using deterministic Maven lockfile ({} artifacts)",
                 locked.artifacts.len()
             );
-            maven
-                .materialize_locked(&locked)
-                .context("Failed materializing locked Android Maven dependencies")?
+            (
+                maven
+                    .materialize_locked(&locked)
+                    .context("Failed materializing locked Android Maven dependencies")?,
+                Vec::new(),
+            )
         } else {
             let root_deps = Self::build_root_dependencies(config)?;
             let root_pkg = MavenCoordinates::new("crorust.internal", "root-application");
             let root_ver = SemverVersion::from_str("1.0.0")?;
             maven.add_package(root_pkg.clone(), root_ver.clone(), root_deps)?;
-            let freshly_resolved = maven
-                .resolve_detailed(root_pkg, root_ver)
+            let output = maven
+                .resolve_detailed_with_warnings(root_pkg, root_ver)
                 .context("Failed to resolve Android Maven dependencies")?;
             let mut new_lock =
-                crorust_mvn::MavenLockfile::from_resolved(fingerprint, &freshly_resolved);
+                crorust_mvn::MavenLockfile::from_resolved(fingerprint, &output.artifacts);
             if let Err(err) = new_lock.save(&lockfile_path) {
                 tracing::warn!("Could not persist {}: {err}", lockfile_path.display());
             }
-            freshly_resolved
+            (output.artifacts, output.warnings)
         };
 
         let mut runtime_files = Vec::new();
@@ -238,14 +285,15 @@ impl<'a> AndroidMvnResolver<'a> {
                 if art.packaging == "jar" {
                     compile_only_jars.push(art.path);
                 } else if art.packaging == "aar" {
-                    compile_only_aars.push(art.path);
+                    compile_only_aars.push((art.path, art.sha256));
                 }
             } else {
-                runtime_files.push(art.path);
+                runtime_files.push((art.path, art.sha256));
             }
         }
 
-        let mut unpacked = self.unpack_artifacts(&runtime_files, &self.unpack_dir, true)?;
+        let mut unpacked =
+            self.unpack_artifacts_with_hashes(&runtime_files, &self.unpack_dir, true)?;
         if !compile_only_aars.is_empty() {
             let compile_only_dir = self
                 .unpack_dir
@@ -254,16 +302,29 @@ impl<'a> AndroidMvnResolver<'a> {
                 .join("unpacked_compile_only_aars");
             std::fs::create_dir_all(&compile_only_dir)?;
             let compile_only_unpacked =
-                self.unpack_artifacts(&compile_only_aars, &compile_only_dir, true)?;
+                self.unpack_artifacts_with_hashes(&compile_only_aars, &compile_only_dir, true)?;
             compile_only_jars.extend(compile_only_unpacked.classpath_jars);
         }
         unpacked.compile_only_jars = compile_only_jars;
+        unpacked.warnings = maven_warnings;
         Ok(unpacked)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn unpack_artifacts(
         &self,
         files: &[PathBuf],
+        dest_root: &Path,
+        prune_stale: bool,
+    ) -> Result<ResolvedArtifacts> {
+        let with_hashes: Vec<(PathBuf, Option<String>)> =
+            files.iter().cloned().map(|p| (p, None)).collect();
+        self.unpack_artifacts_with_hashes(&with_hashes, dest_root, prune_stale)
+    }
+
+    fn unpack_artifacts_with_hashes(
+        &self,
+        files: &[(PathBuf, Option<String>)],
         dest_root: &Path,
         prune_stale: bool,
     ) -> Result<ResolvedArtifacts> {
@@ -275,7 +336,7 @@ impl<'a> AndroidMvnResolver<'a> {
         // Preserve deterministic collision-filtered JARs across incremental builds.
         active_stems.insert("_filtered_jars".to_string());
 
-        for file in files {
+        for (file, known_sha256) in files {
             let file_name = file
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -285,11 +346,15 @@ impl<'a> AndroidMvnResolver<'a> {
                 raw_jars.push(file.clone());
             } else if file_name.ends_with(".aar") {
                 let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("aar");
-                let content_hash = crorust_common::hash_file_streaming(file)
-                    .map(|(h, _)| h)
-                    .unwrap_or_else(|_| {
-                        hex::encode(Sha256::digest(file.to_string_lossy().as_bytes()))
-                    });
+                let content_hash = if let Some(hash) = known_sha256.as_deref().filter(|h| h.len() >= 8) {
+                    hash.to_string()
+                } else {
+                    crorust_common::hash_file_streaming(file)
+                        .map(|(h, _)| h)
+                        .unwrap_or_else(|_| {
+                            hex::encode(Sha256::digest(file.to_string_lossy().as_bytes()))
+                        })
+                };
                 let unique_dir_name = format!("{stem}-{}", &content_hash[..8]);
                 active_stems.insert(unique_dir_name.clone());
                 let dest_folder = dest_root.join(&unique_dir_name);
@@ -720,20 +785,6 @@ impl<'a> AndroidMvnResolver<'a> {
                     ))
                 }
                 _ => {}
-            }
-        }
-
-        if let Some(start) = content.find("package=\"") {
-            let rest = &content[start + 9..];
-            if let Some(end) = rest.find('"') {
-                let val = rest[..end].to_string();
-                crate::android::compiler::validate_java_package_name(&val).with_context(|| {
-                    format!(
-                        "Invalid AAR Java package `{val}` in manifest `{}`",
-                        manifest_path.display()
-                    )
-                })?;
-                return Ok(val);
             }
         }
 

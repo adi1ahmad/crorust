@@ -76,6 +76,7 @@ fn test_generate_gradle_properties_custom_jvm_args() {
         enabled: None,
         version: Some("8.8".to_string()),
         distribution_url: None,
+        distribution_sha256: None,
         jvm_args: Some("-Xmx8192m -XX:+UseG1GC".to_string()),
     };
 

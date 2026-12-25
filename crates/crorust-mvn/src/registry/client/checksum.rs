@@ -1,9 +1,6 @@
 use super::{Download, DownloadError, RepositoryClient, RepositoryHttpCredentials};
 use anyhow::Result;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static SIDECAR_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Typed cryptographic checksum expectation for Maven artifacts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,23 +80,21 @@ impl<D: Download> RepositoryClient<D> {
         if self.offline {
             return None;
         }
-        let pid = std::process::id();
         for (ext, is_sha256) in [(".sha256", true), (".sha1", false)] {
             let sidecar_url = format!("{artifact_url}{ext}");
-            let seq = SIDECAR_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = self.cache_directory.join(format!(
-                ".checksum-{pid}-{seq}-{}.tmp",
-                ext.trim_start_matches('.')
+            let tmp_guard = crorust_common::TempPathGuard::new(crorust_common::unique_temp_path(
+                &self.cache_directory,
+                &format!(".checksum-{}", ext.trim_start_matches('.')),
             ));
+            let tmp_path = tmp_guard.path();
             let ok = self
                 .fetcher
-                .download_quiet(&sidecar_url, &tmp_path, auth)
+                .download_quiet(&sidecar_url, tmp_path, auth)
                 .is_ok();
             if ok {
-                let parsed = std::fs::read_to_string(&tmp_path)
+                let parsed = std::fs::read_to_string(tmp_path)
                     .ok()
                     .and_then(|s| parse_maven_checksum_file(&s));
-                let _ = std::fs::remove_file(&tmp_path);
                 if let Some(hex_digest) = parsed {
                     if is_sha256 && hex_digest.len() == 64 {
                         return Some(ExpectedChecksum::Sha256(hex_digest));
@@ -107,8 +102,6 @@ impl<D: Download> RepositoryClient<D> {
                         return Some(ExpectedChecksum::Sha1(hex_digest));
                     }
                 }
-            } else {
-                let _ = std::fs::remove_file(&tmp_path);
             }
         }
         None

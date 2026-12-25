@@ -75,11 +75,30 @@ impl AppleSimulator {
 
     pub fn boot(&self) -> Result<()> {
         if self.state != "Booted" {
-            let status = Command::new("xcrun")
+            let output = crorust_common::create_platform_command("xcrun")
                 .args(["simctl", "boot", &self.udid])
-                .status()
+                .output()
                 .context("Failed to boot simulator")?;
-            anyhow::ensure!(status.success(), "Failed to boot simulator {}", self.udid);
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if !stderr.contains("Unable to boot device in current state: Booted") {
+                    anyhow::bail!(
+                        "Failed to boot simulator {}: {}",
+                        self.udid,
+                        stderr.trim()
+                    );
+                }
+            }
+            let status_output = crorust_common::create_platform_command("xcrun")
+                .args(["simctl", "bootstatus", &self.udid, "-b"])
+                .output()
+                .context("Failed waiting for simulator bootstatus")?;
+            anyhow::ensure!(
+                status_output.status.success(),
+                "Failed waiting for simulator {} to finish booting: {}",
+                self.udid,
+                String::from_utf8_lossy(&status_output.stderr).trim()
+            );
         }
         Ok(())
     }

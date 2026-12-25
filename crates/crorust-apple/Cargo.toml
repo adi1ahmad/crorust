@@ -22,7 +22,7 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-crorust-common = { workspace = true, default-features = true }
+crorust-common = { workspace = true, default-features = false, features = ["archive", "crypto", "imaging"] }
 dunce.workspace = true
 flate2.workspace = true
 hex.workspace = true

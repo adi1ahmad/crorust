@@ -54,53 +54,6 @@ pub fn compile_mipmap_resources(
     })
 }
 
-fn compiled_value_to_arsc(
-    cv: &CompiledAttrValue,
-    get_or_add_global_string: &mut impl FnMut(&str) -> u32,
-) -> TypedResourceValue {
-    match cv {
-        CompiledAttrValue::Reference(id) => {
-            TypedResourceValue::new(ResourceValueType::Reference, *id)
-        }
-        CompiledAttrValue::Attribute(id) => {
-            TypedResourceValue::new(ResourceValueType::Attribute, *id)
-        }
-        CompiledAttrValue::String(s) => {
-            let idx = get_or_add_global_string(s);
-            TypedResourceValue::new(ResourceValueType::String, idx)
-        }
-        CompiledAttrValue::Float(f) => {
-            TypedResourceValue::new(ResourceValueType::Float, f.to_bits())
-        }
-        CompiledAttrValue::Dimension(d) => {
-            TypedResourceValue::new(ResourceValueType::Dimension, *d)
-        }
-        CompiledAttrValue::Fraction(f) => TypedResourceValue::new(ResourceValueType::Fraction, *f),
-        CompiledAttrValue::IntDec(n) => {
-            TypedResourceValue::new(ResourceValueType::IntDec, *n as u32)
-        }
-        CompiledAttrValue::IntHex(n) => TypedResourceValue::new(ResourceValueType::IntHex, *n),
-        CompiledAttrValue::IntBoolean(b) => TypedResourceValue::new(
-            ResourceValueType::IntBoolean,
-            if *b { 0xffff_ffff } else { 0 },
-        ),
-        CompiledAttrValue::ColorArgb8(c) => {
-            TypedResourceValue::new(ResourceValueType::IntColorArgb8, *c)
-        }
-        CompiledAttrValue::ColorRgb8(c) => {
-            TypedResourceValue::new(ResourceValueType::IntColorRgb8, *c)
-        }
-        CompiledAttrValue::ColorArgb4(c) => {
-            TypedResourceValue::new(ResourceValueType::IntColorArgb4, *c)
-        }
-        CompiledAttrValue::ColorRgb4(c) => {
-            TypedResourceValue::new(ResourceValueType::IntColorRgb4, *c)
-        }
-        CompiledAttrValue::NullUndefined => TypedResourceValue::new(ResourceValueType::Null, 0),
-        CompiledAttrValue::NullEmpty => TypedResourceValue::new(ResourceValueType::Null, 1),
-    }
-}
-
 pub(crate) fn resolve_style_parent_id(
     style_name: &str,
     explicit_parent: Option<&str>,
@@ -203,6 +156,16 @@ pub fn compile_resources(
     icon_name: Option<&str>,
     theme_name: Option<&str>,
     symbols: Option<&ResourceSymbols>,
+) -> Result<AndroidChunk> {
+    compile_resources_with_framework(package_name, icon_name, theme_name, symbols, None)
+}
+
+pub fn compile_resources_with_framework(
+    package_name: &str,
+    icon_name: Option<&str>,
+    theme_name: Option<&str>,
+    symbols: Option<&ResourceSymbols>,
+    framework_table: Option<&ResourceCatalogTable>,
 ) -> Result<AndroidChunk> {
     let mut global_strings: Vec<String> = Vec::new();
     let mut global_string_map: BTreeMap<String, u32> = BTreeMap::new();
@@ -391,7 +354,8 @@ pub fn compile_resources(
     default_theme_bag.sort_by_key(|entry| entry.map_key_id);
     default_theme_bag.dedup_by_key(|entry| entry.map_key_id);
 
-    let empty_catalog = ResourceCatalogTable::default();
+    let fallback_catalog = ResourceCatalogTable::default();
+    let catalog = framework_table.unwrap_or(&fallback_catalog);
     let mut type_chunks = Vec::new();
 
     for (type_idx, type_name) in types.iter().enumerate() {
@@ -640,7 +604,8 @@ pub fn compile_resources(
 
                 let entry = match val_ir {
                     ResourceValueIr::Scalar(cv) => {
-                        let tv = compiled_value_to_arsc(cv, &mut get_or_add_global_string);
+                        let tv =
+                            cv.to_typed_resource_value_with_interner(&mut get_or_add_global_string);
                         ResourceTableEntry {
                             entry_byte_size: 8,
                             entry_flags: 0,
@@ -649,20 +614,19 @@ pub fn compile_resources(
                         }
                     }
                     ResourceValueIr::DeferredRef { raw, is_attr } => {
-                        let tv =
-                            if let Some(id) = resolve_reference_id(raw, &empty_catalog, symbols) {
-                                TypedResourceValue::new(
-                                    if *is_attr {
-                                        ResourceValueType::Attribute
-                                    } else {
-                                        ResourceValueType::Reference
-                                    },
-                                    id,
-                                )
-                            } else {
-                                let idx = get_or_add_global_string(raw);
-                                TypedResourceValue::new(ResourceValueType::String, idx)
-                            };
+                        let tv = if let Some(id) = resolve_reference_id(raw, catalog, symbols) {
+                            TypedResourceValue::new(
+                                if *is_attr {
+                                    ResourceValueType::Attribute
+                                } else {
+                                    ResourceValueType::Reference
+                                },
+                                id,
+                            )
+                        } else {
+                            let idx = get_or_add_global_string(raw);
+                            TypedResourceValue::new(ResourceValueType::String, idx)
+                        };
                         ResourceTableEntry {
                             entry_byte_size: 8,
                             entry_flags: 0,
@@ -713,13 +677,12 @@ pub fn compile_resources(
                                 let compiled = compile_attr_value(
                                     local_attr,
                                     raw_val,
-                                    &empty_catalog,
+                                    catalog,
                                     symbols,
                                     Strictness::Permissive,
                                 )
                                 .unwrap_or_else(|_| CompiledAttrValue::String(raw_val.clone()));
-                                let tv = compiled_value_to_arsc(
-                                    &compiled,
+                                let tv = compiled.to_typed_resource_value_with_interner(
                                     &mut get_or_add_global_string,
                                 );
                                 bag_map.insert(attr_id, tv);
@@ -768,7 +731,7 @@ pub fn compile_resources(
                                 let tv = if let CompiledAttrValue::String(raw) = cv {
                                     if raw.starts_with('@') || raw.starts_with('?') {
                                         if let Some(id) =
-                                            resolve_reference_id(raw, &empty_catalog, symbols)
+                                            resolve_reference_id(raw, catalog, symbols)
                                         {
                                             TypedResourceValue::new(
                                                 if raw.starts_with('?') {
@@ -779,16 +742,19 @@ pub fn compile_resources(
                                                 id,
                                             )
                                         } else {
-                                            compiled_value_to_arsc(
-                                                cv,
+                                            cv.to_typed_resource_value_with_interner(
                                                 &mut get_or_add_global_string,
                                             )
                                         }
                                     } else {
-                                        compiled_value_to_arsc(cv, &mut get_or_add_global_string)
+                                        cv.to_typed_resource_value_with_interner(
+                                            &mut get_or_add_global_string,
+                                        )
                                     }
                                 } else {
-                                    compiled_value_to_arsc(cv, &mut get_or_add_global_string)
+                                    cv.to_typed_resource_value_with_interner(
+                                        &mut get_or_add_global_string,
+                                    )
                                 };
                                 ResourceTableMapEntry {
                                     map_key_id: res_make_array(idx),
@@ -953,6 +919,10 @@ impl ResourceCatalogTable {
         if let AndroidChunk::Table(_, packages) = chunk {
             self.package_chunks.extend_from_slice(packages);
         }
+    }
+
+    pub fn merge_from(&mut self, other: &ResourceCatalogTable) {
+        self.package_chunks.extend_from_slice(&other.package_chunks);
     }
 
     pub fn lookup_attribute_id(&self, name: &str) -> Result<u32> {

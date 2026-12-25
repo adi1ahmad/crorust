@@ -435,7 +435,7 @@ pub fn build_designated_requirement(
     if let Some(cn) = cert_info.subject_cn.as_deref().filter(|s| !s.is_empty()) {
         let cn_match = encode_op_cert_field_equal(0, "subject.CN", cn);
         let expr = encode_op_and(&ident_expr, &cn_match);
-        let escaped_cn = cn.replace('"', "\\\"");
+        let escaped_cn = cn.replace('\\', "\\\\").replace('"', "\\\"");
         let human = format!(
             "identifier \"{escaped_id}\" and certificate leaf[subject.CN] = \"{escaped_cn}\""
         );

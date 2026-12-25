@@ -57,7 +57,8 @@ impl GradleVersionConstraint {
         if let Some(ref s) = self.strictly {
             let trimmed = s.trim();
             if !trimmed.is_empty() {
-                if trimmed.starts_with('[') || trimmed.starts_with('(') {
+                if trimmed.starts_with('[') || trimmed.starts_with('(') || trimmed.starts_with(']')
+                {
                     return Some(trimmed.to_string());
                 }
                 return Some(format!("[{trimmed}]"));

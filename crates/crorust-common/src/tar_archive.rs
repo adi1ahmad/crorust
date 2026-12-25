@@ -376,33 +376,7 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
         }
     }
 
-    struct SymlinkRollbackGuard {
-        created: Vec<PathBuf>,
-        committed: bool,
-    }
-    impl SymlinkRollbackGuard {
-        fn new() -> Self {
-            Self {
-                created: Vec::new(),
-                committed: false,
-            }
-        }
-        fn record(&mut self, path: PathBuf) {
-            self.created.push(path);
-        }
-        fn commit(&mut self) {
-            self.committed = true;
-        }
-    }
-    impl Drop for SymlinkRollbackGuard {
-        fn drop(&mut self) {
-            if !self.committed {
-                for p in self.created.iter().rev() {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
-    }
+    use crate::symlink::SymlinkRollbackGuard;
 
     let mut rollback = SymlinkRollbackGuard::new();
     let mut created_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -414,9 +388,8 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                     symlink_path.display()
                 ))));
             }
-            #[cfg(unix)]
-            {
-                let _ = std::fs::remove_file(&symlink_path);
+            if std::fs::remove_file(&symlink_path).is_err() {
+                let _ = std::fs::remove_dir(&symlink_path);
             }
         }
 
@@ -485,6 +458,13 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                 target.display(),
                 symlink_path.display()
             );
+            if target.is_dir() && crate::symlink::is_descendant_of_source(&target, &symlink_path)? {
+                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                    "Refusing ancestor-into-descendant TAR symlink directory copy `{}` -> `{}`",
+                    target.display(),
+                    symlink_path.display()
+                ))));
+            }
             let remaining = tracker.remaining_total_bytes("TAR symlink copy")?;
             let copy_bytes =
                 crate::boundary_archive::measure_copy_bytes_within_budget(&target, remaining)?;
@@ -502,6 +482,7 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                 target_rel.display()
             );
         }
+        created_symlinks.push((target_rel, symlink_path));
     }
 
     verify_extracted_symlinks_contained(&canonical_staging, &created_symlinks)?;

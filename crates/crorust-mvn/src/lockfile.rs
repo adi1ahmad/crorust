@@ -4,9 +4,6 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static LOCKFILE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const MAVEN_LOCKFILE_NAME: &str = "crorust-mvn.lock";
 pub const MAVEN_LOCKFILE_VERSION: u32 = 1;
@@ -162,15 +159,17 @@ impl MavenLockfile {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let seq = LOCKFILE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("lock.tmp-{}-{seq}", std::process::id()));
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp = crorust_common::unique_temp_path(parent, ".lock-tmp");
+        let mut tmp_guard = crorust_common::TempPathGuard::new(tmp.clone());
         std::fs::write(&tmp, format!("{header}{body}"))
             .with_context(|| format!("Failed writing temp lockfile `{}`", tmp.display()))?;
-        if let Err(err) = crorust_common::atomic_replace_file(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err)
-                .with_context(|| format!("Failed finalizing lockfile `{}`", path.display()));
-        }
+        crorust_common::atomic_replace_file(&tmp, path)
+            .with_context(|| format!("Failed finalizing lockfile `{}`", path.display()))?;
+        tmp_guard.disarm();
         Ok(())
     }
 }

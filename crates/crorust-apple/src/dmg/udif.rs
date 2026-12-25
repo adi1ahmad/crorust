@@ -509,16 +509,22 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         part_array_crc,
     );
 
-    if let Some(parent) = output_dmg.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("Failed creating output directory {}", parent.display())
-            })?;
-        }
+    let parent = output_dmg.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed creating output directory {}", parent.display()))?;
     }
 
-    let out_file = File::create(output_dmg)
-        .with_context(|| format!("Failed creating output DMG at {}", output_dmg.display()))?;
+    let tmp_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let tmp = crorust_common::unique_temp_path(tmp_dir, ".dmg.tmp");
+    let mut guard = crorust_common::TempPathGuard::new(tmp.clone());
+
+    let out_file = File::create(&tmp)
+        .with_context(|| format!("Failed creating temporary DMG at {}", tmp.display()))?;
     let mut out = BufWriter::with_capacity(128 * 1024, out_file);
     let mut data_fork_offset = 0u64;
     let mut data_fork_crc = Crc32Hasher::new();
@@ -623,6 +629,9 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         .into_inner()
         .map_err(|e| anyhow::anyhow!("Failed flushing DMG file: {}", e.error()))?;
     out_file.sync_all()?;
+    drop(out_file);
+    crorust_common::atomic_replace_file(&tmp, output_dmg)?;
+    guard.disarm();
 
     Ok(())
 }

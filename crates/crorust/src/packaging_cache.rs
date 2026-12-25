@@ -23,6 +23,7 @@ pub struct FileMetadataStamp {
 }
 
 impl FileMetadataStamp {
+    #[cfg(test)]
     pub fn from_metadata_and_hash(meta: &std::fs::Metadata, hash: String) -> Self {
         let size = meta.len();
         let mtime_nanos = meta
@@ -56,6 +57,7 @@ pub struct PackagingStamp {
 }
 
 impl PackagingStamp {
+    #[cfg(test)]
     pub fn compute(
         config_bytes: &[u8],
         icon_path: Option<&Path>,
@@ -91,26 +93,7 @@ impl PackagingStamp {
             _ => (None, None),
         };
 
-        let mut candidate_entries = Vec::new();
-        let mut visited_dirs = std::collections::HashSet::new();
-        for root in asset_roots {
-            collect_candidate_files(root, root, &mut candidate_entries, &mut visited_dirs);
-        }
-
-        let hashed_assets: Vec<Result<(String, FileMetadataStamp)>> = candidate_entries
-            .into_par_iter()
-            .map(|(key, path)| {
-                let prev = previous_stamp.and_then(|s| s.assets.get(&key));
-                let stamp = hash_file_entry(&path, prev)?;
-                Ok((key, stamp))
-            })
-            .collect();
-
-        let mut assets = BTreeMap::new();
-        for res in hashed_assets {
-            let (key, stamp) = res?;
-            assets.insert(key, stamp);
-        }
+        let assets = collect_and_hash_tree(asset_roots, previous_stamp.map(|s| &s.assets))?;
 
         let mut binaries = BTreeMap::new();
         for bin in binary_paths {
@@ -144,9 +127,23 @@ impl PackagingStamp {
 
     pub fn load(stamp_path: &Path) -> Option<Self> {
         if stamp_path.exists() {
-            if let Ok(content) = std::fs::read_to_string(stamp_path) {
-                if let Ok(stamp) = toml::from_str(&content) {
-                    return Some(stamp);
+            match std::fs::read_to_string(stamp_path) {
+                Ok(content) => match toml::from_str(&content) {
+                    Ok(stamp) => return Some(stamp),
+                    Err(err) => {
+                        tracing::debug!(
+                            path = %stamp_path.display(),
+                            error = %err,
+                            "Failed to parse packaging stamp TOML; ignoring stale stamp"
+                        );
+                    }
+                },
+                Err(err) => {
+                    tracing::debug!(
+                        path = %stamp_path.display(),
+                        error = %err,
+                        "Failed to read packaging stamp file"
+                    );
                 }
             }
         }
@@ -206,6 +203,7 @@ impl PackagingStamp {
     }
 }
 
+#[cfg(test)]
 /// Inputs for a cacheable packaging step managed by [`PackagingCache`].
 pub struct PackagingRecipe<'a> {
     /// Path to the persisted `.packaging_stamp*.toml` file.
@@ -228,6 +226,7 @@ pub struct PackagingRecipe<'a> {
     pub staging_sentinel: Option<(&'a Path, &'a str)>,
 }
 
+#[cfg(test)]
 /// Outcome returned by [`PackagingCache::execute_or_reuse`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackagingExecutionResult {
@@ -236,6 +235,7 @@ pub struct PackagingExecutionResult {
     pub reused_cache: bool,
 }
 
+#[cfg(test)]
 /// Centralized incremental packaging cache and atomic artifact promotion manager.
 ///
 /// Lock ordering invariant: whenever a code path holds both toolchain locks and
@@ -245,6 +245,7 @@ pub struct PackagingCache {
     root_dir: PathBuf,
 }
 
+#[cfg(test)]
 impl PackagingCache {
     pub fn new(root_dir: PathBuf) -> Self {
         Self { root_dir }
@@ -364,13 +365,10 @@ impl AndroidBytecodeStamp {
         jvm_target: &str,
         kotlin_version: &str,
     ) -> Result<Self> {
-        let mut sources = BTreeMap::new();
-        let mut visited_dirs = std::collections::HashSet::new();
-        for dir in source_dirs {
-            if dir.exists() {
-                collect_tree_digests(dir, dir, &mut sources, &mut visited_dirs)?;
-            }
-        }
+        let sources = collect_and_hash_tree(source_dirs, None)?
+            .into_iter()
+            .map(|(k, v)| (k, v.sha256))
+            .collect();
         let mut deps = maven_deps.to_vec();
         deps.sort();
         let r_symbols_hash = hex::encode(Sha256::digest(r_symbols_text.as_bytes()));
@@ -449,50 +447,37 @@ pub fn hash_file_entry(path: &Path, prev: Option<&FileMetadataStamp>) -> Result<
     })
 }
 
+fn collect_and_hash_tree(
+    roots: &[PathBuf],
+    previous_meta: Option<&BTreeMap<String, FileMetadataStamp>>,
+) -> Result<BTreeMap<String, FileMetadataStamp>> {
+    let mut candidate_entries = Vec::new();
+    let mut visited_dirs = std::collections::HashSet::new();
+    for root in roots {
+        collect_candidate_files(root, root, &mut candidate_entries, &mut visited_dirs)?;
+    }
+
+    let hashed_entries: Vec<Result<(String, FileMetadataStamp)>> = candidate_entries
+        .into_par_iter()
+        .map(|(key, path)| {
+            let prev = previous_meta.and_then(|m| m.get(&key));
+            let stamp = hash_file_entry(&path, prev)?;
+            Ok((key, stamp))
+        })
+        .collect();
+
+    let mut out = BTreeMap::new();
+    for res in hashed_entries {
+        let (key, stamp) = res?;
+        out.insert(key, stamp);
+    }
+    Ok(out)
+}
+
 fn collect_candidate_files(
     base: &Path,
     current: &Path,
     candidates: &mut Vec<(String, PathBuf)>,
-    visited_dirs: &mut std::collections::HashSet<PathBuf>,
-) {
-    if !current.exists() {
-        return;
-    }
-    if current.is_file() {
-        let key = current.to_string_lossy().to_string();
-        candidates.push((key, current.to_path_buf()));
-        return;
-    }
-    if current.is_dir() {
-        let Ok(canon) = dunce::canonicalize(current) else {
-            return;
-        };
-        if !visited_dirs.insert(canon) {
-            return;
-        }
-        if let Ok(entries) = std::fs::read_dir(current) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    collect_candidate_files(base, &path, candidates, visited_dirs);
-                } else if path.is_file() {
-                    let rel = path
-                        .strip_prefix(base)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    let key = format!("{}:{rel}", base.display());
-                    candidates.push((key, path));
-                }
-            }
-        }
-    }
-}
-
-fn collect_tree_digests(
-    base: &Path,
-    current: &Path,
-    out: &mut BTreeMap<String, String>,
     visited_dirs: &mut std::collections::HashSet<PathBuf>,
 ) -> Result<()> {
     if !current.exists() {
@@ -500,7 +485,7 @@ fn collect_tree_digests(
     }
     if current.is_file() {
         let key = current.to_string_lossy().to_string();
-        out.insert(key, hash_file(current)?);
+        candidates.push((key, current.to_path_buf()));
         return Ok(());
     }
     if current.is_dir() {
@@ -521,12 +506,14 @@ fn collect_tree_digests(
                         .to_string_lossy()
                         .replace('\\', "/");
                     let key = format!("{}:{rel}", base.display());
-                    out.insert(key, hash_file(&path)?);
+                    candidates.push((key, path));
+                } else if path.is_dir() {
+                    collect_candidate_files(base, &path, candidates, visited_dirs)?;
                 }
                 continue;
             }
             if ft.is_dir() {
-                collect_tree_digests(base, &path, out, visited_dirs)?;
+                collect_candidate_files(base, &path, candidates, visited_dirs)?;
             } else if ft.is_file() {
                 let rel = path
                     .strip_prefix(base)
@@ -534,7 +521,7 @@ fn collect_tree_digests(
                     .to_string_lossy()
                     .replace('\\', "/");
                 let key = format!("{}:{rel}", base.display());
-                out.insert(key, hash_file(&path)?);
+                candidates.push((key, path));
             }
         }
     }
@@ -708,7 +695,7 @@ mod tests {
 
         let mut candidates = Vec::new();
         let mut visited = std::collections::HashSet::new();
-        collect_candidate_files(&dir, &dir, &mut candidates, &mut visited);
+        collect_candidate_files(&dir, &dir, &mut candidates, &mut visited).unwrap();
         assert_eq!(candidates.len(), 1);
         assert!(candidates[0].1.ends_with("hello.txt"));
     }

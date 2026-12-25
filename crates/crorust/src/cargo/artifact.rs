@@ -3,8 +3,6 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum CompilationArtifact {
     PackageRoot(String),
-
-    ExampleTarget(String),
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -22,14 +20,13 @@ impl CompilationArtifact {
     #[inline]
     pub fn artifact_name(&self) -> &str {
         match self {
-            Self::PackageRoot(ident) | Self::ExampleTarget(ident) => ident.as_str(),
+            Self::PackageRoot(ident) => ident.as_str(),
         }
     }
 
     pub fn relative_output_subdir(&self) -> &'static Path {
         match self {
             Self::PackageRoot(_) => Path::new(""),
-            Self::ExampleTarget(_) => Path::new("examples"),
         }
     }
 

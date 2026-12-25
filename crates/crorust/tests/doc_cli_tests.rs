@@ -114,7 +114,14 @@ fn collect_markdown_files_recursive(dir: &std::path::Path, out: &mut Vec<PathBuf
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                collect_markdown_files_recursive(&path, out);
+                let is_excluded = path.parent().is_some_and(|p| p.ends_with("docs"))
+                    && matches!(
+                        path.file_name().and_then(|n| n.to_str()),
+                        Some("plan" | "review")
+                    );
+                if !is_excluded {
+                    collect_markdown_files_recursive(&path, out);
+                }
             } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
                 out.push(path);
             }

@@ -105,9 +105,9 @@ impl<I: Iterator<Item = IntervalToken>> Iterator for IntervalParser<I> {
     type Item = Result<VersionConstraint>;
 
     fn next(&mut self) -> Option<Result<VersionConstraint>> {
-        if !self.first {
+        let saw_comma = if !self.first {
             match self.iter.next()? {
-                IntervalToken::Comma => {}
+                IntervalToken::Comma => true,
                 other => {
                     return Some(Err(anyhow::anyhow!(
                         "Expected ',' between Maven version range intervals, found {:?}",
@@ -115,9 +115,17 @@ impl<I: Iterator<Item = IntervalToken>> Iterator for IntervalParser<I> {
                     )));
                 }
             }
-        }
+        } else {
+            false
+        };
         self.first = false;
-        self.parse_range()
+        match self.parse_range() {
+            Some(res) => Some(res),
+            None if saw_comma => Some(Err(anyhow::anyhow!(
+                "Trailing ',' in Maven version range without following interval"
+            ))),
+            None => None,
+        }
     }
 }
 

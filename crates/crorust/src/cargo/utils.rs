@@ -13,6 +13,10 @@ pub fn discover_rust_source_stems(dir: &Path) -> Result<Vec<String>> {
                 if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                     names.push(stem.to_string());
                 }
+            } else if p.is_dir() && p.join("main.rs").is_file() {
+                if let Some(dir_name) = p.file_name().and_then(|s| s.to_str()) {
+                    names.push(dir_name.to_string());
+                }
             }
         }
     }
@@ -155,17 +159,25 @@ pub fn discover_available_binaries(
         }
     }
 
-    if let Some(pkg) = &manifest.package {
-        if package_root.join("src").join("main.rs").is_file() && !names.contains(&pkg.name) {
-            names.push(pkg.name.clone());
-        }
-    }
+    let autobins = manifest
+        .package
+        .as_ref()
+        .and_then(|p| p.autobins)
+        .unwrap_or(true);
 
-    let bin_subdir = package_root.join("src").join("bin");
-    if bin_subdir.is_dir() {
-        for file_stem in discover_rust_source_stems(&bin_subdir)? {
-            if !names.contains(&file_stem) {
-                names.push(file_stem);
+    if autobins {
+        if let Some(pkg) = &manifest.package {
+            if package_root.join("src").join("main.rs").is_file() && !names.contains(&pkg.name) {
+                names.push(pkg.name.clone());
+            }
+        }
+
+        let bin_subdir = package_root.join("src").join("bin");
+        if bin_subdir.is_dir() {
+            for file_stem in discover_rust_source_stems(&bin_subdir)? {
+                if !names.contains(&file_stem) {
+                    names.push(file_stem);
+                }
             }
         }
     }

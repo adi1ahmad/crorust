@@ -429,7 +429,8 @@ fn parse_elf_stream<R: Read + Seek>(
 
 pub fn scan_directory_for_libraries(directory: &Path) -> Result<HashSet<OsString>> {
     let mut library_names = HashSet::new();
-    let dir_reader = std::fs::read_dir(directory)?;
+    let dir_reader = std::fs::read_dir(directory)
+        .with_context(|| format!("Failed reading library directory `{}`", directory.display()))?;
 
     for entry in dir_reader {
         let item = entry?;

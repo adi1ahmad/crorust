@@ -172,6 +172,8 @@ assets = [
 # enabled = true
 # version = "8.7"           # Gradle distribution version.
 # distribution_url = "https://services.gradle.org/distributions/gradle-8.7-bin.zip"
+# Expected 64-char hex SHA-256 checksum for custom distribution_url (String, optional; required when using a custom distribution_url)
+# distribution_sha256 = "<64-hex-sha256>"
 # jvm_args = "-Xmx2048m -Dfile.encoding=UTF-8"
 
 # Optional APK Signature Scheme v2/v3/v3.1 & key rotation settings:
@@ -362,7 +364,7 @@ categories = ["android.intent.category.LAUNCHER"]
 
 
 # ── Linux Platform Configuration ───────────────────────────────────────────────
-# Targets desktop Linux AppImage bundles, AppDirs, and standalone portable archives.
+# Targets desktop Linux AppImage bundles and AppDirs.
 [linux]
 # C runtime library variant:
 # - "gnu" (default): Dynamically links against host glibc.
@@ -473,6 +475,21 @@ simulator = false
 # ]
 # [ios.info.NSAppTransportSecurity]
 # NSAllowsLocalNetworking = true          # Allow ws://127.0.0.1 / http://127.0.0.1 in WKWebView (Dioxus/Wry/Tauri).
+
+# Optional iOS code-signing entitlements (`[ios.entitlements]`):
+# [ios.entitlements]
+# app_sandbox = false                       # Boolean: `com.apple.security.app-sandbox`
+# network_client = false                    # Boolean: `com.apple.security.network.client`
+# network_server = false                    # Boolean: `com.apple.security.network.server`
+# allow_jit = false                         # Boolean: `com.apple.security.cs.allow-jit`
+# allow_unsigned_executable_memory = false  # Boolean: `com.apple.security.cs.allow-unsigned-executable-memory`
+# disable_library_validation = false        # Boolean: `com.apple.security.cs.disable-library-validation`
+# files_user_selected_read_only = false     # Boolean: `com.apple.security.files.user-selected.read-only`
+# files_user_selected_read_write = false    # Boolean: `com.apple.security.files.user-selected.read-write`
+#
+# Custom entitlement key/value pairs (string, boolean, integer, or array):
+# [ios.entitlements.custom]
+# "aps-environment" = "development"
 
 
 # ── Windows Platform Configuration ─────────────────────────────────────────────

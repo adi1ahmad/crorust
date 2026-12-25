@@ -84,7 +84,7 @@ impl PlatformPackager for WebPackager {
 
         let project_root = env.project_root_dir();
         let mut asset_roots = Vec::new();
-        for dir_name in ["src", "assets", "ui"] {
+        for dir_name in ["src", "assets", "ui", "static"] {
             let dir = project_root.join(dir_name);
             if dir.is_dir() {
                 asset_roots.push(dir);
@@ -95,6 +95,7 @@ impl PlatformPackager for WebPackager {
             "Trunk.toml",
             "index.html",
             "sw.js",
+            "manifest.toml",
             "Cargo.toml",
             "Cargo.lock",
             "build.rs",
@@ -134,7 +135,7 @@ impl PlatformPackager for WebPackager {
                 precompress_distribution_directory(&out_dir)?;
             }
             let deliverable =
-                Deliverable::from_path(out_dir.clone(), DeliverableKind::PrimaryPackage, true);
+                Deliverable::from_path(out_dir.clone(), DeliverableKind::WebBundle, true);
             return Ok(PackagingOutput::single(out_dir).with_deliverable(deliverable));
         }
 
@@ -157,6 +158,16 @@ impl PlatformPackager for WebPackager {
             if env.build_target().optimization_profile() == TargetOpt::Release {
                 trunk.arg("--release");
             }
+            if env.is_offline() {
+                trunk.arg("--offline");
+            }
+            if env.cargo_session().disable_default_features() {
+                trunk.arg("--no-default-features");
+            }
+            let features = env.cargo_session().active_cargo_features();
+            if !features.is_empty() {
+                trunk.arg("--features").arg(features.join(","));
+            }
 
             let status = trunk.status().context("Failed to execute trunk build")?;
             anyhow::ensure!(
@@ -164,6 +175,61 @@ impl PlatformPackager for WebPackager {
                 "trunk build failed with exit code {:?}",
                 status.code()
             );
+        } else {
+            // Non-Trunk wasm projects: copy compiled .wasm artifacts and assets/ into out_dir.
+            let mut copied_wasm = false;
+            for artifact in ctx
+                .compiled_binaries
+                .iter()
+                .chain(ctx.compiled_cdylibs.iter())
+            {
+                if artifact.is_file() {
+                    if let Some(name) = artifact.file_name() {
+                        std::fs::copy(artifact, out_dir.join(name)).with_context(|| {
+                            format!(
+                                "Failed to copy compiled WebAssembly artifact {}",
+                                artifact.display()
+                            )
+                        })?;
+                        copied_wasm = true;
+                    }
+                }
+            }
+            anyhow::ensure!(
+                copied_wasm,
+                "No compiled .wasm artifact found for non-Trunk web project in {}",
+                env.project_root_dir().display()
+            );
+            let assets_src = env.project_root_dir().join("assets");
+            if assets_src.is_dir() {
+                let assets_dst = out_dir.join("assets");
+                std::fs::create_dir_all(&assets_dst).with_context(|| {
+                    format!("Failed to create assets directory in {}", out_dir.display())
+                })?;
+                for entry in walkdir::WalkDir::new(&assets_src) {
+                    let entry = entry.with_context(|| {
+                        format!("Failed walking web assets directory {}", assets_src.display())
+                    })?;
+                    let rel = entry
+                        .path()
+                        .strip_prefix(&assets_src)
+                        .with_context(|| "Failed stripping assets prefix")?;
+                    if rel.as_os_str().is_empty() {
+                        continue;
+                    }
+                    let dst_path = assets_dst.join(rel);
+                    if entry.file_type().is_dir() {
+                        std::fs::create_dir_all(&dst_path)?;
+                    } else if entry.file_type().is_file() {
+                        if let Some(parent) = dst_path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::copy(entry.path(), &dst_path).with_context(|| {
+                            format!("Failed to copy web asset {}", entry.path().display())
+                        })?;
+                    }
+                }
+            }
         }
 
         let sw_src = env.project_root_dir().join("sw.js");
@@ -195,7 +261,7 @@ impl PlatformPackager for WebPackager {
         ));
         stamp.save(&stamp_path)?;
         let deliverable =
-            Deliverable::from_path(out_dir.clone(), DeliverableKind::PrimaryPackage, true);
+            Deliverable::from_path(out_dir.clone(), DeliverableKind::WebBundle, true);
         Ok(PackagingOutput::single(out_dir).with_deliverable(deliverable))
     }
 
@@ -248,20 +314,25 @@ pub fn precompress_file(source: &Path) -> Result<()> {
         .file_name()
         .with_context(|| format!("Source asset missing file name: {}", source.display()))?
         .to_string_lossy();
+    let parent_dir = source.parent().unwrap_or_else(|| Path::new("."));
     let gz_target = source.with_file_name(format!("{file_name}.gz"));
     let br_target = source.with_file_name(format!("{file_name}.br"));
+    let gz_tmp = crorust_common::unique_temp_path(parent_dir, &format!(".{file_name}.gz.tmp"));
+    let br_tmp = crorust_common::unique_temp_path(parent_dir, &format!(".{file_name}.br.tmp"));
+    let mut gz_guard = crorust_common::TempPathGuard::new(gz_tmp.clone());
+    let mut br_guard = crorust_common::TempPathGuard::new(br_tmp.clone());
 
     let input = std::fs::File::open(source)
         .with_context(|| format!("Failed to open {:?} for precompression", source))?;
     let mut reader = std::io::BufReader::with_capacity(64 * 1024, input);
 
-    let gz_out = std::fs::File::create(&gz_target)
-        .with_context(|| format!("Failed to create {:?}", gz_target))?;
+    let gz_out = std::fs::File::create(&gz_tmp)
+        .with_context(|| format!("Failed to create {:?}", gz_tmp))?;
     let gz_writer = std::io::BufWriter::with_capacity(64 * 1024, gz_out);
     let mut gz_encoder = flate2::write::GzEncoder::new(gz_writer, flate2::Compression::best());
 
-    let br_out = std::fs::File::create(&br_target)
-        .with_context(|| format!("Failed to create {:?}", br_target))?;
+    let br_out = std::fs::File::create(&br_tmp)
+        .with_context(|| format!("Failed to create {:?}", br_tmp))?;
     let br_writer = std::io::BufWriter::with_capacity(64 * 1024, br_out);
     let br_params = brotli::enc::BrotliEncoderParams {
         quality: 9,
@@ -288,8 +359,14 @@ pub fn precompress_file(source: &Path) -> Result<()> {
 
     let mut gz_writer = gz_encoder.finish()?;
     gz_writer.flush()?;
+    drop(gz_writer);
     br_encoder.flush()?;
     drop(br_encoder);
+
+    crorust_common::atomic_replace_file(&gz_tmp, &gz_target)?;
+    gz_guard.disarm();
+    crorust_common::atomic_replace_file(&br_tmp, &br_target)?;
+    br_guard.disarm();
 
     Ok(())
 }

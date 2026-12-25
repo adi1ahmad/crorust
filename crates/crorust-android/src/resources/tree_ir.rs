@@ -98,7 +98,7 @@ impl ResourceTreeIr {
                             format!("Failed reading values XML `{}`", path.display())
                         })?;
                         if is_unqualified_values {
-                            extract_strings_from_xml(&content, &mut self.string_values);
+                            extract_strings_from_xml(&content, &mut self.string_values)?;
                         }
                         if let Some(ref config) = parsed_config {
                             self.values_xml_inputs.push((

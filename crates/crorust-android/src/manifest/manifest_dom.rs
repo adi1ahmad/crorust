@@ -1422,7 +1422,13 @@ impl AndroidXmlManifestDescriptor {
     pub fn to_xml_string(&self) -> Result<String> {
         let mut visitor = XmlWriterVisitor::new();
         self.visit_dom(ManifestDomOptions::xml(), &mut visitor)?;
-        visitor.into_string()
+        let xml = visitor.into_string()?;
+        if xml.contains("${applicationId}") {
+            let pkg = self.package.as_deref().unwrap_or("app");
+            Ok(xml.replace("${applicationId}", pkg))
+        } else {
+            Ok(xml)
+        }
     }
 
     /// Overlays `other` on top of `self` using exhaustive struct destructuring so any
@@ -1804,7 +1810,7 @@ impl AndroidApplicationDescriptor {
                     .iter_mut()
                     .find(|a| a.name.as_deref() == Some(name.as_str()))
             }) {
-                *existing = act;
+                existing.merge(act);
             } else {
                 self.activities.push(act);
             }
@@ -1826,7 +1832,7 @@ impl AndroidApplicationDescriptor {
                     .iter_mut()
                     .find(|p| p.name.as_deref() == Some(name.as_str()))
             }) {
-                *existing = prov;
+                existing.merge(prov);
             } else {
                 self.providers.push(prov);
             }
@@ -1844,27 +1850,64 @@ impl AndroidApplicationDescriptor {
         }
         for svc in services {
             if let Some(existing) = self.services.iter_mut().find(|s| s.name == svc.name) {
-                *existing = svc;
+                existing.merge(svc);
             } else {
                 self.services.push(svc);
             }
         }
         for rcv in receivers {
             if let Some(existing) = self.receivers.iter_mut().find(|r| r.name == rcv.name) {
-                *existing = rcv;
+                existing.merge(rcv);
             } else {
                 self.receivers.push(rcv);
             }
         }
-        for node in extra_children {
-            if !self.extra_children.contains(&node) {
-                self.extra_children.push(node);
-            }
+        merge_extra_children(&mut self.extra_children, extra_children);
+        merge_extra_attrs(&mut self.extra_attrs, extra_attrs);
+    }
+}
+
+fn merge_meta_data_vec(
+    dst: &mut Vec<AndroidMetaDataDescriptor>,
+    src: Vec<AndroidMetaDataDescriptor>,
+) {
+    for meta in src {
+        if let Some(existing) = meta.name.as_ref().and_then(|name| {
+            dst.iter_mut()
+                .find(|m| m.name.as_deref() == Some(name.as_str()))
+        }) {
+            *existing = meta;
+        } else {
+            dst.push(meta);
         }
-        for (k, v) in extra_attrs {
-            if !self.extra_attrs.iter().any(|(ek, _)| ek == &k) {
-                self.extra_attrs.push((k, v));
-            }
+    }
+}
+
+fn merge_intent_filter_vec(
+    dst: &mut Vec<AndroidIntentFilterDescriptor>,
+    src: Vec<AndroidIntentFilterDescriptor>,
+) {
+    for filter in src {
+        if !dst.contains(&filter) {
+            dst.push(filter);
+        }
+    }
+}
+
+fn merge_extra_attrs(dst: &mut Vec<(String, String)>, src: Vec<(String, String)>) {
+    for (k, v) in src {
+        if let Some(existing) = dst.iter_mut().find(|(ek, _)| ek == &k) {
+            existing.1 = v;
+        } else {
+            dst.push((k, v));
+        }
+    }
+}
+
+fn merge_extra_children(dst: &mut Vec<RawXmlNode>, src: Vec<RawXmlNode>) {
+    for node in src {
+        if !dst.contains(&node) {
+            dst.push(node);
         }
     }
 }
@@ -1948,6 +1991,70 @@ pub struct ActivityComponentDescriptor {
     pub extra_attrs: Vec<(String, String)>,
     #[serde(skip)]
     pub extra_children: Vec<RawXmlNode>,
+}
+
+impl ActivityComponentDescriptor {
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            name,
+            label,
+            theme,
+            config_changes,
+            launch_mode,
+            orientation,
+            window_soft_input_mode,
+            exported,
+            hardware_accelerated,
+            color_mode,
+            process,
+            task_affinity,
+            meta_data,
+            intent_filters,
+            extra_attrs,
+            extra_children,
+        } = other;
+
+        if name.is_some() {
+            self.name = name;
+        }
+        if label.is_some() {
+            self.label = label;
+        }
+        if theme.is_some() {
+            self.theme = theme;
+        }
+        if config_changes.is_some() {
+            self.config_changes = config_changes;
+        }
+        if launch_mode.is_some() {
+            self.launch_mode = launch_mode;
+        }
+        if orientation.is_some() {
+            self.orientation = orientation;
+        }
+        if window_soft_input_mode.is_some() {
+            self.window_soft_input_mode = window_soft_input_mode;
+        }
+        if exported.is_some() {
+            self.exported = exported;
+        }
+        if hardware_accelerated.is_some() {
+            self.hardware_accelerated = hardware_accelerated;
+        }
+        if color_mode.is_some() {
+            self.color_mode = color_mode;
+        }
+        if process.is_some() {
+            self.process = process;
+        }
+        if task_affinity.is_some() {
+            self.task_affinity = task_affinity;
+        }
+        merge_meta_data_vec(&mut self.meta_data, meta_data);
+        merge_intent_filter_vec(&mut self.intent_filters, intent_filters);
+        merge_extra_attrs(&mut self.extra_attrs, extra_attrs);
+        merge_extra_children(&mut self.extra_children, extra_children);
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -2124,6 +2231,44 @@ pub struct AndroidProviderDescriptor {
     pub extra_children: Vec<RawXmlNode>,
 }
 
+impl AndroidProviderDescriptor {
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            name,
+            authorities,
+            exported,
+            grant_uri_permissions,
+            enabled,
+            permission,
+            meta_data,
+            extra_attrs,
+            extra_children,
+        } = other;
+
+        if name.is_some() {
+            self.name = name;
+        }
+        if authorities.is_some() {
+            self.authorities = authorities;
+        }
+        if exported.is_some() {
+            self.exported = exported;
+        }
+        if grant_uri_permissions.is_some() {
+            self.grant_uri_permissions = grant_uri_permissions;
+        }
+        if enabled.is_some() {
+            self.enabled = enabled;
+        }
+        if permission.is_some() {
+            self.permission = permission;
+        }
+        merge_meta_data_vec(&mut self.meta_data, meta_data);
+        merge_extra_attrs(&mut self.extra_attrs, extra_attrs);
+        merge_extra_children(&mut self.extra_children, extra_children);
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AndroidServiceDescriptor {
@@ -2177,6 +2322,46 @@ pub struct AndroidServiceDescriptor {
     pub extra_children: Vec<RawXmlNode>,
 }
 
+impl AndroidServiceDescriptor {
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            name,
+            exported,
+            permission,
+            foreground_service_type,
+            enabled,
+            direct_boot_aware,
+            intent_filters,
+            meta_data,
+            extra_attrs,
+            extra_children,
+        } = other;
+
+        if !name.is_empty() {
+            self.name = name;
+        }
+        if exported.is_some() {
+            self.exported = exported;
+        }
+        if permission.is_some() {
+            self.permission = permission;
+        }
+        if foreground_service_type.is_some() {
+            self.foreground_service_type = foreground_service_type;
+        }
+        if enabled.is_some() {
+            self.enabled = enabled;
+        }
+        if direct_boot_aware.is_some() {
+            self.direct_boot_aware = direct_boot_aware;
+        }
+        merge_intent_filter_vec(&mut self.intent_filters, intent_filters);
+        merge_meta_data_vec(&mut self.meta_data, meta_data);
+        merge_extra_attrs(&mut self.extra_attrs, extra_attrs);
+        merge_extra_children(&mut self.extra_children, extra_children);
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AndroidReceiverDescriptor {
@@ -2222,6 +2407,42 @@ pub struct AndroidReceiverDescriptor {
     pub extra_attrs: Vec<(String, String)>,
     #[serde(skip)]
     pub extra_children: Vec<RawXmlNode>,
+}
+
+impl AndroidReceiverDescriptor {
+    pub fn merge(&mut self, other: Self) {
+        let Self {
+            name,
+            exported,
+            permission,
+            enabled,
+            direct_boot_aware,
+            intent_filters,
+            meta_data,
+            extra_attrs,
+            extra_children,
+        } = other;
+
+        if !name.is_empty() {
+            self.name = name;
+        }
+        if exported.is_some() {
+            self.exported = exported;
+        }
+        if permission.is_some() {
+            self.permission = permission;
+        }
+        if enabled.is_some() {
+            self.enabled = enabled;
+        }
+        if direct_boot_aware.is_some() {
+            self.direct_boot_aware = direct_boot_aware;
+        }
+        merge_intent_filter_vec(&mut self.intent_filters, intent_filters);
+        merge_meta_data_vec(&mut self.meta_data, meta_data);
+        merge_extra_attrs(&mut self.extra_attrs, extra_attrs);
+        merge_extra_children(&mut self.extra_children, extra_children);
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

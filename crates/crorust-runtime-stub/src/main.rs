@@ -3,9 +3,11 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+
+use crorust_path_policy::elf_squashfs;
 
 /// Little-endian SquashFS v4 superblock magic (`0x73717368` = "hsqs").
 pub const SQUASHFS_MAGIC: [u8; 4] = *b"hsqs";
@@ -37,6 +39,11 @@ mod signals {
 
     pub fn is_interrupted() -> bool {
         RECEIVED_SIGNAL.load(Ordering::SeqCst) != 0
+    }
+
+    pub fn received_signal() -> Option<i32> {
+        let sig = RECEIVED_SIGNAL.load(Ordering::SeqCst);
+        (sig > 0).then_some(sig)
     }
 
     pub fn forward_received_signal_to_child() {
@@ -150,6 +157,10 @@ fn main() {
     let code = match run() {
         Ok(status) => exit_code_from_status(status),
         Err(err) => {
+            #[cfg(unix)]
+            if let Some(sig) = signals::received_signal() {
+                std::process::exit(128 + sig);
+            }
             eprintln!("crorust-appimage-runtime: error: {err}");
             1
         }
@@ -309,96 +320,11 @@ fn create_exclusive_mount_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
     Err("Failed to create exclusive temporary AppImage mount directory".into())
 }
 
-/// Computes the exact byte size of an ELF64 executable from its section and
-/// program headers so we never scan inside the stub's own `.rodata` or `.text`.
 fn elf64_image_size(file: &mut File) -> Result<u64, Box<dyn std::error::Error>> {
-    file.seek(SeekFrom::Start(0))?;
-    let mut ehdr = [0u8; 64];
-    file.read_exact(&mut ehdr)?;
-
-    if &ehdr[0..4] != b"\x7fELF" {
-        return Err("Runtime binary is not a valid ELF executable".into());
-    }
-    if ehdr[4] != 2 || ehdr[5] != 1 {
-        return Err("Runtime binary must be a little-endian 64-bit ELF".into());
-    }
-
-    let e_phoff = u64::from_le_bytes(ehdr[32..40].try_into()?);
-    let e_shoff = u64::from_le_bytes(ehdr[40..48].try_into()?);
-    let e_phentsize = u16::from_le_bytes(ehdr[54..56].try_into()?) as u64;
-    let e_phnum = u16::from_le_bytes(ehdr[56..58].try_into()?) as u64;
-    let e_shentsize = u16::from_le_bytes(ehdr[58..60].try_into()?) as u64;
-    let e_shnum = u16::from_le_bytes(ehdr[60..62].try_into()?) as u64;
-
-    let mut max_end: u64 = 64;
-
-    if e_shoff > 0 && e_shnum > 0 {
-        if e_shentsize < 64 {
-            return Err("ELF64 section header entry size is smaller than 64 bytes".into());
-        }
-        let sh_table_bytes = e_shentsize
-            .checked_mul(e_shnum)
-            .ok_or("ELF64 section header table size overflow")?;
-        let sh_table_end = e_shoff
-            .checked_add(sh_table_bytes)
-            .ok_or("ELF64 section header table end overflow")?;
-        max_end = max_end.max(sh_table_end);
-
-        for i in 0..e_shnum {
-            let sh_off = e_shoff
-                .checked_add(
-                    i.checked_mul(e_shentsize)
-                        .ok_or("ELF64 shdr offset overflow")?,
-                )
-                .ok_or("ELF64 shdr offset overflow")?;
-            file.seek(SeekFrom::Start(sh_off))?;
-            let mut shdr = [0u8; 64];
-            file.read_exact(&mut shdr)?;
-            let sh_type = u32::from_le_bytes(shdr[4..8].try_into()?);
-            if sh_type != 8 {
-                // Non-SHT_NOBITS sections occupy file space (including non-ALLOC .sha256_sig / .sig_key)
-                let sh_offset = u64::from_le_bytes(shdr[24..32].try_into()?);
-                let sh_size = u64::from_le_bytes(shdr[32..40].try_into()?);
-                let sec_end = sh_offset
-                    .checked_add(sh_size)
-                    .ok_or("ELF64 section end offset overflow")?;
-                max_end = max_end.max(sec_end);
-            }
-        }
-    }
-
-    if e_phoff > 0 && e_phnum > 0 {
-        if e_phentsize < 56 {
-            return Err("ELF64 program header entry size is smaller than 56 bytes".into());
-        }
-        let ph_table_bytes = e_phentsize
-            .checked_mul(e_phnum)
-            .ok_or("ELF64 program header table size overflow")?;
-        let ph_table_end = e_phoff
-            .checked_add(ph_table_bytes)
-            .ok_or("ELF64 program header table end overflow")?;
-        max_end = max_end.max(ph_table_end);
-
-        for i in 0..e_phnum {
-            let ph_off = e_phoff
-                .checked_add(
-                    i.checked_mul(e_phentsize)
-                        .ok_or("ELF64 phdr offset overflow")?,
-                )
-                .ok_or("ELF64 phdr offset overflow")?;
-            file.seek(SeekFrom::Start(ph_off))?;
-            let mut phdr = [0u8; 56];
-            file.read_exact(&mut phdr)?;
-            let p_offset = u64::from_le_bytes(phdr[8..16].try_into()?);
-            let p_filesz = u64::from_le_bytes(phdr[32..40].try_into()?);
-            let seg_end = p_offset
-                .checked_add(p_filesz)
-                .ok_or("ELF64 program segment end offset overflow")?;
-            max_end = max_end.max(seg_end);
-        }
-    }
-
-    Ok(max_end)
+    let file_len = file.metadata()?.len();
+    let layout = elf_squashfs::scan_elf64_appimage_layout(file, file_len, false)
+        .map_err(|e| format!("ELF64 layout error: {e}"))?;
+    Ok(layout.image_end)
 }
 
 fn read_elf64_section_trimmed(
@@ -406,149 +332,20 @@ fn read_elf64_section_trimmed(
     target_name: &str,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let mut file = File::open(exe_path)?;
-    let mut ehdr = [0u8; 64];
-    file.read_exact(&mut ehdr)?;
-    if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
-        return Err("Runtime binary is not a valid little-endian ELF64 executable".into());
+    let file_len = file.metadata()?.len();
+    match elf_squashfs::read_elf64_section_trimmed(&mut file, file_len, target_name) {
+        Ok(bytes) => Ok(bytes),
+        Err(msg) if msg.ends_with("not found") => Ok(Vec::new()),
+        Err(e) => Err(format!("ELF64 section `{target_name}` error: {e}").into()),
     }
-    let e_shoff = u64::from_le_bytes(ehdr[40..48].try_into()?);
-    let e_shentsize = u16::from_le_bytes(ehdr[58..60].try_into()?) as u64;
-    let e_shnum = u16::from_le_bytes(ehdr[60..62].try_into()?) as u64;
-    let e_shstrndx = u16::from_le_bytes(ehdr[62..64].try_into()?) as u64;
-
-    if e_shoff == 0 || e_shnum == 0 || e_shentsize < 64 || e_shstrndx >= e_shnum {
-        return Ok(Vec::new());
-    }
-
-    let strtab_sh_off = e_shoff
-        .checked_add(
-            e_shstrndx
-                .checked_mul(e_shentsize)
-                .ok_or("ELF64 shstrtab offset overflow")?,
-        )
-        .ok_or("ELF64 shstrtab offset overflow")?;
-    file.seek(SeekFrom::Start(strtab_sh_off))?;
-    let mut strtab_shdr = [0u8; 64];
-    file.read_exact(&mut strtab_shdr)?;
-    let strtab_offset = u64::from_le_bytes(strtab_shdr[24..32].try_into()?);
-    let strtab_size = u64::from_le_bytes(strtab_shdr[32..40].try_into()?);
-    if strtab_size > 1024 * 1024 {
-        return Err("ELF64 .shstrtab exceeds 1 MiB safety limit".into());
-    }
-    file.seek(SeekFrom::Start(strtab_offset))?;
-    let mut strtab = vec![0u8; strtab_size as usize];
-    file.read_exact(&mut strtab)?;
-
-    for i in 0..e_shnum {
-        let sh_off = e_shoff
-            .checked_add(
-                i.checked_mul(e_shentsize)
-                    .ok_or("ELF64 shdr offset overflow")?,
-            )
-            .ok_or("ELF64 shdr offset overflow")?;
-        file.seek(SeekFrom::Start(sh_off))?;
-        let mut shdr = [0u8; 64];
-        file.read_exact(&mut shdr)?;
-        let sh_name = u32::from_le_bytes(shdr[0..4].try_into()?) as usize;
-        let sh_type = u32::from_le_bytes(shdr[4..8].try_into()?);
-        if sh_type == 8 || sh_name >= strtab.len() {
-            continue;
-        }
-        let end = strtab[sh_name..]
-            .iter()
-            .position(|&b| b == 0)
-            .map(|p| sh_name + p)
-            .unwrap_or(strtab.len());
-        if let Ok(sec_name) = std::str::from_utf8(&strtab[sh_name..end]) {
-            if sec_name == target_name {
-                let sh_offset = u64::from_le_bytes(shdr[24..32].try_into()?);
-                let sh_size = u64::from_le_bytes(shdr[32..40].try_into()?);
-                if sh_size > 1024 * 1024 {
-                    return Err("ELF64 signature section exceeds 1 MiB safety limit".into());
-                }
-                file.seek(SeekFrom::Start(sh_offset))?;
-                let mut data = vec![0u8; sh_size as usize];
-                file.read_exact(&mut data)?;
-                while data.last() == Some(&0) {
-                    data.pop();
-                }
-                return Ok(data);
-            }
-        }
-    }
-
-    Ok(Vec::new())
-}
-
-const SQUASHFS_SUPERBLOCK_SIZE: u64 = 96;
-
-fn is_valid_squashfs_superblock(
-    file: &mut File,
-    offset: u64,
-    file_len: u64,
-) -> Result<bool, Box<dyn std::error::Error>> {
-    if offset
-        .checked_add(SQUASHFS_SUPERBLOCK_SIZE)
-        .is_none_or(|end| end > file_len)
-    {
-        return Ok(false);
-    }
-    file.seek(SeekFrom::Start(offset))?;
-    let mut sb = [0u8; 96];
-    file.read_exact(&mut sb)?;
-    if sb[0..4] != SQUASHFS_MAGIC {
-        return Ok(false);
-    }
-    let block_size = u32::from_le_bytes(sb[12..16].try_into()?);
-    let version_major = u16::from_le_bytes(sb[28..30].try_into()?);
-    let version_minor = u16::from_le_bytes(sb[30..32].try_into()?);
-    Ok(version_major == 4
-        && version_minor == 0
-        && block_size.is_power_of_two()
-        && (4096..=1_048_576).contains(&block_size))
 }
 
 fn locate_squashfs_offset(exe_path: &Path) -> Result<u64, Box<dyn std::error::Error>> {
     let mut file = File::open(exe_path)?;
     let file_len = file.metadata()?.len();
     let elf_end = elf64_image_size(&mut file)?;
-
-    if elf_end
-        .checked_add(SQUASHFS_SUPERBLOCK_SIZE)
-        .is_none_or(|end| end > file_len)
-    {
-        return Err("SquashFS filesystem superblock not found in container".into());
-    }
-
-    // Fast path: SquashFS is immediately concatenated at `elf_end`.
-    if is_valid_squashfs_superblock(&mut file, elf_end, file_len)? {
-        return Ok(elf_end);
-    }
-
-    // Fallback: scan strictly AFTER `elf_end` in case padding/signature precedes SquashFS.
-    let mut buffer = [0u8; 4096];
-    let mut current_offset = elf_end;
-    while current_offset
-        .checked_add(SQUASHFS_SUPERBLOCK_SIZE)
-        .is_some_and(|end| end <= file_len)
-    {
-        file.seek(SeekFrom::Start(current_offset))?;
-        let bytes_read = file.read(&mut buffer)?;
-        if bytes_read < 4 {
-            break;
-        }
-        for i in 0..=bytes_read - 4 {
-            if buffer[i..i + 4] == SQUASHFS_MAGIC {
-                let candidate = current_offset + i as u64;
-                if is_valid_squashfs_superblock(&mut file, candidate, file_len)? {
-                    return Ok(candidate);
-                }
-            }
-        }
-        current_offset += (bytes_read - 3) as u64;
-    }
-
-    Err("SquashFS filesystem superblock not found in container".into())
+    elf_squashfs::locate_squashfs_v4_offset(&mut file, elf_end, file_len)
+        .map_err(|e| format!("SquashFS offset error: {e}").into())
 }
 
 fn sanitize_relative_path(raw: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -1290,7 +1087,7 @@ mod tests {
         let mut f = File::open(&bad_path).expect("open bad elf");
         let err = elf64_image_size(&mut f).expect_err("e_phentsize < 56 must fail");
         assert!(
-            err.to_string().contains("56 bytes"),
+            err.to_string().contains("e_phentsize"),
             "unexpected error: {err}"
         );
     }

@@ -1,6 +1,6 @@
 # ADR-0006: `unstable-internals` Feature Gate Narrowing `crorust` Public API
 
-- **Status:** Accepted (Phase 2 Stage E)
+- **Status:** Implemented (Phase 2 Stage E; hardened in v0.0.4)
 - **Date:** 2026-12-24
 
 ## Context

@@ -98,6 +98,15 @@ pub fn encode_superblob(mut entries: Vec<(u32, Vec<u8>)>) -> Result<Vec<u8>> {
 
 /// Parses a `CS_SuperBlob` (`0xfade0cc0`) into `(slot, sub_blob_bytes)` pairs.
 pub fn parse_superblob(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
+    parse_superblob_inner(bytes, false)
+}
+
+/// Parses a `CS_SuperBlob` (`0xfade0cc0`) and rejects any trailing bytes after `total_len`.
+pub fn parse_superblob_exact(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
+    parse_superblob_inner(bytes, true)
+}
+
+fn parse_superblob_inner(bytes: &[u8], require_exact_len: bool) -> Result<Vec<(u32, Vec<u8>)>> {
     anyhow::ensure!(bytes.len() >= 12, "CS_SuperBlob is shorter than 12 bytes");
     let magic = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
     anyhow::ensure!(
@@ -110,6 +119,13 @@ pub fn parse_superblob(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
         "CS_SuperBlob length {total_len} out of bounds (buffer len {})",
         bytes.len()
     );
+    if require_exact_len {
+        anyhow::ensure!(
+            total_len == bytes.len(),
+            "CS_SuperBlob length {total_len} does not match container size {} (trailing unauthenticated bytes)",
+            bytes.len()
+        );
+    }
     let count = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let index_end = 12usize
         .checked_add(
@@ -123,7 +139,8 @@ pub fn parse_superblob(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
         "CS_SuperBlob index ({index_end} bytes) exceeds total length {total_len}"
     );
 
-    let mut entries = Vec::with_capacity(count);
+    let mut raw_entries = Vec::with_capacity(count);
+    let mut spans = Vec::with_capacity(count);
     let mut seen_slots = std::collections::HashSet::with_capacity(count);
     for i in 0..count {
         let pos = 12 + i * 8;
@@ -152,8 +169,26 @@ pub fn parse_superblob(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
             blob_len >= 8 && blob_end <= total_len,
             "CS_SuperBlob entry {i} length {blob_len} at offset {off} out of bounds"
         );
-        entries.push((slot, bytes[off..blob_end].to_vec()));
+        spans.push((off, blob_end));
+        raw_entries.push((slot, off, blob_end));
     }
+
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    for pair in spans.windows(2) {
+        anyhow::ensure!(
+            pair[0].1 <= pair[1].0,
+            "CS_SuperBlob contains overlapping sub-blob ranges ({}..{} overlaps {}..{})",
+            pair[0].0,
+            pair[0].1,
+            pair[1].0,
+            pair[1].1
+        );
+    }
+
+    let entries = raw_entries
+        .into_iter()
+        .map(|(slot, off, blob_end)| (slot, bytes[off..blob_end].to_vec()))
+        .collect();
     Ok(entries)
 }
 

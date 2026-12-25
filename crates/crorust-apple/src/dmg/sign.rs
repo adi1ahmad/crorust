@@ -20,12 +20,10 @@ use anyhow::{Context, Result};
 use crorust_common::crypto::cms::TsaTransportCallback;
 use crorust_common::IdentityKeypair;
 use sha2::{Digest, Sha256};
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-const KOLY_PLIST_OFFSET_POS: usize = 216;
-const KOLY_PLIST_LENGTH_POS: usize = 224;
 const STREAM_CHUNK_SIZE: usize = 128 * 1024;
 
 /// Signs a UDIF `.dmg` file in place by embedding a `CS_SuperBlob` immediately after the
@@ -41,13 +39,12 @@ pub fn sign_udif_dmg(
     is_development: bool,
     tsa_client: Option<TsaTransportCallback<'_>>,
 ) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(dmg_path)
+    let mut file = File::open(dmg_path)
         .with_context(|| format!("Failed opening DMG for signing: {}", dmg_path.display()))?;
 
-    let file_len = file.metadata()?.len();
+    let meta = file.metadata()?;
+    let file_len = meta.len();
+    let perms = meta.permissions();
     anyhow::ensure!(
         file_len >= KOLY_SIZE as u64,
         "DMG file is smaller than 512-byte koly trailer: {}",
@@ -58,30 +55,11 @@ pub fn sign_udif_dmg(
     let mut koly = [0u8; KOLY_SIZE];
     file.seek(SeekFrom::End(-(KOLY_SIZE as i64)))?;
     file.read_exact(&mut koly)?;
+    let parsed_koly = super::ParsedKolyTrailer::from_bytes(koly, file_len)?;
 
-    anyhow::ensure!(
-        &koly[0..4] == b"koly",
-        "Invalid DMG trailer: expected 'koly' magic"
-    );
-    let version = u32::from_be_bytes(koly[4..8].try_into().unwrap());
-    let header_size = u32::from_be_bytes(koly[8..12].try_into().unwrap());
-    anyhow::ensure!(
-        version == 4 && header_size == KOLY_SIZE as u32,
-        "Unsupported DMG koly trailer (version={version}, header_size={header_size})"
-    );
-
-    let plist_offset = u64::from_be_bytes(
-        koly[KOLY_PLIST_OFFSET_POS..KOLY_PLIST_OFFSET_POS + 8]
-            .try_into()
-            .unwrap(),
-    );
-    let plist_length = u64::from_be_bytes(
-        koly[KOLY_PLIST_LENGTH_POS..KOLY_PLIST_LENGTH_POS + 8]
-            .try_into()
-            .unwrap(),
-    );
-    let sig_offset = plist_offset
-        .checked_add(plist_length)
+    let sig_offset = parsed_koly
+        .xml_offset
+        .checked_add(parsed_koly.xml_len)
         .context("DMG koly plist_offset + plist_length overflow")?;
     anyhow::ensure!(
         sig_offset > 0 && sig_offset <= file_len - KOLY_SIZE as u64,
@@ -158,20 +136,36 @@ pub fn sign_udif_dmg(
         (CSSLOT_SIGNATURESLOT, sig_wrapper),
     ])?;
 
-    // 8. Write CS_SuperBlob at sig_offset and append updated 512-byte koly trailer.
+    // 8. Stream [0 .. sig_offset), CS_SuperBlob, and updated koly trailer into a sibling
+    //    temporary file and commit via atomic_replace_file.
     let sig_size = superblob.len() as u64;
     koly[KOLY_SIG_OFFSET_POS..KOLY_SIG_OFFSET_POS + 8].copy_from_slice(&sig_offset.to_be_bytes());
     koly[KOLY_SIG_SIZE_POS..KOLY_SIG_SIZE_POS + 8].copy_from_slice(&sig_size.to_be_bytes());
 
-    file.seek(SeekFrom::Start(sig_offset))?;
-    file.write_all(&superblob)?;
-    file.write_all(&koly)?;
-    let final_len = sig_offset
-        .checked_add(sig_size)
-        .and_then(|v| v.checked_add(KOLY_SIZE as u64))
-        .context("Final signed DMG size overflow")?;
-    file.set_len(final_len)?;
-    file.sync_all()?;
+    let parent = dmg_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = crorust_common::unique_temp_path(parent, ".dmg-sign.tmp");
+    let mut guard = crorust_common::TempPathGuard::new(tmp.clone());
+
+    {
+        let out_file = File::create(&tmp)
+            .with_context(|| format!("Failed creating temporary DMG {}", tmp.display()))?;
+        let mut writer = BufWriter::with_capacity(STREAM_CHUNK_SIZE, out_file);
+        file.seek(SeekFrom::Start(0))?;
+        let mut limited = (&mut file).take(sig_offset);
+        std::io::copy(&mut limited, &mut writer)?;
+        writer.write_all(&superblob)?;
+        writer.write_all(&koly)?;
+        let out_file = writer
+            .into_inner()
+            .map_err(|e| anyhow::anyhow!("Failed flushing signed DMG: {}", e.error()))?;
+        out_file.sync_all()?;
+    }
+
+    drop(file);
+    std::fs::set_permissions(&tmp, perms)
+        .with_context(|| format!("Failed setting permissions on {}", tmp.display()))?;
+    crorust_common::atomic_replace_file(&tmp, dmg_path)?;
+    guard.disarm();
 
     Ok(())
 }

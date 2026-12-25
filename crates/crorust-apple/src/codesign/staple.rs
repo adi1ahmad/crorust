@@ -18,6 +18,7 @@ pub const KOLY_SIG_SIZE_POS: usize = 304;
 
 /// Upper bound on embedded DMG `CS_SuperBlob` size (64 MiB) to prevent OOM DoS
 /// from malformed `koly` trailers.
+#[cfg(test)]
 const MAX_DMG_SUPERBLOB_SIZE: u64 = 64 * 1024 * 1024;
 
 fn parse_s8ch_cdhashes(inner: &[u8]) -> Result<Vec<[u8; 20]>> {
@@ -344,68 +345,21 @@ fn read_dmg_signature_region(
     let mut koly = [0u8; KOLY_SIZE];
     file.seek(SeekFrom::End(-(KOLY_SIZE as i64)))?;
     file.read_exact(&mut koly)?;
-    validate_koly_trailer(&koly)?;
-
-    let sig_offset = u64::from_be_bytes(
-        koly[KOLY_SIG_OFFSET_POS..KOLY_SIG_OFFSET_POS + 8]
-            .try_into()
-            .unwrap(),
-    );
-    let sig_size = u64::from_be_bytes(
-        koly[KOLY_SIG_SIZE_POS..KOLY_SIG_SIZE_POS + 8]
-            .try_into()
-            .unwrap(),
-    );
+    let parsed_koly = crate::dmg::ParsedKolyTrailer::from_bytes(koly, file_len)?;
+    let sig_offset = parsed_koly.sig_offset;
+    let sig_size = parsed_koly.sig_size;
     anyhow::ensure!(
         sig_offset > 0 && sig_size >= 12,
         "DMG does not contain an embedded code signature: {}",
         path.display()
     );
-    anyhow::ensure!(
-        sig_size <= MAX_DMG_SUPERBLOB_SIZE,
-        "DMG code signature size ({sig_size} bytes) exceeds 64 MiB safety limit: {}",
-        path.display()
-    );
-    let sig_end = sig_offset
-        .checked_add(sig_size)
-        .context("DMG code signature offset + size overflow")?;
-    anyhow::ensure!(
-        sig_end == file_len - KOLY_SIZE as u64,
-        "DMG code signature region ({sig_offset}..{sig_end}) must abut koly trailer at {}",
-        file_len - KOLY_SIZE as u64
-    );
-    let xml_offset = u64::from_be_bytes(koly[216..224].try_into().unwrap());
-    let xml_len = u64::from_be_bytes(koly[224..232].try_into().unwrap());
-    if xml_len > 0 {
-        let xml_end = xml_offset
-            .checked_add(xml_len)
-            .context("DMG xmlOffset + xmlLength overflow")?;
-        anyhow::ensure!(
-            xml_end <= sig_offset,
-            "DMG xml ({xml_offset}..{xml_end}) overlaps code signature ({sig_offset})"
-        );
-    }
 
     let sig_size_usize = usize::try_from(sig_size)
         .context("DMG code signature size exceeds platform address space")?;
     let mut superblob_bytes = vec![0u8; sig_size_usize];
     file.seek(SeekFrom::Start(sig_offset))?;
     file.read_exact(&mut superblob_bytes)?;
-    Ok((koly, sig_offset, superblob_bytes))
-}
-
-fn validate_koly_trailer(koly: &[u8; KOLY_SIZE]) -> Result<()> {
-    anyhow::ensure!(
-        &koly[0..4] == b"koly",
-        "Invalid DMG trailer: expected 'koly' magic"
-    );
-    let version = u32::from_be_bytes(koly[4..8].try_into().unwrap());
-    let header_size = u32::from_be_bytes(koly[8..12].try_into().unwrap());
-    anyhow::ensure!(
-        version == 4 && header_size == KOLY_SIZE as u32,
-        "Unsupported DMG koly header (version={version}, header_size={header_size})"
-    );
-    Ok(())
+    Ok((parsed_koly.raw, sig_offset, superblob_bytes))
 }
 
 fn resolve_bundle_main_executable(app_dir: &Path) -> Result<std::path::PathBuf> {

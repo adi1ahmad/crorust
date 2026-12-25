@@ -70,13 +70,13 @@ pub struct IdentityKeypair {
 
 impl IdentityKeypair {
     pub fn new(pem: &str) -> Result<Self> {
-        let pem_blocks =
-            pem::parse_many(pem).context("failed to parse PEM blocks for identity keypair")?;
+        let pem_blocks = super::decode_pem_blocks(pem)
+            .context("failed to parse PEM blocks for identity keypair")?;
 
         let certificate_chain_der: Vec<Vec<u8>> = pem_blocks
             .iter()
-            .filter(|p| p.tag() == "CERTIFICATE")
-            .map(|p| p.contents().to_vec())
+            .filter(|(tag, _)| tag == "CERTIFICATE")
+            .map(|(_, contents)| contents.clone())
             .collect();
         anyhow::ensure!(
             !certificate_chain_der.is_empty(),
@@ -101,18 +101,18 @@ impl IdentityKeypair {
             parse_x509_time_unix(&cert.tbs_certificate.validity.not_after)?,
         );
 
-        let key_pem = pem_blocks
+        let (key_tag, key_contents) = pem_blocks
             .iter()
-            .find(|p| {
+            .find(|(tag, _)| {
                 matches!(
-                    p.tag(),
+                    tag.as_str(),
                     "PRIVATE KEY" | "RSA PRIVATE KEY" | "EC PRIVATE KEY"
                 )
             })
             .context("no private key found in PEM payload")?;
 
         let (key_handle, pkcs8_der, default_algorithm) =
-            load_private_key(key_pem.tag(), key_pem.contents(), &cert, &cert_pubkey_raw)?;
+            load_private_key(key_tag, key_contents, &cert, &cert_pubkey_raw)?;
 
         verify_key_matches_certificate(&key_handle, &cert, &cert_pubkey_raw)?;
 
@@ -274,6 +274,47 @@ impl IdentityKeypair {
     ) -> Result<()> {
         let spki = rasn::der::decode::<SubjectPublicKeyInfo>(spki_der)
             .map_err(|err| anyhow::anyhow!("failed to decode SubjectPublicKeyInfo DER: {err}"))?;
+        let spki_alg_oid: &[u32] = spki.algorithm.algorithm.as_ref();
+        match alg {
+            SigningKeyAlgorithm::RsaPkcs1v15Sha256
+            | SigningKeyAlgorithm::RsaPkcs1v15Sha384
+            | SigningKeyAlgorithm::RsaPkcs1v15Sha512
+            | SigningKeyAlgorithm::RsaPssSha256
+            | SigningKeyAlgorithm::RsaPssSha512 => {
+                anyhow::ensure!(
+                    spki_alg_oid == OID_RSA_ENCRYPTION,
+                    "SubjectPublicKeyInfo algorithm OID {spki_alg_oid:?} does not match RSA ({OID_RSA_ENCRYPTION:?})"
+                );
+            }
+            SigningKeyAlgorithm::EcdsaP256Sha256
+            | SigningKeyAlgorithm::EcdsaP384Sha384
+            | SigningKeyAlgorithm::EcdsaP384Sha512 => {
+                anyhow::ensure!(
+                    spki_alg_oid == OID_EC_PUBLIC_KEY,
+                    "SubjectPublicKeyInfo algorithm OID {spki_alg_oid:?} does not match ECDSA ({OID_EC_PUBLIC_KEY:?})"
+                );
+                let expected_curve = match alg {
+                    SigningKeyAlgorithm::EcdsaP256Sha256 => OID_SECP256R1,
+                    SigningKeyAlgorithm::EcdsaP384Sha384 | SigningKeyAlgorithm::EcdsaP384Sha512 => {
+                        OID_SECP384R1
+                    }
+                    _ => unreachable!(),
+                };
+                let curve_oid = spki
+                    .algorithm
+                    .parameters
+                    .as_ref()
+                    .and_then(|p| {
+                        rasn::der::decode::<rasn::types::ObjectIdentifier>(p.as_bytes()).ok()
+                    })
+                    .context("ECDSA SubjectPublicKeyInfo missing curve OID parameter")?;
+                anyhow::ensure!(
+                    curve_oid.as_ref() == expected_curve,
+                    "ECDSA SubjectPublicKeyInfo curve OID {:?} does not match expected {expected_curve:?}",
+                    curve_oid.as_ref()
+                );
+            }
+        }
         let raw_pub = spki.subject_public_key.as_raw_slice();
 
         match alg {
@@ -996,6 +1037,31 @@ fn unescape_rfc4514_value(raw: &str) -> Result<String> {
     Ok(out)
 }
 
+pub fn rdns_match_windows_publisher(
+    cert_subject_rdns: &X509RdnSequence,
+    publisher_dn: &str,
+) -> Result<bool> {
+    let parsed = parse_rfc4514_dn_to_rdns(publisher_dn)?;
+    // RFC 4514 orders RDNs leaf-to-root (reverse of X.509 Name ASN.1 order);
+    // accept either canonical reversed match or direct order if single-RDN.
+    let mut rev_cert = cert_subject_rdns.clone();
+    rev_cert.reverse();
+    let normalize = |seq: &X509RdnSequence| -> Vec<Vec<(Vec<u32>, String)>> {
+        seq.iter()
+            .map(|rdn| {
+                let mut pairs: Vec<(Vec<u32>, String)> = rdn
+                    .iter()
+                    .map(|(oid, val)| (oid.clone(), val.trim().to_string()))
+                    .collect();
+                pairs.sort();
+                pairs
+            })
+            .collect()
+    };
+    Ok(normalize(&rev_cert) == normalize(&parsed)
+        || normalize(cert_subject_rdns) == normalize(&parsed))
+}
+
 fn decode_x509_directory_string(der: &[u8]) -> String {
     if let Ok(s) = rasn::der::decode::<rasn::types::Utf8String>(der) {
         return s;
@@ -1129,18 +1195,22 @@ mod tests {
 
     #[test]
     fn test_identity_keypair_rejects_mismatched_key_and_cert() {
-        let rsa_blocks = pem::parse_many(DEFAULT_DEBUG_PEM).unwrap();
-        let p256_blocks = pem::parse_many(TEST_ECDSA_P256_PEM).unwrap();
+        let rsa_blocks = super::super::decode_pem_blocks(DEFAULT_DEBUG_PEM).unwrap();
+        let p256_blocks = super::super::decode_pem_blocks(TEST_ECDSA_P256_PEM).unwrap();
         let rsa_cert = rsa_blocks
             .iter()
-            .find(|p| p.tag() == "CERTIFICATE")
+            .find(|(tag, _)| tag == "CERTIFICATE")
             .unwrap();
         let p256_key = p256_blocks
             .iter()
-            .find(|p| p.tag() == "PRIVATE KEY")
+            .find(|(tag, _)| tag == "PRIVATE KEY")
             .unwrap();
 
-        let mismatched = format!("{}\n{}", pem::encode(rsa_cert), pem::encode(p256_key));
+        let mismatched = format!(
+            "{}\n{}",
+            super::super::encode_pem_block(&rsa_cert.0, &rsa_cert.1),
+            super::super::encode_pem_block(&p256_key.0, &p256_key.1)
+        );
         assert!(
             IdentityKeypair::new(&mismatched).is_err(),
             "Mismatched private key and certificate must be rejected"
@@ -1149,15 +1219,15 @@ mod tests {
 
     #[test]
     fn test_identity_keypair_parses_20_byte_serial_and_preserves_chain() {
-        let blocks = pem::parse_many(TEST_ECDSA_P256_PEM).unwrap();
-        let cert = blocks.iter().find(|p| p.tag() == "CERTIFICATE").unwrap();
-        let key = blocks.iter().find(|p| p.tag() == "PRIVATE KEY").unwrap();
+        let blocks = super::super::decode_pem_blocks(TEST_ECDSA_P256_PEM).unwrap();
+        let cert = blocks.iter().find(|(tag, _)| tag == "CERTIFICATE").unwrap();
+        let key = blocks.iter().find(|(tag, _)| tag == "PRIVATE KEY").unwrap();
         // Append a second cert to simulate an intermediate chain
         let chained = format!(
             "{}\n{}\n{}",
-            pem::encode(cert),
-            pem::encode(cert),
-            pem::encode(key)
+            super::super::encode_pem_block(&cert.0, &cert.1),
+            super::super::encode_pem_block(&cert.0, &cert.1),
+            super::super::encode_pem_block(&key.0, &key.1)
         );
         let kp = IdentityKeypair::new(&chained).unwrap();
         assert_eq!(kp.certificate_chain_der().len(), 2);
@@ -1172,18 +1242,18 @@ mod tests {
     fn test_identity_keypair_loads_pkcs8_pkcs1_and_sec1_p256_p384_without_public_key_field(
     ) -> Result<()> {
         // 1. PKCS#1 RSA
-        let blocks = pem::parse_many(DEFAULT_DEBUG_PEM)?;
-        let cert_pem = blocks.iter().find(|p| p.tag() == "CERTIFICATE").unwrap();
-        let pkcs8_pem = blocks.iter().find(|p| p.tag() == "PRIVATE KEY").unwrap();
-        let seq_body = strip_der_tlv_header(pkcs8_pem.contents())?;
+        let blocks = super::super::decode_pem_blocks(DEFAULT_DEBUG_PEM)?;
+        let cert_pem = blocks.iter().find(|(tag, _)| tag == "CERTIFICATE").unwrap();
+        let pkcs8_pem = blocks.iter().find(|(tag, _)| tag == "PRIVATE KEY").unwrap();
+        let seq_body = strip_der_tlv_header(&pkcs8_pem.1)?;
         let (_, rest) = split_next_der_tlv(seq_body)?;
         let (_, rest) = split_next_der_tlv(rest)?;
         let (priv_octet, _) = split_next_der_tlv(rest)?;
         let pkcs1_der = strip_der_tlv_header(priv_octet)?;
         let pkcs1_bundle = format!(
             "{}\n{}",
-            pem::encode(cert_pem),
-            pem::encode(&pem::Pem::new("RSA PRIVATE KEY", pkcs1_der.to_vec()))
+            super::super::encode_pem_block(&cert_pem.0, &cert_pem.1),
+            super::super::encode_pem_block("RSA PRIVATE KEY", pkcs1_der)
         );
         let rsa_kp = IdentityKeypair::new(&pkcs1_bundle)?;
         for alg in [
@@ -1210,10 +1280,10 @@ mod tests {
                 ],
             ),
         ] {
-            let blocks = pem::parse_many(fixture_pem)?;
-            let cert_pem = blocks.iter().find(|p| p.tag() == "CERTIFICATE").unwrap();
-            let pkcs8_pem = blocks.iter().find(|p| p.tag() == "PRIVATE KEY").unwrap();
-            let p8_body = strip_der_tlv_header(pkcs8_pem.contents())?;
+            let blocks = super::super::decode_pem_blocks(fixture_pem)?;
+            let cert_pem = blocks.iter().find(|(tag, _)| tag == "CERTIFICATE").unwrap();
+            let pkcs8_pem = blocks.iter().find(|(tag, _)| tag == "PRIVATE KEY").unwrap();
+            let p8_body = strip_der_tlv_header(&pkcs8_pem.1)?;
             let (_, rest) = split_next_der_tlv(p8_body)?;
             let (_, rest) = split_next_der_tlv(rest)?;
             let (priv_octet, _) = split_next_der_tlv(rest)?;
@@ -1229,8 +1299,8 @@ mod tests {
 
             let sec1_bundle = format!(
                 "{}\n{}",
-                pem::encode(cert_pem),
-                pem::encode(&pem::Pem::new("EC PRIVATE KEY", minimal_sec1))
+                super::super::encode_pem_block(&cert_pem.0, &cert_pem.1),
+                super::super::encode_pem_block("EC PRIVATE KEY", &minimal_sec1)
             );
             let ec_kp = IdentityKeypair::new(&sec1_bundle)?;
             for alg in expected_algs {
@@ -1293,6 +1363,24 @@ mod tests {
             rdns[2][0],
             (vec![2, 5, 4, 15], "Private Organization".to_string())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_rdns_match_windows_publisher_handles_s_and_st_equivalence() -> Result<()> {
+        let cert_rdns = parse_rfc4514_dn_to_rdns("C=US, S=WA, O=Acme, CN=App")?;
+        assert!(rdns_match_windows_publisher(
+            &cert_rdns,
+            "CN=App, O=Acme, ST=WA, C=US"
+        )?);
+        assert!(rdns_match_windows_publisher(
+            &cert_rdns,
+            "C=US, ST=WA, O=Acme, CN=App"
+        )?);
+        assert!(!rdns_match_windows_publisher(
+            &cert_rdns,
+            "CN=Other, O=Acme, ST=WA, C=US"
+        )?);
         Ok(())
     }
 }

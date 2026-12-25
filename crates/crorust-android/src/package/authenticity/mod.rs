@@ -4,9 +4,8 @@ mod verify;
 
 pub use merkle::{compute_apk_digest_parallel, compute_apk_digests_parallel, ApkContentDigests};
 pub use v2_v3_codec::{
-    emit_signing_block, inspect_signing_block_envelope, seal_apk_signing_block_with_options,
-    sign_apk_file, sign_apk_v2_only, sign_apk_with_options, AuxiliarySigningRecord,
-    SigningEnvelopeMetadata,
+    inspect_signing_block_envelope, seal_apk_signing_block_with_options, sign_apk_file,
+    sign_apk_with_options, AuxiliarySigningRecord, SigningEnvelopeMetadata,
 };
 pub(crate) use verify::evaluate_x509_trust_policy;
 pub use verify::{

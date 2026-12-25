@@ -117,6 +117,7 @@ pub fn detect_dex_file_game_activity_abi(dex_path: &Path) -> Result<Option<GameA
     })
 }
 
+#[cfg(any(test, feature = "unstable-internals"))]
 /// Scans GameActivity.class bytes or Dalvik Executable (classes.dex) bytes for GameActivity JNI method signatures.
 pub fn detect_class_game_activity_abi(class_bytes: &[u8]) -> Option<GameActivityJniAbi> {
     if contains_subslice(class_bytes, SIG_17_ARG) {
@@ -141,6 +142,7 @@ pub fn resolve_abi_for_games_activity_version(version: &str) -> GameActivityJniA
     }
 }
 
+#[cfg(any(test, feature = "unstable-internals"))]
 /// Validates that the native binary and the packed GameActivity class share the exact same JNI ABI.
 pub fn validate_game_activity_abi(
     so_path: &Path,

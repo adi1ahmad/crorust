@@ -160,3 +160,57 @@ fn test_macos_entitlements_config_to_plist_value() {
         Some(true)
     );
 }
+
+#[test]
+fn test_cargo_config_env_does_not_clobber_synthesized_cc_and_linker() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src"))?;
+    std::fs::create_dir_all(root.join(".cargo"))?;
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"clobber-test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    std::fs::write(root.join("src/main.rs"), "fn main() {}\n")?;
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        "[env]\nCC_aarch64-linux-android = \"/should/not/clobber/cc\"\nCARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = \"/should/not/clobber/linker\"\n",
+    )?;
+
+    let session = crorust::cargo::CargoWorkspaceSession::new(
+        None,
+        None,
+        vec![],
+        false,
+        Some(root.join("Cargo.toml")),
+        None,
+        true,
+    )?;
+
+    let unit = crorust::TargetCompilationUnit::new(
+        crorust::TargetPlatform::Android,
+        crorust::TargetArch::Arm64,
+        crorust::TargetOpt::Debug,
+    );
+    let mut env = session.create_compilation_invocation(unit, session.target_directory())?;
+    env.export_triple_environment("CC", "/synthesized/clang");
+    env.export_target_environment("LINKER", "/synthesized/lld");
+    env.finalize_environment()?;
+
+    let envs = env.command_envs_for_test();
+    let cc_val = envs
+        .iter()
+        .find(|(k, _)| k == "CC_aarch64-linux-android")
+        .and_then(|(_, v)| v.as_deref())
+        .expect("CC_aarch64-linux-android must be set");
+    assert_eq!(cc_val, "/synthesized/clang");
+
+    let linker_val = envs
+        .iter()
+        .find(|(k, _)| k == "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER")
+        .and_then(|(_, v)| v.as_deref())
+        .expect("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER must be set");
+    assert_eq!(linker_val, "/synthesized/lld");
+
+    Ok(())
+}

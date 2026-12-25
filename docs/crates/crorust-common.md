@@ -41,15 +41,9 @@ Operating systems that memory-map native libraries directly out of archives (suc
 
 Standard ZIP libraries compute alignment on compressed data sizes, but cannot account for the variable-length ZIP Local File Header preceding each file.
 
-[`boundary_archive::AlignedArchiveSink`](https://github.com/adi1ahmad/crorust/blob/main/crates/crorust-common/src/boundary_archive.rs) solves this dynamically:
-1. Tracks the current absolute byte position in the output file: $\text{pos}$.
-2. Determines the base length of the standard ZIP Local File Header:
-   $$\text{base\_header} = 30 + \text{filename.len}()$$
-3. Accounts for the 4-byte extra field alignment tag header (`ID` + `Size`).
-4. Computes required padding bytes:
-   $$\text{unaligned\_offset} = (\text{pos} + \text{base\_header} + 4) \pmod{\text{align}}$$
-   $$\text{padding} = (\text{align} - \text{unaligned\_offset}) \pmod{\text{align}}$$
-5. Injects the padding bytes into the ZIP Local File Header's extra field. The file data payload begins precisely on the required memory page boundary.
+[`boundary_archive::AlignedArchiveSink`](../../crates/crorust-common/src/boundary_archive.rs) solves this dynamically:
+1. Configures `zip::write::SimpleFileOptions::with_alignment(align)` so `zip` computes and inserts the exact Local File Header extra-field padding needed for the file data payload to start on the requested memory page boundary.
+2. Enforces `ZIP32_MAX_BYTES` bounds (rejecting ZIP64 EOCD locators when building APK-compatible ZIP32 containers) unless ZIP64 is explicitly opted into via `AlignedArchiveSink::with_zip64(true)`.
 
 ---
 

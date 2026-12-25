@@ -13,11 +13,11 @@ use crate::codesign::blobs::{
 };
 use crate::codesign::cms::{
     combine_trust_status, evaluate_apple_cms_trust, make_verification_report,
-    sign_code_directory_cms, verify_apple_cms_cdhash_attrs,
+    sign_code_directory_cms,
 };
 use crate::codesign::requirements::{build_designated_requirement, extract_team_id_from_signer};
 use anyhow::{bail, Context, Result};
-use crorust_common::crypto::cms::{verify_cms_signed_data_detailed, TsaTransportCallback};
+use crorust_common::crypto::cms::TsaTransportCallback;
 use crorust_common::crypto::trust::{
     TrustPolicy, TrustStatus, VerificationReport, VerifiedSigner, VerifiedTimestamp,
 };
@@ -64,8 +64,23 @@ const DEFAULT_RUNTIME_SDK_VERSION: u32 = 0x000e_0000;
 const CMS_RESERVED_HEADROOM: usize = 16 * 1024;
 /// Maximum permitted Universal/Fat Mach-O slice alignment exponent (`2^16 = 64 KiB`, matching XNU/lipo).
 const MAX_FAT_ALIGN_SHIFT: u32 = 16;
+/// Maximum number of Universal/Fat Mach-O architecture slices permitted.
+const MAX_FAT_ARCH_SLICES: usize = 64;
+/// Maximum permitted Mach-O load commands table size (4 MiB).
+const MAX_MACHO_LOAD_COMMANDS_SIZE: usize = 4 * 1024 * 1024;
+/// Maximum permitted `LC_CODE_SIGNATURE` SuperBlob allocation size (64 MiB).
+const MAX_MACHO_SUPERBLOB_SIZE: usize = 64 * 1024 * 1024;
 /// Number of 4 KiB Mach-O pages hashed per Rayon batch during streaming signing/verification (2 MiB).
 const STREAM_BATCH_PAGES: usize = 512;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FatArchEntry {
+    pub cputype: u32,
+    pub cpusubtype: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub align: u32,
+}
 
 /// Options controlling how a Mach-O executable or dylib is signed.
 pub struct MachoSignOptions<'a> {
@@ -105,83 +120,23 @@ impl<'a> MachFile<'a> {
         let magic_be = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
         let magic_le = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
 
-        if magic_be == FAT_MAGIC {
-            anyhow::ensure!(bytes.len() >= 8, "Truncated FAT Mach-O header");
-            let nfat = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
-            anyhow::ensure!(nfat > 0, "Universal Mach-O has zero slices");
-            let header_end = nfat
-                .checked_mul(20)
-                .and_then(|n| n.checked_add(8))
-                .context("FAT Mach-O arch table size overflow")?;
-            anyhow::ensure!(bytes.len() >= header_end, "Truncated FAT Mach-O arch table");
-            let mut raw_slices = Vec::with_capacity(nfat);
-            let mut slices = Vec::with_capacity(nfat);
-            for i in 0..nfat {
-                let off = 8 + i * 20;
-                let cputype = u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap());
-                let cpusubtype = u32::from_be_bytes(bytes[off + 4..off + 8].try_into().unwrap());
-                let slice_off =
-                    u32::from_be_bytes(bytes[off + 8..off + 12].try_into().unwrap()) as usize;
-                let slice_size =
-                    u32::from_be_bytes(bytes[off + 12..off + 16].try_into().unwrap()) as usize;
-                let align = u32::from_be_bytes(bytes[off + 16..off + 20].try_into().unwrap());
-                raw_slices.push((
-                    cputype,
-                    cpusubtype,
-                    slice_off as u64,
-                    slice_size as u64,
-                    align,
-                ));
+        if magic_be == FAT_MAGIC || magic_be == FAT_MAGIC_64 {
+            let entries = parse_fat_arch_table(magic_be, bytes, bytes.len() as u64)?;
+            let mut slices = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let start = usize::try_from(entry.offset)
+                    .context("Mach-O fat slice offset exceeds platform address space")?;
+                let size = usize::try_from(entry.size)
+                    .context("Mach-O fat slice size exceeds platform address space")?;
+                let end = start
+                    .checked_add(size)
+                    .context("Mach-O fat slice end overflow")?;
                 slices.push(MachSlice {
-                    cputype,
-                    cpusubtype,
-                    data: &bytes[slice_off..slice_off + slice_size],
+                    cputype: entry.cputype,
+                    cpusubtype: entry.cpusubtype,
+                    data: &bytes[start..end],
                 });
             }
-            validate_fat_slices(&raw_slices, header_end as u64, bytes.len() as u64)?;
-            return Ok(Self { slices });
-        }
-
-        if magic_be == FAT_MAGIC_64 {
-            anyhow::ensure!(bytes.len() >= 8, "Truncated FAT64 Mach-O header");
-            let nfat = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
-            anyhow::ensure!(nfat > 0, "Universal Mach-O 64 has zero slices");
-            let header_end = nfat
-                .checked_mul(32)
-                .and_then(|n| n.checked_add(8))
-                .context("FAT64 Mach-O arch table size overflow")?;
-            anyhow::ensure!(
-                bytes.len() >= header_end,
-                "Truncated FAT64 Mach-O arch table"
-            );
-            let mut raw_slices = Vec::with_capacity(nfat);
-            let mut slices = Vec::with_capacity(nfat);
-            for i in 0..nfat {
-                let off = 8 + i * 32;
-                let cputype = u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap());
-                let cpusubtype = u32::from_be_bytes(bytes[off + 4..off + 8].try_into().unwrap());
-                let slice_off_u64 =
-                    u64::from_be_bytes(bytes[off + 8..off + 16].try_into().unwrap());
-                let slice_size_u64 =
-                    u64::from_be_bytes(bytes[off + 16..off + 24].try_into().unwrap());
-                let align = u32::from_be_bytes(bytes[off + 24..off + 28].try_into().unwrap());
-                raw_slices.push((cputype, cpusubtype, slice_off_u64, slice_size_u64, align));
-                let slice_off = usize::try_from(slice_off_u64)
-                    .context("FAT64 Mach-O slice offset exceeds platform address space")?;
-                let slice_size = usize::try_from(slice_size_u64)
-                    .context("FAT64 Mach-O slice size exceeds platform address space")?;
-                if slice_off
-                    .checked_add(slice_size)
-                    .is_some_and(|e| e <= bytes.len())
-                {
-                    slices.push(MachSlice {
-                        cputype,
-                        cpusubtype,
-                        data: &bytes[slice_off..slice_off + slice_size],
-                    });
-                }
-            }
-            validate_fat_slices(&raw_slices, header_end as u64, bytes.len() as u64)?;
             return Ok(Self { slices });
         }
 
@@ -245,50 +200,55 @@ impl<'a> MachSlice<'a> {
     }
 }
 
-pub(crate) fn select_primary_slice_index(slices: &[(u32, u32, u64, u64, u32)]) -> usize {
+pub(crate) fn select_primary_slice_index(slices: &[FatArchEntry]) -> usize {
     slices
         .iter()
-        .position(|&(cpu, sub, ..)| cpu == CPU_TYPE_ARM64 && (sub & 0x00ff_ffff) == 0)
-        .or_else(|| slices.iter().position(|&(cpu, ..)| cpu == CPU_TYPE_ARM64))
+        .position(|e| e.cputype == CPU_TYPE_ARM64 && (e.cpusubtype & 0x00ff_ffff) == 0)
+        .or_else(|| slices.iter().position(|e| e.cputype == CPU_TYPE_ARM64))
         .unwrap_or(0)
 }
 
-fn validate_fat_slices(
-    slices: &[(u32, u32, u64, u64, u32)],
-    header_end: u64,
-    total_len: u64,
-) -> Result<()> {
+fn validate_fat_slices(slices: &[FatArchEntry], header_end: u64, total_len: u64) -> Result<()> {
     anyhow::ensure!(
-        (1..=64).contains(&slices.len()),
-        "Universal Mach-O slice count {} outside supported range 1..=64",
+        (1..=MAX_FAT_ARCH_SLICES).contains(&slices.len()),
+        "Universal Mach-O slice count {} outside supported range 1..={MAX_FAT_ARCH_SLICES}",
         slices.len()
     );
     let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(slices.len());
     let mut seen_archs = std::collections::HashSet::with_capacity(slices.len());
-    for (i, &(cputype, cpusubtype, slice_off, slice_size, align)) in slices.iter().enumerate() {
+    for (i, entry) in slices.iter().enumerate() {
         anyhow::ensure!(
-            align <= MAX_FAT_ALIGN_SHIFT,
-            "Universal Mach-O slice {i} alignment shift {align} exceeds maximum {MAX_FAT_ALIGN_SHIFT}"
+            entry.align <= MAX_FAT_ALIGN_SHIFT,
+            "Universal Mach-O slice {i} alignment shift {} exceeds maximum {MAX_FAT_ALIGN_SHIFT}",
+            entry.align
         );
         anyhow::ensure!(
-            slice_off >= header_end,
-            "Universal Mach-O slice {i} offset ({slice_off}) overlaps arch table header ({header_end})"
+            entry.offset >= header_end,
+            "Universal Mach-O slice {i} offset ({}) overlaps arch table header ({header_end})",
+            entry.offset
         );
         anyhow::ensure!(
-            slice_size >= 32,
-            "Universal Mach-O slice {i} size ({slice_size}) is smaller than 32-byte mach_header_64"
+            entry.size >= 32,
+            "Universal Mach-O slice {i} size ({}) is smaller than 32-byte mach_header_64",
+            entry.size
         );
-        let slice_end = slice_off
-            .checked_add(slice_size)
+        let slice_end = entry
+            .offset
+            .checked_add(entry.size)
             .filter(|&e| e <= total_len)
             .with_context(|| {
-                format!("Universal Mach-O slice {i} ({slice_off}..+{slice_size}) out of bounds")
+                format!(
+                    "Universal Mach-O slice {i} ({}..+{}) out of bounds",
+                    entry.offset, entry.size
+                )
             })?;
         anyhow::ensure!(
-            seen_archs.insert((cputype, cpusubtype)),
-            "Universal Mach-O contains duplicate architecture slice (0x{cputype:08x}, 0x{cpusubtype:08x})"
+            seen_archs.insert((entry.cputype, entry.cpusubtype)),
+            "Universal Mach-O contains duplicate architecture slice (0x{:08x}, 0x{:08x})",
+            entry.cputype,
+            entry.cpusubtype
         );
-        intervals.push((slice_off, slice_end));
+        intervals.push((entry.offset, slice_end));
     }
     intervals.sort_unstable_by_key(|&(start, _)| start);
     for w in intervals.windows(2) {
@@ -304,32 +264,73 @@ fn validate_fat_slices(
     Ok(())
 }
 
-/// Validates a Fat/Universal Mach-O arch table against `total_len` bytes.
-fn validate_fat_arch_table(table: &[u8], nfat: usize, is_fat64: bool, total_len: u64) -> bool {
-    let entry_size = if is_fat64 { 32 } else { 20 };
-    if !(1..=64).contains(&nfat) || table.len() < nfat * entry_size {
-        return false;
-    }
-    let header_end = (8 + nfat * entry_size) as u64;
-    let mut slices = Vec::with_capacity(nfat);
+/// Single canonical Universal Mach-O fat arch table parser.
+/// Validates every slice against `file_len` and calls `validate_fat_slices` before returning,
+/// preventing out-of-bounds slice indexing panics on 32-bit `0xCAFEBABE`.
+fn parse_fat_arch_table(
+    magic: u32,
+    header_and_table: &[u8],
+    file_len: u64,
+) -> Result<Vec<FatArchEntry>> {
+    anyhow::ensure!(header_and_table.len() >= 8, "Truncated Mach-O fat header");
+    let nfat = u32::from_be_bytes(header_and_table[4..8].try_into().unwrap()) as usize;
+    anyhow::ensure!(
+        nfat > 0 && nfat <= MAX_FAT_ARCH_SLICES,
+        "Invalid nfat_arch count: {nfat}"
+    );
+
+    let (entry_size, is_64) = match magic {
+        FAT_MAGIC => (20usize, false),
+        FAT_MAGIC_64 => (32usize, true),
+        other => bail!("Unexpected fat magic 0x{other:08x}"),
+    };
+    let header_end = 8usize
+        .checked_add(
+            nfat.checked_mul(entry_size)
+                .context("fat header overflow")?,
+        )
+        .context("fat header end overflow")?;
+    anyhow::ensure!(
+        header_and_table.len() >= header_end && (header_end as u64) <= file_len,
+        "Mach-O fat arch table exceeds input length"
+    );
+
+    let mut entries = Vec::with_capacity(nfat);
     for i in 0..nfat {
-        let off = i * entry_size;
-        let cputype = u32::from_be_bytes(table[off..off + 4].try_into().unwrap());
-        let cpusubtype = u32::from_be_bytes(table[off + 4..off + 8].try_into().unwrap());
-        let (slice_off, slice_size, align) = if is_fat64 {
-            let so = u64::from_be_bytes(table[off + 8..off + 16].try_into().unwrap());
-            let ss = u64::from_be_bytes(table[off + 16..off + 24].try_into().unwrap());
-            let al = u32::from_be_bytes(table[off + 24..off + 28].try_into().unwrap());
-            (so, ss, al)
+        let base = 8 + i * entry_size;
+        let cputype = u32::from_be_bytes(header_and_table[base..base + 4].try_into().unwrap());
+        let cpusubtype =
+            u32::from_be_bytes(header_and_table[base + 4..base + 8].try_into().unwrap());
+        let (offset, size, align) = if is_64 {
+            let off = u64::from_be_bytes(header_and_table[base + 8..base + 16].try_into().unwrap());
+            let sz = u64::from_be_bytes(header_and_table[base + 16..base + 24].try_into().unwrap());
+            let al = u32::from_be_bytes(header_and_table[base + 24..base + 28].try_into().unwrap());
+            (off, sz, al)
         } else {
-            let so = u32::from_be_bytes(table[off + 8..off + 12].try_into().unwrap()) as u64;
-            let ss = u32::from_be_bytes(table[off + 12..off + 16].try_into().unwrap()) as u64;
-            let al = u32::from_be_bytes(table[off + 16..off + 20].try_into().unwrap());
-            (so, ss, al)
+            let off = u32::from_be_bytes(header_and_table[base + 8..base + 12].try_into().unwrap())
+                as u64;
+            let sz = u32::from_be_bytes(header_and_table[base + 12..base + 16].try_into().unwrap())
+                as u64;
+            let al = u32::from_be_bytes(header_and_table[base + 16..base + 20].try_into().unwrap());
+            (off, sz, al)
         };
-        slices.push((cputype, cpusubtype, slice_off, slice_size, align));
+        let end = offset
+            .checked_add(size)
+            .context("Mach-O fat slice offset+size overflow")?;
+        anyhow::ensure!(
+            end <= file_len,
+            "Mach-O fat slice {i} ({offset}..{end}) exceeds file length {file_len}"
+        );
+        entries.push(FatArchEntry {
+            cputype,
+            cpusubtype,
+            offset,
+            size,
+            align,
+        });
     }
-    validate_fat_slices(&slices, header_end, total_len).is_ok()
+    validate_fat_slices(&entries, header_end as u64, file_len)?;
+    Ok(entries)
 }
 
 /// Returns `true` if `bytes` begins with a thin 64-bit or valid Universal/Fat Mach-O header.
@@ -343,22 +344,7 @@ pub fn is_macho_bytes(bytes: &[u8]) -> bool {
         return true;
     }
     if magic_be == FAT_MAGIC || magic_be == FAT_MAGIC_64 {
-        if bytes.len() < 8 {
-            return false;
-        }
-        let nfat = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
-        if !(1..=64).contains(&nfat) {
-            return false;
-        }
-        let is_fat64 = magic_be == FAT_MAGIC_64;
-        let entry_size = if is_fat64 { 32 } else { 20 };
-        let Some(header_end) = nfat.checked_mul(entry_size).and_then(|n| n.checked_add(8)) else {
-            return false;
-        };
-        if bytes.len() < header_end {
-            return false;
-        }
-        return validate_fat_arch_table(&bytes[8..header_end], nfat, is_fat64, bytes.len() as u64);
+        return parse_fat_arch_table(magic_be, bytes, bytes.len() as u64).is_ok();
     }
     false
 }
@@ -386,33 +372,7 @@ pub fn is_macho_file(path: &Path) -> bool {
         return true;
     }
     if magic_be == FAT_MAGIC || magic_be == FAT_MAGIC_64 {
-        if file_len < 8 {
-            return false;
-        }
-        let mut nfat_bytes = [0u8; 4];
-        if f.read_exact(&mut nfat_bytes).is_err() {
-            return false;
-        }
-        let nfat = u32::from_be_bytes(nfat_bytes) as usize;
-        if !(1..=64).contains(&nfat) {
-            return false;
-        }
-        let is_fat64 = magic_be == FAT_MAGIC_64;
-        let entry_size = if is_fat64 { 32 } else { 20 };
-        let Some(table_bytes) = nfat.checked_mul(entry_size) else {
-            return false;
-        };
-        let Some(header_end) = table_bytes.checked_add(8) else {
-            return false;
-        };
-        if file_len < header_end as u64 {
-            return false;
-        }
-        let mut table = vec![0u8; table_bytes];
-        if f.read_exact(&mut table).is_err() {
-            return false;
-        }
-        return validate_fat_arch_table(&table, nfat, is_fat64, file_len);
+        return read_macho_slice_bounds(&mut f, file_len).is_ok();
     }
     false
 }
@@ -499,7 +459,8 @@ pub fn sign_macho_file(
     Ok(info)
 }
 
-/// Extracts the raw `LC_CODE_SIGNATURE` SuperBlob bytes from the first slice of a Mach-O file
+/// Extracts the raw `LC_CODE_SIGNATURE` SuperBlob bytes from the primary slice
+/// (`CPU_TYPE_ARM64` preferred for Universal Mach-O binaries, otherwise slice 0)
 /// without reading the entire binary into memory.
 pub fn extract_superblob_from_macho_file(path: &Path) -> Result<Vec<u8>> {
     let mut file = File::open(path)
@@ -511,13 +472,13 @@ pub fn extract_superblob_from_macho_file(path: &Path) -> Result<Vec<u8>> {
         "Mach-O binary contains no architecture slices"
     );
     let primary_idx = select_primary_slice_index(&slices);
-    let &(_, _, slice_off, slice_len, _) = &slices[primary_idx];
-    let (_, meta) = read_thin_macho64_header_and_meta(&mut file, slice_off, slice_len)?;
+    let slice = &slices[primary_idx];
+    let (_, meta) = read_thin_macho64_header_and_meta(&mut file, slice.offset, slice.size)?;
     let cs = meta
         .code_sig
         .context("Mach-O binary has no LC_CODE_SIGNATURE load command")?;
     let mut sig = vec![0u8; cs.datasize];
-    file.seek(SeekFrom::Start(slice_off + cs.dataoff as u64))?;
+    file.seek(SeekFrom::Start(slice.offset + cs.dataoff as u64))?;
     file.read_exact(&mut sig)?;
     Ok(sig)
 }
@@ -573,9 +534,14 @@ fn parse_thin_macho64_metadata_header(
     let cputype = read_u32(bytes, 4, is_le);
     let filetype = read_u32(bytes, 12, is_le);
     let ncmds = read_u32(bytes, 16, is_le);
-    let sizeofcmds = read_u32(bytes, 20, is_le);
+    let sizeofcmds_u32 = read_u32(bytes, 20, is_le);
+    let sizeofcmds = sizeofcmds_u32 as usize;
+    anyhow::ensure!(
+        sizeofcmds <= MAX_MACHO_LOAD_COMMANDS_SIZE,
+        "Mach-O sizeofcmds ({sizeofcmds}) exceeds 4 MiB safety cap"
+    );
     let cmds_end = 32usize
-        .checked_add(sizeofcmds as usize)
+        .checked_add(sizeofcmds)
         .context("Mach-O sizeofcmds overflow")?;
     anyhow::ensure!(
         cmds_end <= bytes.len() && cmds_end <= total_len,
@@ -659,6 +625,10 @@ fn parse_thin_macho64_metadata_header(
                 );
                 let dataoff = read_u32(bytes, offset + 8, is_le) as usize;
                 let datasize = read_u32(bytes, offset + 12, is_le) as usize;
+                anyhow::ensure!(
+                    datasize <= MAX_MACHO_SUPERBLOB_SIZE,
+                    "LC_CODE_SIGNATURE datasize ({datasize}) exceeds 64 MiB safety cap"
+                );
                 let sig_end = dataoff
                     .checked_add(datasize)
                     .context("LC_CODE_SIGNATURE dataoff + datasize overflow")?;
@@ -770,7 +740,7 @@ fn parse_thin_macho64_metadata_header(
         cputype,
         filetype,
         ncmds,
-        sizeofcmds,
+        sizeofcmds: sizeofcmds_u32,
         text_fileoff,
         text_filesize,
         sdk_version,
@@ -819,6 +789,10 @@ fn read_thin_macho64_header_and_meta<R: Read + Seek>(
         bail!("Expected 64-bit Mach-O magic (0xfeedfacf), got 0x{magic_le:08x}");
     };
     let sizeofcmds = read_u32(&hdr, 20, is_le) as usize;
+    anyhow::ensure!(
+        sizeofcmds <= MAX_MACHO_LOAD_COMMANDS_SIZE,
+        "Mach-O sizeofcmds ({sizeofcmds}) exceeds 4 MiB safety cap"
+    );
     let cmds_end = 32usize
         .checked_add(sizeofcmds)
         .context("Mach-O sizeofcmds overflow")?;
@@ -835,11 +809,10 @@ fn read_thin_macho64_header_and_meta<R: Read + Seek>(
     Ok((cmds_end, meta))
 }
 
-#[allow(clippy::type_complexity)]
 fn read_macho_slice_bounds<R: Read + Seek>(
     src: &mut R,
     file_len: u64,
-) -> Result<Vec<(u32, u32, u64, u64, u32)>> {
+) -> Result<Vec<FatArchEntry>> {
     anyhow::ensure!(file_len >= 4, "Mach-O binary is shorter than 4 bytes");
     src.seek(SeekFrom::Start(0))?;
     let mut magic_buf = [0u8; 4];
@@ -853,7 +826,10 @@ fn read_macho_slice_bounds<R: Read + Seek>(
         let mut nfat_buf = [0u8; 4];
         src.read_exact(&mut nfat_buf)?;
         let nfat = u32::from_be_bytes(nfat_buf) as usize;
-        anyhow::ensure!(nfat > 0, "Universal Mach-O has zero architecture slices");
+        anyhow::ensure!(
+            nfat > 0 && nfat <= MAX_FAT_ARCH_SLICES,
+            "Invalid nfat_arch count: {nfat}"
+        );
         let arch_entry_size = if is_fat64 { 32usize } else { 20usize };
         let table_len = nfat
             .checked_mul(arch_entry_size)
@@ -865,34 +841,21 @@ fn read_macho_slice_bounds<R: Read + Seek>(
             file_len >= header_end as u64,
             "Truncated Universal Mach-O arch table"
         );
-        let mut table = vec![0u8; table_len];
-        src.read_exact(&mut table)?;
-        let mut slices = Vec::with_capacity(nfat);
-        for i in 0..nfat {
-            let off = i * arch_entry_size;
-            let cputype = u32::from_be_bytes(table[off..off + 4].try_into().unwrap());
-            let cpusubtype = u32::from_be_bytes(table[off + 4..off + 8].try_into().unwrap());
-            let (slice_off, slice_size, align) = if is_fat64 {
-                (
-                    u64::from_be_bytes(table[off + 8..off + 16].try_into().unwrap()),
-                    u64::from_be_bytes(table[off + 16..off + 24].try_into().unwrap()),
-                    u32::from_be_bytes(table[off + 24..off + 28].try_into().unwrap()),
-                )
-            } else {
-                (
-                    u32::from_be_bytes(table[off + 8..off + 12].try_into().unwrap()) as u64,
-                    u32::from_be_bytes(table[off + 12..off + 16].try_into().unwrap()) as u64,
-                    u32::from_be_bytes(table[off + 16..off + 20].try_into().unwrap()),
-                )
-            };
-            slices.push((cputype, cpusubtype, slice_off, slice_size, align));
-        }
-        validate_fat_slices(&slices, header_end as u64, file_len)?;
-        return Ok(slices);
+        let mut header_and_table = vec![0u8; header_end];
+        header_and_table[0..4].copy_from_slice(&magic_buf);
+        header_and_table[4..8].copy_from_slice(&nfat_buf);
+        src.read_exact(&mut header_and_table[8..])?;
+        return parse_fat_arch_table(magic_be, &header_and_table, file_len);
     }
 
     if magic_le == MH_MAGIC_64 || magic_be == MH_MAGIC_64 {
-        return Ok(vec![(0, 0, 0, file_len, 0)]);
+        return Ok(vec![FatArchEntry {
+            cputype: 0,
+            cpusubtype: 0,
+            offset: 0,
+            size: file_len,
+            align: 0,
+        }]);
     }
 
     bail!("Unrecognized Mach-O magic: 0x{magic_le:08x}")
@@ -1300,19 +1263,11 @@ fn sign_fat_macho(
     opts: &MachoSignOptions<'_>,
     tsa_client: &mut Option<TsaTransportCallback<'_>>,
 ) -> Result<(Vec<u8>, SignedMachoInfo)> {
-    anyhow::ensure!(original.len() >= 8, "Truncated Universal Mach-O header");
-    let nfat = u32::from_be_bytes(original[4..8].try_into().unwrap()) as usize;
-    anyhow::ensure!(nfat > 0, "Universal Mach-O has zero architecture slices");
-
+    let magic = if is_fat64 { FAT_MAGIC_64 } else { FAT_MAGIC };
+    let raw_slices = parse_fat_arch_table(magic, original, original.len() as u64)?;
+    let nfat = raw_slices.len();
     let arch_entry_size = if is_fat64 { 32usize } else { 20usize };
-    let header_end = nfat
-        .checked_mul(arch_entry_size)
-        .and_then(|n| n.checked_add(8))
-        .context("Universal Mach-O arch table size overflow")?;
-    anyhow::ensure!(
-        original.len() >= header_end,
-        "Truncated Universal Mach-O arch table"
-    );
+    let header_end = 8 + nfat * arch_entry_size;
 
     struct FatArchSigned {
         cputype: u32,
@@ -1321,35 +1276,17 @@ fn sign_fat_macho(
         signed_slice: Vec<u8>,
     }
 
-    let mut raw_slices = Vec::with_capacity(nfat);
-    for i in 0..nfat {
-        let off = 8 + i * arch_entry_size;
-        let cputype = u32::from_be_bytes(original[off..off + 4].try_into().unwrap());
-        let cpusubtype = u32::from_be_bytes(original[off + 4..off + 8].try_into().unwrap());
-        let (slice_off_u64, slice_size_u64, align) = if is_fat64 {
-            (
-                u64::from_be_bytes(original[off + 8..off + 16].try_into().unwrap()),
-                u64::from_be_bytes(original[off + 16..off + 24].try_into().unwrap()),
-                u32::from_be_bytes(original[off + 24..off + 28].try_into().unwrap()),
-            )
-        } else {
-            (
-                u32::from_be_bytes(original[off + 8..off + 12].try_into().unwrap()) as u64,
-                u32::from_be_bytes(original[off + 12..off + 16].try_into().unwrap()) as u64,
-                u32::from_be_bytes(original[off + 16..off + 20].try_into().unwrap()),
-            )
-        };
-        raw_slices.push((cputype, cpusubtype, slice_off_u64, slice_size_u64, align));
-    }
-    validate_fat_slices(&raw_slices, header_end as u64, original.len() as u64)?;
     let primary_idx = select_primary_slice_index(&raw_slices);
 
     let mut signed_slices = Vec::with_capacity(nfat);
     let mut primary_info: Option<SignedMachoInfo> = None;
 
-    for (i, &(cputype, cpusubtype, slice_off_u64, slice_size_u64, align)) in
-        raw_slices.iter().enumerate()
-    {
+    for (i, entry) in raw_slices.iter().enumerate() {
+        let cputype = entry.cputype;
+        let cpusubtype = entry.cpusubtype;
+        let slice_off_u64 = entry.offset;
+        let slice_size_u64 = entry.size;
+        let align = entry.align;
         let slice_off = usize::try_from(slice_off_u64)
             .context("FAT Mach-O slice offset exceeds platform address space")?;
         let slice_size = usize::try_from(slice_size_u64)
@@ -1444,7 +1381,12 @@ fn sign_fat_macho_stream<R: Read + Seek, W: Write + Seek>(
     let mut cursor = header_end as u64;
     let mut primary_info: Option<SignedMachoInfo> = None;
 
-    for (i, &(cputype, cpusubtype, slice_off, slice_size, align)) in slices.iter().enumerate() {
+    for (i, entry) in slices.iter().enumerate() {
+        let cputype = entry.cputype;
+        let cpusubtype = entry.cpusubtype;
+        let slice_off = entry.offset;
+        let slice_size = entry.size;
+        let align = entry.align;
         let min_align = if cputype == CPU_TYPE_ARM64 || cputype == CPU_TYPE_ARM64_32 {
             14 // 16 KiB
         } else {
@@ -1542,20 +1484,34 @@ pub(crate) fn verify_macho_file_authenticity_with_cds(
     let mut results = Vec::with_capacity(slices.len());
     let mut cdhashes = Vec::with_capacity(slices.len());
     let mut overall_trust: Option<TrustStatus> = None;
-    let mut primary_signer: Option<VerifiedSigner> = None;
-    let mut primary_timestamp: Option<VerifiedTimestamp> = None;
+    let mut slice_signers: Vec<Option<VerifiedSigner>> = Vec::with_capacity(slices.len());
+    let mut slice_timestamps: Vec<Option<VerifiedTimestamp>> = Vec::with_capacity(slices.len());
     let mut all_diagnostics: Vec<String> = Vec::new();
+    let mut first_identity: Option<(String, Option<String>, Option<String>)> = None;
 
-    for &(_, _, slice_off, slice_len, _) in &slices {
+    for slice in &slices {
+        let slice_off = slice.offset;
+        let slice_len = slice.size;
         let (_, meta) = read_thin_macho64_header_and_meta(&mut file, slice_off, slice_len)?;
         let cs = meta
             .code_sig
             .context("Mach-O slice is missing LC_CODE_SIGNATURE")?;
+        anyhow::ensure!(
+            (cs.dataoff as u64).checked_add(cs.datasize as u64) == Some(slice_len),
+            "LC_CODE_SIGNATURE ({}..+{}) does not reach end of Mach-O slice ({slice_len})",
+            cs.dataoff,
+            cs.datasize
+        );
         let mut sig_bytes = vec![0u8; cs.datasize];
         file.seek(SeekFrom::Start(slice_off + cs.dataoff as u64))?;
         file.read_exact(&mut sig_bytes)?;
 
         let entries = parse_superblob(&sig_bytes)?;
+        let superblob_total_len = u32::from_be_bytes(sig_bytes[4..8].try_into().unwrap()) as usize;
+        anyhow::ensure!(
+            sig_bytes[superblob_total_len..].iter().all(|&b| b == 0),
+            "LC_CODE_SIGNATURE contains non-zero trailing slack bytes past CS_SuperBlob"
+        );
         let cd_blob = find_sha256_codedirectory(&entries)
             .context("Mach-O CS_SuperBlob is missing SHA-256 CS_CodeDirectory")?;
         let cd = parse_code_directory(cd_blob)?;
@@ -1639,19 +1595,36 @@ pub(crate) fn verify_macho_file_authenticity_with_cds(
             }
         }
 
-        verify_slice_superblob_and_cms(
+        let (slice_signer, slice_ts) = verify_slice_superblob_and_cms(
             &entries,
             cd_blob,
             &cd,
             policy,
             &mut overall_trust,
-            &mut primary_signer,
-            &mut primary_timestamp,
             &mut all_diagnostics,
         )?;
+        let slice_fp = slice_signer.as_ref().map(|s| s.fingerprint_sha256.clone());
+        match &first_identity {
+            None => {
+                first_identity = Some((cd.identifier.clone(), cd.team_id.clone(), slice_fp));
+            }
+            Some((first_id, first_team, first_fp)) => {
+                anyhow::ensure!(
+                    &cd.identifier == first_id
+                        && &cd.team_id == first_team
+                        && &slice_fp == first_fp,
+                    "Universal Mach-O slices have inconsistent signing identities"
+                );
+            }
+        }
+        slice_signers.push(slice_signer);
+        slice_timestamps.push(slice_ts);
         results.push(cd);
     }
 
+    let primary_idx = select_primary_slice_index(&slices);
+    let primary_signer = slice_signers.get(primary_idx).cloned().flatten();
+    let primary_timestamp = slice_timestamps.get(primary_idx).cloned().flatten();
     let final_trust = overall_trust.unwrap_or(TrustStatus::IntegrityOnly);
     let report = make_verification_report(
         path,
@@ -1683,15 +1656,28 @@ pub(crate) fn verify_macho_bytes_authenticity_with_cds(
     let mut results = Vec::with_capacity(mach.slices().len());
     let mut cdhashes = Vec::with_capacity(mach.slices().len());
     let mut overall_trust: Option<TrustStatus> = None;
-    let mut primary_signer: Option<VerifiedSigner> = None;
-    let mut primary_timestamp: Option<VerifiedTimestamp> = None;
+    let mut slice_signers: Vec<Option<VerifiedSigner>> = Vec::with_capacity(mach.slices().len());
+    let mut slice_timestamps: Vec<Option<VerifiedTimestamp>> =
+        Vec::with_capacity(mach.slices().len());
     let mut all_diagnostics: Vec<String> = Vec::new();
+    let mut first_identity: Option<(String, Option<String>, Option<String>)> = None;
 
     for slice in mach.slices() {
         let (dataoff, sig_bytes) = slice
             .code_signature_dataoff_and_bytes()?
             .context("Mach-O slice is missing LC_CODE_SIGNATURE")?;
+        anyhow::ensure!(
+            dataoff.checked_add(sig_bytes.len()) == Some(slice.data.len()),
+            "LC_CODE_SIGNATURE ({dataoff}..+{}) does not reach end of Mach-O slice ({})",
+            sig_bytes.len(),
+            slice.data.len()
+        );
         let entries = parse_superblob(sig_bytes)?;
+        let superblob_total_len = u32::from_be_bytes(sig_bytes[4..8].try_into().unwrap()) as usize;
+        anyhow::ensure!(
+            sig_bytes[superblob_total_len..].iter().all(|&b| b == 0),
+            "LC_CODE_SIGNATURE contains non-zero trailing slack bytes past CS_SuperBlob"
+        );
         let cd_blob = find_sha256_codedirectory(&entries)
             .context("Mach-O CS_SuperBlob is missing SHA-256 CS_CodeDirectory")?;
         let cd = parse_code_directory(cd_blob)?;
@@ -1727,20 +1713,48 @@ pub(crate) fn verify_macho_bytes_authenticity_with_cds(
             );
         }
 
-        verify_slice_superblob_and_cms(
+        let (slice_signer, slice_ts) = verify_slice_superblob_and_cms(
             &entries,
             cd_blob,
             &cd,
             policy,
             &mut overall_trust,
-            &mut primary_signer,
-            &mut primary_timestamp,
             &mut all_diagnostics,
         )?;
+        let slice_fp = slice_signer.as_ref().map(|s| s.fingerprint_sha256.clone());
+        match &first_identity {
+            None => {
+                first_identity = Some((cd.identifier.clone(), cd.team_id.clone(), slice_fp));
+            }
+            Some((first_id, first_team, first_fp)) => {
+                anyhow::ensure!(
+                    &cd.identifier == first_id
+                        && &cd.team_id == first_team
+                        && &slice_fp == first_fp,
+                    "Universal Mach-O slices have inconsistent signing identities"
+                );
+            }
+        }
+        slice_signers.push(slice_signer);
+        slice_timestamps.push(slice_ts);
 
         results.push(cd);
     }
 
+    let fat_entries: Vec<FatArchEntry> = mach
+        .slices()
+        .iter()
+        .map(|s| FatArchEntry {
+            cputype: s.cputype,
+            cpusubtype: s.cpusubtype,
+            offset: 0,
+            size: s.data.len() as u64,
+            align: 0,
+        })
+        .collect();
+    let primary_idx = select_primary_slice_index(&fat_entries);
+    let primary_signer = slice_signers.get(primary_idx).cloned().flatten();
+    let primary_timestamp = slice_timestamps.get(primary_idx).cloned().flatten();
     let final_trust = overall_trust.unwrap_or(TrustStatus::IntegrityOnly);
     let report = make_verification_report(
         artifact_path,
@@ -1753,17 +1767,14 @@ pub(crate) fn verify_macho_bytes_authenticity_with_cds(
     Ok((results, cdhashes, report))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn verify_slice_superblob_and_cms(
     entries: &[(u32, Vec<u8>)],
     cd_blob: &[u8],
     cd: &ParsedCodeDirectory,
     policy: &TrustPolicy,
     overall_trust: &mut Option<TrustStatus>,
-    primary_signer: &mut Option<VerifiedSigner>,
-    primary_timestamp: &mut Option<VerifiedTimestamp>,
     all_diagnostics: &mut Vec<String>,
-) -> Result<()> {
+) -> Result<(Option<VerifiedSigner>, Option<VerifiedTimestamp>)> {
     // Verify embedded special-slot sub-blobs match their hashes, and reject stripped
     // special slots when CS_CodeDirectory declares a non-zero slot digest.
     for (slot_id, neg_idx) in [
@@ -1830,36 +1841,16 @@ fn verify_slice_superblob_and_cms(
             .map(|(_, b)| b.as_slice())
             .unwrap_or(cd_blob);
         let cms_der = &wrapper[8..];
-        if matches!(policy, TrustPolicy::IntegrityOnly) {
-            let cms_signer = verify_cms_signed_data_detailed(cms_der, Some(slot0_cd_blob), false)
-                .context("CMS SignedData cryptographic verification failed")?;
-            let signed_attrs = cms_signer
-                .signed_attrs_der
-                .as_deref()
-                .context("Apple CMS SignedData is missing required signedAttrs")?;
-            verify_apple_cms_cdhash_attrs(signed_attrs, cd_blob)?;
-            let slice_trust = TrustStatus::IntegrityOnly;
-            *overall_trust = Some(match overall_trust.take() {
-                Some(prev) => combine_trust_status(prev, slice_trust),
-                None => slice_trust,
-            });
-        } else {
-            let (slice_trust, signer_opt, ts_opt, mut diags) =
-                evaluate_apple_cms_trust(cms_der, slot0_cd_blob, cd_blob, policy)?;
-            *overall_trust = Some(match overall_trust.take() {
-                Some(prev) => combine_trust_status(prev, slice_trust),
-                None => slice_trust,
-            });
-            if primary_signer.is_none() {
-                *primary_signer = signer_opt;
-            }
-            if primary_timestamp.is_none() {
-                *primary_timestamp = ts_opt;
-            }
-            all_diagnostics.append(&mut diags);
-        }
+        let (slice_trust, signer_opt, ts_opt, mut diags) =
+            evaluate_apple_cms_trust(cms_der, slot0_cd_blob, cd_blob, policy)?;
+        *overall_trust = Some(match overall_trust.take() {
+            Some(prev) => combine_trust_status(prev, slice_trust),
+            None => slice_trust,
+        });
+        all_diagnostics.append(&mut diags);
+        return Ok((signer_opt, ts_opt));
     }
-    Ok(())
+    Ok((None, None))
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

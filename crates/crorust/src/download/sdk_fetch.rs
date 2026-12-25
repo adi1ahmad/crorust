@@ -19,6 +19,10 @@ impl<'a> SdkToolchainFetcher<'a> {
 
     fn prefetch_target_platform_sdks(&self) -> Result<()> {
         let target_platform = self.session_env().build_target().target_platform();
+        self.prefetch_platform_sdks(target_platform)
+    }
+
+    pub fn prefetch_platform_sdks(&self, target_platform: TargetPlatform) -> Result<()> {
         let host_platform = TargetPlatform::detect_host()?;
 
         match target_platform {
@@ -88,10 +92,12 @@ impl<'a> SdkToolchainFetcher<'a> {
                     self.fetch_ios_simulator_sdk()?;
                 } else {
                     self.fetch_ios_sdk()?;
-                }
-                if let Some(dev) = self.session_env().build_target().target_device() {
-                    if let Ok((maj, min)) = dev.target_ios_product_version() {
-                        self.fetch_developer_disk_image(maj, min)?;
+                    if let Some(dev) = self.session_env().build_target().target_device() {
+                        if matches!(dev.backend(), crate::devices::DeviceBackend::Apple(_)) {
+                            if let Ok((maj, min)) = dev.target_ios_product_version() {
+                                self.fetch_developer_disk_image(maj, min)?;
+                            }
+                        }
                     }
                 }
             }
@@ -195,7 +201,13 @@ impl<'a> SdkToolchainFetcher<'a> {
                 "\x1b[33m⚠️  [crorust] Supply Chain Notice: Manifest override active for Android platform {} ({}).\x1b[0m",
                 target_api_level, custom.url
             );
-            let sha = custom.sha256.as_deref().unwrap_or("");
+            let expected_sha = manager::resolve_verified_digest(
+                &format!("Android platform {target_api_level}"),
+                &custom.url,
+                custom.sha256.as_deref(),
+                self.env.skip_artifact_verification(),
+            )?;
+            let sha = expected_sha.unwrap_or("");
             let artifact = catalog::ToolArtifact {
                 category: catalog::ToolCategory::PlatformTools,
                 name: std::borrow::Cow::Borrowed("platforms/android-custom"),
@@ -438,123 +450,168 @@ impl<'a> SdkToolchainFetcher<'a> {
             );
         }
 
-        Self::provision_macos_sdk_to_cache_with_client(
+        Self::provision_macos_sdk_to_cache_with_options(
             &self.client,
             self.env.cache_directory(),
             &output,
+            self.env.manifest_config().toolchain().mirror_url.as_deref(),
+            self.env.skip_artifact_verification(),
         )
     }
 
     pub(crate) fn provision_macos_sdk_to_cache(cache_root: &Path, output: &Path) -> Result<()> {
         let client = crate::core::services::BuildServices::shared_http_client()?;
-        Self::provision_macos_sdk_to_cache_with_client(&client, cache_root, output)
+        Self::provision_macos_sdk_to_cache_with_options(&client, cache_root, output, None, false)
     }
 
-    fn provision_macos_sdk_to_cache_with_client(
+    fn provision_macos_sdk_to_cache_with_options(
         client: &reqwest::blocking::Client,
         cache_root: &Path,
         output: &Path,
+        mirror_url: Option<&str>,
+        skip_artifact_verification: bool,
     ) -> Result<()> {
-        println!("==> Resolving macOS SDK package from Apple CDN...");
-        let resolved_pkg = apple_catalog::AppleCdnResolver::resolve_clt_sdk_package()
-            .unwrap_or_else(|_| apple_catalog::ResolvedApplePackage {
-                url: apple_catalog::VERIFIED_FALLBACK_APPLE_SDK_URL.to_string(),
-                digest: Some(apple_catalog::VERIFIED_FALLBACK_APPLE_SDK_SHA256.to_string()),
-                expected_size: Some(58_513_026),
-            });
-        let package_url = resolved_pkg.url;
-        let expected_digest = resolved_pkg.digest;
-        let expected_size = resolved_pkg.expected_size;
+        let pinned_url = match mirror_url.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(mirror) => format!("{}/CLTools_macOSNMOS_SDK.pkg", mirror.trim_end_matches('/')),
+            None => apple_catalog::VERIFIED_FALLBACK_APPLE_SDK_URL.to_string(),
+        };
+        let pinned_pkg = apple_catalog::ResolvedApplePackage {
+            url: pinned_url,
+            digest: Some(apple_catalog::VERIFIED_FALLBACK_APPLE_SDK_SHA256.to_string()),
+            expected_size: Some(58_513_026),
+        };
 
-        let pkg_filename =
-            manager::safe_archive_filename(&package_url, "CLTools_macOSNMOS_SDK.pkg")?;
-        let download_dir = cache_root.join("download");
-        std::fs::create_dir_all(&download_dir)?;
-        let pkg_path = download_dir.join(&pkg_filename);
-        let lock_dir = cache_root.join("locks");
+        let mut active_pkg = pinned_pkg;
+        let download_pkg = |pkg: &apple_catalog::ResolvedApplePackage| -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+            let pkg_filename =
+                manager::safe_archive_filename(&pkg.url, "CLTools_macOSNMOS_SDK.pkg")?;
+            let download_dir = cache_root.join("download");
+            std::fs::create_dir_all(&download_dir)?;
+            let pkg_path = download_dir.join(&pkg_filename);
+            let lock_dir = cache_root.join("locks");
 
-        // Serialize cache inspection, eviction, download, and post-download validation across
-        // concurrent processes/threads, releasing the download lock before `extract_atomic`
-        // acquires the extraction lock.
-        crorust_common::with_file_lock(&lock_dir, &format!("download-{pkg_filename}"), || {
-            // Anti-poisoning check: remove stub/truncated files (< 20MB) or digest mismatches
-            if pkg_path.exists() {
-                let mut should_remove = false;
-                if let Ok(meta) = pkg_path.metadata() {
-                    if meta.len() < apple_catalog::MINIMUM_MACOS_SDK_PKG_SIZE_BYTES
-                        || expected_size.is_some_and(|expected_len| meta.len() != expected_len)
-                    {
-                        tracing::warn!(
-                            "Removing truncated or size-mismatched package from cache: {} ({} bytes)",
-                            pkg_path.display(),
-                            meta.len()
-                        );
-                        should_remove = true;
-                    }
-                }
-                if !should_remove {
-                    if let Some(expected) = expected_digest.as_deref().filter(|d| !d.is_empty()) {
-                        if let Err(err) =
-                            super::http::verify_file_digest_streaming(&pkg_path, expected)
+            crorust_common::with_file_lock(&lock_dir, &format!("download-{pkg_filename}"), || {
+                if pkg_path.exists() {
+                    let mut should_remove = false;
+                    if let Ok(meta) = pkg_path.metadata() {
+                        if meta.len() < apple_catalog::MINIMUM_MACOS_SDK_PKG_SIZE_BYTES
+                            || pkg
+                                .expected_size
+                                .is_some_and(|expected_len| meta.len() != expected_len)
                         {
                             tracing::warn!(
-                                "Removing cached macOS SDK package with mismatched digest: {} ({err})",
-                                pkg_path.display()
+                                "Removing truncated or size-mismatched package from cache: {} ({} bytes)",
+                                pkg_path.display(),
+                                meta.len()
                             );
                             should_remove = true;
                         }
                     }
+                    if !should_remove {
+                        if let Some(expected) = pkg.digest.as_deref().filter(|d| !d.is_empty()) {
+                            if let Err(err) =
+                                super::http::verify_file_digest_streaming(&pkg_path, expected)
+                            {
+                                tracing::warn!(
+                                    "Removing cached macOS SDK package with mismatched digest: {} ({err})",
+                                    pkg_path.display()
+                                );
+                                should_remove = true;
+                            }
+                        }
+                    }
+                    if should_remove {
+                        let _ = std::fs::remove_file(&pkg_path);
+                    }
                 }
-                if should_remove {
-                    let _ = std::fs::remove_file(&pkg_path);
-                }
-            }
 
-            if !pkg_path.exists() {
-                println!(
-                    "==> Downloading official Apple Command Line Tools package from Apple CDN..."
-                );
-                let verifier = VerifiableDownload::new(&package_url, expected_digest.as_deref());
-                verifier.download(client, &pkg_path)?;
-
-                // Post-download validation: enforce minimum file size, catalog size, and XAR magic
-                let downloaded_len = pkg_path.metadata()?.len();
-                if downloaded_len < apple_catalog::MINIMUM_MACOS_SDK_PKG_SIZE_BYTES {
-                    let _ = std::fs::remove_file(&pkg_path);
-                    anyhow::bail!(
-                        "Downloaded macOS SDK package is invalid or truncated: {} bytes (expected >= {} bytes)",
-                        downloaded_len,
-                        apple_catalog::MINIMUM_MACOS_SDK_PKG_SIZE_BYTES
+                if !pkg_path.exists() {
+                    eprintln!(
+                        "==> Downloading official Apple Command Line Tools package from Apple CDN..."
                     );
-                }
-                if let Some(expected_len) = expected_size {
-                    if downloaded_len != expected_len {
+                    let verifier = VerifiableDownload::new(&pkg.url, pkg.digest.as_deref());
+                    verifier.download(client, &pkg_path)?;
+
+                    let downloaded_len = pkg_path.metadata()?.len();
+                    if downloaded_len < apple_catalog::MINIMUM_MACOS_SDK_PKG_SIZE_BYTES {
                         let _ = std::fs::remove_file(&pkg_path);
                         anyhow::bail!(
-                            "Downloaded macOS SDK package size mismatch: got {} bytes, catalog declared {} bytes",
+                            "Downloaded macOS SDK package is invalid or truncated: {} bytes (expected >= {} bytes)",
                             downloaded_len,
-                            expected_len
+                            apple_catalog::MINIMUM_MACOS_SDK_PKG_SIZE_BYTES
+                        );
+                    }
+                    if let Some(expected_len) = pkg.expected_size {
+                        if downloaded_len != expected_len {
+                            let _ = std::fs::remove_file(&pkg_path);
+                            anyhow::bail!(
+                                "Downloaded macOS SDK package size mismatch: got {} bytes, catalog declared {} bytes",
+                                downloaded_len,
+                                expected_len
+                            );
+                        }
+                    }
+                    let mut magic = [0u8; 4];
+                    {
+                        use std::io::Read;
+                        let mut f = std::fs::File::open(&pkg_path)?;
+                        f.read_exact(&mut magic)?;
+                    }
+                    if &magic != b"xar!" {
+                        let _ = std::fs::remove_file(&pkg_path);
+                        anyhow::bail!(
+                            "Downloaded macOS SDK package is not a valid XAR archive (magic: {:02x?})",
+                            magic
                         );
                     }
                 }
-                let mut magic = [0u8; 4];
-                {
-                    use std::io::Read;
-                    let mut f = std::fs::File::open(&pkg_path)?;
-                    f.read_exact(&mut magic)?;
-                }
-                if &magic != b"xar!" {
-                    let _ = std::fs::remove_file(&pkg_path);
-                    anyhow::bail!(
-                        "Downloaded macOS SDK package is not a valid XAR archive (magic: {:02x?})",
-                        magic
-                    );
-                }
-            }
-            Ok(())
-        })?;
 
-        println!("==> Extracting macOS SDK into `{}`...", output.display());
+                if pkg.digest.is_none() {
+                    if skip_artifact_verification {
+                        tracing::warn!(
+                            "Skipping XAR CMS signature verification for macOS SDK ({}): --skip-artifact-verification enabled",
+                            pkg.url
+                        );
+                    } else if let Err(err) = apple_pkg::xar_pbzx::verify_xar_cms_signature(
+                        &pkg_path,
+                        apple_catalog::APPLE_SOFTWARE_UPDATE_ROOT_PEM.as_bytes(),
+                    ) {
+                        let _ = std::fs::remove_file(&pkg_path);
+                        return Err(err).context(
+                            "macOS SDK XAR <x-signature style=\"CMS\"> verification failed",
+                        );
+                    }
+                }
+                Ok(())
+            })?;
+            Ok((pkg_path, lock_dir))
+        };
+
+        let (pkg_path, lock_dir) = match download_pkg(&active_pkg) {
+            Ok(paths) => paths,
+            Err(err) => {
+                let is_404 = err
+                    .downcast_ref::<super::http::DownloadError>()
+                    .is_some_and(|e| {
+                        matches!(
+                            e,
+                            super::http::DownloadError::HttpStatus { status, .. }
+                                if status.as_u16() == 404
+                        )
+                    });
+                if !is_404 {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    "Pinned macOS SDK URL returned HTTP 404 ({}); querying live Apple sucatalog",
+                    active_pkg.url
+                );
+                active_pkg = apple_catalog::AppleCdnResolver::resolve_clt_sdk_package()?;
+                download_pkg(&active_pkg)?
+            }
+        };
+
+        eprintln!("==> Extracting macOS SDK into `{}`...", output.display());
         extract_atomic(
             &pkg_path,
             output,
@@ -565,7 +622,7 @@ impl<'a> SdkToolchainFetcher<'a> {
             },
         )?;
 
-        println!("==> macOS SDK ready at `{}`", output.display());
+        eprintln!("==> macOS SDK ready at `{}`", output.display());
         Ok(())
     }
 
@@ -636,7 +693,7 @@ impl<'a> SdkToolchainFetcher<'a> {
         if self.env.host_sdk_discovery_enabled() {
             if let Some(host_sdk) = apple_discovery::AppleSdkDiscovery::locate_ios_device_sdk() {
                 if host_sdk != output {
-                    println!("==> Found host Apple iOS SDK at `{}`", host_sdk.display());
+                    eprintln!("==> Found host Apple iOS SDK at `{}`", host_sdk.display());
                     let lock_dir = self.env.cache_directory().join("locks");
                     extract_atomic(
                         &host_sdk,
@@ -655,7 +712,7 @@ impl<'a> SdkToolchainFetcher<'a> {
         // `cache/download/` archives still extract cleanly in offline mode.
         let artifact = catalog::ToolCatalog::get_sysroot("iPhoneOS.sdk")
             .context("iPhoneOS.sdk missing from ToolCatalog")?;
-        println!(
+        eprintln!(
             "==> Fetching upstream Apple iOS SDK from {}...",
             artifact.url
         );
@@ -721,19 +778,12 @@ impl<'a> SdkToolchainFetcher<'a> {
                         archive_path.display()
                     );
                 }
-                let expected = config.sha256.as_deref().filter(|d| !d.is_empty());
-                if expected.is_none() {
-                    tracing::warn!(
-                        "Downloading unpinned custom {} from `{}` without a `sha256` digest.",
-                        label,
-                        config.url
-                    );
-                }
-                let verify_hash = if self.env.skip_artifact_verification() {
-                    None
-                } else {
-                    expected
-                };
+                let verify_hash = manager::resolve_verified_digest(
+                    label,
+                    &config.url,
+                    config.sha256.as_deref(),
+                    self.env.skip_artifact_verification(),
+                )?;
                 let verifier = VerifiableDownload::new(&config.url, verify_hash);
                 verifier.download(&self.client, &archive_path)?;
             }
@@ -827,7 +877,7 @@ impl<'a> SdkToolchainFetcher<'a> {
         if self.env.host_sdk_discovery_enabled() {
             if let Some(host_sdk) = apple_discovery::AppleSdkDiscovery::locate_ios_simulator_sdk() {
                 if host_sdk != output {
-                    println!(
+                    eprintln!(
                         "==> Found host Apple iOS Simulator SDK at `{}`",
                         host_sdk.display()
                     );

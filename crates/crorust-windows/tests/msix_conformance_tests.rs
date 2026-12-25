@@ -1060,7 +1060,7 @@ fn test_embed_file_streams_multiblock_and_zero_byte_files() -> Result<()> {
 #[test]
 fn test_manifest_skips_empty_xml_sections() -> Result<()> {
     let manifest = WindowsPackageManifestDocument::default();
-    let xml = quick_xml::se::to_string(&manifest)?;
+    let xml = manifest.to_xml_string()?;
     assert!(
         !xml.contains("<Properties"),
         "empty Properties must be omitted: {xml}"
@@ -1394,5 +1394,121 @@ fn test_msix_zip64_eocd_tamper_detection_and_repackage_invariants() -> Result<()
         assert!(repack_loc.is_zip64);
     }
 
+    Ok(())
+}
+
+#[test]
+fn test_msix_non_empty_assets_dir_still_synthesizes_default_logos() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let assets_dir = dir.path().join("assets");
+    std::fs::create_dir_all(&assets_dir)?;
+    std::fs::write(assets_dir.join("config.json"), br#"{"mode":"test"}"#)?;
+
+    let exe_path = dir.path().join("app.exe");
+    std::fs::write(&exe_path, b"MZ\x90\x00")?;
+
+    let mut manifest = WindowsPackageManifestDocument::default();
+    manifest.identity.name = Some("Contoso.AssetsLogoTest".into());
+    manifest.identity.version = Some("1.0.0.0".into());
+    manifest.properties.display_name = Some("AssetsLogoTest".into());
+    manifest.properties.publisher_display_name = Some("Contoso".into());
+    manifest.properties.logo = Some("Assets\\StoreLogo.png".into());
+    manifest
+        .applications
+        .application
+        .push(crorust_windows::ManifestApplicationEntry {
+            id: Some("App".into()),
+            executable: Some("app.exe".into()),
+            entry_point: Some("Windows.FullTrustApplication".into()),
+            visual_elements: Some(crorust_windows::ManifestVisualElements {
+                display_name: Some("AssetsLogoTest".into()),
+                square_150x150_logo: Some("Assets\\Square150x150Logo.png".into()),
+                square_44x44_logo: Some("Assets\\Square44x44Logo.png".into()),
+                ..Default::default()
+            }),
+        });
+
+    let out_msix = dir.path().join("assets_non_empty.msix");
+    let spec = crorust_windows::UnifiedWindowsPackageSpec {
+        manifest: &manifest,
+        payload_files: &[],
+        streaming_files: &[(&exe_path, "app.exe".to_string())],
+        assets_dirs: &[assets_dir.as_path()],
+        icon_path: None,
+        icon_cache_dir: None,
+        resource_index: None,
+        target_arch: Some("x86_64"),
+        default_executable: Some("app.exe"),
+        release_mode: true,
+        signing_identity: None,
+        output_path: &out_msix,
+    };
+    let report = crorust_windows::assemble_windows_package_unified(&spec, None)?;
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.code == "WINDOWS_DEBUG_KEY_FALLBACK"),
+        "expected WINDOWS_DEBUG_KEY_FALLBACK warning"
+    );
+
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&out_msix)?)?;
+    assert!(zip.by_name("assets/config.json").is_ok());
+    assert!(zip.by_name("Assets/StoreLogo.png").is_ok());
+    assert!(zip.by_name("Assets/Square150x150Logo.png").is_ok());
+    assert!(zip.by_name("Assets/Square44x44Logo.png").is_ok());
+    Ok(())
+}
+
+#[test]
+fn test_repackage_updating_code_integrity_cat_preserves_axci() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir()?;
+    let msix_path = dir.path().join("ci_update.msix");
+
+    let mut manifest = WindowsPackageManifestDocument::default();
+    manifest.identity.name = Some("Contoso.CiUpdate".into());
+    manifest.identity.version = Some("1.0.0.0".into());
+
+    let signer = IdentityKeypair::debug_identity();
+    let spec = WindowsPackageSpec {
+        manifest: &manifest,
+        payload_files: &[crorust_windows::WindowsPayloadEntry {
+            relative_path: "app.exe".into(),
+            data: b"MZ\x90\x00".to_vec(),
+        }],
+        resource_index: None,
+        signing_identity: signer,
+        output_path: &msix_path,
+    };
+    assemble_windows_package(&spec)?;
+
+    let new_ci_cat = dir.path().join("CodeIntegrity.cat");
+    let new_ci_bytes = b"MOCK-CODE-INTEGRITY-CATALOG-V2";
+    std::fs::write(&new_ci_cat, new_ci_bytes)?;
+
+    let repack_spec = crorust_windows::WindowsRepackageSpec {
+        msix_path: &msix_path,
+        updated_binaries: &[(&new_ci_cat, "AppxMetadata/CodeIntegrity.cat".to_string())],
+        signing_identity: Some(signer),
+        compress: true,
+    };
+    let desc = crorust_windows::repackage_windows_binaries(&repack_spec, None)?;
+    assert!(!desc.sha256.is_empty());
+    assert!(desc.file_size_bytes > 0);
+
+    let digests = crorust_windows::verify_msix_integrity(&msix_path)?;
+    assert_eq!(
+        digests.axci.as_deref(),
+        Some(Sha256::digest(new_ci_bytes).as_slice())
+    );
+
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&msix_path)?)?;
+    let mut bm_xml = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("AppxBlockMap.xml")?, &mut bm_xml)?;
+    assert!(
+        !bm_xml.to_ascii_lowercase().contains("codeintegrity.cat"),
+        "CodeIntegrity.cat must NOT appear in AppxBlockMap.xml: {bm_xml}"
+    );
     Ok(())
 }

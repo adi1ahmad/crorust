@@ -23,32 +23,35 @@ pub enum Strictness {
 /// by both the binary AXML backend (APK) and the protobuf XML backend (AAB).
 #[derive(Debug, Clone, PartialEq)]
 pub enum CompiledAttrValue {
-    Reference(u32),   // TYPE_REFERENCE (0x01)
-    Attribute(u32),   // TYPE_ATTRIBUTE (0x02)
-    String(String),   // TYPE_STRING (0x03)
-    Float(f32),       // TYPE_FLOAT (0x04)
-    Dimension(u32),   // TYPE_DIMENSION (0x05)
-    Fraction(u32),    // TYPE_FRACTION (0x06)
-    IntDec(i32),      // TYPE_INT_DEC (0x10)
-    IntHex(u32),      // TYPE_INT_HEX (0x11)
-    IntBoolean(bool), // TYPE_INT_BOOLEAN (0x12)
-    ColorArgb8(u32),  // TYPE_INT_COLOR_ARGB8 (0x1c)
-    ColorRgb8(u32),   // TYPE_INT_COLOR_RGB8 (0x1d)
-    ColorArgb4(u32),  // TYPE_INT_COLOR_ARGB4 (0x1e)
-    ColorRgb4(u32),   // TYPE_INT_COLOR_RGB4 (0x1f)
-    NullUndefined,    // TYPE_NULL (0x00, data=0, @null)
-    NullEmpty,        // TYPE_NULL (0x00, data=1, @empty)
+    Reference(u32),        // TYPE_REFERENCE (0x01)
+    Attribute(u32),        // TYPE_ATTRIBUTE (0x02)
+    String(String),        // TYPE_STRING (0x03)
+    EscapedString(String), // TYPE_STRING (0x03), explicitly escaped (e.g. `\@foo`, `\?bar`)
+    Float(f32),            // TYPE_FLOAT (0x04)
+    Dimension(u32),        // TYPE_DIMENSION (0x05)
+    Fraction(u32),         // TYPE_FRACTION (0x06)
+    IntDec(i32),           // TYPE_INT_DEC (0x10)
+    IntHex(u32),           // TYPE_INT_HEX (0x11)
+    IntBoolean(bool),      // TYPE_INT_BOOLEAN (0x12)
+    ColorArgb8(u32),       // TYPE_INT_COLOR_ARGB8 (0x1c)
+    ColorRgb8(u32),        // TYPE_INT_COLOR_RGB8 (0x1d)
+    ColorArgb4(u32),       // TYPE_INT_COLOR_ARGB4 (0x1e)
+    ColorRgb4(u32),        // TYPE_INT_COLOR_RGB4 (0x1f)
+    NullUndefined,         // TYPE_NULL (0x00, data=0, @null)
+    NullEmpty,             // TYPE_NULL (0x00, data=1, @empty)
 }
 
 impl CompiledAttrValue {
-    /// Converts this IR value into an AXML `TypedResourceValue`, interning strings into `pool`
-    /// via `intern_general` so they never collide with resource-mapped attribute slots.
-    pub fn to_typed_resource_value(&self, pool: &mut StringPoolBuilder) -> TypedResourceValue {
+    /// Converts this IR value into a `TypedResourceValue`, interning strings via `intern`.
+    pub fn to_typed_resource_value_with_interner(
+        &self,
+        intern: &mut impl FnMut(&str) -> u32,
+    ) -> TypedResourceValue {
         match self {
             Self::Reference(id) => TypedResourceValue::new(ResourceValueType::Reference, *id),
             Self::Attribute(id) => TypedResourceValue::new(ResourceValueType::Attribute, *id),
-            Self::String(s) => {
-                let idx = pool.intern_general(s);
+            Self::String(s) | Self::EscapedString(s) => {
+                let idx = intern(s);
                 TypedResourceValue::new(ResourceValueType::String, idx)
             }
             Self::Float(f) => TypedResourceValue::new(ResourceValueType::Float, f.to_bits()),
@@ -67,6 +70,12 @@ impl CompiledAttrValue {
             Self::NullUndefined => TypedResourceValue::new(ResourceValueType::Null, 0),
             Self::NullEmpty => TypedResourceValue::new(ResourceValueType::Null, 1),
         }
+    }
+
+    /// Converts this IR value into an AXML `TypedResourceValue`, interning strings into `pool`
+    /// via `intern_general` so they never collide with resource-mapped attribute slots.
+    pub fn to_typed_resource_value(&self, pool: &mut StringPoolBuilder) -> TypedResourceValue {
+        self.to_typed_resource_value_with_interner(&mut |s| pool.intern_general(s))
     }
 }
 

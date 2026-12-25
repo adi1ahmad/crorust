@@ -30,6 +30,16 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"
+# Remaining upstream-pinned transitive duplicates (all direct workspace deps deduplicated):
+skip = [
+    { name = "getrandom" },      # 0.2 (ring/rustls) vs 0.4 (p384/crypto-common/crorust-common)
+    { name = "miniz_oxide" },    # 0.8 (flate2/backhand) vs 0.9 (png)
+    { name = "syn" },            # 2.0 (serde/clap/thiserror/tracing/zeroize) vs 3.0 (darling/deku/rasn-derive)
+    { name = "thiserror" },      # 1.0 (pubgrub/rasn) vs 2.0 (backhand/which/zip)
+    { name = "thiserror-impl" }, # 1.0 vs 2.0 (paired with thiserror)
+    { name = "windows-link" },   # 0.1/0.2/0.3 (paired with windows-sys)
+    { name = "windows-sys" },    # 0.52/0.59/0.61/0.101 (indicatif/rustls/reqwest/zip/rustix)
+]
 
 [sources]
 unknown-registry = "deny"

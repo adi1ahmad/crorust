@@ -288,7 +288,7 @@ pub fn build(
     let res_dest = src_main_dir.join("res");
     let assets_dest = src_main_dir.join("assets");
 
-    clean_gradle_staging_dirs(&[&kt_dest, &jni_dest, &assets_dest])?;
+    clean_gradle_staging_dirs(&[&kt_dest, &jni_dest, &res_dest, &assets_dest])?;
     let _ = std::fs::remove_dir_all(project_dir.join("baseAssets"));
     std::fs::create_dir_all(&kt_dest)?;
     let android_cfg = env.manifest_config().android_platform_config();
@@ -337,11 +337,31 @@ pub fn build(
         .take()
         .unwrap_or(sdk_levels.compile_sdk);
 
+    crate::packaging::android::assemble::ensure_release_not_debuggable(env, &app_manifest)?;
     app_manifest.compile_sdk_version = None;
     app_manifest.compile_sdk_version_codename = None;
     app_manifest.platform_build_version_code = None;
     app_manifest.platform_build_version_name = None;
     app_manifest.application.debuggable = None;
+
+    let pkg_res_dir = env.cargo_session().package_root_path().join("res");
+    if pkg_res_dir.is_dir() {
+        crorust_common::copy_dir_all(&pkg_res_dir, &res_dest)?;
+    }
+    if app_manifest.application.network_security_config.as_deref()
+        == Some("@xml/network_security_config")
+    {
+        let nsc_dest = res_dest.join("xml").join("network_security_config.xml");
+        if !nsc_dest.exists() {
+            if let Some(parent) = nsc_dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(
+                &nsc_dest,
+                crorust_android::manifest::manifest_dom::NetworkSecurityConfig::loopback_only(),
+            )?;
+        }
+    }
 
     let mut configured_asset_dirs = Vec::new();
     for asset_entry in &android_cfg.assets {
@@ -409,6 +429,10 @@ pub fn build(
         }
     }
 
+    let effective_deps = crate::android::compiler::deps_with_lockfile(
+        &android_cfg.dependencies,
+        env.cargo_session().package_root_path(),
+    );
     let build_gradle_body = generate_app_build_gradle(
         &app_pkg,
         compile_api,
@@ -418,10 +442,10 @@ pub fn build(
         &vname,
         android_cfg.jvm_target(),
         &configured_asset_dirs,
-        &android_cfg.dependencies,
+        &effective_deps,
     );
 
-    if let Some(icon_asset) = env.icon.as_ref() {
+    if let Some(icon_asset) = env.app_icon_path() {
         let mut raster = crorust_common::RasterResizer::open(icon_asset)?;
         raster.optimize();
         let anydpi_folder = res_dest.join("mipmap-anydpi-v26");
@@ -506,7 +530,12 @@ pub fn build(
             .join("tools")
             .join("gradle")
             .join(format!("custom-{}-{}", gradle_version, url_hash));
-        manager.ensure_dynamic_zip(&format!("gradle-{}", gradle_version), url, &dest_dir, None)?;
+        manager.ensure_dynamic_zip(
+            &format!("gradle-{}", gradle_version),
+            url,
+            &dest_dir,
+            gradle_cfg.and_then(|g| g.distribution_sha256.as_deref()),
+        )?;
         let bin_name = if cfg!(target_os = "windows") {
             "gradle.bat"
         } else {
@@ -516,18 +545,22 @@ pub fn build(
         if direct_bin.is_file() {
             (dest_dir, direct_bin)
         } else {
-            let nested = std::fs::read_dir(&dest_dir)?
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .find(|p| p.is_dir() && p.join("bin").join(bin_name).is_file())
-                .with_context(|| {
-                    format!(
-                        "Custom Gradle distribution from `{}` did not contain `bin/{}` under {}",
-                        url,
-                        bin_name,
-                        dest_dir.display()
-                    )
-                })?;
+            let mut nested = None;
+            for entry in std::fs::read_dir(&dest_dir)? {
+                let p = entry?.path();
+                if p.is_dir() && p.join("bin").join(bin_name).is_file() {
+                    nested = Some(p);
+                    break;
+                }
+            }
+            let nested = nested.with_context(|| {
+                format!(
+                    "Custom Gradle distribution from `{}` did not contain `bin/{}` under {}",
+                    url,
+                    bin_name,
+                    dest_dir.display()
+                )
+            })?;
             let bin_path = nested.join("bin").join(bin_name);
             (nested, bin_path)
         }
@@ -598,7 +631,49 @@ pub fn build(
     task::run(&mut execution)?;
 
     let compiled_file = resolve_output_artifact(&app_mod_dir, build_format, build_opt);
-    std::fs::copy(compiled_file, destination_package)?;
+    let dest_parent = destination_package
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dest_parent)?;
+    let mut staged_guard = crorust_common::TempPathGuard::new(
+        crorust_common::unique_temp_path(dest_parent, ".gradle-pkg"),
+    );
+    let staged_pkg = staged_guard.path().to_path_buf();
+    std::fs::copy(&compiled_file, &staged_pkg).with_context(|| {
+        format!(
+            "Failed staging Gradle output `{}` to `{}`",
+            compiled_file.display(),
+            staged_pkg.display()
+        )
+    })?;
+    if build_opt == TargetOpt::Release {
+        let signing = env.signing_material();
+        let signing_opts = crate::packaging::android::assemble::resolve_apk_signing_options(
+            env,
+            min_api,
+            &signing,
+        )?;
+        if build_format == PackageFormat::Aab {
+            let default_kp;
+            let signer = match signing_opts.primary_signer.as_ref() {
+                Some(kp) => kp,
+                None => {
+                    default_kp = crorust_common::IdentityKeypair::default_debug()?;
+                    &default_kp
+                }
+            };
+            crorust_android::package::jar_sign::inject_v1_jar_signature_with_options(
+                &staged_pkg,
+                signer,
+                &crorust_android::package::jar_sign::JarSignOptions::aab_v1_only(),
+            )?;
+        } else {
+            crorust_android::sign_apk_with_options(&staged_pkg, &signing_opts)?;
+        }
+    }
+    crorust_common::fs::atomic_replace_file(&staged_pkg, destination_package)?;
+    staged_guard.disarm();
     Ok(())
 }
 
@@ -607,11 +682,16 @@ fn copy_android_kotlin_sources(source_dirs: &[PathBuf], kt_dest: &Path) -> Resul
         if !kt_src_dir.exists() {
             continue;
         }
-        for entry in walkdir::WalkDir::new(kt_src_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-        {
+        for entry_res in walkdir::WalkDir::new(kt_src_dir) {
+            let entry = entry_res.with_context(|| {
+                format!(
+                    "Failed walking Kotlin source directory `{}`",
+                    kt_src_dir.display()
+                )
+            })?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
             let is_jvm_source = entry
                 .path()
                 .extension()

@@ -882,6 +882,7 @@ name = "com.acme.demo.CustomActivity"
         version: WorkspaceInheritable::Value("0.1.0".to_string()),
         description: Some(WorkspaceInheritable::Value("Cargo desc".to_string())),
         default_run: None,
+        autobins: None,
     };
 
     cfg.harmonize_with_cargo_package(&pkg, None, TargetOpt::Debug, Path::new("."), None)
@@ -1038,6 +1039,7 @@ version = "2.3.4-rc.1"
         version: WorkspaceInheritable::Value("0.1.0".to_string()),
         description: None,
         default_run: None,
+        autobins: None,
     };
 
     cfg.harmonize_with_cargo_package(&pkg, None, TargetOpt::Debug, Path::new("."), None)
@@ -1106,12 +1108,16 @@ fn test_harmonize_windows_manifest_populates_all_required_msix_fields() {
                 "ruxt cross-platform app".to_string(),
             )),
             default_run: None,
+            autobins: None,
         };
 
         cfg.harmonize_with_cargo_package(&pkg, None, TargetOpt::Release, Path::new("."), None)
             .unwrap();
 
-        let xml = quick_xml::se::to_string(&cfg.windows.manifest)
+        let xml = cfg
+            .windows
+            .manifest
+            .to_xml_string()
             .expect("serialize harmonized AppxManifest.xml");
 
         assert!(
@@ -1370,6 +1376,7 @@ fn test_template_manifests_release_are_not_debuggable() {
             version: WorkspaceInheritable::Value("0.1.0".to_string()),
             description: None,
             default_run: None,
+            autobins: None,
         };
 
         let mut rel_cfg = ManifestConfig::parse_file(&manifest_path).unwrap();
@@ -1522,6 +1529,7 @@ type = "wry"
         version: WorkspaceInheritable::Value("0.1.0".to_string()),
         description: None,
         default_run: None,
+        autobins: None,
     };
     cfg.harmonize_with_cargo_package(&pkg, None, TargetOpt::Debug, Path::new("."), None)
         .unwrap();
@@ -1601,6 +1609,7 @@ fn test_webview_local_networking_harmonization_debug_and_release() {
         version: WorkspaceInheritable::Value("0.1.0".to_string()),
         description: None,
         default_run: None,
+        autobins: None,
     };
 
     // Explicit local_networking = false disables loopback config even in Debug for WebView apps.
@@ -1675,6 +1684,7 @@ fn test_harmonize_windows_manifest_prefers_root_package_over_platform_ids() {
         version: WorkspaceInheritable::Value("0.1.0".to_string()),
         description: None,
         default_run: None,
+        autobins: None,
     };
 
     let mut cfg: ManifestConfig = toml::from_str(
@@ -1716,5 +1726,69 @@ bundle_identifier = "com.acme.ios"
     assert_eq!(
         fallback_cfg.windows.manifest.identity.name.as_deref(),
         Some("com.acme.mac")
+    );
+}
+
+#[test]
+fn test_manifest_merge_preserves_android_and_windows_component_fields() {
+    let parent_toml = r#"
+[android.manifest.application]
+label = "Parent App"
+theme = "@style/ParentTheme"
+
+[[android.manifest.application.activities]]
+name = ".MainActivity"
+exported = true
+launch_mode = "singleTask"
+
+[windows.manifest.identity]
+name = "com.example.parent"
+
+[[windows.manifest.applications.application]]
+id = "App"
+executable = "parent.exe"
+entry_point = "Windows.FullTrustApplication"
+"#;
+
+    let child_toml = r#"
+[android.manifest.application]
+icon = "@mipmap/ic_launcher"
+
+[[android.manifest.application.activities]]
+name = ".MainActivity"
+theme = "@style/ActivityTheme"
+
+[[windows.manifest.applications.application]]
+id = "App"
+executable = "child.exe"
+"#;
+
+    let mut parent: ManifestConfig = toml::from_str(parent_toml).unwrap();
+    let child: ManifestConfig = toml::from_str(child_toml).unwrap();
+    parent.merge(child);
+
+    let app = &parent.android.manifest.application;
+    assert_eq!(app.label.as_deref(), Some("Parent App"));
+    assert_eq!(app.theme.as_deref(), Some("@style/ParentTheme"));
+    assert_eq!(app.icon.as_deref(), Some("@mipmap/ic_launcher"));
+    assert_eq!(app.activities.len(), 1);
+    assert_eq!(app.activities[0].name.as_deref(), Some(".MainActivity"));
+    assert_eq!(app.activities[0].launch_mode.as_deref(), Some("singleTask"));
+    assert_eq!(
+        app.activities[0].theme.as_deref(),
+        Some("@style/ActivityTheme")
+    );
+
+    let win = &parent.windows.manifest;
+    assert_eq!(win.identity.name.as_deref(), Some("com.example.parent"));
+    assert_eq!(win.applications.application.len(), 1);
+    assert_eq!(win.applications.application[0].id.as_deref(), Some("App"));
+    assert_eq!(
+        win.applications.application[0].executable.as_deref(),
+        Some("child.exe")
+    );
+    assert_eq!(
+        win.applications.application[0].entry_point.as_deref(),
+        Some("Windows.FullTrustApplication")
     );
 }

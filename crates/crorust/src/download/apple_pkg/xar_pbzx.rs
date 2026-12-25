@@ -35,9 +35,18 @@ pub(crate) struct TocChecksum {
 }
 
 #[derive(Debug)]
+pub(crate) struct XarSignature {
+    pub(crate) style: String,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+    pub(crate) cert_chain_der: Vec<Vec<u8>>,
+}
+
+#[derive(Debug)]
 pub(crate) struct TocMetadata {
     pub(crate) payload: Option<PayloadLocation>,
     pub(crate) toc_checksum: Option<TocChecksum>,
+    pub(crate) x_signature: Option<XarSignature>,
 }
 
 enum PayloadHasher {
@@ -128,9 +137,7 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
-pub(crate) fn extract_xar_pbzx(pkg_path: &Path, staging: &Path) -> Result<()> {
-    let mut file = File::open(pkg_path)?;
-
+pub(crate) fn read_xar_header_and_toc(file: &mut File) -> Result<(u64, u32, Vec<u8>, TocMetadata)> {
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic)?;
     if &magic != b"xar!" {
@@ -160,7 +167,7 @@ pub(crate) fn extract_xar_pbzx(pkg_path: &Path, staging: &Path) -> Result<()> {
 
     file.seek(SeekFrom::Start(header_size))?;
     let mut toc_compressed = Vec::new();
-    (&mut file)
+    (&mut *file)
         .take(toc_compressed_len)
         .read_to_end(&mut toc_compressed)?;
     anyhow::ensure!(
@@ -185,12 +192,89 @@ pub(crate) fn extract_xar_pbzx(pkg_path: &Path, staging: &Path) -> Result<()> {
         anyhow::Error::new(PkgSecurityError("XAR header + TOC offset overflow".into()))
     })?;
     let toc_meta = parse_toc_metadata(&toc_xml)?;
+    Ok((heap_offset, cksum_alg, toc_compressed, toc_meta))
+}
+
+/// Verifies the detached `<x-signature style="CMS">` signature over the XAR TOC checksum
+/// digest and anchors the signer certificate chain to `trusted_roots_pem`.
+pub(crate) fn verify_xar_cms_signature(pkg_path: &Path, trusted_roots_pem: &[u8]) -> Result<()> {
+    let mut file = File::open(pkg_path)?;
+    let (heap_offset, cksum_alg, toc_compressed, toc_meta) = read_xar_header_and_toc(&mut file)?;
+    let toc_cksum = toc_meta.toc_checksum.as_ref().ok_or_else(|| {
+        anyhow::Error::new(PkgSecurityError(
+            "XAR TOC is missing required <checksum> element".into(),
+        ))
+    })?;
+    let expected_toc_digest = verify_xar_toc_checksum(
+        &mut file,
+        heap_offset,
+        cksum_alg,
+        toc_cksum,
+        &toc_compressed,
+    )?;
+
+    let xsig = toc_meta.x_signature.as_ref().ok_or_else(|| {
+        anyhow::Error::new(PkgSecurityError(
+            "XAR archive is missing required <x-signature style=\"CMS\">".into(),
+        ))
+    })?;
+    if !xsig.style.eq_ignore_ascii_case("CMS") || xsig.size == 0 || xsig.size > 1024 * 1024 {
+        return Err(anyhow::Error::new(PkgSecurityError(format!(
+            "Invalid XAR CMS signature metadata (style={}, size={})",
+            xsig.style, xsig.size
+        ))));
+    }
+    let sig_pos = heap_offset.checked_add(xsig.offset).ok_or_else(|| {
+        anyhow::Error::new(PkgSecurityError(
+            "XAR signature heap offset overflow".into(),
+        ))
+    })?;
+    file.seek(SeekFrom::Start(sig_pos))?;
+    let mut cms_der = vec![0u8; xsig.size as usize];
+    file.read_exact(&mut cms_der)
+        .context("Failed reading XAR CMS signature bytes from heap")?;
+
+    let verified = crorust_common::crypto::cms::verify_cms_signed_data_detailed(
+        &cms_der,
+        Some(&expected_toc_digest),
+        false,
+    )
+    .context("XAR CMS SignedData verification over TOC digest failed")?;
+
+    let mut intermediates: Vec<Vec<u8>> = if verified.chain_der.len() > 1 {
+        verified.chain_der[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    for cert in &xsig.cert_chain_der {
+        if *cert != verified.cert_der && !intermediates.contains(cert) {
+            intermediates.push(cert.clone());
+        }
+    }
+
+    let roots = [trusted_roots_pem.to_vec()];
+    crorust_common::crypto::trust::verify_x509_chain(
+        &verified.cert_der,
+        &intermediates,
+        &roots,
+        None,
+        None,
+        std::time::Duration::from_secs(300),
+        false,
+    )
+    .context("XAR CMS certificate chain does not anchor to pinned Apple Root CA")?;
+    Ok(())
+}
+
+pub(crate) fn extract_xar_pbzx(pkg_path: &Path, staging: &Path) -> Result<()> {
+    let mut file = File::open(pkg_path)?;
+    let (heap_offset, cksum_alg, toc_compressed, toc_meta) = read_xar_header_and_toc(&mut file)?;
     let toc_cksum = toc_meta.toc_checksum.ok_or_else(|| {
         anyhow::Error::new(PkgSecurityError(
             "XAR TOC is missing required <checksum> element".into(),
         ))
     })?;
-    verify_xar_toc_checksum(
+    let _ = verify_xar_toc_checksum(
         &mut file,
         heap_offset,
         cksum_alg,
@@ -383,7 +467,7 @@ fn verify_xar_toc_checksum(
     cksum_alg: u32,
     toc_cksum: &TocChecksum,
     toc_compressed: &[u8],
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let expected_len: u64 = match (cksum_alg, toc_cksum.style.to_ascii_lowercase().as_str()) {
         (XAR_CKSUM_SHA1, "sha1") => 20,
         (XAR_CKSUM_SHA256, "sha256") => 32,
@@ -419,7 +503,7 @@ fn verify_xar_toc_checksum(
             "XAR TOC checksum mismatch (corrupt or tampered Table of Contents)".into(),
         )));
     }
-    Ok(())
+    Ok(actual)
 }
 
 #[cfg(test)]
@@ -448,6 +532,14 @@ pub(crate) fn parse_toc_metadata(xml: &str) -> Result<TocMetadata> {
         size: Option<u64>,
     }
 
+    #[derive(Default)]
+    struct XSignatureState {
+        style: Option<String>,
+        offset: Option<u64>,
+        size: Option<u64>,
+        cert_chain_der: Vec<Vec<u8>>,
+    }
+
     enum ActiveField {
         Name,
         Offset,
@@ -455,18 +547,26 @@ pub(crate) fn parse_toc_metadata(xml: &str) -> Result<TocMetadata> {
         ArchivedChecksum,
         TocChecksumOffset,
         TocChecksumSize,
+        XSigOffset,
+        XSigSize,
+        XSigCert,
     }
 
     let mut reader = Reader::from_str(xml);
     let mut stack: Vec<FileState> = Vec::new();
     let mut in_toc_checksum = false;
     let mut toc_cksum_state = TocChecksumState::default();
+    let mut in_x_signature = false;
+    let mut in_key_info = false;
+    let mut in_x509_data = false;
+    let mut x_sig_state = XSignatureState::default();
     let mut active: Option<ActiveField> = None;
     let mut text_buf = String::new();
     let mut buf = Vec::new();
 
     let mut found_payload: Option<PayloadLocation> = None;
     let mut found_toc_checksum: Option<TocChecksum> = None;
+    let mut found_x_signature: Option<XarSignature> = None;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -480,6 +580,33 @@ pub(crate) fn parse_toc_metadata(xml: &str) -> Result<TocMetadata> {
                             toc_cksum_state.style = Some(attr.value.into_owned());
                         }
                     }
+                }
+                "x-signature" if stack.is_empty() && !in_x_signature => {
+                    in_x_signature = true;
+                    x_sig_state = XSignatureState::default();
+                    for attr in e.attributes().flatten() {
+                        if attr.key.as_ref() == "style" {
+                            x_sig_state.style = Some(attr.value.into_owned());
+                        }
+                    }
+                }
+                "KeyInfo" if in_x_signature => {
+                    in_key_info = true;
+                }
+                "X509Data" if in_x_signature && in_key_info => {
+                    in_x509_data = true;
+                }
+                "X509Certificate" if in_x_signature && in_key_info && in_x509_data => {
+                    active = Some(ActiveField::XSigCert);
+                    text_buf.clear();
+                }
+                "offset" if in_x_signature => {
+                    active = Some(ActiveField::XSigOffset);
+                    text_buf.clear();
+                }
+                "size" if in_x_signature => {
+                    active = Some(ActiveField::XSigSize);
+                    text_buf.clear();
                 }
                 "data" => {
                     if let Some(top) = stack.last_mut() {
@@ -542,6 +669,11 @@ pub(crate) fn parse_toc_metadata(xml: &str) -> Result<TocMetadata> {
                         active = None;
                         text_buf.clear();
                     }
+                    Some(ActiveField::XSigOffset) => {
+                        x_sig_state.offset = text_buf.trim().parse::<u64>().ok();
+                        active = None;
+                        text_buf.clear();
+                    }
                     Some(ActiveField::Offset) => {
                         if let Some(top) = stack.last_mut() {
                             top.offset = text_buf.trim().parse::<u64>().ok();
@@ -551,11 +683,59 @@ pub(crate) fn parse_toc_metadata(xml: &str) -> Result<TocMetadata> {
                     }
                     _ => {}
                 },
-                "size" => {
-                    if matches!(active, Some(ActiveField::TocChecksumSize)) {
+                "size" => match active {
+                    Some(ActiveField::TocChecksumSize) => {
                         toc_cksum_state.size = text_buf.trim().parse::<u64>().ok();
                         active = None;
                         text_buf.clear();
+                    }
+                    Some(ActiveField::XSigSize) => {
+                        x_sig_state.size = text_buf.trim().parse::<u64>().ok();
+                        active = None;
+                        text_buf.clear();
+                    }
+                    _ => {}
+                },
+                "X509Certificate" => {
+                    if matches!(active, Some(ActiveField::XSigCert)) {
+                        use base64::Engine as _;
+                        let cleaned: String =
+                            text_buf.chars().filter(|c| !c.is_whitespace()).collect();
+                        if !cleaned.is_empty() {
+                            if let Ok(der) =
+                                base64::engine::general_purpose::STANDARD.decode(&cleaned)
+                            {
+                                x_sig_state.cert_chain_der.push(der);
+                            }
+                        }
+                        active = None;
+                        text_buf.clear();
+                    }
+                }
+                "X509Data" if in_x_signature => {
+                    in_x509_data = false;
+                }
+                "KeyInfo" if in_x_signature => {
+                    in_key_info = false;
+                    in_x509_data = false;
+                }
+                "x-signature" if in_x_signature => {
+                    in_x_signature = false;
+                    in_key_info = false;
+                    in_x509_data = false;
+                    if let (Some(style), Some(offset), Some(size)) = (
+                        x_sig_state.style.take(),
+                        x_sig_state.offset,
+                        x_sig_state.size,
+                    ) {
+                        if found_x_signature.is_none() {
+                            found_x_signature = Some(XarSignature {
+                                style,
+                                offset,
+                                size,
+                                cert_chain_der: std::mem::take(&mut x_sig_state.cert_chain_der),
+                            });
+                        }
                     }
                 }
                 "length" => {
@@ -625,6 +805,7 @@ pub(crate) fn parse_toc_metadata(xml: &str) -> Result<TocMetadata> {
     Ok(TocMetadata {
         payload: found_payload,
         toc_checksum: found_toc_checksum,
+        x_signature: found_x_signature,
     })
 }
 

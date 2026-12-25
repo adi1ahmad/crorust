@@ -350,11 +350,19 @@ fix_dependencies() {
         log_info "Trunk not found. Installing trunk for Web builds..."
         if [ "$HOST_OS" = "linux" ] && [ "$HOST_ARCH" = "x64" ]; then
             local trunk_url="https://github.com/trunk-rs/trunk/releases/download/v0.21.8/trunk-x86_64-unknown-linux-gnu.tar.gz"
-            local trunk_tar="/tmp/trunk.tar.gz"
+            local trunk_sha256="cd9fb2822c9f0ae111737500c179226cb080241ac55002c1db7344aa51a97fec"
+            local trunk_tmpdir
+            trunk_tmpdir="$(mktemp -d)"
+            local trunk_tar="${trunk_tmpdir}/trunk.tar.gz"
             curl -sSfL "$trunk_url" -o "$trunk_tar"
+            echo "${trunk_sha256}  ${trunk_tar}" | sha256sum -c - || {
+                rm -rf "$trunk_tmpdir"
+                log_error "SHA-256 verification failed for trunk v0.21.8 tarball"
+                return 1
+            }
             mkdir -p "$HOME/.cargo/bin"
             tar -xzf "$trunk_tar" -C "$HOME/.cargo/bin"
-            rm -f "$trunk_tar"
+            rm -rf "$trunk_tmpdir"
             log_pass "Trunk v0.21.8 installed into $HOME/.cargo/bin/trunk"
         else
             cargo install trunk --locked || true
@@ -626,7 +634,7 @@ PY
         run_step "T1" "Supply-chain license & advisory check (cargo-deny)" \
             cargo deny --all-features check
     else
-        log_fail "cargo-deny is required for Tier 1 CI parity. Install with: cargo install --locked cargo-deny"
+        log_error "cargo-deny is required for Tier 1 CI parity. Install with: cargo install --locked cargo-deny"
         return 1
     fi
 
@@ -639,7 +647,7 @@ PY
                 cargo audit --deny unsound --deny yanked -f templates/crorust.ruxt/Cargo.lock
             '
     else
-        log_fail "cargo-audit is required for Tier 1 CI parity. Install with: cargo install --locked cargo-audit"
+        log_error "cargo-audit is required for Tier 1 CI parity. Install with: cargo install --locked cargo-audit"
         return 1
     fi
 

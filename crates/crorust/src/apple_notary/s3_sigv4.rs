@@ -201,17 +201,6 @@ pub(crate) fn build_sigv4_authorization(req: &SigV4Request<'_>) -> String {
     )
 }
 
-/// Uploads `file_path` to Apple's temporary S3 bucket using AWS SigV4.
-/// Uses a single `PUT` for files <= 64 MiB and 16 MiB streaming multipart upload
-/// for larger archives so multi-GB bundles stay bounded in memory.
-pub fn upload_file_to_s3(
-    client: &Client,
-    creds: &S3UploadCredentials,
-    file_path: &Path,
-) -> Result<()> {
-    upload_file_to_s3_with_options(client, creds, file_path, S3UploadOptions::default())
-}
-
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn upload_file_to_s3_with_options(
     client: &Client,
@@ -525,8 +514,7 @@ fn is_valid_s3_dns_label(s: &str) -> bool {
         && !s.starts_with('-')
         && !s.ends_with('-')
         && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
-        && !s.contains("..")
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -584,7 +572,7 @@ fn send_s3_signed_once(
         )?;
     }
 
-    crate::apple_notary::retry::send_with_retry_until(
+    crate::apple_notary::retry::send_with_retry_until_fallible(
         opts.retry_policy,
         deadline,
         "S3 SigV4 request",
@@ -640,15 +628,17 @@ fn send_s3_signed_once(
                 }
                 S3Payload::File { file, size } if size > 0 => {
                     use std::io::{Seek, SeekFrom};
-                    if let Ok(mut attempt_file) = file.try_clone() {
-                        if attempt_file.seek(SeekFrom::Start(0)).is_ok() {
-                            req = req.body(reqwest::blocking::Body::sized(attempt_file, size));
-                        }
-                    }
+                    let mut attempt_file = file
+                        .try_clone()
+                        .context("Failed cloning S3 upload file handle")?;
+                    attempt_file
+                        .seek(SeekFrom::Start(0))
+                        .context("Failed rewinding S3 upload file handle")?;
+                    req = req.body(reqwest::blocking::Body::sized(attempt_file, size));
                 }
                 _ => {}
             }
-            req.send()
+            Ok(req.send())
         },
     )
     .with_context(|| format!("S3 HTTP request failed for {url}"))
@@ -669,11 +659,36 @@ fn ensure_s3_success(op: &str, resp: reqwest::blocking::Response) -> Result<Stri
 }
 
 pub(crate) fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].trim().to_string())
+    let mut reader = quick_xml::Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut inside_target = false;
+    let mut text = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(quick_xml::events::Event::Start(ref e)) => {
+                if e.local_name().as_ref() == tag {
+                    inside_target = true;
+                    text.clear();
+                }
+            }
+            Ok(quick_xml::events::Event::Text(e)) if inside_target => {
+                if let Ok(decoded) = quick_xml::escape::unescape(e.as_ref()) {
+                    text.push_str(&decoded);
+                }
+            }
+            Ok(quick_xml::events::Event::CData(e)) if inside_target => {
+                text.push_str(e.as_ref());
+            }
+            Ok(quick_xml::events::Event::End(ref e)) => {
+                if inside_target && e.local_name().as_ref() == tag {
+                    return Some(text.trim().to_string());
+                }
+            }
+            Ok(quick_xml::events::Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    None
 }
 
 #[cfg(test)]

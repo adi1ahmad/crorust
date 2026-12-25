@@ -6,9 +6,6 @@
 pub mod catalog;
 pub mod host_discovery;
 pub mod linux_sys_deps;
-pub mod locator;
-pub mod provision;
-pub mod wiring;
 
 #[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use crate::download::apple_catalog;
@@ -25,20 +22,20 @@ pub use crate::download::env::{self, EnvSynthesizer};
 pub use crate::download::fetcher::SdkToolchainFetcher;
 #[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use crate::download::http::{
-    create_hardened_http_client, create_http_client_with_timeout, generate_unique_part_path,
-    VerifiableDownload, DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT,
+    create_hardened_http_client, VerifiableDownload, DEFAULT_CONNECT_TIMEOUT,
 };
+#[cfg(any(test, feature = "unstable-internals"))]
+pub use crate::download::http::generate_unique_part_path;
 #[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use crate::download::manager::{self, unpack_tar_archive_with_strip, ToolManager};
 pub use crate::download::xwin;
 #[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use catalog::{
-    is_ndk_version_compatible, read_jdk_version, read_ndk_version, read_platform_tools_version,
-    ArchiveKind, ExtractionPolicy, ToolArtifact, ToolCatalog, ToolCategory,
+    is_ndk_version_compatible, read_jdk_version, read_ndk_version, ArchiveKind, ExtractionPolicy,
+    ToolArtifact, ToolCatalog, ToolCategory,
 };
-pub use locator::{ResolvedToolchainSdkPaths, ToolchainLocator};
-pub use provision::ToolchainProvisioner;
-pub use wiring::ToolchainWiring;
+#[cfg(any(test, feature = "unstable-internals"))]
+pub use catalog::read_platform_tools_version;
 
 use crate::config::ToolchainConfig;
 use crate::core::env::SessionExecutionContext;
@@ -48,6 +45,19 @@ use anyhow::Result;
 use reqwest::blocking::Client;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// Pre-resolved platform SDK and sysroot paths captured for the active session.
+#[derive(Clone, Debug)]
+pub struct ResolvedToolchainSdkPaths {
+    pub android_sdk: PathBuf,
+    pub android_ndk: PathBuf,
+    pub windows_sdk: PathBuf,
+    pub macos_sdk: PathBuf,
+    pub ios_device_sdk: PathBuf,
+    pub ios_simulator_sdk: PathBuf,
+    pub linux_sysroot_x64: PathBuf,
+    pub linux_sysroot_arm64: PathBuf,
+}
 
 /// Unified, owned entry point for locating, verifying, provisioning, and wiring
 /// cross-compilation toolchains and platform SDKs.
@@ -152,47 +162,17 @@ impl ToolchainManager {
         &self.http
     }
 
-    pub fn locator(&self) -> ToolchainLocator {
-        let paths = self
-            .sdk_paths
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .unwrap_or_else(|| ResolvedToolchainSdkPaths {
-                android_sdk: self.cache_dir.join("Android.sdk"),
-                android_ndk: self.cache_dir.join("tools").join(&self.host_triple).join("ndk"),
-                windows_sdk: self.cache_dir.join("Windows.sdk"),
-                macos_sdk: self.cache_dir.join("sysroots").join("MacOSX.sdk"),
-                ios_device_sdk: self.cache_dir.join("sysroots").join("iPhoneOS.sdk"),
-                ios_simulator_sdk: self.cache_dir.join("sysroots").join("iPhoneSimulator.sdk"),
-                linux_sysroot_x64: self.cache_dir.join("sysroots").join("Linux.sysroot-x86_64"),
-                linux_sysroot_arm64: self.cache_dir.join("sysroots").join("Linux.sysroot-aarch64"),
-            });
-        ToolchainLocator::new(
-            self.cache_dir.clone(),
-            self.host_triple.clone(),
-            paths,
-        )
-    }
-
-    pub fn provisioner(&self) -> ToolchainProvisioner {
-        ToolchainProvisioner::new(
-            self.cache_dir.clone(),
-            self.host_triple.clone(),
-            self.offline,
-            self.skip_artifact_verification,
-            self.toolchain_config.clone(),
-            self.http.clone(),
-        )
-    }
-
-    pub fn wiring(&self) -> ToolchainWiring {
-        ToolchainWiring::new(self.locator().sdk_paths().clone())
-    }
-
     /// Ensures a single catalog tool artifact is installed and returns its directory.
     pub fn ensure_tool(&self, artifact: &ToolArtifact) -> Result<PathBuf> {
-        self.provisioner().ensure_tool(artifact)
+        let mut mgr = ToolManager::with_cache_dir_and_client(
+            self.cache_dir.clone(),
+            &self.host_triple,
+            self.toolchain_config.mirror_url.clone(),
+            self.offline,
+            self.http.clone(),
+        )?;
+        mgr.set_skip_artifact_verification(self.skip_artifact_verification);
+        mgr.ensure_tool(artifact)
     }
 
     /// Ensures all platform SDKs, rustup targets, and standalone compilers required for
@@ -212,7 +192,6 @@ impl ToolchainManager {
         unit: crate::core::target::TargetCompilationUnit,
         cargo_dir: &Path,
     ) -> Result<crate::cargo::CargoCompilationEnvironment> {
-        let _ = self.resolve_sdk_paths_for(env);
         env.prepare_cargo_compilation(unit, cargo_dir)
     }
 
@@ -220,8 +199,12 @@ impl ToolchainManager {
     pub fn ensure_platform_sdk(
         &self,
         env: &SessionExecutionContext,
-        _platform: TargetPlatform,
+        platform: TargetPlatform,
     ) -> Result<()> {
-        self.ensure_platform_ready(env)
+        let fetcher = SdkToolchainFetcher::new_with_client(env, self.http.clone())?;
+        fetcher.prefetch_platform_sdks(platform)?;
+        self.invalidate_sdk_cache();
+        let _ = self.resolve_sdk_paths_for(env);
+        Ok(())
     }
 }

@@ -206,6 +206,10 @@ fn encode_utf16_name(name: &str, context_label: &str) -> Result<Vec<u16>> {
         !name.is_empty(),
         "HFSX entry name cannot be empty ({context_label})"
     );
+    anyhow::ensure!(
+        !name.contains(':') && !name.contains('\0'),
+        "HFSX entry name `{name}` contains forbidden ':' or NUL character ({context_label})"
+    );
     let normalized = apple_nfd(name);
     let units: Vec<u16> = normalized.encode_utf16().collect();
     anyhow::ensure!(

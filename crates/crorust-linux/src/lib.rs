@@ -25,7 +25,6 @@
 //!
 //! ## Core Modules
 //! - [`appimage`]: Pure-Rust AppDir assembly, SquashFS packaging, and runtime stub integration.
-//! - [`portable`]: Portable Linux binary packaging.
 //! - [`manual`]: In-depth architectural guide for pure-Rust Linux AppImage packaging.
 //!
 //! Official Website: [crorust.com](https://crorust.com)
@@ -39,7 +38,6 @@ pub mod manual {
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 mod readme_doctests {}
-pub mod portable;
 
 pub use appimage::{
     appimage_has_embedded_signature, assemble_linux_package, assemble_linux_package_with_options,
@@ -84,6 +82,7 @@ mod tests {
         let options = AppImageOptions {
             backend: SquashfsBackend::from_str("pure-rust")?,
             compression: SquashfsCompression::from_str("gzip")?,
+            ..Default::default()
         };
 
         app.build_with_options(&out, None, &options)?;
@@ -145,6 +144,7 @@ mod tests {
             &AppImageOptions {
                 backend: SquashfsBackend::PureRust,
                 compression: SquashfsCompression::Gzip,
+                ..Default::default()
             },
         )?;
         let arm_bytes = std::fs::read(&arm_out)?;
@@ -167,6 +167,7 @@ mod tests {
                 &AppImageOptions {
                     backend: SquashfsBackend::PureRust,
                     compression: SquashfsCompression::Xz,
+                    ..Default::default()
                 },
             )
             .expect_err("Pure-Rust backend must reject Xz with helpful guidance")
@@ -262,6 +263,7 @@ mod tests {
             &AppImageOptions {
                 backend: SquashfsBackend::System,
                 compression: SquashfsCompression::Xz,
+                ..Default::default()
             },
         );
         assert!(
@@ -300,6 +302,7 @@ mod tests {
             options: Some(AppImageOptions {
                 backend: SquashfsBackend::PureRust,
                 compression: SquashfsCompression::Gzip,
+                ..Default::default()
             }),
             signing_identity: None,
         };
@@ -382,6 +385,7 @@ mod tests {
             &AppImageOptions {
                 backend: SquashfsBackend::PureRust,
                 compression: SquashfsCompression::Gzip,
+                ..Default::default()
             },
         )?;
 

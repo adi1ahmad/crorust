@@ -30,7 +30,7 @@ experimental-mrm = []
 anyhow.workspace = true
 base64.workspace = true
 byteorder.workspace = true
-crorust-common = { workspace = true, default-features = true }
+crorust-common = { workspace = true, default-features = false, features = ["archive", "crypto", "imaging"] }
 flate2.workspace = true
 quick-xml.workspace = true
 rasn.workspace = true
