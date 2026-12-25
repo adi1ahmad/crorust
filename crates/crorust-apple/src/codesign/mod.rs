@@ -55,7 +55,20 @@ pub fn extract_bundle_identifier_from_package(bundle: &Path) -> Result<String> {
     let plist_path = if macos_candidate.is_file() {
         macos_candidate
     } else if framework_candidate.is_file() {
-        framework_candidate
+        let canonical_bundle = dunce::canonicalize(bundle)
+            .with_context(|| format!("Failed canonicalizing bundle root {}", bundle.display()))?;
+        let resolved_plist = dunce::canonicalize(&framework_candidate).with_context(|| {
+            format!(
+                "Failed canonicalizing framework Info.plist {}",
+                framework_candidate.display()
+            )
+        })?;
+        anyhow::ensure!(
+            crorust_common::is_path_contained(&resolved_plist, &canonical_bundle),
+            "Framework Versions/Current symlink escapes bundle root: {}",
+            resolved_plist.display()
+        );
+        resolved_plist
     } else {
         bundle.join("Info.plist")
     };

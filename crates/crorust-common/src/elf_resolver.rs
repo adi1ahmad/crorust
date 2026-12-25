@@ -227,6 +227,10 @@ fn parse_elf_stream<R: Read + Seek>(
     let phentsize = usize::from(decode_u16(&ph_counts[0..2], le));
     let phnum = usize::from(decode_u16(&ph_counts[2..4], le));
 
+    if phnum == 0 {
+        return Ok(HashSet::new());
+    }
+
     anyhow::ensure!(
         phentsize >= class.min_phentsize(),
         "Invalid ELF program header entry size {} (minimum {})",
@@ -290,7 +294,9 @@ fn parse_elf_stream<R: Read + Seek>(
         }
     }
 
-    let (dyn_offset, dyn_filesz) = dynamic_segment.context("No PT_DYNAMIC segment found in ELF")?;
+    let Some((dyn_offset, dyn_filesz)) = dynamic_segment else {
+        return Ok(HashSet::new());
+    };
     let dyn_end = dyn_offset
         .checked_add(dyn_filesz)
         .context("PT_DYNAMIC offset + filesz overflow")?;
@@ -329,6 +335,10 @@ fn parse_elf_stream<R: Read + Seek>(
             10 => strtab_size = Some(d_val),
             _ => {}
         }
+    }
+
+    if needed_offsets.is_empty() {
+        return Ok(HashSet::new());
     }
 
     let strtab_address = strtab_vaddr.context("Missing DT_STRTAB in ELF dynamic section")?;
@@ -536,5 +546,17 @@ mod tests {
         elf[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
         elf[54..56].copy_from_slice(&56u16.to_le_bytes());
         assert!(read_elf_dt_needed_stream(Cursor::new(&elf)).is_err());
+    }
+
+    #[test]
+    fn static_et_exec_elf_with_zero_phnum_returns_empty_needed() {
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // 64-bit
+        elf[5] = 1; // little-endian
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+                                                          // e_phentsize = 0, e_phnum = 0
+        let needed = read_elf_dt_needed_direct(&elf).expect("static ELF with phnum=0 must succeed");
+        assert!(needed.is_empty());
     }
 }

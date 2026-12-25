@@ -136,41 +136,95 @@ impl<D: Download> RepositoryClient<D> {
     /// fetching overlapping sets can never deadlock, and anything another process finished
     /// while we waited is dropped from the batch instead of being downloaded twice.
     pub(super) fn download_batch_locked(&self, items: &[DownloadBatchItem]) -> Result<()> {
-        fn lock_all<R>(dests: &[PathBuf], f: &mut dyn FnMut() -> Result<R>) -> Result<R> {
-            let Some((first, rest)) = dests.split_first() else {
-                return f();
-            };
-            let dir = first
+        let mut staged: Vec<(&DownloadBatchItem, crorust_common::TempPathGuard)> = Vec::new();
+
+        for item in items {
+            let force_refresh = self.refresh_dependencies && item.url.contains("-SNAPSHOT");
+            let already_valid = !force_refresh
+                && item.dest.is_file()
+                && item
+                    .expected_checksum
+                    .as_ref()
+                    .is_none_or(|exp| verify_file_digest(&item.dest, exp).is_ok());
+            if already_valid {
+                continue;
+            }
+            let parent = item
+                .dest
                 .parent()
                 .context("Maven cache destination has no parent directory")?;
-            let name = first
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed creating Maven cache parent directory `{}`",
+                    parent.display()
+                )
+            })?;
+            let part_path = crorust_common::unique_temp_path(parent, ".mvn-part");
+            staged.push((item, crorust_common::TempPathGuard::new(part_path)));
+        }
+
+        if staged.is_empty() {
+            return Ok(());
+        }
+
+        let batch_requests: Vec<DownloadBatchItem> = staged
+            .iter()
+            .map(|(item, guard)| DownloadBatchItem {
+                url: item.url.clone(),
+                dest: guard.path().to_path_buf(),
+                auth: item.auth.clone(),
+                expected_checksum: item.expected_checksum.clone(),
+            })
+            .collect();
+
+        // Write exclusively to unique .mvn-part files with zero locks held across network I/O.
+        self.fetcher.download_batch(&batch_requests)?;
+
+        // Verify checksums on staged files and atomically commit each item under its own lock.
+        for (item, mut guard) in staged {
+            let part_path = guard.path().to_path_buf();
+            if let Some(ref exp) = item.expected_checksum {
+                verify_file_digest(&part_path, exp).with_context(|| {
+                    format!(
+                        "Checksum verification failed for downloaded Maven artifact `{}`",
+                        item.dest.display()
+                    )
+                })?;
+            }
+            let parent = item
+                .dest
+                .parent()
+                .context("Maven cache destination has no parent directory")?;
+            let lock_name = item
+                .dest
                 .file_name()
                 .and_then(|n| n.to_str())
                 .context("Maven cache destination has a non-UTF-8 file name")?;
-            crorust_common::with_file_lock(dir, name, || lock_all(rest, f))
+            crorust_common::with_file_lock(parent, lock_name, || {
+                let force_refresh = self.refresh_dependencies && item.url.contains("-SNAPSHOT");
+                let already_valid = !force_refresh
+                    && item.dest.is_file()
+                    && item
+                        .expected_checksum
+                        .as_ref()
+                        .is_none_or(|exp| verify_file_digest(&item.dest, exp).is_ok());
+                if !already_valid {
+                    crorust_common::atomic_replace_file(&part_path, &item.dest).with_context(
+                        || {
+                            format!(
+                                "Failed committing staged Maven artifact `{}` to `{}`",
+                                part_path.display(),
+                                item.dest.display()
+                            )
+                        },
+                    )?;
+                }
+                Ok(())
+            })?;
+            guard.disarm();
         }
 
-        let mut dests: Vec<PathBuf> = items.iter().map(|i| i.dest.clone()).collect();
-        dests.sort();
-        dests.dedup();
-        lock_all(&dests, &mut || {
-            let pending: Vec<DownloadBatchItem> = items
-                .iter()
-                .filter(|item| {
-                    let already_valid = item.dest.is_file()
-                        && item
-                            .expected_checksum
-                            .as_ref()
-                            .is_none_or(|exp| verify_file_digest(&item.dest, exp).is_ok());
-                    !already_valid
-                })
-                .cloned()
-                .collect();
-            if pending.is_empty() {
-                return Ok(());
-            }
-            self.fetcher.download_batch(&pending)
-        })
+        Ok(())
     }
 
     /// Downloads `url` into a unique sibling temp file under both an in-process per-key `Mutex`
@@ -351,7 +405,8 @@ impl<D: Download> RepositoryClient<D> {
         packaging_ext: &str,
     ) -> Result<PathBuf> {
         let local_path = self.safe_cache_path(&artifact.file_name(packaging_ext))?;
-        if !local_path.exists() {
+        let force_refresh = self.refresh_dependencies && artifact.is_snapshot();
+        if force_refresh || !local_path.exists() {
             tracing::info!("Fetching remote artifact {} ({})", artifact, packaging_ext);
             let mut retrieved = false;
 
@@ -381,7 +436,7 @@ impl<D: Download> RepositoryClient<D> {
 
             let mut last_fatal_err: Option<anyhow::Error> = None;
             for (idx, repo) in preferred_order {
-                let target_url = self.resolve_artifact_url(artifact, repo, packaging_ext);
+                let target_url = self.resolve_artifact_url(artifact, idx, repo, packaging_ext);
                 let is_quiet = packaging_ext == "pom" || packaging_ext == "module";
                 let expected_digest = if !is_quiet {
                     self.fetch_sidecar_checksum(&target_url, repo.auth.as_ref())
@@ -425,7 +480,7 @@ impl<D: Download> RepositoryClient<D> {
 
         if packaging_ext == "aar" {
             let unpacked_jar = self.safe_cache_path(&artifact.file_name("jar"))?;
-            if !unpacked_jar.exists() {
+            if force_refresh || !unpacked_jar.exists() {
                 extract_aar_classes_jar(&local_path, &unpacked_jar)?;
             }
         }
@@ -439,11 +494,12 @@ impl<D: Download> RepositoryClient<D> {
     pub(super) fn resolve_artifact_url(
         &self,
         artifact: RemoteArtifactRef,
+        repo_idx: usize,
         repo: &RemoteArtifactRepository,
         extension: &str,
     ) -> String {
         if artifact.is_snapshot() {
-            if let Some(doc) = self.snapshot_metadata(artifact, repo) {
+            if let Some(doc) = self.snapshot_metadata(artifact, repo_idx, repo) {
                 if let Some(ts_ver) = doc.resolve_snapshot_version(
                     artifact.version.as_raw(),
                     extension,
@@ -459,11 +515,15 @@ impl<D: Download> RepositoryClient<D> {
     fn snapshot_metadata(
         &self,
         artifact: RemoteArtifactRef,
+        repo_idx: usize,
         repo: &RemoteArtifactRepository,
     ) -> Option<MavenMetadataDocument> {
         let cache_key = format!("snapshot:{}@{}", artifact, repo.url);
         let cached_path = self
-            .safe_cache_path(&artifact.snapshot_metadata_file_name())
+            .safe_cache_path(&format!(
+                "{}.{repo_idx}",
+                artifact.snapshot_metadata_file_name()
+            ))
             .ok()?;
         let now_utc = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

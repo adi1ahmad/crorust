@@ -19,17 +19,21 @@ pub fn create_ipa(app_dir: &Path, out_ipa: &Path, app_name: &str) -> Result<()> 
         ),
         "Invalid IPA app_name `{app_name}`: must be a single normal path component without `.` or `..`"
     );
-    let executable_name = read_bundle_executable(app_dir).unwrap_or_else(|| base.to_string());
+    let executable_name = match read_bundle_executable(app_dir) {
+        Some(name) => {
+            crate::codesign::bundle::validate_bundle_executable_name(&name)?;
+            name
+        }
+        None => base.to_string(),
+    };
 
     // Collect the main executable plus every nested Mach-O binary (frameworks, dylibs, appex)
     // so IPAs built on Windows mark all nested Mach-O files 0o755 in ZIP Unix external attrs.
     let mut exec_set = BTreeSet::new();
     exec_set.insert(executable_name);
-    for entry in WalkDir::new(app_dir)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
-    {
+    for entry in WalkDir::new(app_dir).follow_links(false) {
+        let entry =
+            entry.with_context(|| format!("Failed walking app dir {}", app_dir.display()))?;
         if entry.file_type().is_file() && is_macho_file(entry.path()) {
             if let Ok(rel) = entry.path().strip_prefix(app_dir) {
                 let rel_posix = rel.to_string_lossy().replace('\\', "/");

@@ -38,7 +38,11 @@ impl SessionExecutionContext {
     ) -> Result<()> {
         if target.target_linux_libc() == Some(LinuxLibcVariant::Musl) {
             let musl_sysroot = self.linux_musl_sysroot_for(target.target_arch());
-            cargo.attach_linux_musl_toolchain(target, musl_sysroot.as_deref())?;
+            cargo.attach_linux_musl_toolchain(
+                target,
+                musl_sysroot.as_deref(),
+                self.host_sdk_discovery_enabled(),
+            )?;
         } else if !target.targets_current_host()? {
             let sysroot = self.linux_sysroot_for(target.target_arch());
             if sysroot.exists() {
@@ -148,7 +152,12 @@ impl SessionExecutionContext {
             .manifest_config()
             .windows_platform_config()
             .sdk
-            .is_some();
+            .is_some()
+            || self
+                .manifest_config()
+                .toolchain()
+                .get_windows_sdk_override()
+                .is_some();
         // Native Windows builds use the host MSVC toolchain directly unless the user
         // explicitly pinned a custom `[windows].sdk` override. Attaching an xwin sysroot
         // on native Windows forces `clang-cl` / `llvm-lib`, breaking fresh Rust+MSVC hosts
@@ -168,7 +177,12 @@ impl SessionExecutionContext {
         cargo: &mut CargoCompilationEnvironment,
         target: TargetCompilationUnit,
     ) -> Result<()> {
-        let has_explicit_sdk = self.manifest_config().macos_platform_config().sdk.is_some();
+        let has_explicit_sdk = self.manifest_config().macos_platform_config().sdk.is_some()
+            || self
+                .manifest_config()
+                .toolchain()
+                .get_macos_sdk_override()
+                .is_some();
         if target.targets_current_host()? && !has_explicit_sdk {
             cargo.append_linker_arg("-rpath");
             cargo.append_linker_arg("@executable_path/../Frameworks");
@@ -703,6 +717,9 @@ mod tests {
 
     #[test]
     fn linux_musl_configures_llvm_cc_ar_and_linker() {
+        let _guard = crate::core::env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let project_root = temp.path().join("app");
         let cache_root = temp.path().join("cache");

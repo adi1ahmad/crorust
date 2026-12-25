@@ -216,6 +216,35 @@ mod tests {
     }
 
     #[test]
+    fn test_embedded_runtimes_match_crate_version_and_strip_local_paths() {
+        let expected = concat!(
+            "CroRust Clean-Room AppImage Runtime v",
+            env!("CARGO_PKG_VERSION")
+        )
+        .as_bytes();
+        for (name, stub) in [
+            ("runtime-x86_64", RUNTIME_X86_64),
+            ("runtime-aarch64", RUNTIME_AARCH64),
+        ] {
+            assert!(
+                stub.windows(expected.len()).any(|w| w == expected),
+                "{name} does not contain expected version banner `{}` — rerun scripts/build-appimage-runtimes.sh",
+                String::from_utf8_lossy(expected)
+            );
+            assert!(
+                !stub.windows(b"/home/".len()).any(|w| w == b"/home/"),
+                "{name} embeds a machine-local /home/ path"
+            );
+            assert!(
+                !stub
+                    .windows(b"/.cargo/registry/".len())
+                    .any(|w| w == b"/.cargo/registry/"),
+                "{name} embeds a machine-local /.cargo/registry/ path"
+            );
+        }
+    }
+
+    #[test]
     fn test_mksquashfs_xz_rejected_for_gzip_stub() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let app = AppImageContainerBuilder::new(

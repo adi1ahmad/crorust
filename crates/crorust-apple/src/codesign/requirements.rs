@@ -226,7 +226,17 @@ fn parse_name_cn_ou(name_tlv: &[u8]) -> Result<(Option<String>, Option<String>)>
             let Ok(val_bytes) = strip_der_tlv_header(val_tlv) else {
                 continue;
             };
-            let val_str = String::from_utf8_lossy(val_bytes).into_owned();
+            let val_str = if val_tlv.first() == Some(&0x1E) && val_bytes.len() % 2 == 0 {
+                let u16s: Vec<u16> = val_bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_be_bytes(*c))
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+            } else {
+                String::from_utf8_lossy(val_bytes).into_owned()
+            };
             if oid.as_slice() == OID_COMMON_NAME && cn.is_none() {
                 cn = Some(val_str);
             } else if oid.as_slice() == OID_ORG_UNIT && ou.is_none() {
@@ -379,7 +389,7 @@ pub fn build_designated_requirement(
 
     let cert_info = parse_x509_cert_info(signer.leaf_certificate_der())?;
     let ident_expr = encode_op_ident(identifier);
-    let escaped_id = identifier.replace('"', "\\\"");
+    let escaped_id = identifier.replace('\\', "\\\\").replace('"', "\\\"");
 
     if cert_info.is_developer_id_application() {
         let team_id = cert_info
@@ -413,7 +423,7 @@ pub fn build_designated_requirement(
             let rhs = encode_op_and(&anchor, &rhs);
             let expr = encode_op_and(&ident_expr, &rhs);
 
-            let escaped_cn = cn.replace('"', "\\\"");
+            let escaped_cn = cn.replace('\\', "\\\\").replace('"', "\\\"");
             let human = format!(
                 "identifier \"{escaped_id}\" and anchor apple generic and certificate leaf[subject.CN] = \"{escaped_cn}\" and certificate 1[field.1.2.840.113635.100.6.2.1] /* exists */"
             );

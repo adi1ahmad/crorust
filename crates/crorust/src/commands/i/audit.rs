@@ -535,19 +535,28 @@ impl SystemIEngine {
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("sideload_tools.sh"));
 
+            let quote_bash = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+            let quote_ps1 = |s: &str| format!("'{}'", s.replace('\'', "''"));
+
             let mut script = String::from(
                 "#!/usr/bin/env bash\n# crorust Air-Gapped Sideload Script\nset -euo pipefail\n\n",
             );
             for item in &missing_items {
-                let filename = item.url.rsplit('/').next().unwrap_or("tool.tar.gz");
+                let filename = crate::download::manager::safe_archive_filename(
+                    &item.url,
+                    "tool.tar.gz",
+                )?;
                 let check_cmd = if item.sha256.len() == 40 {
                     "sha1sum -c -"
                 } else {
                     "sha256sum -c -"
                 };
+                let q_file = quote_bash(&filename);
+                let q_url = quote_bash(&item.url);
+                let q_sha_line = quote_bash(&format!("{}  {}", item.sha256, filename));
                 script.push_str(&format!(
-                    "# Tool: {} v{}\necho \"Fetching {}...\"\ncurl -Lo \"{}\" \"{}\"\necho \"{}  {}\" | {}\n\n",
-                    item.name, item.version, item.name, filename, item.url, item.sha256, filename, check_cmd
+                    "# Tool: {} v{}\necho \"Fetching {}...\"\ncurl -Lo {} {}\necho {} | {}\n\n",
+                    item.name, item.version, item.name, q_file, q_url, q_sha_line, check_cmd
                 ));
             }
 
@@ -567,15 +576,20 @@ impl SystemIEngine {
                 "# crorust Air-Gapped Sideload Script (Windows PowerShell)\n$ErrorActionPreference = 'Stop'\n\n",
             );
             for item in &missing_items {
-                let filename = item.url.rsplit('/').next().unwrap_or("tool.zip");
+                let filename =
+                    crate::download::manager::safe_archive_filename(&item.url, "tool.zip")?;
                 let ps_algo = if item.sha256.len() == 40 {
                     "SHA1"
                 } else {
                     "SHA256"
                 };
+                let q_url = quote_ps1(&item.url);
+                let q_file = quote_ps1(&filename);
+                let q_sha = quote_ps1(&item.sha256.to_lowercase());
+                let q_name = quote_ps1(&item.name);
                 ps1_script.push_str(&format!(
-                    "# Tool: {} v{}\nWrite-Host \"Fetching {}...\"\nInvoke-WebRequest -Uri \"{}\" -OutFile \"{}\"\n$hash = (Get-FileHash -Path \"{}\" -Algorithm {}).Hash.ToLower()\nif ($hash -ne \"{}\") {{ throw \"Checksum mismatch for {}! Expected {}, got $hash\" }}\n\n",
-                    item.name, item.version, item.name, item.url, filename, filename, ps_algo, item.sha256.to_lowercase(), item.name, item.sha256.to_lowercase()
+                    "# Tool: {} v{}\nWrite-Host \"Fetching {}...\"\nInvoke-WebRequest -Uri {} -OutFile {}\n$hash = (Get-FileHash -Path {} -Algorithm {}).Hash.ToLower()\nif ($hash -ne {}) {{ throw \"Checksum mismatch for $($({}))! Expected {}, got $hash\" }}\n\n",
+                    item.name, item.version, item.name, q_url, q_file, q_file, ps_algo, q_sha, q_name, item.sha256.to_lowercase()
                 ));
             }
             std::fs::write(&ps1_file, ps1_script)?;

@@ -340,6 +340,9 @@ pub fn parse_dimension(val: &str) -> Option<u32> {
     for &(suffix, unit_code) in UNITS {
         if let Some(num_str) = val.strip_suffix(suffix) {
             if let Ok(num) = num_str.trim().parse::<f32>() {
+                if !num.is_finite() {
+                    return None;
+                }
                 return Some(pack_complex(num, unit_code));
             }
         }
@@ -356,18 +359,24 @@ pub fn parse_fraction(val: &str) -> Option<u32> {
         (s, 0u32) // COMPLEX_UNIT_FRACTION
     };
     let num = num_str.trim().parse::<f32>().ok()? / 100.0;
+    if !num.is_finite() {
+        return None;
+    }
     Some(pack_complex(num, unit_code))
 }
 
 fn pack_complex(num: f32, unit_code: u32) -> u32 {
+    const MAX_MANTISSA_ABS: f32 = 8_388_608.0; // 1 << 23
     let (mantissa, radix) = if (num - num.trunc()).abs() < 1e-5 || num.abs() >= 32768.0 {
         (num.round() as i32, 0u32) // COMPLEX_RADIX_23p0
-    } else if num.abs() < 1.0 {
+    } else if (num * 8_388_608.0).round().abs() < MAX_MANTISSA_ABS {
         ((num * 8_388_608.0).round() as i32, 3u32) // COMPLEX_RADIX_0p23
-    } else if num.abs() < 128.0 {
-        ((num * 32768.0).round() as i32, 2u32) // COMPLEX_RADIX_8p15
-    } else {
+    } else if (num * 32_768.0).round().abs() < MAX_MANTISSA_ABS {
+        ((num * 32_768.0).round() as i32, 2u32) // COMPLEX_RADIX_8p15
+    } else if (num * 128.0).round().abs() < MAX_MANTISSA_ABS {
         ((num * 128.0).round() as i32, 1u32) // COMPLEX_RADIX_16p7
+    } else {
+        (num.round() as i32, 0u32) // COMPLEX_RADIX_23p0
     };
     (((mantissa as u32) & 0x00ff_ffff) << 8) | (radix << 4) | unit_code
 }
@@ -514,29 +523,5 @@ pub fn lookup_manifest_enum(attr_name: &str, enum_name: &str) -> Option<u32> {
             _ => None,
         },
         _ => None,
-    }
-}
-
-/// Resolves a manifest flag or enum attribute string (including pipe-delimited bitmasks)
-/// into `(is_hex_flag, value)` for shared use by AXML and AAB protobuf encoders.
-pub fn resolve_manifest_flag_or_enum(attr_name: &str, value: &str) -> Option<(bool, u32)> {
-    if value.contains('|') {
-        let mut flag_data = 0u32;
-        let mut matched = false;
-        for part in value.split('|') {
-            if let Some(val) = lookup_manifest_flag(attr_name, part.trim()) {
-                flag_data |= val;
-                matched = true;
-            }
-        }
-        if matched {
-            Some((true, flag_data))
-        } else {
-            None
-        }
-    } else if let Some(val) = lookup_manifest_enum(attr_name, value) {
-        Some((false, val))
-    } else {
-        lookup_manifest_flag(attr_name, value).map(|val| (true, val))
     }
 }

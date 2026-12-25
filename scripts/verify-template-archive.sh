@@ -6,7 +6,7 @@ case "$(uname -s)" in
     *) PYTHON="python3" ;;
 esac
 
-OUT_DIR="$(cargo build -p crorust --lib --message-format=json | "$PYTHON" -c '
+OUT_DIR="$(cargo build -p crorust --lib --locked --message-format=json | "$PYTHON" -c '
 import json, sys
 out = ""
 for line in sys.stdin:
@@ -62,6 +62,39 @@ with open(sys.argv[1], "r", encoding="utf-8") as f:
     if ! cmp -s "$live" "$bundled"; then
         echo "ERROR: $bundled is out of sync with $live!" >&2
         echo "Run: CRORUST_REFRESH_TEMPLATE_ARCHIVE=1 cargo build -p crorust --lib" >&2
+        exit 1
+    fi
+done
+
+# Bidirectional orphan check: ensure no stale manifests exist in crates/crorust/assets/template_manifests/
+for bundled in crates/crorust/assets/template_manifests/*.toml; do
+    test -f "$bundled" || continue
+    bundled_id="$(basename "$bundled" .toml)"
+    found=0
+    for live in templates/*/template.toml; do
+        test -f "$live" || continue
+        live_id="$("$PYTHON" -c '
+import sys
+in_tpl = False
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    for line in f:
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_tpl = (s == "[template]")
+            continue
+        if in_tpl and s.startswith("id") and "=" in s:
+            val = s.split("=", 1)[1].strip().strip("\"")
+            if val:
+                print(val)
+                break
+' "$live")"
+        if [ "$live_id" = "$bundled_id" ]; then
+            found=1
+            break
+        fi
+    done
+    if [ "$found" -eq 0 ]; then
+        echo "ERROR: orphan bundled template manifest '$bundled' has no matching templates/*/template.toml!" >&2
         exit 1
     fi
 done

@@ -86,6 +86,9 @@ fn rewrite_aapt_attrs(
                 if child_el.tag_name.name == "attr"
                     && child_el.tag_name.namespace.as_deref() == Some(AAPT_RES_NAMESPACE) =>
             {
+                let child_ns_len = ns_stack.len();
+                ns_stack.extend(child_el.namespaces.iter().cloned());
+
                 let attr_name_raw = child_el
                     .attributes
                     .iter()
@@ -149,6 +152,8 @@ fn rewrite_aapt_attrs(
                         namespace: attr_ns,
                     });
                 }
+
+                ns_stack.truncate(child_ns_len);
             }
             XmlChild::Element(mut other_el) => {
                 rewrite_aapt_attrs(&mut other_el, res_type, base_name, ns_stack, siblings);

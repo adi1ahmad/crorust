@@ -45,7 +45,6 @@ pub fn sign_apk_with_options(target_path: &Path, opts: &ApkSigningOptions) -> Re
         crate::package::jar_sign::inject_v1_jar_signature_with_options(
             target_path,
             v1_signer,
-            true,
             &jar_opts,
         )?;
     }
@@ -184,6 +183,11 @@ pub(super) fn validate_signing_options(opts: &ApkSigningOptions) -> Result<()> {
             "Proof-of-Rotation key rotation lineage requires APK Signature Scheme v3/v3.1 and cannot be used with signing_scheme = \"v2-only\""
         );
     }
+    if opts.scheme == AndroidSigningScheme::V1V2V3 && opts.is_v3_only_rotation() {
+        bail!(
+            "APK Signature Scheme v1+v2+v3 with key rotation lineage requires `legacy_v2_signer` so v1/v2 can be signed with the lineage root ancestor"
+        );
+    }
 
     let effective_rotation_min_sdk = opts.rotation_min_sdk.unwrap_or(33);
     if opts.rotation_min_sdk.is_some() || opts.lineage.is_some() {
@@ -276,21 +280,9 @@ fn build_complete_signing_block(
             }
         }
         (Some(lineage), None) => {
-            // min_sdk >= effective_rotation_min_sdk guaranteed by validate_signing_options.
-            // Emit rotated signer directly in v3.0 (never emit standalone v3.1 without v3.0).
-            if emit_v2 {
-                let attrs = vec![(STRIPPING_PROTECTION_ATTR_ID, 3u32.to_le_bytes().to_vec())];
-                let mut v2_payload = Vec::new();
-                build_apk_v2_signature_block_multi(
-                    digests,
-                    primary,
-                    primary_alg.0,
-                    primary_alg.1,
-                    &attrs,
-                    &mut v2_payload,
-                )?;
-                pairs.push((APK_SIGNING_BLOCK_V2_ID, v2_payload));
-            }
+            // min_sdk >= effective_rotation_min_sdk (>= 28) is guaranteed by validate_signing_options.
+            // Without legacy_v2_signer we cannot sign v2 with the lineage root ancestor, so emit
+            // v3.0-only with Proof-of-Rotation (never emit standalone v3.1 without v3.0).
             let por_bytes = lineage.to_por_attr_bytes()?;
             let mut v3_payload = Vec::new();
             build_apk_v3_signature_block(
@@ -442,6 +434,13 @@ pub fn inspect_signing_block_envelope<R: Read + Seek>(
     anyhow::ensure!(
         !zip_loc.is_zip64,
         "Android APK Signature Scheme v2/v3 does not support ZIP64 APK containers (>4 GiB or >=65,535 entries). Build an Android App Bundle instead with `--format aab`."
+    );
+    anyhow::ensure!(
+        zip_loc.cd_start.checked_add(zip_loc.cd_size) == Some(zip_loc.cde_start),
+        "Malformed ZIP: Central Directory end ({} + {}) != EOCD offset ({})",
+        zip_loc.cd_start,
+        zip_loc.cd_size,
+        zip_loc.cde_start
     );
     let mut meta = SigningEnvelopeMetadata {
         cde_start: zip_loc.cde_start,
@@ -625,8 +624,8 @@ pub(super) fn read_v2_signature_block<R: Read>(
     );
     let mut remaining = read_u32_le(r)? as u64;
     anyhow::ensure!(
-        remaining <= pair_value_len - 4,
-        "Malformed APK v2 block: signers length ({remaining}) exceeds pair value length ({})",
+        remaining == pair_value_len - 4,
+        "Malformed APK v2 block: signers length ({remaining}) != pair value length ({})",
         pair_value_len - 4
     );
     while remaining > 0 {
@@ -680,8 +679,8 @@ pub(super) fn read_v3_signature_block<R: Read>(
     );
     let mut remaining = read_u32_le(r)? as u64;
     anyhow::ensure!(
-        remaining <= pair_value_len - 4,
-        "Malformed APK v3 block: signers length ({remaining}) exceeds pair value length ({})",
+        remaining == pair_value_len - 4,
+        "Malformed APK v3 block: signers length ({remaining}) != pair value length ({})",
         pair_value_len - 4
     );
     while remaining > 0 {

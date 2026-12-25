@@ -256,23 +256,14 @@ fn detect_file_mode(path: &Path, metadata: &std::fs::Metadata) -> u16 {
 
 #[cfg(not(unix))]
 fn is_macho_or_script(path: &Path) -> bool {
+    if crate::codesign::macho::is_macho_file(path) {
+        return true;
+    }
     let Ok(mut f) = File::open(path) else {
         return false;
     };
-    let mut magic = [0u8; 4];
-    let Ok(n) = f.read(&mut magic) else {
-        return false;
-    };
-    if n >= 2 && &magic[..2] == b"#!" {
-        return true;
-    }
-    if n == 4 {
-        let be = u32::from_be_bytes(magic);
-        let le = u32::from_le_bytes(magic);
-        return matches!(be, 0xcafe_babe | 0xcafe_babf | 0xfeed_face | 0xfeed_facf)
-            || matches!(le, 0xfeed_face | 0xfeed_facf);
-    }
-    false
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && &magic == b"#!"
 }
 
 fn detect_dir_mode(metadata: &std::fs::Metadata) -> u16 {

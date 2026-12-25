@@ -9,7 +9,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
-LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 INLINE_CODE_RE = re.compile(r"`([^`]*)`")
 
 
@@ -62,7 +62,19 @@ def collect_anchors(md_path: Path) -> set[str]:
 
 
 def main() -> int:
-    files = [REPO_ROOT / "README.md", *sorted((REPO_ROOT / "docs").rglob("*.md"))]
+    doc_files = [
+        p
+        for p in sorted((REPO_ROOT / "docs").rglob("*.md"))
+        if not p.relative_to(REPO_ROOT).parts[:2] in (("docs", "plan"), ("docs", "review"))
+    ]
+    files = [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "AGENTS.md",
+        REPO_ROOT / "scripts" / "README.md",
+        *doc_files,
+        *sorted((REPO_ROOT / "crates").glob("*/README.md")),
+        *sorted((REPO_ROOT / "templates").glob("*/README.md")),
+    ]
     anchor_cache: dict[Path, set[str]] = {}
     errors: list[str] = []
 
@@ -94,6 +106,10 @@ def main() -> int:
             cleaned = INLINE_CODE_RE.sub("", line)
             for match in LINK_RE.finditer(cleaned):
                 target = match.group(1)
+                if target.startswith("file://"):
+                    rel_md = md_file.relative_to(REPO_ROOT)
+                    errors.append(f"{rel_md}:{lineno}: forbidden file:// link '{target}'")
+                    continue
                 if target.startswith(("http://", "https://", "mailto:", "tel:")):
                     continue
 

@@ -139,14 +139,14 @@ A Type 2 AppImage is an ELF executable that contains its own compressed filesyst
 
 ```text
 ┌────────────────────────────────────────────────────────┐
-│  128KB Precompiled ELF Runtime Stub                    │
+│  ~550–680 KiB Precompiled Static-PIE ELF Runtime Stub  │
 │  (Contains AppImage Magic bytes at offset 8)           │
 ├────────────────────────────────────────────────────────┤
 │  SquashFS v4 Compressed Filesystem ('hsqs')           │
 │  ├── AppRun (Executable launcher script)               │
 │  ├── TestApp.desktop (Freedesktop menu entry)          │
 │  ├── .DirIcon (Application icon)                       │
-│  ├── usr/bin/my_app (Compiled Rust binary)             │
+│  ├── my_app (Compiled Rust binary at AppDir root)      │
 │  └── usr/lib/ (Bundled dynamic libraries)              │
 └────────────────────────────────────────────────────────┘
 ```

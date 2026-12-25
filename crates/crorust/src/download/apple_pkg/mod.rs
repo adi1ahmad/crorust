@@ -6,7 +6,7 @@ mod xar_pbzx;
 mod yaa;
 
 pub use cpio::CpioExtractor;
-use yaa::YaaExtractor;
+pub use yaa::YaaExtractor;
 
 use anyhow::{bail, Context, Result};
 use std::fs::File;

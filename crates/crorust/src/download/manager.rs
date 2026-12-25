@@ -563,6 +563,7 @@ pub(crate) fn safe_archive_filename(url: &str, fallback: &str) -> Result<String>
     Ok(candidate.to_string())
 }
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use crorust_common::tar_archive::{
     unpack_tar_archive_with_limits, unpack_tar_archive_with_strip,
 };

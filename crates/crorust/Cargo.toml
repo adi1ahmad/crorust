@@ -38,12 +38,10 @@ crorust-mvn.workspace = true
 crorust-windows.workspace = true
 dirs.workspace = true
 dunce.workspace = true
-fd-lock.workspace = true
 flate2.workspace = true
 glob.workspace = true
 hex.workspace = true
 indicatif.workspace = true
-log.workspace = true
 log-panics.workspace = true
 plist.workspace = true
 quick-xml.workspace = true
@@ -68,13 +66,10 @@ zeroize.workspace = true
 zip.workspace = true
 zstd.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
-
 [dev-dependencies]
 cargo_metadata.workspace = true
-backhand.workspace = true
 criterion.workspace = true
+fd-lock.workspace = true
 proptest.workspace = true
 
 [[bench]]

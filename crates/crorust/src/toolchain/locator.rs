@@ -48,6 +48,10 @@ impl ToolchainLocator {
         &self.cache_dir
     }
 
+    pub fn sdk_paths(&self) -> &ResolvedToolchainSdkPaths {
+        &self.sdk_paths
+    }
+
     /// Computes the canonical install directory for `artifact` under a cache root.
     pub fn canonical_install_dir_for_root(
         cache_root: &Path,

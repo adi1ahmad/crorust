@@ -66,8 +66,8 @@ A Type 2 AppImage is an ELF executable that embeds its own compressed SquashFS f
 When a user launches `MyApp.AppImage`:
 1. The pure-Rust `crorust-runtime-stub` executable starts.
 2. It parses its own ELF64 section/program headers dynamically to find the exact byte offset where the ELF stub ends and verifies the SquashFS superblock (`hsqs`) at that offset.
-3. Without requiring FUSE kernel modules, it extracts the embedded SquashFS payload via pure-Rust `backhand` into a temporary directory (`/tmp/.mount_<pid>_<timestamp>`).
-4. It sets environment variables (`APPDIR`, `OWD`, `PATH`), forwards `SIGINT`/`SIGTERM`, and executes `AppRun`.
+3. Without requiring FUSE kernel modules, it extracts the embedded SquashFS payload via pure-Rust `backhand` into a temporary directory (`<temp_dir>/.mount_<pid>_<nonce:016x>_<attempt>`).
+4. It sets environment variables (`APPDIR`, `APPIMAGE`, `ARGV0`, `OWD`, `PATH`), forwards `SIGINT`/`SIGTERM`/`SIGHUP`, and executes `AppRun`.
 5. When the application exits, the RAII guard removes the temporary directory cleanly.
 
 ---
@@ -86,7 +86,7 @@ Traditional packaging runs `mksquashfs`, which requires external C tools and fai
 ## 4. AppImage Type-2 OpenPGP v4 ELF Signing
 
 `crorust-linux` embeds spec-compliant RFC 4880 OpenPGP v4 detached signatures directly inside the 16 KiB `.sha256_sig` and `.sig_key` ELF sections of the runtime stub:
-- Computes the SHA-256 digest of the AppImage with `.sha256_sig`, `.sig_key`, and `.upd_info` zeroed, formats the 64-byte lowercase ASCII hex digest, and signs it into an OpenPGP v4 packet.
+- Computes the SHA-256 digest of the AppImage with `.sha256_sig`, `.sig_key`, and `.digest_md5` zeroed, formats the 64-byte lowercase ASCII hex digest, and signs it into an OpenPGP v4 packet.
 - Verifiable by both `crorust-linux::verify_appimage_signature` and upstream `gpg` / `validate` / `AppImageUpdate`.
 
 ---

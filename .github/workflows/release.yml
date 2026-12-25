@@ -196,6 +196,10 @@ jobs:
       - name: Deterministically pack template-${{ matrix.id }}.tar.zst
         run: |
           set -euo pipefail
+          if find "${{ matrix.dir }}" -type l | grep -q .; then
+            echo "ERROR: symlinks are forbidden inside template directory '${{ matrix.dir }}'" >&2
+            exit 1
+          fi
           mkdir -p dist
           tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner \
             --exclude=.cache --exclude=.direnv --exclude=.git --exclude=target \

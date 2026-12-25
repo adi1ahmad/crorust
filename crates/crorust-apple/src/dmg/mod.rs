@@ -80,9 +80,8 @@ pub fn sign_disk_image_with_tsa(
 /// 4. The detached CMS `SignedData` in `CSSLOT_SIGNATURESLOT` verifies over the
 ///    `CS_CodeDirectory` blob.
 ///
-/// As with every `v0.0.3` verifier, this proves structural integrity and embedded-signer
-/// self-consistency only; X.509 chain / trust-anchor authenticity validation is deferred to
-/// `v0.0.4`.
+/// This checks structural integrity and embedded-signer self-consistency; for full X.509
+/// chain / trust-anchor authenticity evaluation, use [`verify_dmg_authenticity`].
 pub fn verify_dmg_archive(path: &Path) -> Result<()> {
     let _ = verify_dmg_authenticity(path, &TrustPolicy::IntegrityOnly)?;
     Ok(())
@@ -91,13 +90,25 @@ pub fn verify_dmg_archive(path: &Path) -> Result<()> {
 /// Verifies UDIF `.dmg` structural/cryptographic integrity and evaluates signer authenticity
 /// against `policy`. Rejects unsigned DMGs under non-`IntegrityOnly` policies.
 pub fn verify_dmg_authenticity(path: &Path, policy: &TrustPolicy) -> Result<VerificationReport> {
-    let mut file =
+    let file =
         File::open(path).with_context(|| format!("Failed opening DMG `{}`", path.display()))?;
     let file_len = file.metadata()?.len();
+    let mut report = verify_dmg_authenticity_reader(file, file_len, policy)?;
+    report.artifact_path = path.to_path_buf();
+    Ok(report)
+}
+
+/// Verifies UDIF `.dmg` structural/cryptographic integrity and evaluates signer authenticity
+/// against `policy` from any seekable reader.
+pub fn verify_dmg_authenticity_reader<R: Read + Seek>(
+    mut file: R,
+    file_len: u64,
+    policy: &TrustPolicy,
+) -> Result<VerificationReport> {
+    let path = Path::new("<reader>");
     anyhow::ensure!(
         file_len >= KOLY_SIZE as u64,
-        "DMG `{}` is smaller than the 512-byte koly trailer",
-        path.display()
+        "DMG is smaller than the 512-byte koly trailer"
     );
 
     let mut koly = [0u8; KOLY_SIZE];
@@ -126,7 +137,51 @@ pub fn verify_dmg_authenticity(path: &Path, policy: &TrustPolicy) -> Result<Veri
             .try_into()
             .unwrap(),
     );
+    let data_fork_off = u64::from_be_bytes(koly[24..32].try_into().unwrap());
+    let data_fork_len = u64::from_be_bytes(koly[32..40].try_into().unwrap());
+    let xml_offset = u64::from_be_bytes(koly[216..224].try_into().unwrap());
+    let xml_len = u64::from_be_bytes(koly[224..232].try_into().unwrap());
+
     if sig_offset == 0 && sig_size == 0 {
+        let data_end = data_fork_off
+            .checked_add(data_fork_len)
+            .context("DMG dataForkOffset + dataForkLength overflow")?;
+        anyhow::ensure!(
+            data_end <= file_len - KOLY_SIZE as u64,
+            "DMG `{}` dataFork ({data_fork_off}..{data_end}) overlaps koly trailer",
+            path.display()
+        );
+        if xml_len > 0 {
+            let xml_end = xml_offset
+                .checked_add(xml_len)
+                .context("DMG xmlOffset + xmlLength overflow")?;
+            anyhow::ensure!(
+                xml_offset >= data_end && xml_end <= file_len - KOLY_SIZE as u64,
+                "DMG `{}` xml ({xml_offset}..{xml_end}) out of bounds",
+                path.display()
+            );
+        }
+        let csum_type = u32::from_be_bytes(koly[80..84].try_into().unwrap());
+        let csum_size = u32::from_be_bytes(koly[84..88].try_into().unwrap());
+        if csum_type == 2 && csum_size == 32 && data_fork_len > 0 {
+            let expected_crc = u32::from_be_bytes(koly[88..92].try_into().unwrap());
+            file.seek(SeekFrom::Start(data_fork_off))?;
+            let mut crc = flate2::Crc::new();
+            let mut buf = [0u8; 64 * 1024];
+            let mut rem = data_fork_len;
+            while rem > 0 {
+                let n = rem.min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..n])?;
+                crc.update(&buf[..n]);
+                rem -= n as u64;
+            }
+            anyhow::ensure!(
+                crc.sum() == expected_crc,
+                "DMG `{}` dataFork CRC32 mismatch (expected 0x{expected_crc:08x}, got 0x{:08x})",
+                path.display(),
+                crc.sum()
+            );
+        }
         if matches!(policy, TrustPolicy::IntegrityOnly) {
             return Ok(make_verification_report(
                 path,
@@ -157,10 +212,21 @@ pub fn verify_dmg_authenticity(path: &Path, policy: &TrustPolicy) -> Result<Veri
         .checked_add(sig_size)
         .context("DMG code signature offset + size overflow")?;
     anyhow::ensure!(
-        sig_end <= file_len - KOLY_SIZE as u64,
-        "DMG `{}` code signature region ({sig_offset}..{sig_end}) overlaps the koly trailer",
-        path.display()
+        sig_end == file_len - KOLY_SIZE as u64,
+        "DMG `{}` code signature region ({sig_offset}..{sig_end}) must abut koly trailer at {}",
+        path.display(),
+        file_len - KOLY_SIZE as u64
     );
+    if xml_len > 0 {
+        let xml_end = xml_offset
+            .checked_add(xml_len)
+            .context("DMG xmlOffset + xmlLength overflow")?;
+        anyhow::ensure!(
+            xml_end <= sig_offset,
+            "DMG `{}` xml ({xml_offset}..{xml_end}) overlaps code signature ({sig_offset})",
+            path.display()
+        );
+    }
 
     let sig_size_usize = usize::try_from(sig_size)
         .context("DMG code signature size exceeds platform address space")?;
@@ -282,13 +348,20 @@ pub fn verify_dmg_authenticity(path: &Path, policy: &TrustPolicy) -> Result<Veri
         wrapper_len == wrapper.len(),
         "DMG CS_BlobWrapper length mismatch"
     );
+    let slot0_cd_blob = entries
+        .iter()
+        .find(|(slot, _)| *slot == crate::codesign::blobs::CSSLOT_CODEDIRECTORY)
+        .map(|(_, b)| b.as_slice())
+        .unwrap_or(cd_blob);
     let cms_der = &wrapper[8..];
     if matches!(policy, TrustPolicy::IntegrityOnly) {
-        let cms_signer = verify_cms_signed_data_detailed(cms_der, Some(cd_blob), false)
+        let cms_signer = verify_cms_signed_data_detailed(cms_der, Some(slot0_cd_blob), false)
             .context("DMG CMS SignedData verification failed over CS_CodeDirectory")?;
-        if let Some(ref signed_attrs) = cms_signer.signed_attrs_der {
-            verify_apple_cms_cdhash_attrs(signed_attrs, cd_blob)?;
-        }
+        let signed_attrs = cms_signer
+            .signed_attrs_der
+            .as_deref()
+            .context("DMG CMS SignedData is missing required signedAttrs")?;
+        verify_apple_cms_cdhash_attrs(signed_attrs, cd_blob)?;
         Ok(make_verification_report(
             path,
             true,
@@ -299,7 +372,7 @@ pub fn verify_dmg_authenticity(path: &Path, policy: &TrustPolicy) -> Result<Veri
         ))
     } else {
         let (trust_status, signer, timestamp, diagnostics) =
-            evaluate_apple_cms_trust(cms_der, cd_blob, policy)
+            evaluate_apple_cms_trust(cms_der, slot0_cd_blob, cd_blob, policy)
                 .context("DMG CMS SignedData verification failed over CS_CodeDirectory")?;
         Ok(make_verification_report(
             path,
@@ -314,7 +387,7 @@ pub fn verify_dmg_authenticity(path: &Path, policy: &TrustPolicy) -> Result<Veri
 
 /// Feeds exactly `remaining` bytes from the current file position into `hasher` using a bounded
 /// 128 KiB buffer.
-fn stream_hash_into(file: &mut File, mut remaining: u64, hasher: &mut Sha256) -> Result<()> {
+fn stream_hash_into<R: Read>(file: &mut R, mut remaining: u64, hasher: &mut Sha256) -> Result<()> {
     let mut buffer = [0u8; 128 * 1024];
     while remaining > 0 {
         let to_read = remaining.min(buffer.len() as u64) as usize;

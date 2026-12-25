@@ -66,7 +66,7 @@ impl AppleMobileDeviceBridge {
             .device_info_tool
             .as_ref()
             .context("ideviceinfo executable not found on host PATH")?;
-        let output = Command::new(tool)
+        let output = crorust_common::create_platform_command(tool)
             .args(["--udid", udid, "--key", property_key])
             .output()
             .with_context(|| {
@@ -88,7 +88,7 @@ impl AppleMobileDeviceBridge {
             .installer_tool
             .as_ref()
             .context("ideviceinstaller executable not found on host PATH")?;
-        let status = Command::new(tool)
+        let status = crorust_common::create_platform_command(tool)
             .args(["--udid", udid, "--install"])
             .arg(app_path)
             .status()
@@ -110,7 +110,7 @@ impl AppleMobileDeviceBridge {
             .debug_tool
             .as_ref()
             .context("idevicedebug executable not found on host PATH")?;
-        let status = Command::new(tool)
+        let status = crorust_common::create_platform_command(tool)
             .args(["--udid", udid, "run", bundle_id])
             .args(args)
             .status()
@@ -130,7 +130,7 @@ impl AppleMobileDeviceBridge {
             .image_mounter_tool
             .as_ref()
             .context("ideviceimagemounter executable not found on host PATH")?;
-        let output = Command::new(tool)
+        let output = crorust_common::create_platform_command(tool)
             .args(["--udid", udid, "-l"])
             .output()
             .context("Failed to query mounted disk images via ideviceimagemounter")?;
@@ -160,7 +160,7 @@ impl AppleMobileDeviceBridge {
             .image_mounter_tool
             .as_ref()
             .context("ideviceimagemounter executable not found on host PATH")?;
-        let status = Command::new(tool)
+        let status = crorust_common::create_platform_command(tool)
             .args(["--udid", udid])
             .arg(image_path)
             .status()
@@ -265,7 +265,7 @@ impl AppleMobileDeviceBridge {
             .installer_tool
             .as_ref()
             .context("ideviceinstaller executable not found on host PATH")?;
-        let output = Command::new(tool)
+        let output = crorust_common::create_platform_command(tool)
             .args(["--udid", udid, "-l", "-o", "xml"])
             .output()
             .context("Failed listing installed applications on iOS device")?;

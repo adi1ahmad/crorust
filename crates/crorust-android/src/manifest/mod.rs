@@ -14,7 +14,9 @@ pub use manifest_dom::{
     AndroidServiceDescriptor, AndroidUsesLibraryDescriptor, AndroidVersionCode,
     AndroidXmlManifestDescriptor, ManifestDomAttr, ManifestDomOptions, ManifestDomVisitor,
 };
-pub use merger::{collect_aar_file_resources, collect_aar_strings, merge_manifests};
+pub use merger::{
+    collect_aar_file_resources, collect_aar_strings, merge_manifest_xml_str, merge_manifests,
+};
 pub use typed_values::{CompiledAttrValue, Strictness};
 
 pub fn encode_xml_document_to_axml(

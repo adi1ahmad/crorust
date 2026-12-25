@@ -109,14 +109,30 @@ fn extract_fenced_crorust_commands(markdown: &str) -> Vec<(usize, String)> {
     results
 }
 
+fn collect_markdown_files_recursive(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_markdown_files_recursive(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                out.push(path);
+            }
+        }
+    }
+}
+
 #[test]
 fn test_doc_fenced_crorust_commands_parse() {
     let root = workspace_root();
     let mut doc_files = vec![root.join("README.md")];
-    for entry in std::fs::read_dir(root.join("docs")).expect("read docs/") {
-        let path = entry.expect("dir entry").path();
-        if path.extension().and_then(|e| e.to_str()) == Some("md") {
-            doc_files.push(path);
+    collect_markdown_files_recursive(&root.join("docs"), &mut doc_files);
+    if let Ok(entries) = std::fs::read_dir(root.join("crates")) {
+        for entry in entries.flatten() {
+            let readme = entry.path().join("README.md");
+            if readme.is_file() {
+                doc_files.push(readme);
+            }
         }
     }
     doc_files.sort();
@@ -138,8 +154,7 @@ fn test_doc_fenced_crorust_commands_parse() {
                     || t.contains('|')
                     || (t.starts_with('<') && t.ends_with('>'))
                     || (t.starts_with('[') && t.ends_with(']'))
-            }) || tokens.as_slice() == ["crorust", "cert", "export-debug"]
-            {
+            }) {
                 continue;
             }
             total_checked += 1;

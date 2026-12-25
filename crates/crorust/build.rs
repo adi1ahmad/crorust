@@ -169,7 +169,12 @@ fn stage_template_manifests(manifest_dir: &Path, out_dir: &Path) -> Result<()> {
                 )
             })?;
             let id = parse_template_id(&raw, &path)?;
-            let rel_dir = format!("templates/{id}");
+            let dir_name = if id == "showcase" {
+                "crorust.ruxt"
+            } else {
+                id.as_str()
+            };
+            let rel_dir = format!("templates/{dir_name}");
             discovered.push((id, rel_dir, path, false));
         }
     }

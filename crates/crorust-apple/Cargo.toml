@@ -23,6 +23,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 crorust-common = { workspace = true, default-features = true }
+dunce.workspace = true
 flate2.workspace = true
 hex.workspace = true
 plist.workspace = true
@@ -39,7 +40,6 @@ walkdir.workspace = true
 base64.workspace = true
 criterion.workspace = true
 image = { workspace = true, features = ["png"] }
-tracing-subscriber.workspace = true
 zip.workspace = true
 
 [[bench]]

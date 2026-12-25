@@ -155,11 +155,15 @@ impl PackagingStamp {
     }
 
     pub fn save(&self, stamp_path: &Path) -> Result<()> {
-        if let Some(parent) = stamp_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        let parent = stamp_path.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(parent)?;
         let toml_str = toml::to_string_pretty(self)?;
-        std::fs::write(stamp_path, toml_str)?;
+        let tmp_path = crorust_common::unique_temp_path(parent, "stamp");
+        std::fs::write(&tmp_path, toml_str.as_bytes())?;
+        if let Err(err) = crorust_common::atomic_replace_file(&tmp_path, stamp_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -508,10 +512,19 @@ fn collect_tree_digests(
         for entry in std::fs::read_dir(current)? {
             let entry = entry?;
             let ft = entry.file_type()?;
+            let path = entry.path();
             if ft.is_symlink() {
+                if path.is_file() {
+                    let rel = path
+                        .strip_prefix(base)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let key = format!("{}:{rel}", base.display());
+                    out.insert(key, hash_file(&path)?);
+                }
                 continue;
             }
-            let path = entry.path();
             if ft.is_dir() {
                 collect_tree_digests(base, &path, out, visited_dirs)?;
             } else if ft.is_file() {

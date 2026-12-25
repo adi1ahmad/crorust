@@ -1,4 +1,4 @@
-use super::{PackagingContext, PackagingOutput, PlatformPackager};
+use super::{Deliverable, DeliverableKind, PackagingContext, PackagingOutput, PlatformPackager};
 use crate::config::WebPlatformConfig;
 use crate::core::env::SessionExecutionContext;
 use crate::core::target::{TargetOpt, TargetPlatform};
@@ -84,14 +84,21 @@ impl PlatformPackager for WebPackager {
 
         let project_root = env.project_root_dir();
         let mut asset_roots = Vec::new();
-        for dir_name in ["src", "assets"] {
+        for dir_name in ["src", "assets", "ui"] {
             let dir = project_root.join(dir_name);
             if dir.is_dir() {
                 asset_roots.push(dir);
             }
         }
         let mut input_files = Vec::new();
-        for file_name in ["Trunk.toml", "index.html", "sw.js"] {
+        for file_name in [
+            "Trunk.toml",
+            "index.html",
+            "sw.js",
+            "Cargo.toml",
+            "Cargo.lock",
+            "build.rs",
+        ] {
             let path = project_root.join(file_name);
             if path.is_file() {
                 input_files.push(path);
@@ -126,7 +133,9 @@ impl PlatformPackager for WebPackager {
             if env.build_target().optimization_profile() == TargetOpt::Release {
                 precompress_distribution_directory(&out_dir)?;
             }
-            return Ok(PackagingOutput::single(out_dir));
+            let deliverable =
+                Deliverable::from_path(out_dir.clone(), DeliverableKind::PrimaryPackage, true);
+            return Ok(PackagingOutput::single(out_dir).with_deliverable(deliverable));
         }
 
         std::fs::create_dir_all(&out_dir)?;
@@ -139,7 +148,7 @@ impl PlatformPackager for WebPackager {
         if has_trunk_project(env.project_root_dir()) {
             let trunk_bin = find_trunk_binary("Packaging")?;
 
-            let mut trunk = std::process::Command::new(trunk_bin);
+            let mut trunk = crorust_common::create_platform_command(&trunk_bin);
             trunk.current_dir(env.project_root_dir());
             trunk.env_remove("RUSTUP_TOOLCHAIN");
             trunk.arg("build");
@@ -158,7 +167,7 @@ impl PlatformPackager for WebPackager {
         }
 
         let sw_src = env.project_root_dir().join("sw.js");
-        if sw_src.exists() && !out_dir.join("sw.js").exists() {
+        if sw_src.exists() {
             std::fs::copy(&sw_src, out_dir.join("sw.js"))
                 .with_context(|| format!("Failed to copy service worker {}", sw_src.display()))?;
         }
@@ -167,7 +176,7 @@ impl PlatformPackager for WebPackager {
             .join("assets")
             .join("manifest.webmanifest");
         let manifest_dst = out_dir.join("assets").join("manifest.webmanifest");
-        if manifest_src.exists() && !manifest_dst.exists() {
+        if manifest_src.exists() {
             std::fs::create_dir_all(out_dir.join("assets")).with_context(|| {
                 format!("Failed to create assets directory in {}", out_dir.display())
             })?;
@@ -185,7 +194,9 @@ impl PlatformPackager for WebPackager {
             env.build_target().package_format(),
         ));
         stamp.save(&stamp_path)?;
-        Ok(PackagingOutput::single(out_dir))
+        let deliverable =
+            Deliverable::from_path(out_dir.clone(), DeliverableKind::PrimaryPackage, true);
+        Ok(PackagingOutput::single(out_dir).with_deliverable(deliverable))
     }
 
     fn verify(&self, artifact: &Path) -> Result<()> {

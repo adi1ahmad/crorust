@@ -20,18 +20,21 @@ pub(crate) const MAX_PBZX_TOTAL_UNCOMPRESSED_BYTES: u64 = 48 * 1024 * 1024 * 102
 const XAR_CKSUM_SHA1: u32 = 1;
 const XAR_CKSUM_SHA256: u32 = 3;
 
+#[derive(Debug)]
 pub(crate) struct PayloadLocation {
     pub(crate) offset: u64,
     pub(crate) length: u64,
     pub(crate) archived_checksum: Option<(String, String)>,
 }
 
+#[derive(Debug)]
 pub(crate) struct TocChecksum {
     pub(crate) style: String,
     pub(crate) offset: u64,
     pub(crate) size: u64,
 }
 
+#[derive(Debug)]
 pub(crate) struct TocMetadata {
     pub(crate) payload: Option<PayloadLocation>,
     pub(crate) toc_checksum: Option<TocChecksum>,
@@ -156,8 +159,15 @@ pub(crate) fn extract_xar_pbzx(pkg_path: &Path, staging: &Path) -> Result<()> {
     }
 
     file.seek(SeekFrom::Start(header_size))?;
-    let mut toc_compressed = vec![0u8; toc_compressed_len as usize];
-    file.read_exact(&mut toc_compressed)?;
+    let mut toc_compressed = Vec::new();
+    (&mut file)
+        .take(toc_compressed_len)
+        .read_to_end(&mut toc_compressed)?;
+    anyhow::ensure!(
+        toc_compressed.len() as u64 == toc_compressed_len,
+        "Truncated XAR Table of Contents: expected {toc_compressed_len} bytes, got {}",
+        toc_compressed.len()
+    );
 
     let decoder = ZlibDecoder::new(&toc_compressed[..]);
     let mut toc_xml = String::new();
@@ -174,7 +184,7 @@ pub(crate) fn extract_xar_pbzx(pkg_path: &Path, staging: &Path) -> Result<()> {
     let heap_offset = header_size.checked_add(toc_compressed_len).ok_or_else(|| {
         anyhow::Error::new(PkgSecurityError("XAR header + TOC offset overflow".into()))
     })?;
-    let toc_meta = parse_toc_metadata(&toc_xml);
+    let toc_meta = parse_toc_metadata(&toc_xml)?;
     let toc_cksum = toc_meta.toc_checksum.ok_or_else(|| {
         anyhow::Error::new(PkgSecurityError(
             "XAR TOC is missing required <checksum> element".into(),
@@ -258,8 +268,15 @@ pub(crate) fn extract_xar_pbzx(pkg_path: &Path, staging: &Path) -> Result<()> {
                     ))));
                 }
 
-                let mut chunk_buf = vec![0u8; compressed_len as usize];
-                payload_reader.read_exact(&mut chunk_buf)?;
+                let mut chunk_buf = Vec::new();
+                (&mut payload_reader)
+                    .take(compressed_len)
+                    .read_to_end(&mut chunk_buf)?;
+                anyhow::ensure!(
+                    chunk_buf.len() as u64 == compressed_len,
+                    "Truncated pbzx chunk: expected {compressed_len} bytes, got {}",
+                    chunk_buf.len()
+                );
 
                 // Check if chunk is XZ compressed
                 let written = if chunk_buf.starts_with(b"\xfd7zX") {
@@ -305,8 +322,41 @@ pub(crate) fn extract_xar_pbzx(pkg_path: &Path, staging: &Path) -> Result<()> {
         ApplePkgExtractor::unpack_payload_archive(&cpio_path, &unpacked)?;
         let _ = std::fs::remove_file(&cpio_path);
         Ok(())
+    } else if p_magic[0..2] == [0x1f, 0x8b] {
+        // Gzip-compressed flat .pkg payload
+        let raw_path = staging.join("payload.gz");
+        {
+            use std::io::Write;
+            let mut raw_out = std::io::BufWriter::new(File::create(&raw_path)?);
+            raw_out.write_all(&p_magic)?;
+            let copied = std::io::copy(&mut payload_reader, &mut raw_out)?;
+            let total_copied = 4 + copied;
+            anyhow::ensure!(
+                total_copied == payload_info.length,
+                "Truncated XAR gzip payload: expected {} bytes, got {total_copied}",
+                payload_info.length
+            );
+        }
+        payload_reader.verify_checksum()?;
+        let gz_file = std::io::BufReader::new(File::open(&raw_path)?);
+        let mut gz_decoder = flate2::read::GzDecoder::new(gz_file)
+            .take(MAX_PBZX_TOTAL_UNCOMPRESSED_BYTES.saturating_add(1));
+        let cpio_path = staging.join("payload.cpio");
+        let mut cpio_out = std::io::BufWriter::new(File::create(&cpio_path)?);
+        let decompressed = std::io::copy(&mut gz_decoder, &mut cpio_out)
+            .context("Failed decompressing gzip XAR payload")?;
+        if decompressed > MAX_PBZX_TOTAL_UNCOMPRESSED_BYTES {
+            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                "gzip XAR payload decompressed size exceeds limit ({MAX_PBZX_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+            ))));
+        }
+        drop(cpio_out);
+        let _ = std::fs::remove_file(&raw_path);
+        ApplePkgExtractor::unpack_payload_archive(&cpio_path, &unpacked)?;
+        let _ = std::fs::remove_file(&cpio_path);
+        Ok(())
     } else {
-        // Raw uncompressed or gzip-compressed payload
+        // Raw uncompressed payload
         let raw_path = staging.join("payload.raw");
         {
             use std::io::Write;
@@ -374,10 +424,10 @@ fn verify_xar_toc_checksum(
 
 #[cfg(test)]
 pub(crate) fn parse_payload_location_from_toc(xml: &str) -> Option<PayloadLocation> {
-    parse_toc_metadata(xml).payload
+    parse_toc_metadata(xml).ok().and_then(|m| m.payload)
 }
 
-pub(crate) fn parse_toc_metadata(xml: &str) -> TocMetadata {
+pub(crate) fn parse_toc_metadata(xml: &str) -> Result<TocMetadata> {
     use quick_xml::events::Event;
     use quick_xml::Reader;
 
@@ -566,15 +616,16 @@ pub(crate) fn parse_toc_metadata(xml: &str) -> TocMetadata {
                 }
                 _ => {}
             },
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("Malformed XAR TOC XML: {e}"),
             _ => {}
         }
         buf.clear();
     }
-    TocMetadata {
+    Ok(TocMetadata {
         payload: found_payload,
         toc_checksum: found_toc_checksum,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -599,5 +650,33 @@ mod tests {
         let loc = parse_payload_location_from_toc(toc).expect("must find real Payload");
         assert_eq!(loc.offset, 4096);
         assert_eq!(loc.length, 8192);
+    }
+
+    #[test]
+    fn test_crafted_50_byte_xar_toc_rejects_oom_allocation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("crafted.pkg");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"xar!");
+        bytes.extend_from_slice(&28u16.to_be_bytes()); // header size
+        bytes.extend_from_slice(&1u16.to_be_bytes()); // version
+        bytes.extend_from_slice(&(60_000_000u64).to_be_bytes()); // toc_compressed_len = 60MB
+        bytes.extend_from_slice(&(60_000_000u64).to_be_bytes()); // toc_uncompressed_len
+        bytes.extend_from_slice(&1u32.to_be_bytes()); // sha1
+        bytes.extend_from_slice(&[0u8; 22]); // 50 bytes total
+        std::fs::write(&pkg, &bytes).unwrap();
+
+        let err = extract_xar_pbzx(&pkg, &tmp.path().join("out"))
+            .expect_err("truncated 50-byte XAR claiming 60MB TOC must fail");
+        assert!(
+            err.to_string().contains("Truncated XAR Table of Contents"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_parse_toc_metadata_rejects_malformed_xml() {
+        let err = parse_toc_metadata("<xar><toc><file><unclosed").unwrap_err();
+        assert!(err.to_string().contains("Malformed XAR TOC XML"));
     }
 }

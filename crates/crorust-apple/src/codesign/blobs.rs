@@ -124,20 +124,35 @@ pub fn parse_superblob(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
     );
 
     let mut entries = Vec::with_capacity(count);
+    let mut seen_slots = std::collections::HashSet::with_capacity(count);
     for i in 0..count {
         let pos = 12 + i * 8;
         let slot = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        anyhow::ensure!(
+            seen_slots.insert(slot),
+            "CS_SuperBlob contains duplicate slot 0x{slot:08x}"
+        );
         let off = u32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
         anyhow::ensure!(
-            off + 8 <= total_len,
+            off >= index_end,
+            "CS_SuperBlob entry {i} offset {off} overlaps index table (end {index_end})"
+        );
+        let hdr_end = off
+            .checked_add(8)
+            .context("CS_SuperBlob entry header offset overflow")?;
+        anyhow::ensure!(
+            hdr_end <= total_len,
             "CS_SuperBlob entry {i} header at offset {off} out of bounds"
         );
         let blob_len = u32::from_be_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        let blob_end = off
+            .checked_add(blob_len)
+            .context("CS_SuperBlob entry length overflow")?;
         anyhow::ensure!(
-            blob_len >= 8 && off + blob_len <= total_len,
+            blob_len >= 8 && blob_end <= total_len,
             "CS_SuperBlob entry {i} length {blob_len} at offset {off} out of bounds"
         );
-        entries.push((slot, bytes[off..off + blob_len].to_vec()));
+        entries.push((slot, bytes[off..blob_end].to_vec()));
     }
     Ok(entries)
 }
@@ -436,8 +451,8 @@ pub fn hash_code_pages_sha256_with_shift(
         return Ok(vec![arr]);
     }
     anyhow::ensure!(
-        page_size_shift <= 24,
-        "Unsupported CodeDirectory pageSize shift {page_size_shift} (max 24)"
+        (10..=24).contains(&page_size_shift),
+        "Unsupported CodeDirectory pageSize shift {page_size_shift} (must be 0 or 10..=24)"
     );
     let page_size = 1usize << page_size_shift;
     Ok(code_bytes

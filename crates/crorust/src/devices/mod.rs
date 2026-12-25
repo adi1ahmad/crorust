@@ -10,6 +10,7 @@ pub mod adb;
 pub mod apple;
 pub mod host;
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use adb::{AdbDeviceEntry, AndroidDebugBridgeController};
 pub use apple::AppleSimulator;
 

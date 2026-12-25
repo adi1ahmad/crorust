@@ -8,7 +8,6 @@ use crate::packaging::{
 };
 use crate::packaging_cache::IncrementalDecision;
 use crate::task::ProgressIndicator;
-use crate::toolchain::SdkToolchainFetcher;
 use anyhow::Result;
 use std::collections::BTreeMap;
 
@@ -45,9 +44,18 @@ pub fn build(env: &SessionExecutionContext) -> Result<()> {
 pub fn build_with_services(
     env: &SessionExecutionContext,
     plan: &BuildPlan,
-    _services: &BuildServices,
+    services: &BuildServices,
 ) -> Result<PackagingReport> {
     crate::packaging::enforce_release_signing_policy(env.build_target())?;
+    if plan.platform == TargetPlatform::Linux
+        && plan.format == crate::core::target::PackageFormat::Appimage
+        && env.manifest_config().linux_platform_config().compression
+            == Some(crorust_linux::SquashfsCompression::Xz)
+    {
+        anyhow::bail!(
+            "SquashFS XZ compression (`[linux] compression = \"xz\"`) is not supported by the pure-Rust FUSE-free AppImage runtime; use `\"gzip\"` (the default)."
+        );
+    }
 
     let platform_dir = env.target_platform_dir();
     std::fs::create_dir_all(&platform_dir)?;
@@ -55,8 +63,7 @@ pub fn build_with_services(
     let mut runner = ProgressIndicator::new(3, env.is_verbose());
 
     runner.begin_phase("Fetch precompiled artifacts");
-    let manager = SdkToolchainFetcher::new(env)?;
-    manager.prefetch_target_toolchains()?;
+    services.toolchain.ensure_platform_ready(env)?;
     runner.complete_verbose_phase();
 
     runner.begin_phase(format!("Build rust `{}`", env.app_name()));
@@ -75,7 +82,7 @@ pub fn build_with_services(
 
     if (has_bin || has_lib) && !has_trunk {
         for &target in &plan.compilation_units {
-            let mut cargo = env.prepare_cargo_compilation(target, &cargo_dir)?;
+            let mut cargo = services.toolchain.cargo_env_for(env, target, &cargo_dir)?;
             if !has_bin || has_cdylib {
                 cargo.append_cargo_argument("--lib");
                 // Passing `--lib` alone suppresses binary compilation; if this crate also
@@ -132,7 +139,7 @@ pub fn build_with_services(
     runner.begin_phase(format!("Create {}", plan.format));
 
     let signing = env.signing_material();
-    let _request = PackagingRequest {
+    let request = PackagingRequest {
         compiled: compiled_map,
         output_dir: &platform_dir,
         signing: &signing,
@@ -145,7 +152,7 @@ pub fn build_with_services(
     let (decision, stamp) = packager.check_incremental(env, &ctx)?;
     let action = verification_action(decision, env.skip_artifact_verification());
     let report = if decision != IncrementalDecision::SkipAll {
-        let output = packager.package(env, &ctx, decision, stamp)?;
+        let output = packager.package_with_request(env, &ctx, decision, stamp, Some(&request))?;
         if action == VerificationAction::VerifyFreshOutput {
             packager.verify_output(&output)?;
         }
@@ -155,7 +162,16 @@ pub fn build_with_services(
         if action == VerificationAction::VerifyCachedOutput {
             packager.verify_cached_outputs(env, &ctx)?;
         }
-        PackagingReport::new()
+        let mut cached_report = PackagingReport::new();
+        let out = env.output_path();
+        if out.exists() {
+            cached_report.push_deliverable(crate::packaging::Deliverable::from_path(
+                out,
+                crate::packaging::DeliverableKind::PrimaryPackage,
+                true,
+            ));
+        }
+        cached_report
     };
 
     runner.complete_phase();

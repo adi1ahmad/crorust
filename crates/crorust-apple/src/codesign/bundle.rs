@@ -13,8 +13,8 @@
 use crate::codesign::blobs::ensure_sha256_deployment_floor;
 use crate::codesign::cms::combine_trust_status;
 use crate::codesign::macho::{
-    is_macho_bytes, is_macho_file, sign_macho_file, verify_macho_bytes_authenticity_with_cds,
-    MachoSignOptions, SignedMachoInfo,
+    is_macho_file, sign_macho_file, verify_macho_file_authenticity_with_cds, MachoSignOptions,
+    SignedMachoInfo,
 };
 use crate::codesign::resources::{
     build_code_resources_xml, hash_file_sha1_and_sha256, NestedCodeSeal,
@@ -85,6 +85,7 @@ fn sign_bundle_inner(
         .as_deref()
         .filter(|s| !s.is_empty())
         .context("Bundle is missing CFBundleExecutable in Info.plist")?;
+    validate_bundle_executable_name(exe_name)?;
 
     let (main_exe_path, main_exe_rel) = if is_macos {
         (
@@ -94,9 +95,15 @@ fn sign_bundle_inner(
     } else {
         (resource_root.join(exe_name), exe_name.to_string())
     };
+    let main_exe_meta = std::fs::symlink_metadata(&main_exe_path).with_context(|| {
+        format!(
+            "Bundle main executable not found at {}",
+            main_exe_path.display()
+        )
+    })?;
     anyhow::ensure!(
-        main_exe_path.is_file(),
-        "Bundle main executable not found at {}",
+        !main_exe_meta.file_type().is_symlink() && main_exe_meta.is_file(),
+        "Bundle main executable must be a regular file (not a symlink) at {}",
         main_exe_path.display()
     );
 
@@ -129,8 +136,8 @@ fn sign_bundle_inner(
             continue;
         }
         let mut children: Vec<PathBuf> = std::fs::read_dir(&sub_dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .collect();
+            .map(|e| e.map(|entry| entry.path()))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         children.sort();
 
         for child in children {
@@ -273,7 +280,7 @@ fn sign_macho_file_with_opt_tsa(
 /// Resolves the bundle's resource root (`Contents/` for macOS bundles, canonicalized
 /// `Versions/Current` for versioned `.framework`s, or the bundle directory itself for iOS/flat
 /// bundles) alongside its `Info.plist` path and layout flags.
-fn resolve_bundle_root(bundle_dir: &Path) -> (PathBuf, PathBuf, bool, bool) {
+pub(crate) fn resolve_bundle_root(bundle_dir: &Path) -> (PathBuf, PathBuf, bool, bool) {
     let contents = bundle_dir.join("Contents");
     let macos_plist = contents.join("Info.plist");
     if macos_plist.is_file() {
@@ -285,9 +292,13 @@ fn resolve_bundle_root(bundle_dir: &Path) -> (PathBuf, PathBuf, bool, bool) {
     let current = bundle_dir.join("Versions").join("Current");
     let fw_plist = current.join("Resources").join("Info.plist");
     if current.is_dir() && fw_plist.is_file() {
-        let resolved_root = std::fs::canonicalize(&current).unwrap_or(current);
-        let resolved_plist = resolved_root.join("Resources").join("Info.plist");
-        return (resolved_root, resolved_plist, false, true);
+        let canonical_bundle =
+            dunce::canonicalize(bundle_dir).unwrap_or_else(|_| bundle_dir.to_path_buf());
+        let resolved_root = dunce::canonicalize(&current).unwrap_or(current);
+        if crorust_common::is_path_contained(&resolved_root, &canonical_bundle) {
+            let resolved_plist = resolved_root.join("Resources").join("Info.plist");
+            return (resolved_root, resolved_plist, false, true);
+        }
     }
     (
         bundle_dir.to_path_buf(),
@@ -313,11 +324,31 @@ fn is_nested_code_bundle(dir: &Path) -> bool {
 
 // ── Offline Apple Bundle Signature & Resource Verifier ────────────────────────
 
+/// Validates that `CFBundleExecutable` is a single safe filename without path separators,
+/// NUL bytes, or `.` / `..` traversal components.
+pub(crate) fn validate_bundle_executable_name(name: &str) -> Result<&str> {
+    anyhow::ensure!(
+        !name.is_empty()
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains('\0')
+            && name != "."
+            && name != "..",
+        "Invalid CFBundleExecutable `{name}`: must be a single safe filename"
+    );
+    let mut comps = Path::new(name).components();
+    anyhow::ensure!(
+        matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none(),
+        "Invalid CFBundleExecutable `{name}`: must be a single safe filename"
+    );
+    Ok(name)
+}
+
 /// Verifies an Apple `.app`, `.framework`, `.appex`, or `.xpc` bundle's cryptographic
 /// signature, `Info.plist` (`-1`), `_CodeSignature/CodeResources` (`-3`), all sealed
 /// resources, symlinks, nested code (`cdhash`), and rejects unsealed extra files.
 pub fn verify_bundle(bundle_dir: &Path, policy: &TrustPolicy) -> Result<VerificationReport> {
-    let (report, _) = verify_bundle_inner(bundle_dir, policy)?;
+    let (report, _, _) = verify_bundle_inner(bundle_dir, policy)?;
     Ok(report)
 }
 
@@ -340,7 +371,11 @@ fn validate_code_resource_key(key: &str) -> Result<()> {
 fn verify_bundle_inner(
     bundle_dir: &Path,
     policy: &TrustPolicy,
-) -> Result<(VerificationReport, Vec<[u8; 20]>)> {
+) -> Result<(
+    VerificationReport,
+    Vec<[u8; 20]>,
+    Vec<crate::codesign::blobs::ParsedCodeDirectory>,
+)> {
     anyhow::ensure!(
         bundle_dir.is_dir(),
         "Apple bundle directory does not exist: {}",
@@ -369,6 +404,7 @@ fn verify_bundle_inner(
         .as_deref()
         .filter(|s| !s.is_empty())
         .context("Info.plist is missing CFBundleExecutable")?;
+    validate_bundle_executable_name(exe_name)?;
 
     let (main_exe_path, main_exe_rel) = if is_macos {
         (
@@ -378,32 +414,31 @@ fn verify_bundle_inner(
     } else {
         (resource_root.join(exe_name), exe_name.to_string())
     };
-    anyhow::ensure!(
-        main_exe_path.is_file(),
-        "Apple bundle main executable is missing: {}",
-        main_exe_path.display()
-    );
-
-    let main_bytes = std::fs::read(&main_exe_path).with_context(|| {
+    let main_exe_meta = std::fs::symlink_metadata(&main_exe_path).with_context(|| {
         format!(
-            "Failed reading bundle executable {}",
+            "Apple bundle main executable is missing: {}",
             main_exe_path.display()
         )
     })?;
     anyhow::ensure!(
-        is_macho_bytes(&main_bytes),
+        !main_exe_meta.file_type().is_symlink() && main_exe_meta.is_file(),
+        "Apple bundle main executable must be a regular file (not a symlink): {}",
+        main_exe_path.display()
+    );
+
+    anyhow::ensure!(
+        is_macho_file(&main_exe_path),
         "Apple bundle main executable is not a valid Mach-O binary: {}",
         main_exe_path.display()
     );
 
     let (code_directories, main_cdhashes, mut report) =
-        verify_macho_bytes_authenticity_with_cds(&main_bytes, &main_exe_path, policy)
-            .with_context(|| {
-                format!(
-                    "Mach-O code signature verification failed for {}",
-                    main_exe_path.display()
-                )
-            })?;
+        verify_macho_file_authenticity_with_cds(&main_exe_path, policy).with_context(|| {
+            format!(
+                "Mach-O code signature verification failed for {}",
+                main_exe_path.display()
+            )
+        })?;
     report.artifact_path = bundle_dir.to_path_buf();
 
     // Verify special slots -1 (Info.plist) and -3 (_CodeSignature/CodeResources).
@@ -422,23 +457,38 @@ fn verify_bundle_inner(
     })?;
     let code_resources_hash = Sha256::digest(&code_resources_bytes);
 
-    for cd in &code_directories {
-        if let Some(expected) = cd.special_slot(1) {
-            anyhow::ensure!(
-                expected == plist_hash.as_slice(),
-                "Apple bundle Info.plist does not match CS_CodeDirectory special slot -1 \
-                 ({}); contents were modified after signing",
-                plist_path.display()
-            );
-        }
-        if let Some(expected) = cd.special_slot(3) {
-            anyhow::ensure!(
-                expected == code_resources_hash.as_slice(),
-                "Apple bundle _CodeSignature/CodeResources does not match CS_CodeDirectory \
-                 special slot -3 ({}); contents were modified after signing",
-                code_resources_path.display()
-            );
-        }
+    for (slice_idx, cd) in code_directories.iter().enumerate() {
+        let expected_plist = cd
+            .special_slot(1)
+            .filter(|s| s.iter().any(|&b| b != 0))
+            .with_context(|| {
+                format!(
+                    "Bundle main executable slice {slice_idx} is missing or has all-zero \
+                     CS_CodeDirectory special slot -1 (Info.plist hash)"
+                )
+            })?;
+        anyhow::ensure!(
+            expected_plist == plist_hash.as_slice(),
+            "Apple bundle Info.plist does not match CS_CodeDirectory special slot -1 \
+             ({}); contents were modified after signing",
+            plist_path.display()
+        );
+
+        let expected_res = cd
+            .special_slot(3)
+            .filter(|s| s.iter().any(|&b| b != 0))
+            .with_context(|| {
+                format!(
+                    "Bundle main executable slice {slice_idx} is missing or has all-zero \
+                     CS_CodeDirectory special slot -3 (CodeResources hash)"
+                )
+            })?;
+        anyhow::ensure!(
+            expected_res == code_resources_hash.as_slice(),
+            "Apple bundle _CodeSignature/CodeResources does not match CS_CodeDirectory \
+             special slot -3 ({}); contents were modified after signing",
+            code_resources_path.display()
+        );
     }
 
     // Parse CodeResources plist and validate every entry in `files2` (and keys in `files`).
@@ -513,38 +563,50 @@ fn verify_bundle_inner(
 
             if meta.is_dir() {
                 nested_dirs.push(format!("{}/", rel_key.trim_end_matches('/')));
-                let (nested_report, nested_cdhashes) = verify_bundle_inner(&entry_path, policy)
-                    .with_context(|| {
+                let (nested_report, nested_cdhashes, nested_cds) =
+                    verify_bundle_inner(&entry_path, policy).with_context(|| {
                         format!("Nested bundle verification failed for `{rel_key}`")
                     })?;
-                anyhow::ensure!(
-                    nested_cdhashes
-                        .iter()
-                        .any(|h| h.as_slice() == expected_cdhash),
-                    "Nested bundle `{rel_key}` CDHash mismatch against parent CodeResources"
-                );
+                let matched_idx = nested_cdhashes
+                    .iter()
+                    .position(|h| h.as_slice() == expected_cdhash)
+                    .with_context(|| {
+                        format!("Nested bundle `{rel_key}` CDHash mismatch against parent CodeResources")
+                    })?;
+                let matched_cd = &nested_cds[matched_idx];
+                for (slice_idx, slice_cd) in nested_cds.iter().enumerate() {
+                    anyhow::ensure!(
+                        slice_cd.identifier == matched_cd.identifier
+                            && slice_cd.team_id == matched_cd.team_id,
+                        "Nested Universal bundle `{rel_key}` slice {slice_idx} identifier/team_id mismatch against sealed slice"
+                    );
+                }
                 report.trust_status =
                     combine_trust_status(report.trust_status, nested_report.trust_status);
                 report.diagnostics.extend(nested_report.diagnostics);
             } else if meta.is_file() {
-                let nested_bytes = std::fs::read(&entry_path).with_context(|| {
-                    format!("Failed reading nested Mach-O `{}`", entry_path.display())
-                })?;
                 anyhow::ensure!(
-                    is_macho_bytes(&nested_bytes),
+                    is_macho_file(&entry_path),
                     "Sealed nested code `{rel_key}` is not a valid Mach-O binary"
                 );
-                let (_, nested_cdhashes, nested_report) =
-                    verify_macho_bytes_authenticity_with_cds(&nested_bytes, &entry_path, policy)
-                        .with_context(|| {
-                            format!("Nested Mach-O signature verification failed for `{rel_key}`")
-                        })?;
-                anyhow::ensure!(
-                    nested_cdhashes
-                        .iter()
-                        .any(|h| h.as_slice() == expected_cdhash),
-                    "Nested Mach-O `{rel_key}` CDHash mismatch against parent CodeResources"
-                );
+                let (nested_cds, nested_cdhashes, nested_report) =
+                    verify_macho_file_authenticity_with_cds(&entry_path, policy).with_context(
+                        || format!("Nested Mach-O signature verification failed for `{rel_key}`"),
+                    )?;
+                let matched_idx = nested_cdhashes
+                    .iter()
+                    .position(|h| h.as_slice() == expected_cdhash)
+                    .with_context(|| {
+                        format!("Nested Mach-O `{rel_key}` CDHash mismatch against parent CodeResources")
+                    })?;
+                let matched_cd = &nested_cds[matched_idx];
+                for (slice_idx, slice_cd) in nested_cds.iter().enumerate() {
+                    anyhow::ensure!(
+                        slice_cd.identifier == matched_cd.identifier
+                            && slice_cd.team_id == matched_cd.team_id,
+                        "Nested Universal Mach-O `{rel_key}` slice {slice_idx} identifier/team_id mismatch against sealed slice"
+                    );
+                }
                 report.trust_status =
                     combine_trust_status(report.trust_status, nested_report.trust_status);
                 report.diagnostics.extend(nested_report.diagnostics);
@@ -625,8 +687,7 @@ fn verify_bundle_inner(
             .to_string_lossy()
             .replace('\\', "/");
 
-        if rel == "_CodeSignature"
-            || rel.starts_with("_CodeSignature/")
+        if rel == "_CodeSignature/CodeResources"
             || (is_macos && rel == "CodeResources")
             || rel == plist_rel
             || rel == "PkgInfo"
@@ -649,5 +710,58 @@ fn verify_bundle_inner(
         );
     }
 
-    Ok((report, main_cdhashes))
+    // Reject unsealed entries outside `Contents/` at `<App>.app/` root, and reject
+    // unsealed sibling directories/files in versioned `.framework` roots or `Versions/`.
+    if is_macos {
+        for child in std::fs::read_dir(bundle_dir)
+            .with_context(|| format!("Failed reading bundle root {}", bundle_dir.display()))?
+        {
+            let child = child?;
+            let name = child.file_name();
+            let name_str = name.to_string_lossy();
+            anyhow::ensure!(
+                name_str == "Contents",
+                "Unsealed extra entry at macOS bundle root `{}`: `{name_str}` outside Contents/",
+                bundle_dir.display()
+            );
+        }
+    } else if is_versioned_framework {
+        let versions_dir = bundle_dir.join("Versions");
+        let active_version_name = resource_root.file_name().map(|n| n.to_os_string());
+        for child in std::fs::read_dir(bundle_dir)
+            .with_context(|| format!("Failed reading framework root {}", bundle_dir.display()))?
+        {
+            let child = child?;
+            let name = child.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == "Versions" {
+                continue;
+            }
+            let ft = child.file_type()?;
+            anyhow::ensure!(
+                ft.is_symlink(),
+                "Unsealed extra entry at versioned framework root `{}`: `{name_str}`",
+                bundle_dir.display()
+            );
+        }
+        for child in std::fs::read_dir(&versions_dir).with_context(|| {
+            format!(
+                "Failed reading framework Versions {}",
+                versions_dir.display()
+            )
+        })? {
+            let child = child?;
+            let name = child.file_name();
+            if name == "Current" || active_version_name.as_ref() == Some(&name) {
+                continue;
+            }
+            anyhow::bail!(
+                "Unsealed sibling entry in framework Versions `{}`: `{}`",
+                versions_dir.display(),
+                name.to_string_lossy()
+            );
+        }
+    }
+
+    Ok((report, main_cdhashes, code_directories))
 }

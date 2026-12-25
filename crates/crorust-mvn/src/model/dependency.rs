@@ -85,6 +85,8 @@ pub struct DependencyRequirement {
     pub optional: Option<String>,
     #[serde(default)]
     pub exclusions: ExclusionContainer,
+    #[serde(skip)]
+    pub rejects: Vec<String>,
 }
 
 impl DependencyRequirement {
@@ -158,6 +160,7 @@ impl FromStr for DependencyRequirement {
             classifier: None,
             optional: None,
             exclusions: ExclusionContainer::default(),
+            rejects: Vec::new(),
         };
         let _ = parsed.range()?;
         Ok(parsed)

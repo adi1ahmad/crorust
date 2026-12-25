@@ -233,3 +233,109 @@ fn test_appimage_builder_rejects_traversal_identifier_and_dest() {
         );
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn test_embedded_runtime_x86_64_double_extract_over_0555_dir() {
+    use backhand::compression::Compressor;
+    use backhand::{FilesystemCompressor, FilesystemWriter, NodeHeader};
+    use std::io::{Cursor, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::process::Command;
+
+    let tmp = tempdir().expect("tempdir");
+    let appimage_path = tmp.path().join("readonly_extract.AppImage");
+
+    let mut sqfs = FilesystemWriter::default();
+    sqfs.set_compressor(FilesystemCompressor::new(Compressor::Gzip, None).expect("gzip"));
+    sqfs.push_dir(
+        Path::new("ro_dir"),
+        NodeHeader {
+            permissions: 0o555,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+        },
+    )
+    .expect("push ro_dir");
+    sqfs.push_file(
+        Cursor::new(b"readonly-payload-ok".as_slice()),
+        Path::new("ro_dir/data.txt"),
+        NodeHeader {
+            permissions: 0o644,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+        },
+    )
+    .expect("push ro_dir/data.txt");
+    sqfs.push_file(
+        Cursor::new(b"#!/bin/sh\nexit 0\n".as_slice()),
+        Path::new("AppRun"),
+        NodeHeader {
+            permissions: 0o755,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+        },
+    )
+    .expect("push AppRun");
+
+    let mut sqfs_buf = Cursor::new(Vec::new());
+    sqfs.write(&mut sqfs_buf).expect("write squashfs");
+
+    let mut out = std::fs::File::create(&appimage_path).expect("create appimage");
+    out.write_all(crorust_linux::RUNTIME_X86_64)
+        .expect("write embedded RUNTIME_X86_64");
+    out.write_all(sqfs_buf.get_ref()).expect("write squashfs");
+    drop(out);
+    std::fs::set_permissions(&appimage_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod +x");
+
+    let work_dir = tmp.path().join("extract_work");
+    std::fs::create_dir_all(&work_dir).expect("create work_dir");
+
+    for run_idx in 1..=2 {
+        let mut output = None;
+        for attempt in 0..30 {
+            match Command::new(&appimage_path)
+                .arg("--appimage-extract")
+                .current_dir(&work_dir)
+                .output()
+            {
+                Ok(o) => {
+                    output = Some(o);
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(26) && attempt < 29 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => panic!("failed running --appimage-extract #{run_idx}: {e}"),
+            }
+        }
+        let output = output.expect("output captured");
+        assert!(
+            output.status.success(),
+            "--appimage-extract #{run_idx} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let ro_file = work_dir.join("squashfs-root/ro_dir/data.txt");
+        assert_eq!(
+            std::fs::read(&ro_file).expect("read extracted file"),
+            b"readonly-payload-ok"
+        );
+        let ro_mode = std::fs::metadata(work_dir.join("squashfs-root/ro_dir"))
+            .expect("stat ro_dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(ro_mode, 0o555, "ro_dir mode must be restored to 0o555");
+    }
+
+    // Make ro_dir writable so tempdir cleanup succeeds on Unix.
+    let _ = std::fs::set_permissions(
+        work_dir.join("squashfs-root/ro_dir"),
+        std::fs::Permissions::from_mode(0o755),
+    );
+}

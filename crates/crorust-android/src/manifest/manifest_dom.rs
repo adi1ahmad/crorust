@@ -57,6 +57,15 @@ impl<'a> ManifestDomAttr<'a> {
     }
 
     pub fn from_raw(ns_uri: &'a str, key: &'a str, value: &'a str) -> Self {
+        Self::from_raw_with_ns(ns_uri, &[], key, value)
+    }
+
+    pub fn from_raw_with_ns(
+        ns_uri: &'a str,
+        extra_ns: &'a [(String, String)],
+        key: &'a str,
+        value: &'a str,
+    ) -> Self {
         if let Some(local) = key.strip_prefix("android:") {
             Self {
                 namespace: Some(ns_uri),
@@ -64,6 +73,18 @@ impl<'a> ManifestDomAttr<'a> {
                 raw_key: Cow::Borrowed(key),
                 value: Cow::Borrowed(value),
                 resource_id: lookup_framework_attribute(local),
+            }
+        } else if let Some((prefix, local)) = key.split_once(':') {
+            if let Some((_, uri)) = extra_ns.iter().rev().find(|(p, _)| p == prefix) {
+                Self {
+                    namespace: Some(uri.as_str()),
+                    name: local,
+                    raw_key: Cow::Borrowed(key),
+                    value: Cow::Borrowed(value),
+                    resource_id: None,
+                }
+            } else {
+                Self::plain(key, value)
             }
         } else {
             Self::plain(key, value)
@@ -137,6 +158,8 @@ impl NetworkSecurityConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RawXmlNode {
     pub tag: String,
+    /// Non-`android:` XML namespace declarations (`(prefix, uri)`, empty prefix for default `xmlns`).
+    pub namespaces: Vec<(String, String)>,
     /// Preserves original attribute keys (e.g. `"android:name"`, `"custom:foo"`).
     pub attrs: Vec<(String, String)>,
     pub children: Vec<RawXmlNode>,
@@ -193,6 +216,10 @@ pub struct ActivityAliasDescriptor {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub meta_data: Vec<AndroidMetaDataDescriptor>,
+    #[serde(skip)]
+    pub extra_attrs: Vec<(String, String)>,
+    #[serde(skip)]
+    pub extra_children: Vec<RawXmlNode>,
 }
 
 fn android_manifest_default_namespace() -> String {
@@ -608,10 +635,16 @@ fn visit_provider_node<V: ManifestDomVisitor>(
         &prov.permission,
         ATTR_PERMISSION,
     );
-    let has_children = !prov.meta_data.is_empty();
+    for (k, v) in &prov.extra_attrs {
+        attrs.push(ManifestDomAttr::from_raw(ns_uri, k, v));
+    }
+    let has_children = !prov.meta_data.is_empty() || !prov.extra_children.is_empty();
     visitor.start_element("provider", &[], &attrs, has_children)?;
     for md in &prov.meta_data {
         visit_meta_data_node(ns_uri, md, visitor)?;
+    }
+    for child in &prov.extra_children {
+        visit_raw_xml_node(ns_uri, child, visitor)?;
     }
     visitor.end_element("provider", has_children)
 }
@@ -722,8 +755,15 @@ fn visit_activity_node<V: ManifestDomVisitor>(
         ATTR_TASK_AFFINITY,
     );
 
+    for (k, v) in &act.extra_attrs {
+        attrs.push(ManifestDomAttr::from_raw(ns_uri, k, v));
+    }
+
     let emit_launcher = act.intent_filters.is_empty() && synthesize_default_launcher;
-    let has_children = !act.meta_data.is_empty() || !act.intent_filters.is_empty() || emit_launcher;
+    let has_children = !act.meta_data.is_empty()
+        || !act.intent_filters.is_empty()
+        || !act.extra_children.is_empty()
+        || emit_launcher;
     visitor.start_element("activity", &[], &attrs, has_children)?;
     for md in &act.meta_data {
         visit_meta_data_node(ns_uri, md, visitor)?;
@@ -735,6 +775,9 @@ fn visit_activity_node<V: ManifestDomVisitor>(
         for filter in &act.intent_filters {
             visit_intent_filter_node(ns_uri, "intent-filter", filter, visitor)?;
         }
+    }
+    for child in &act.extra_children {
+        visit_raw_xml_node(ns_uri, child, visitor)?;
     }
     visitor.end_element("activity", has_children)
 }
@@ -791,13 +834,21 @@ fn visit_activity_alias_node<V: ManifestDomVisitor>(
         &alias.icon,
         ATTR_ICON,
     );
-    let has_children = !alias.meta_data.is_empty() || !alias.intent_filters.is_empty();
+    for (k, v) in &alias.extra_attrs {
+        attrs.push(ManifestDomAttr::from_raw(ns_uri, k, v));
+    }
+    let has_children = !alias.meta_data.is_empty()
+        || !alias.intent_filters.is_empty()
+        || !alias.extra_children.is_empty();
     visitor.start_element("activity-alias", &[], &attrs, has_children)?;
     for md in &alias.meta_data {
         visit_meta_data_node(ns_uri, md, visitor)?;
     }
     for filter in &alias.intent_filters {
         visit_intent_filter_node(ns_uri, "intent-filter", filter, visitor)?;
+    }
+    for child in &alias.extra_children {
+        visit_raw_xml_node(ns_uri, child, visitor)?;
     }
     visitor.end_element("activity-alias", has_children)
 }
@@ -812,8 +863,10 @@ fn visit_service_or_receiver_node<V: ManifestDomVisitor>(
     foreground_service_type: &Option<String>,
     enabled: Option<bool>,
     direct_boot_aware: Option<bool>,
+    extra_attrs: &[(String, String)],
     meta_data: &[AndroidMetaDataDescriptor],
     intent_filters: &[AndroidIntentFilterDescriptor],
+    extra_children: &[RawXmlNode],
     visitor: &mut V,
 ) -> std::result::Result<(), V::Error> {
     let mut attrs = Vec::with_capacity(6);
@@ -864,13 +917,20 @@ fn visit_service_or_receiver_node<V: ManifestDomVisitor>(
         direct_boot_aware,
         ATTR_DIRECT_BOOT_AWARE,
     );
-    let has_children = !meta_data.is_empty() || !intent_filters.is_empty();
+    for (k, v) in extra_attrs {
+        attrs.push(ManifestDomAttr::from_raw(ns_uri, k, v));
+    }
+    let has_children =
+        !meta_data.is_empty() || !intent_filters.is_empty() || !extra_children.is_empty();
     visitor.start_element(tag, &[], &attrs, has_children)?;
     for md in meta_data {
         visit_meta_data_node(ns_uri, md, visitor)?;
     }
     for filter in intent_filters {
         visit_intent_filter_node(ns_uri, "intent-filter", filter, visitor)?;
+    }
+    for child in extra_children {
+        visit_raw_xml_node(ns_uri, child, visitor)?;
     }
     visitor.end_element(tag, has_children)
 }
@@ -915,15 +975,33 @@ fn visit_raw_xml_node<V: ManifestDomVisitor>(
     node: &RawXmlNode,
     visitor: &mut V,
 ) -> std::result::Result<(), V::Error> {
+    visit_raw_xml_node_with_ns(ns_uri, &[], node, visitor)
+}
+
+fn visit_raw_xml_node_with_ns<V: ManifestDomVisitor>(
+    ns_uri: &str,
+    inherited_ns: &[(String, String)],
+    node: &RawXmlNode,
+    visitor: &mut V,
+) -> std::result::Result<(), V::Error> {
+    let mut scoped_ns: Vec<(String, String)> =
+        Vec::with_capacity(inherited_ns.len() + node.namespaces.len());
+    scoped_ns.extend_from_slice(inherited_ns);
+    scoped_ns.extend_from_slice(&node.namespaces);
+    let ns_refs: Vec<(&str, &str)> = node
+        .namespaces
+        .iter()
+        .map(|(p, u)| (p.as_str(), u.as_str()))
+        .collect();
     let attrs: Vec<ManifestDomAttr<'_>> = node
         .attrs
         .iter()
-        .map(|(k, v)| ManifestDomAttr::from_raw(ns_uri, k, v))
+        .map(|(k, v)| ManifestDomAttr::from_raw_with_ns(ns_uri, &scoped_ns, k, v))
         .collect();
     let has_children = !node.children.is_empty();
-    visitor.start_element(&node.tag, &[], &attrs, has_children)?;
+    visitor.start_element(&node.tag, &ns_refs, &attrs, has_children)?;
     for child in &node.children {
-        visit_raw_xml_node(ns_uri, child, visitor)?;
+        visit_raw_xml_node_with_ns(ns_uri, &scoped_ns, child, visitor)?;
     }
     visitor.end_element(&node.tag, has_children)
 }
@@ -1297,8 +1375,10 @@ impl AndroidXmlManifestDescriptor {
                 &svc.foreground_service_type,
                 svc.enabled,
                 svc.direct_boot_aware,
+                &svc.extra_attrs,
                 &svc.meta_data,
                 &svc.intent_filters,
+                &svc.extra_children,
                 visitor,
             )?;
         }
@@ -1313,8 +1393,10 @@ impl AndroidXmlManifestDescriptor {
                 &None,
                 rcv.enabled,
                 rcv.direct_boot_aware,
+                &rcv.extra_attrs,
                 &rcv.meta_data,
                 &rcv.intent_filters,
+                &rcv.extra_children,
                 visitor,
             )?;
         }
@@ -1862,6 +1944,10 @@ pub struct ActivityComponentDescriptor {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub intent_filters: Vec<AndroidIntentFilterDescriptor>,
+    #[serde(skip)]
+    pub extra_attrs: Vec<(String, String)>,
+    #[serde(skip)]
+    pub extra_children: Vec<RawXmlNode>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -2032,6 +2118,10 @@ pub struct AndroidProviderDescriptor {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub meta_data: Vec<AndroidMetaDataDescriptor>,
+    #[serde(skip)]
+    pub extra_attrs: Vec<(String, String)>,
+    #[serde(skip)]
+    pub extra_children: Vec<RawXmlNode>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2081,6 +2171,10 @@ pub struct AndroidServiceDescriptor {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub meta_data: Vec<AndroidMetaDataDescriptor>,
+    #[serde(skip)]
+    pub extra_attrs: Vec<(String, String)>,
+    #[serde(skip)]
+    pub extra_children: Vec<RawXmlNode>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2124,6 +2218,10 @@ pub struct AndroidReceiverDescriptor {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub meta_data: Vec<AndroidMetaDataDescriptor>,
+    #[serde(skip)]
+    pub extra_attrs: Vec<(String, String)>,
+    #[serde(skip)]
+    pub extra_children: Vec<RawXmlNode>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2209,6 +2307,7 @@ mod tests {
             }],
             extra_children: vec![RawXmlNode {
                 tag: "supports-screens".to_string(),
+                namespaces: Vec::new(),
                 attrs: vec![("android:anyDensity".to_string(), "true".to_string())],
                 children: Vec::new(),
             }],

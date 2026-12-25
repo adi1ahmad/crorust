@@ -345,6 +345,7 @@ impl MrmPriPackage {
 
         // Read Section TOC
         let mut sections: BTreeMap<[u8; 16], &[u8]> = BTreeMap::new();
+        let mut section_ranges: Vec<(usize, usize)> = Vec::with_capacity(section_count as usize);
         cur.seek(SeekFrom::Start(toc_offset as u64))?;
         for _ in 0..section_count {
             let mut sec_id = [0u8; 16];
@@ -365,6 +366,7 @@ impl MrmPriPackage {
                 end <= trailer_pos && sec_len >= SECTION_HEADER_SIZE + 8,
                 "MRM PRI section bounds out of range"
             );
+            section_ranges.push((start, end));
 
             let sec_slice = raw
                 .get(start..end)
@@ -406,6 +408,27 @@ impl MrmPriPackage {
                 std::str::from_utf8(&sec_id)
             );
         }
+
+        section_ranges.sort_unstable_by_key(|&(s, _)| s);
+        for w in section_ranges.windows(2) {
+            ensure!(
+                w[0].1 <= w[1].0,
+                "MRM PRI TOC sections overlap ({}..{} and {}..{})",
+                w[0].0,
+                w[0].1,
+                w[1].0,
+                w[1].1
+            );
+        }
+
+        // Validate [mrm_pridescex] header if present.
+        let desc_bytes = *sections
+            .get(SECTION_PRI_DESCRIPTOR)
+            .context("MRM PRI missing [mrm_pridescex] section")?;
+        ensure!(
+            desc_bytes.len() >= 16,
+            "MRM PRI [mrm_pridescex] section too short"
+        );
 
         // Parse [mrm_hschemaex]
         let hs_bytes = *sections
@@ -515,13 +538,19 @@ impl MrmPriPackage {
                 .get(start..end)
                 .context("MRM dataitem slice out of bounds")?;
             let mut u16s = Vec::with_capacity((len / 2).min(4096));
+            let mut saw_nul = false;
             for chunk in slice.as_chunks::<2>().0 {
                 let cu = u16::from_le_bytes(*chunk);
                 if cu == 0 {
+                    saw_nul = true;
                     break;
                 }
                 u16s.push(cu);
             }
+            ensure!(
+                saw_nul,
+                "MRM PRI [mrm_dataitem] string missing trailing UTF-16LE NUL"
+            );
             decoded_paths.push(String::from_utf16(&u16s)?);
         }
 
@@ -569,7 +598,10 @@ impl MrmPriPackage {
                 .get(item_idx)
                 .context("MRM PRI resource name index out of bounds")?
                 .clone();
-            resources.insert(res_name, variants);
+            ensure!(
+                resources.insert(res_name, variants).is_none(),
+                "Duplicate MRM PRI resource key in [mrm_res_map2_]"
+            );
         }
 
         Ok(Self {
@@ -608,10 +640,15 @@ impl MrmPriPackageBuilder {
         };
         let list = self.file.resources.entry(key).or_default();
         for (scale, target_path) in variants {
-            list.push(AssetVariantRecord {
-                qualifier_scale: *scale,
-                target_relative_path: target_path.clone(),
-            });
+            if !list
+                .iter()
+                .any(|r| r.qualifier_scale == *scale && r.target_relative_path == *target_path)
+            {
+                list.push(AssetVariantRecord {
+                    qualifier_scale: *scale,
+                    target_relative_path: target_path.clone(),
+                });
+            }
         }
     }
 

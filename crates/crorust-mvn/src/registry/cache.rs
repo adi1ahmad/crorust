@@ -21,9 +21,22 @@ impl PersistentMavenCache {
     pub const FILE_NAME: &'static str = "cache.toml";
 
     pub fn load_or_create(cache_path: &Path) -> Self {
-        if let Ok(content) = std::fs::read_to_string(cache_path) {
-            if let Ok(cache) = toml::from_str(&content) {
-                return cache;
+        match std::fs::read_to_string(cache_path) {
+            Ok(content) => match toml::from_str(&content) {
+                Ok(cache) => return cache,
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed parsing Maven metadata cache `{}` (rebuilding): {err}",
+                        cache_path.display()
+                    );
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    "Failed reading Maven metadata cache `{}` (rebuilding): {err}",
+                    cache_path.display()
+                );
             }
         }
 
@@ -60,7 +73,12 @@ impl PersistentMavenCache {
     pub fn save(&self, cache_path: &Path) -> Result<()> {
         if let Some(parent) = cache_path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "Failed creating Maven cache parent directory `{}`",
+                        parent.display()
+                    )
+                })?;
             }
         }
         let toml_str = toml::to_string_pretty(self)

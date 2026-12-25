@@ -419,6 +419,13 @@ fn test_udif_dmg_cleanroom_koly_signing_and_stapling_roundtrip() -> anyhow::Resu
     verify_cms_signed_data(&wrapper[8..], Some(cd_blob))?;
 
     let cdhash_before_staple = extract_cdhash_20_hex(&dmg_path)?;
+    let cdhash_bytes = hex::decode(&cdhash_before_staple)?;
+    let mut s8ch_payload = Vec::with_capacity(16 + 20);
+    s8ch_payload.extend_from_slice(b"s8ch");
+    s8ch_payload.extend_from_slice(&1u32.to_le_bytes());
+    s8ch_payload.extend_from_slice(&0u32.to_le_bytes());
+    s8ch_payload.extend_from_slice(&1u32.to_le_bytes());
+    s8ch_payload.extend_from_slice(&cdhash_bytes);
 
     // Staple a mock CloudKit CMS ticket and verify CDHash is preserved & ticket slot is present.
     let mock_ticket = CmsSignedDataBuilder {
@@ -426,7 +433,7 @@ fn test_udif_dmg_cleanroom_koly_signing_and_stapling_roundtrip() -> anyhow::Resu
         algorithm: SigningKeyAlgorithm::RsaPkcs1v15Sha256,
         content_type_oid: &[1, 2, 840, 113549, 1, 7, 1],
         content_mode: CmsContentMode::AttachedRfc5652OctetString {
-            data: b"s8ch-dmg-notarization-ticket",
+            data: &s8ch_payload,
         },
         rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
         extra_signed_attrs: Vec::new(),

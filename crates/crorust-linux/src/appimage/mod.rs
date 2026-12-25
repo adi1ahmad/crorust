@@ -32,29 +32,48 @@ pub use pipeline::{
 ///
 /// The runtime stub and the SquashFS payload are concatenated without padding, so this
 /// catches truncated/corrupted images and payloads that are not anchored to the runtime stub.
-pub fn verify_appimage_structure(path: &Path) -> Result<()> {
-    let mut file = File::open(path)
-        .with_context(|| format!("Failed opening AppImage `{}`", path.display()))?;
-    let file_len = file.metadata()?.len();
+const MAX_SIG_SECTION_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ElfSectionSpan {
+    pub offset: u64,
+    pub size: u64,
+}
+
+pub(crate) struct ElfAppImageLayout {
+    pub image_end: u64,
+    pub sha256_sig: Option<ElfSectionSpan>,
+    pub sig_key: Option<ElfSectionSpan>,
+    pub digest_md5: Option<ElfSectionSpan>,
+}
+
+fn spans_overlap(a: ElfSectionSpan, b: ElfSectionSpan) -> bool {
+    let a_end = a.offset.saturating_add(a.size);
+    let b_end = b.offset.saturating_add(b.size);
+    a.offset < b_end && b.offset < a_end
+}
+
+pub(crate) fn scan_elf64_appimage_layout<R: Read + Seek>(
+    file: &mut R,
+    file_len: u64,
+    require_sig_sections: bool,
+) -> Result<ElfAppImageLayout> {
     ensure!(
         file_len >= 64,
-        "AppImage `{}` is truncated (fewer than 64 bytes)",
-        path.display()
+        "AppImage is truncated (fewer than 64 bytes)"
     );
 
     file.seek(SeekFrom::Start(0))?;
     let mut ehdr = [0u8; 64];
     file.read_exact(&mut ehdr)
-        .with_context(|| format!("Failed reading ELF64 header from `{}`", path.display()))?;
+        .context("Failed reading ELF64 header")?;
     ensure!(
         &ehdr[0..4] == b"\x7fELF",
-        "AppImage `{}` does not start with ELF magic",
-        path.display()
+        "AppImage does not start with ELF magic"
     );
     ensure!(
         ehdr[4] == 2 && ehdr[5] == 1,
-        "AppImage `{}` runtime stub must be a little-endian 64-bit ELF",
-        path.display()
+        "AppImage runtime stub must be a little-endian 64-bit ELF"
     );
 
     let e_phoff = u64::from_le_bytes(ehdr[32..40].try_into().unwrap());
@@ -63,74 +82,23 @@ pub fn verify_appimage_structure(path: &Path) -> Result<()> {
     let e_phnum = u16::from_le_bytes(ehdr[56..58].try_into().unwrap()) as u64;
     let e_shentsize = u16::from_le_bytes(ehdr[58..60].try_into().unwrap()) as u64;
     let e_shnum = u16::from_le_bytes(ehdr[60..62].try_into().unwrap()) as u64;
+    let e_shstrndx = u16::from_le_bytes(ehdr[62..64].try_into().unwrap()) as u64;
 
     ensure!(
         !(e_shoff != 0 && e_shnum == 0),
-        "AppImage `{}` uses unsupported ELF extended section numbering",
-        path.display()
+        "AppImage uses unsupported ELF extended section numbering"
     );
     ensure!(
         e_phnum != 0xFFFF,
-        "AppImage `{}` uses unsupported ELF extended program header numbering",
-        path.display()
+        "AppImage uses unsupported ELF extended program header numbering"
     );
 
     let mut image_end: u64 = 64;
-
-    if e_shoff > 0 && e_shnum > 0 {
-        ensure!(
-            e_shentsize >= 64,
-            "AppImage `{}` ELF64 section header entry size ({e_shentsize}) is smaller than 64 bytes",
-            path.display()
-        );
-        let sh_table_bytes = e_shentsize
-            .checked_mul(e_shnum)
-            .context("ELF64 section header table size overflow")?;
-        let sh_table_end = e_shoff
-            .checked_add(sh_table_bytes)
-            .context("ELF64 section header table end overflow")?;
-        ensure!(
-            sh_table_end <= file_len,
-            "AppImage `{}` ELF64 section header table exceeds file bounds",
-            path.display()
-        );
-        image_end = image_end.max(sh_table_end);
-
-        for section_index in 0..e_shnum {
-            let sh_offset = e_shoff
-                .checked_add(
-                    section_index
-                        .checked_mul(e_shentsize)
-                        .context("ELF64 section header offset overflow")?,
-                )
-                .context("ELF64 section header offset overflow")?;
-            file.seek(SeekFrom::Start(sh_offset))?;
-            let mut shdr = [0u8; 64];
-            file.read_exact(&mut shdr)?;
-            let sh_type = u32::from_le_bytes(shdr[4..8].try_into().unwrap());
-            if sh_type != 8 {
-                // SHT_NOBITS occupies no file space; every other section (including the
-                // non-ALLOC `.sha256_sig` / `.sig_key` sections) must fit in the file.
-                let section_offset = u64::from_le_bytes(shdr[24..32].try_into().unwrap());
-                let section_size = u64::from_le_bytes(shdr[32..40].try_into().unwrap());
-                let section_end = section_offset
-                    .checked_add(section_size)
-                    .context("ELF64 section end offset overflow")?;
-                ensure!(
-                    section_end <= file_len,
-                    "AppImage `{}` ELF64 section {section_index} exceeds file bounds",
-                    path.display()
-                );
-                image_end = image_end.max(section_end);
-            }
-        }
-    }
-
-    if e_phoff > 0 && e_phnum > 0 {
+    let mut pt_load_spans: Vec<ElfSectionSpan> = Vec::new();
+    let ph_table_span = if e_phoff > 0 && e_phnum > 0 {
         ensure!(
             e_phentsize >= 56,
-            "AppImage `{}` ELF64 program header entry size ({e_phentsize}) is smaller than 56 bytes",
-            path.display()
+            "ELF64 program header entry size ({e_phentsize}) is smaller than 56 bytes"
         );
         let ph_table_bytes = e_phentsize
             .checked_mul(e_phnum)
@@ -140,8 +108,7 @@ pub fn verify_appimage_structure(path: &Path) -> Result<()> {
             .context("ELF64 program header table end overflow")?;
         ensure!(
             ph_table_end <= file_len,
-            "AppImage `{}` ELF64 program header table exceeds file bounds",
-            path.display()
+            "ELF64 program header table exceeds file bounds"
         );
         image_end = image_end.max(ph_table_end);
 
@@ -156,6 +123,7 @@ pub fn verify_appimage_structure(path: &Path) -> Result<()> {
             file.seek(SeekFrom::Start(ph_offset))?;
             let mut phdr = [0u8; 56];
             file.read_exact(&mut phdr)?;
+            let p_type = u32::from_le_bytes(phdr[0..4].try_into().unwrap());
             let segment_offset = u64::from_le_bytes(phdr[8..16].try_into().unwrap());
             let segment_filesz = u64::from_le_bytes(phdr[32..40].try_into().unwrap());
             let segment_end = segment_offset
@@ -163,43 +131,311 @@ pub fn verify_appimage_structure(path: &Path) -> Result<()> {
                 .context("ELF64 program segment end offset overflow")?;
             ensure!(
                 segment_end <= file_len,
-                "AppImage `{}` ELF64 program segment {ph_index} exceeds file bounds",
-                path.display()
+                "ELF64 program segment {ph_index} exceeds file bounds"
             );
+            if p_type == 1 && segment_filesz > 0 {
+                pt_load_spans.push(ElfSectionSpan {
+                    offset: segment_offset,
+                    size: segment_filesz,
+                });
+            }
             image_end = image_end.max(segment_end);
+        }
+
+        Some(ElfSectionSpan {
+            offset: e_phoff,
+            size: ph_table_bytes,
+        })
+    } else {
+        None
+    };
+
+    let mut sha256_sig = None;
+    let mut sig_key = None;
+    let mut digest_md5 = None;
+
+    if require_sig_sections {
+        ensure!(
+            e_shoff > 0 && e_shnum > 0 && e_shentsize >= 64 && e_shstrndx < e_shnum,
+            "AppImage runtime stub has no ELF64 section header table (cannot locate .sha256_sig / .sig_key)"
+        );
+    }
+
+    if e_shoff > 0 && e_shnum > 0 {
+        ensure!(
+            e_shentsize >= 64,
+            "ELF64 section header entry size ({e_shentsize}) is smaller than 64 bytes"
+        );
+        let sh_table_bytes = e_shentsize
+            .checked_mul(e_shnum)
+            .context("ELF64 section header table size overflow")?;
+        let sh_table_end = e_shoff
+            .checked_add(sh_table_bytes)
+            .context("ELF64 section header table end overflow")?;
+        ensure!(
+            sh_table_end <= file_len,
+            "ELF64 section header table exceeds file bounds"
+        );
+        image_end = image_end.max(sh_table_end);
+
+        let mut strtab_span = None;
+        let strtab = if e_shstrndx < e_shnum {
+            let strtab_sh_off = e_shoff
+                .checked_add(
+                    e_shstrndx
+                        .checked_mul(e_shentsize)
+                        .context("ELF64 shstrtab offset overflow")?,
+                )
+                .context("ELF64 shstrtab offset overflow")?;
+            file.seek(SeekFrom::Start(strtab_sh_off))?;
+            let mut strtab_shdr = [0u8; 64];
+            file.read_exact(&mut strtab_shdr)?;
+            let strtab_off = u64::from_le_bytes(strtab_shdr[24..32].try_into().unwrap());
+            let strtab_size = u64::from_le_bytes(strtab_shdr[32..40].try_into().unwrap());
+            if require_sig_sections {
+                ensure!(
+                    strtab_off
+                        .checked_add(strtab_size)
+                        .is_some_and(|e| e <= file_len)
+                        && strtab_size <= MAX_SIG_SECTION_BYTES,
+                    "Invalid ELF64 .shstrtab bounds"
+                );
+            }
+            if strtab_off
+                .checked_add(strtab_size)
+                .is_some_and(|e| e <= file_len)
+                && strtab_size <= MAX_SIG_SECTION_BYTES
+            {
+                file.seek(SeekFrom::Start(strtab_off))?;
+                let mut buf = vec![0u8; strtab_size as usize];
+                file.read_exact(&mut buf)?;
+                strtab_span = Some(ElfSectionSpan {
+                    offset: strtab_off,
+                    size: strtab_size,
+                });
+                Some(buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut non_sig_section_spans: Vec<ElfSectionSpan> = Vec::new();
+        for section_index in 0..e_shnum {
+            let sh_offset = e_shoff
+                .checked_add(
+                    section_index
+                        .checked_mul(e_shentsize)
+                        .context("ELF64 section header offset overflow")?,
+                )
+                .context("ELF64 section header offset overflow")?;
+            file.seek(SeekFrom::Start(sh_offset))?;
+            let mut shdr = [0u8; 64];
+            file.read_exact(&mut shdr)?;
+            let sh_name = u32::from_le_bytes(shdr[0..4].try_into().unwrap()) as usize;
+            let sh_type = u32::from_le_bytes(shdr[4..8].try_into().unwrap());
+            let sh_flags = u64::from_le_bytes(shdr[8..16].try_into().unwrap());
+            let section_offset = u64::from_le_bytes(shdr[24..32].try_into().unwrap());
+            let section_size = u64::from_le_bytes(shdr[32..40].try_into().unwrap());
+
+            if sh_type != 8 {
+                let section_end = section_offset
+                    .checked_add(section_size)
+                    .context("ELF64 section end offset overflow")?;
+                ensure!(
+                    section_end <= file_len,
+                    "ELF64 section {section_index} exceeds file bounds"
+                );
+                image_end = image_end.max(section_end);
+            }
+
+            if require_sig_sections {
+                let name_opt = strtab.as_ref().and_then(|st| {
+                    if sh_name < st.len() {
+                        let end = st[sh_name..]
+                            .iter()
+                            .position(|&b| b == 0)
+                            .map(|p| sh_name + p)
+                            .unwrap_or(st.len());
+                        std::str::from_utf8(&st[sh_name..end]).ok()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(name) =
+                    name_opt.filter(|&n| matches!(n, ".sha256_sig" | ".sig_key" | ".digest_md5"))
+                {
+                    ensure!(
+                        sh_type == 1,
+                        "AppImage ELF section `{name}` must be SHT_PROGBITS (1), got {sh_type}"
+                    );
+                    ensure!(
+                        (sh_flags & 0x2) == 0,
+                        "AppImage ELF section `{name}` must not have SHF_ALLOC flag"
+                    );
+                    ensure!(
+                        section_size <= MAX_SIG_SECTION_BYTES,
+                        "AppImage ELF section `{name}` ({section_size} bytes) exceeds {MAX_SIG_SECTION_BYTES}-byte safety limit"
+                    );
+                    let span = ElfSectionSpan {
+                        offset: section_offset,
+                        size: section_size,
+                    };
+                    match name {
+                        ".sha256_sig" => {
+                            ensure!(
+                                sha256_sig.is_none(),
+                                "Duplicate `.sha256_sig` ELF section in AppImage"
+                            );
+                            sha256_sig = Some(span);
+                        }
+                        ".sig_key" => {
+                            ensure!(
+                                sig_key.is_none(),
+                                "Duplicate `.sig_key` ELF section in AppImage"
+                            );
+                            sig_key = Some(span);
+                        }
+                        ".digest_md5" => {
+                            ensure!(
+                                digest_md5.is_none(),
+                                "Duplicate `.digest_md5` ELF section in AppImage"
+                            );
+                            digest_md5 = Some(span);
+                        }
+                        _ => {}
+                    }
+                } else if sh_type != 8 && section_size > 0 {
+                    non_sig_section_spans.push(ElfSectionSpan {
+                        offset: section_offset,
+                        size: section_size,
+                    });
+                }
+            }
+        }
+
+        if require_sig_sections {
+            let s_sig =
+                sha256_sig.context("AppImage runtime stub is missing `.sha256_sig` section")?;
+            let s_key = sig_key.context("AppImage runtime stub is missing `.sig_key` section")?;
+            let ehdr_span = ElfSectionSpan {
+                offset: 0,
+                size: 64,
+            };
+            let shdr_span = ElfSectionSpan {
+                offset: e_shoff,
+                size: sh_table_bytes,
+            };
+            let mut present = vec![(".sha256_sig", s_sig), (".sig_key", s_key)];
+            if let Some(md5) = digest_md5 {
+                present.push((".digest_md5", md5));
+            }
+            for (idx, &(name_a, span_a)) in present.iter().enumerate() {
+                let span_a_end = span_a
+                    .offset
+                    .checked_add(span_a.size)
+                    .with_context(|| format!("ELF64 `{name_a}` end overflow"))?;
+                ensure!(
+                    span_a_end <= image_end,
+                    "AppImage ELF section `{name_a}` end ({span_a_end}) exceeds SquashFS offset ({image_end})"
+                );
+                ensure!(
+                    !spans_overlap(span_a, ehdr_span),
+                    "AppImage ELF section `{name_a}` overlaps ELF64 header"
+                );
+                if let Some(ph_span) = ph_table_span {
+                    ensure!(
+                        !spans_overlap(span_a, ph_span),
+                        "AppImage ELF section `{name_a}` overlaps ELF64 program header table"
+                    );
+                }
+                ensure!(
+                    !spans_overlap(span_a, shdr_span),
+                    "AppImage ELF section `{name_a}` overlaps ELF64 section header table"
+                );
+                if let Some(st_span) = strtab_span {
+                    ensure!(
+                        !spans_overlap(span_a, st_span),
+                        "AppImage ELF section `{name_a}` overlaps ELF64 `.shstrtab`"
+                    );
+                }
+                for &load_span in &pt_load_spans {
+                    ensure!(
+                        !spans_overlap(span_a, load_span),
+                        "AppImage ELF section `{name_a}` overlaps PT_LOAD segment [{}..{})",
+                        load_span.offset,
+                        load_span.offset.saturating_add(load_span.size)
+                    );
+                }
+                for &other_sec in &non_sig_section_spans {
+                    ensure!(
+                        !spans_overlap(span_a, other_sec),
+                        "AppImage ELF section `{name_a}` overlaps non-signature ELF section [{}..{})",
+                        other_sec.offset,
+                        other_sec.offset.saturating_add(other_sec.size)
+                    );
+                }
+                for &(name_b, span_b) in &present[idx + 1..] {
+                    ensure!(
+                        !spans_overlap(span_a, span_b),
+                        "AppImage ELF sections `{name_a}` and `{name_b}` overlap"
+                    );
+                }
+            }
         }
     }
 
     ensure!(
         image_end <= file_len,
-        "AppImage `{}` ELF image end ({image_end}) exceeds file length {file_len}",
-        path.display()
+        "AppImage ELF image end ({image_end}) exceeds file length {file_len}"
     );
+    Ok(ElfAppImageLayout {
+        image_end,
+        sha256_sig,
+        sig_key,
+        digest_md5,
+    })
+}
+
+pub(crate) fn verify_appimage_structure_reader<R: Read + Seek>(
+    file: &mut R,
+    file_len: u64,
+    label: &str,
+) -> Result<()> {
+    let image_end = scan_elf64_appimage_layout(file, file_len, false)?.image_end;
     ensure!(
-        file_len.saturating_sub(image_end) >= 32,
-        "AppImage `{}` is missing a SquashFS v4 superblock at ELF image end offset {image_end}",
-        path.display()
+        file_len.saturating_sub(image_end) >= 96,
+        "AppImage `{label}` is missing a 96-byte SquashFS v4.0 superblock at ELF image end offset {image_end}"
     );
     file.seek(SeekFrom::Start(image_end))?;
-    let mut superblock = [0u8; 32];
+    let mut superblock = [0u8; 96];
     file.read_exact(&mut superblock).with_context(|| {
-        format!(
-            "Failed reading SquashFS superblock from AppImage `{}` at offset {image_end}",
-            path.display()
-        )
+        format!("Failed reading SquashFS superblock from AppImage `{label}` at offset {image_end}")
     })?;
     ensure!(
         &superblock[0..4] == b"hsqs",
-        "AppImage `{}` SquashFS payload is missing 'hsqs' magic at ELF image end offset {image_end}",
-        path.display()
+        "AppImage `{label}` SquashFS payload is missing 'hsqs' magic at ELF image end offset {image_end}"
     );
+    let block_size = u32::from_le_bytes(superblock[12..16].try_into().unwrap());
     let squashfs_major = u16::from_le_bytes(superblock[28..30].try_into().unwrap());
+    let squashfs_minor = u16::from_le_bytes(superblock[30..32].try_into().unwrap());
     ensure!(
-        squashfs_major == 4,
-        "AppImage `{}` SquashFS payload is not version 4 (major={squashfs_major})",
-        path.display()
+        squashfs_major == 4 && squashfs_minor == 0,
+        "AppImage `{label}` SquashFS payload is not version 4.0 (got {squashfs_major}.{squashfs_minor})"
+    );
+    ensure!(
+        block_size.is_power_of_two() && (4096..=1_048_576).contains(&block_size),
+        "AppImage `{label}` SquashFS superblock has invalid block_size ({block_size})"
     );
     Ok(())
+}
+
+pub fn verify_appimage_structure(path: &Path) -> Result<()> {
+    let mut file = File::open(path)
+        .with_context(|| format!("Failed opening AppImage `{}`", path.display()))?;
+    let file_len = file.metadata()?.len();
+    verify_appimage_structure_reader(&mut file, file_len, &path.display().to_string())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,11 +758,21 @@ impl AppImageContainerBuilder {
         use std::sync::{Arc, Mutex, OnceLock};
 
         static APPDIR_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+        let canon_parent = self
+            .final_appdir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .unwrap_or_else(|| self.build_root.clone());
+        let lock_key = match self.final_appdir.file_name() {
+            Some(name) => canon_parent.join(name),
+            None => self.final_appdir.clone(),
+        };
         let lock_map = APPDIR_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
         let per_path_lock = {
             let mut map = lock_map.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(
-                map.entry(self.final_appdir.clone())
+                map.entry(lock_key)
                     .or_insert_with(|| Arc::new(Mutex::new(()))),
             )
         };
@@ -536,7 +782,7 @@ impl AppImageContainerBuilder {
         let final_appdir = &self.final_appdir;
         let build_root = &self.build_root;
 
-        if final_appdir.exists() {
+        if std::fs::symlink_metadata(final_appdir).is_ok() {
             let backup = crorust_common::unique_temp_path(build_root, ".appdir-old");
             std::fs::rename(final_appdir, &backup).with_context(|| {
                 format!(
@@ -662,7 +908,7 @@ impl AppImageContainerBuilder {
     pub fn install_file(&self, source: &Path, relative_dest: &Path) -> Result<()> {
         validate_relative_dest(relative_dest, true)?;
         let destination = self.bundle_directory.join(relative_dest);
-        if let Some(parent_dir) = destination.parent() {
+        if let Some(parent_dir) = destination.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent_dir)?;
         }
         std::fs::copy(source, &destination).with_context(|| {
@@ -682,7 +928,9 @@ impl AppImageContainerBuilder {
             }
         }
 
-        if relative_dest == Path::new(&self.app_identifier) {
+        if relative_dest == Path::new(&self.app_identifier)
+            && std::fs::symlink_metadata(self.bundle_directory.join("AppRun")).is_err()
+        {
             // Idempotent: creates the symlink once on Unix, or writes the tiny POSIX
             // wrapper on unprivileged Windows without ever duplicating the main binary.
             self.configure_apprun_entrypoint()?;
@@ -747,7 +995,18 @@ impl AppImageContainerBuilder {
         let mut staging_guard = crorust_common::TempPathGuard::new(staging_path.clone());
 
         if execute_system_tool {
-            self.assemble_with_system_mksquashfs(&staging_path, options.compression)?;
+            if let Err(err) =
+                self.assemble_with_system_mksquashfs(&staging_path, options.compression)
+            {
+                if matches!(options.backend, SquashfsBackend::Auto) {
+                    eprintln!(
+                        "Warning: system mksquashfs failed ({err:#}); falling back to pure-Rust SquashFS builder"
+                    );
+                    self.assemble_with_purerust_backhand(&staging_path, options.compression)?;
+                } else {
+                    return Err(err);
+                }
+            }
         } else {
             self.assemble_with_purerust_backhand(&staging_path, options.compression)?;
         }
@@ -783,6 +1042,7 @@ impl AppImageContainerBuilder {
         let staging_parent = self
             .bundle_directory
             .parent()
+            .filter(|p| !p.as_os_str().is_empty())
             .context("AppDir has no valid parent folder")?;
 
         let intermediate_squashfs =
@@ -877,8 +1137,11 @@ impl AppImageContainerBuilder {
             let kind = disk_node.file_type();
 
             let header = NodeHeader {
-                permissions: if kind.is_dir()
-                    || evaluate_entry_executability(&disk_node, &self.app_identifier)
+                permissions: if kind.is_symlink() {
+                    0o777
+                } else if kind.is_dir()
+                    || (kind.is_file()
+                        && evaluate_entry_executability(&disk_node, &self.app_identifier))
                 {
                     0o755
                 } else {
@@ -904,7 +1167,10 @@ impl AppImageContainerBuilder {
             }
         }
 
-        if let Some(parent) = output_appimage.parent() {
+        if let Some(parent) = output_appimage
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             std::fs::create_dir_all(parent)?;
         }
 
@@ -935,7 +1201,7 @@ impl AppImageContainerBuilder {
         squashfs_payload: &Path,
         final_dest: &Path,
     ) -> Result<()> {
-        if let Some(parent) = final_dest.parent() {
+        if let Some(parent) = final_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
 
@@ -962,9 +1228,9 @@ fn evaluate_entry_executability(entry: &walkdir::DirEntry, main_app_name: &str) 
         }
     }
     #[cfg(unix)]
-    {
-        if let Ok(m) = entry.metadata() {
-            return (m.permissions().mode() & 0o111) != 0;
+    if let Ok(m) = entry.metadata() {
+        if (m.permissions().mode() & 0o111) != 0 {
+            return true;
         }
     }
     sniff_executability_from_content(entry.path())
@@ -1073,10 +1339,12 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let runtime_len = RUNTIME_X86_64.len();
         let mut bytes = RUNTIME_X86_64.to_vec();
-        // Append the first 32 bytes of a valid SquashFS v4 superblock (magic + s_major = 4).
-        let mut superblock = [0u8; 32];
+        // Append a valid 96-byte SquashFS v4.0 superblock.
+        let mut superblock = [0u8; 96];
         superblock[0..4].copy_from_slice(b"hsqs");
+        superblock[12..16].copy_from_slice(&131_072u32.to_le_bytes());
         superblock[28..30].copy_from_slice(&4u16.to_le_bytes());
+        superblock[30..32].copy_from_slice(&0u16.to_le_bytes());
         bytes.extend_from_slice(&superblock);
 
         let valid = temp.path().join("valid.AppImage");
@@ -1240,6 +1508,33 @@ mod tests {
         assert!(final_appdir.join("ParallelApp").is_file());
         let marker = std::fs::read_to_string(final_appdir.join("marker.txt"))?;
         assert!(marker == "thread-0" || marker == "thread-1");
+        Ok(())
+    }
+
+    #[test]
+    fn bare_filename_appimage_packaging_succeeds() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bin = temp.path().join("bare_bin");
+        std::fs::write(&bin, b"#!/bin/sh\necho bare\n")?;
+        let builder = AppImageContainerBuilder::new(
+            temp.path(),
+            "BareApp".to_string(),
+            "x86_64".to_string(),
+        )?;
+        builder.configure_apprun_entrypoint()?;
+        builder.generate_desktop_file()?;
+        builder.install_file(&bin, Path::new("BareApp"))?;
+
+        let out = temp.path().join("bare.AppImage");
+        builder.build_with_options(
+            &out,
+            None,
+            &AppImageOptions {
+                backend: SquashfsBackend::PureRust,
+                compression: SquashfsCompression::Gzip,
+            },
+        )?;
+        verify_appimage_structure(&out)?;
         Ok(())
     }
 }

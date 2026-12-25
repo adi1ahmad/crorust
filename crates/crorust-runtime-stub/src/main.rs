@@ -4,7 +4,7 @@ use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
 /// Little-endian SquashFS v4 superblock magic (`0x73717368` = "hsqs").
@@ -367,7 +367,10 @@ fn elf64_image_size(file: &mut File) -> Result<u64, Box<dyn std::error::Error>> 
         }
     }
 
-    if e_phoff > 0 && e_phnum > 0 && e_phentsize >= 56 {
+    if e_phoff > 0 && e_phnum > 0 {
+        if e_phentsize < 56 {
+            return Err("ELF64 program header entry size is smaller than 56 bytes".into());
+        }
         let ph_table_bytes = e_phentsize
             .checked_mul(e_phnum)
             .ok_or("ELF64 program header table size overflow")?;
@@ -614,6 +617,24 @@ fn write_extracted_file_with_limit<R: Read>(
     Ok(written)
 }
 
+#[cfg(unix)]
+fn ensure_dir_writable_and_defer(
+    dir: &Path,
+    deferred_dir_perms: &mut std::collections::HashMap<PathBuf, u32>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let mode = meta.permissions().mode() & 0o0777;
+            if (mode & 0o700) != 0o700 {
+                deferred_dir_perms.entry(dir.to_path_buf()).or_insert(mode);
+                fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn extract_squashfs(
     exe_path: &Path,
     offset: u64,
@@ -647,7 +668,10 @@ fn extract_squashfs(
     verified_parents.insert(canonical_out.clone());
     let mut pending_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut deferred_dir_perms: Vec<(PathBuf, u32)> = Vec::new();
+    let mut deferred_dir_perms: std::collections::HashMap<PathBuf, u32> =
+        std::collections::HashMap::new();
+    #[cfg(unix)]
+    ensure_dir_writable_and_defer(&canonical_out, &mut deferred_dir_perms)?;
     let mut entry_count: usize = 0;
     let mut total_bytes: u64 = 0;
 
@@ -691,17 +715,38 @@ fn extract_squashfs(
                         .into());
                     }
                     let canon_existing = fs::canonicalize(existing)?;
-                    if !canon_existing.starts_with(&canonical_out) {
+                    if !crorust_path_policy::is_path_contained(&canon_existing, &canonical_out) {
                         return Err(format!(
                             "Security violation: SquashFS entry escapes mount root via ancestor: `{}`",
                             node.fullpath.display()
                         )
                         .into());
                     }
+                    #[cfg(unix)]
+                    {
+                        let mut cur = canon_existing.as_path();
+                        loop {
+                            ensure_dir_writable_and_defer(cur, &mut deferred_dir_perms)?;
+                            if cur == canonical_out {
+                                break;
+                            }
+                            match cur.parent() {
+                                Some(p)
+                                    if crorust_path_policy::is_path_contained(
+                                        p,
+                                        &canonical_out,
+                                    ) =>
+                                {
+                                    cur = p
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
                 }
                 fs::create_dir_all(parent)?;
                 let canon_parent = fs::canonicalize(parent)?;
-                if !canon_parent.starts_with(&canonical_out) {
+                if !crorust_path_policy::is_path_contained(&canon_parent, &canonical_out) {
                     return Err(format!(
                         "Security violation: SquashFS entry escapes mount root: `{}`",
                         node.fullpath.display()
@@ -735,8 +780,11 @@ fn extract_squashfs(
                         .into());
                     }
                 }
+                #[cfg(unix)]
+                ensure_dir_writable_and_defer(&full_path, &mut deferred_dir_perms)?;
                 fs::create_dir_all(&full_path)?;
-                deferred_dir_perms.push((full_path, node.header.permissions as u32));
+                // Archive's explicit directory mode overrides any pre-existing on-disk mode.
+                deferred_dir_perms.insert(full_path, node.header.permissions as u32);
             }
             backhand::InnerNode::Symlink(link) => {
                 pending_symlinks.push((full_path, link.link.clone()));
@@ -752,8 +800,9 @@ fn extract_squashfs(
         use std::os::unix::fs::PermissionsExt;
         // Apply directory modes deepest-first after all files and symlinks are written
         // so read-only (e.g. 0o555) directories do not block child extraction.
-        deferred_dir_perms.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
-        for (dir_path, mode) in deferred_dir_perms {
+        let mut sorted_dirs: Vec<(PathBuf, u32)> = deferred_dir_perms.into_iter().collect();
+        sorted_dirs.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
+        for (dir_path, mode) in sorted_dirs {
             let _ = fs::set_permissions(&dir_path, fs::Permissions::from_mode(mode & 0o0777));
         }
     }
@@ -761,62 +810,58 @@ fn extract_squashfs(
     Ok(())
 }
 
+struct SymlinkRollbackGuard<'a> {
+    created: Vec<&'a Path>,
+    armed: bool,
+}
+
+impl Drop for SymlinkRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            for created in &self.created {
+                let _ = fs::remove_file(created);
+            }
+        }
+    }
+}
+
 fn materialize_and_validate_symlinks(
     canonical_out: &Path,
     pending_symlinks: &[(PathBuf, PathBuf)],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut created_symlinks: Vec<&Path> = Vec::with_capacity(pending_symlinks.len());
+    let mut rollback = SymlinkRollbackGuard {
+        created: Vec::with_capacity(pending_symlinks.len()),
+        armed: true,
+    };
+
     for (link_path, target) in pending_symlinks {
-        if let Err(err) = validate_contained_symlink(canonical_out, link_path, target) {
-            for created in &created_symlinks {
-                let _ = fs::remove_file(created);
-            }
-            return Err(err);
-        }
+        validate_contained_symlink(canonical_out, link_path, target)?;
         #[cfg(unix)]
         {
             if let Ok(meta) = fs::symlink_metadata(link_path) {
                 if meta.is_dir() && !meta.file_type().is_symlink() {
-                    for created in &created_symlinks {
-                        let _ = fs::remove_file(created);
-                    }
                     return Err(format!(
                         "Security violation: SquashFS symlink `{}` collides with existing directory",
                         link_path.display()
                     )
                     .into());
-                } else {
-                    let _ = fs::remove_file(link_path);
                 }
+                let _ = fs::remove_file(link_path);
             }
             std::os::unix::fs::symlink(target, link_path)?;
-            created_symlinks.push(link_path.as_path());
+            rollback.created.push(link_path.as_path());
         }
     }
 
     // Second pass catches reverse-order chained symlinks (where a referencing
     // symlink was created before an intermediate directory symlink).
-    let mut first_violation: Option<Box<dyn std::error::Error>> = None;
     for (link_path, target) in pending_symlinks {
-        if let Err(err) = validate_contained_symlink(canonical_out, link_path, target) {
-            let _ = fs::remove_file(link_path);
-            if first_violation.is_none() {
-                first_violation = Some(err);
-            }
-        }
-    }
-    if let Some(err) = first_violation {
-        for created in &created_symlinks {
-            let _ = fs::remove_file(created);
-        }
-        return Err(err);
+        validate_contained_symlink(canonical_out, link_path, target)?;
     }
 
+    rollback.armed = false;
     Ok(())
 }
-
-const MAX_SYMLINK_HOPS: usize = 40;
 
 fn validate_contained_symlink(
     canonical_root: &Path,
@@ -833,87 +878,51 @@ fn validate_contained_symlink(
     }
 
     let parent = link_path.parent().unwrap_or(canonical_root);
-    let mut current = if parent.exists() {
+    let start_dir = if parent.exists() {
         fs::canonicalize(parent)?
     } else {
         parent.to_path_buf()
     };
-    if !current.starts_with(canonical_root) {
+    if !crorust_path_policy::is_path_contained(&start_dir, canonical_root) {
         return Err(format!(
             "Security violation: symlink parent escapes mount root: `{}`",
-            current.display()
+            start_dir.display()
         )
         .into());
-    }
-
-    let mut pending: Vec<std::ffi::OsString> = Vec::new();
-    for comp in raw_target.components().rev() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(p) => pending.push(p.to_os_string()),
-            Component::ParentDir => pending.push(std::ffi::OsString::from("..")),
-            Component::RootDir | Component::Prefix(_) => {
-                return Err("Security violation: non-relative symlink target".into());
-            }
-        }
     }
 
     let mut hops = 0usize;
-    while let Some(part) = pending.pop() {
-        if part == ".." {
-            if !current.pop() || !current.starts_with(canonical_root) {
-                return Err(format!(
-                    "Security violation: escaping symlink in SquashFS: `{}` -> `{}`",
-                    link_path.display(),
-                    raw_target.display()
+    crorust_path_policy::resolve_contained_path(canonical_root, &start_dir, raw_target, &mut hops)
+        .map_err(|err| match err {
+            crorust_path_policy::PathPolicyError::EscapesRoot { .. } => format!(
+                "Security violation: escaping symlink in SquashFS: `{}` -> `{}`",
+                link_path.display(),
+                raw_target.display()
+            )
+            .into(),
+            crorust_path_policy::PathPolicyError::NonRelativeLinkTarget { target } => format!(
+                "Security violation: non-relative symlink target `{}`",
+                target.display()
+            )
+            .into(),
+            crorust_path_policy::PathPolicyError::AbsoluteChainedSymlink { link, target } => {
+                format!(
+                    "Security violation: chained absolute symlink at `{}` -> `{}`",
+                    link.display(),
+                    target.display()
                 )
-                .into());
+                .into()
             }
-            continue;
-        }
-        current.push(&part);
-        if let Ok(meta) = fs::symlink_metadata(&current) {
-            if meta.file_type().is_symlink() {
-                hops += 1;
-                if hops > MAX_SYMLINK_HOPS {
-                    return Err(format!(
-                        "Security violation: symlink loop detected in SquashFS at `{}`",
-                        current.display()
-                    )
-                    .into());
-                }
-                let next_target = fs::read_link(&current)?;
-                if next_target.is_absolute() {
-                    return Err(format!(
-                        "Security violation: chained absolute symlink at `{}` -> `{}`",
-                        current.display(),
-                        next_target.display()
-                    )
-                    .into());
-                }
-                current.pop();
-                for comp in next_target.components().rev() {
-                    match comp {
-                        Component::CurDir => {}
-                        Component::Normal(p) => pending.push(p.to_os_string()),
-                        Component::ParentDir => pending.push(std::ffi::OsString::from("..")),
-                        Component::RootDir | Component::Prefix(_) => {
-                            return Err("Security violation: non-relative chained symlink".into());
-                        }
-                    }
-                }
+            crorust_path_policy::PathPolicyError::SymlinkLoop { path, max_hops } => format!(
+                "Security violation: symlink loop (> {max_hops} hops) detected in SquashFS at `{}`",
+                path.display()
+            )
+            .into(),
+            crorust_path_policy::PathPolicyError::Io { source, .. } => {
+                Box::new(source) as Box<dyn std::error::Error>
             }
-        }
-    }
-
-    if !current.starts_with(canonical_root) {
-        return Err(format!(
-            "Security violation: symlink target escapes mount root: `{}`",
-            raw_target.display()
-        )
-        .into());
-    }
-    Ok(current)
+            other => format!("Security violation: {other}").into(),
+        })
 }
 
 #[cfg(test)]
@@ -1101,6 +1110,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn test_materialize_symlinks_rolls_back_on_mid_loop_io_error() {
+        let dir = create_exclusive_mount_dir().expect("temp dir");
+        let _guard = TempMountGuard(dir.clone());
+        let root = fs::canonicalize(&dir).expect("canonical root");
+        fs::write(root.join("target.txt"), b"ok").expect("write target");
+
+        let first_link = root.join("first_link");
+        // Missing parent directory forces `std::os::unix::fs::symlink` to fail with ENOENT mid-loop.
+        let failing_link = root.join("nonexistent_parent/second_link");
+        let pending = vec![
+            (first_link.clone(), PathBuf::from("target.txt")),
+            (failing_link, PathBuf::from("../target.txt")),
+        ];
+
+        assert!(
+            materialize_and_validate_symlinks(&root, &pending).is_err(),
+            "missing parent must fail symlink creation"
+        );
+        assert!(
+            fs::symlink_metadata(&first_link).is_err(),
+            "earlier created symlink must be unlinked when a later symlink fails with I/O error"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn test_extract_squashfs_rejects_symlinked_out_dir() {
         let dir = create_exclusive_mount_dir().expect("temp dir");
         let _guard = TempMountGuard(dir.clone());
@@ -1236,6 +1271,27 @@ mod tests {
         assert!(
             !mount_dir.exists(),
             "TempMountGuard::drop must remove mount dir containing 0o555 subdir cleanly"
+        );
+    }
+
+    #[test]
+    fn test_elf64_image_size_rejects_small_phentsize() {
+        let dir = create_exclusive_mount_dir().expect("temp dir");
+        let _guard = TempMountGuard(dir.clone());
+        let bad_path = dir.join("bad_phentsize.elf");
+        let mut buf = vec![0u8; 128];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2;
+        buf[5] = 1;
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        buf[54..56].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize < 56
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+        fs::write(&bad_path, &buf).expect("write bad elf");
+        let mut f = File::open(&bad_path).expect("open bad elf");
+        let err = elf64_image_size(&mut f).expect_err("e_phentsize < 56 must fail");
+        assert!(
+            err.to_string().contains("56 bytes"),
+            "unexpected error: {err}"
         );
     }
 }

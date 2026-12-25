@@ -98,6 +98,8 @@ pub struct RClassGenerator {
     pub root_styleable_arrays: BTreeMap<String, Vec<u32>>,
     /// Root application package styleable indices
     pub root_styleable_indices: BTreeMap<String, u32>,
+    /// Explicit `<public id="...">` pins preserved across `assign_resource_ids`.
+    public_pins: BTreeMap<(String, String), u32>,
 }
 
 impl RClassGenerator {
@@ -233,6 +235,7 @@ impl RClassGenerator {
             pkg_styleable_indices,
             root_styleable_arrays: BTreeMap::new(),
             root_styleable_indices: BTreeMap::new(),
+            public_pins: BTreeMap::new(),
         })
     }
 
@@ -270,22 +273,37 @@ impl RClassGenerator {
                 .or_default()
                 .insert(attr_name.clone());
         }
+        for ((res_type, entry_name), &pinned_id) in &ir.public_pins {
+            self.public_pins
+                .insert((res_type.clone(), entry_name.clone()), pinned_id);
+            self.all_entries
+                .entry(res_type.clone())
+                .or_default()
+                .insert(entry_name.clone());
+            self.pkg_entries
+                .entry(root_package.to_string())
+                .or_default()
+                .entry(res_type.clone())
+                .or_default()
+                .insert(entry_name.clone());
+        }
         for ((pkg, styleable_name), members) in &ir.styleables {
+            let clean_styleable = sanitize_jvm_field_name(styleable_name);
             let arr_entry = self
                 .pkg_styleable_arrays
                 .entry(pkg.clone())
                 .or_default()
-                .entry(styleable_name.clone())
+                .entry(clean_styleable.clone())
                 .or_default();
             let idx_entry = self
                 .pkg_styleable_indices
                 .entry(pkg.clone())
                 .or_default()
-                .entry(styleable_name.clone())
+                .entry(clean_styleable.clone())
                 .or_default();
             for member in members {
-                let field_suffix = member.replace([':', '.'], "_");
-                let field_name = format!("{styleable_name}_{field_suffix}");
+                let field_suffix = sanitize_jvm_field_name(&member.replace(':', "_"));
+                let field_name = format!("{clean_styleable}_{field_suffix}");
                 idx_entry.entry(field_name).or_insert_with(|| {
                     let pos = arr_entry.len() as u32;
                     let init_id = if let Some(android_attr) = member.strip_prefix("android:") {
@@ -303,18 +321,83 @@ impl RClassGenerator {
     pub fn assign_resource_ids(&self) -> Result<BTreeMap<(String, String), u32>> {
         let mut id_map = BTreeMap::new();
 
-        for (type_idx, (res_type, names)) in (1_u32..).zip(self.all_entries.iter()) {
+        // Pass 1: Collect pinned type_ids and validate there are no conflicting pins.
+        let mut pinned_type_ids: BTreeMap<String, u32> = BTreeMap::new();
+        let mut reserved_type_ids: BTreeSet<u32> = BTreeSet::new();
+        let mut pinned_entries_by_type: BTreeMap<String, BTreeMap<String, u32>> = BTreeMap::new();
+
+        for ((res_type, name), &pinned_id) in &self.public_pins {
+            let pkg_id = (pinned_id >> 24) & 0xFF;
+            let type_id = (pinned_id >> 16) & 0xFF;
+            let entry_id = pinned_id & 0xFFFF;
+            anyhow::ensure!(
+                pkg_id == 0x7f && (1..=0xFF).contains(&type_id),
+                "Invalid <public> resource ID 0x{pinned_id:08x} for `{res_type}/{name}`"
+            );
+            if let Some(&existing_type_id) = pinned_type_ids.get(res_type) {
+                anyhow::ensure!(
+                    existing_type_id == type_id,
+                    "Conflicting <public> type IDs (0x{existing_type_id:02x} vs 0x{type_id:02x}) for resource type `{res_type}`"
+                );
+            } else {
+                anyhow::ensure!(
+                    reserved_type_ids.insert(type_id),
+                    "Two resource types pin the same type ID 0x{type_id:02x} (conflict at `{res_type}`)"
+                );
+                pinned_type_ids.insert(res_type.clone(), type_id);
+            }
+            pinned_entries_by_type
+                .entry(res_type.clone())
+                .or_default()
+                .insert(name.clone(), entry_id);
+        }
+
+        // Pass 2: Assign type_ids (pinned first, sequential skipping reserved) and entry_ids.
+        let mut next_type_id: u32 = 1;
+        for (res_type, names) in &self.all_entries {
+            let type_idx = if let Some(&pinned) = pinned_type_ids.get(res_type) {
+                pinned
+            } else {
+                while reserved_type_ids.contains(&next_type_id) {
+                    next_type_id += 1;
+                }
+                let chosen = next_type_id;
+                next_type_id += 1;
+                chosen
+            };
             anyhow::ensure!(
                 type_idx <= 0xFF,
                 "Android resource type_id ({type_idx}) exceeds 0xFF limit for `{res_type}`"
             );
-            for (entry_idx, name) in (0_u32..).zip(names.iter()) {
+
+            let mut used_entry_ids: BTreeSet<u32> = BTreeSet::new();
+            if let Some(pinned_for_type) = pinned_entries_by_type.get(res_type) {
+                for (name, &entry_idx) in pinned_for_type {
+                    anyhow::ensure!(
+                        used_entry_ids.insert(entry_idx),
+                        "Duplicate <public> entry ID 0x{entry_idx:04x} in resource type `{res_type}`"
+                    );
+                    let id = (0x7f << 24) | (type_idx << 16) | entry_idx;
+                    id_map.insert((res_type.clone(), name.clone()), id);
+                }
+            }
+
+            let mut next_entry_id: u32 = 0;
+            for name in names {
+                if id_map.contains_key(&(res_type.clone(), name.clone())) {
+                    continue;
+                }
+                while used_entry_ids.contains(&next_entry_id) {
+                    next_entry_id += 1;
+                }
                 anyhow::ensure!(
-                    entry_idx <= 0xFFFF,
-                    "Android resource entry_id ({entry_idx}) exceeds 0xFFFF limit in type `{res_type}`"
+                    next_entry_id <= 0xFFFF,
+                    "Android resource entry_id ({next_entry_id}) exceeds 0xFFFF limit in type `{res_type}`"
                 );
-                let id = (0x7f << 24) | (type_idx << 16) | entry_idx;
+                let id = (0x7f << 24) | (type_idx << 16) | next_entry_id;
                 id_map.insert((res_type.clone(), name.clone()), id);
+                used_entry_ids.insert(next_entry_id);
+                next_entry_id += 1;
             }
         }
 
@@ -465,10 +548,18 @@ impl RClassGenerator {
 
         let mut java_files = Vec::new();
 
-        for (pkg, types) in &self.pkg_entries {
+        let empty_types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let all_pkgs: BTreeSet<&String> = self
+            .pkg_entries
+            .keys()
+            .chain(self.pkg_styleable_arrays.keys())
+            .chain(self.pkg_styleable_indices.keys())
+            .collect();
+        for pkg in all_pkgs {
             if pkg == root_package {
                 continue;
             }
+            let types = self.pkg_entries.get(pkg).unwrap_or(&empty_types);
             let pkg_arrays = self.pkg_styleable_arrays.get(pkg);
             let mut flattened_indices = BTreeMap::new();
             if let Some(styleables) = self.pkg_styleable_indices.get(pkg) {
@@ -547,8 +638,13 @@ impl RClassGenerator {
 
         if has_arrays || has_indices {
             s.push_str("    public static final class styleable {\n");
+            let mut emitted_arrays = BTreeSet::new();
             if let Some(arrays) = styleable_arrays {
                 for (name, values) in arrays {
+                    let jvm_name = sanitize_jvm_field_name(name);
+                    if !emitted_arrays.insert(jvm_name.clone()) {
+                        continue;
+                    }
                     let vals_joined = values
                         .iter()
                         .map(|v| format!("0x{:08x}", v))
@@ -556,15 +652,20 @@ impl RClassGenerator {
                         .join(", ");
                     s.push_str(&format!(
                         "        public static int[] {} = {{ {} }};\n",
-                        name, vals_joined
+                        jvm_name, vals_joined
                     ));
                 }
             }
+            let mut emitted_indices = BTreeSet::new();
             if let Some(indices) = styleable_indices {
                 for (field_name, idx) in indices {
+                    let jvm_name = sanitize_jvm_field_name(field_name);
+                    if !emitted_indices.insert(jvm_name.clone()) {
+                        continue;
+                    }
                     s.push_str(&format!(
                         "        public static int {} = {};\n",
-                        field_name, idx
+                        jvm_name, idx
                     ));
                 }
             }
@@ -581,10 +682,18 @@ impl RClassGenerator {
         let id_map = self.assign_resource_ids()?;
         self.resolve_styleables(&id_map);
 
-        for (pkg, types) in &self.pkg_entries {
+        let empty_types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let all_pkgs: BTreeSet<&String> = self
+            .pkg_entries
+            .keys()
+            .chain(self.pkg_styleable_arrays.keys())
+            .chain(self.pkg_styleable_indices.keys())
+            .collect();
+        for pkg in all_pkgs {
             if pkg == root_package {
                 continue;
             }
+            let types = self.pkg_entries.get(pkg).unwrap_or(&empty_types);
             let pkg_arrays = self.pkg_styleable_arrays.get(pkg);
             let mut flattened_indices = BTreeMap::new();
             if let Some(styleables) = self.pkg_styleable_indices.get(pkg) {
@@ -692,16 +801,26 @@ impl RClassGenerator {
         if has_styleable {
             let inner_class_name = format!("{}/R$styleable", pkg_rel);
             let mut int_fields = Vec::new();
+            let mut emitted_indices = BTreeSet::new();
             if let Some(indices) = styleable_indices {
                 for (field_name, idx) in indices {
-                    int_fields.push((field_name.clone(), *idx));
+                    let jvm_name = sanitize_jvm_field_name(field_name);
+                    if !emitted_indices.insert(jvm_name.clone()) {
+                        continue;
+                    }
+                    int_fields.push((jvm_name, *idx));
                 }
             }
 
             let mut array_fields = Vec::new();
+            let mut emitted_arrays = BTreeSet::new();
             if let Some(arrays) = styleable_arrays {
                 for (name, values) in arrays {
-                    array_fields.push((name.clone(), values.clone()));
+                    let jvm_name = sanitize_jvm_field_name(name);
+                    if !emitted_arrays.insert(jvm_name.clone()) {
+                        continue;
+                    }
+                    array_fields.push((jvm_name, values.clone()));
                 }
             }
 
@@ -1288,6 +1407,45 @@ int styleable ActionBar_actionBarSize 1
         let r_string_lossy = String::from_utf8_lossy(&r_string_bytes);
         assert!(r_string_lossy.contains("app_name"));
         assert!(r_string_lossy.contains("abc_action_bar_home_description"));
+        Ok(())
+    }
+
+    #[test]
+    fn public_pins_reserved_and_styleable_only_package_emitted_with_sanitized_fields() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut ir = crorust_android::ResourceTableIr::default();
+        ir.entries
+            .entry("string".to_string())
+            .or_default()
+            .insert("app_name".to_string(), Default::default());
+        ir.entries
+            .entry("string".to_string())
+            .or_default()
+            .insert("pinned_str".to_string(), Default::default());
+        ir.public_pins
+            .insert(("string".to_string(), "pinned_str".to_string()), 0x7f05_0007);
+        ir.styleables.insert(
+            ("com.example.styleonly".to_string(), "My.Widget-View".to_string()),
+            vec!["android:textColor".to_string(), "custom-attr.val".to_string()],
+        );
+
+        let mut gen = RClassGenerator::parse(&[])?;
+        gen.merge_resource_table_ir(&ir, "com.example.app");
+        let id_map = gen.assign_resource_ids()?;
+        assert_eq!(
+            id_map.get(&("string".to_string(), "pinned_str".to_string())),
+            Some(&0x7f05_0007)
+        );
+        let app_name_id = *id_map.get(&("string".to_string(), "app_name".to_string())).unwrap();
+        assert_eq!((app_name_id >> 16) & 0xFF, 0x05, "same type must share pinned type_id");
+        assert_ne!(
+            app_name_id, 0x7f05_0007,
+            "unpinned entry must not collide with pinned entry"
+        );
+
+        gen.emit_bytecode(tmp.path(), "com.example.app")?;
+        assert!(tmp.path().join("com/example/styleonly/R.class").is_file());
+        assert!(tmp.path().join("com/example/styleonly/R$styleable.class").is_file());
         Ok(())
     }
 }

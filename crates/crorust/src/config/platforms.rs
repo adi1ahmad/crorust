@@ -31,6 +31,68 @@ pub struct MacosEntitlementsConfig {
     pub custom: std::collections::BTreeMap<String, toml::Value>,
 }
 
+impl MacosEntitlementsConfig {
+    /// Converts configured `[macos.entitlements]` fields into a `plist::Value::Dictionary`
+    /// keyed by Apple's `com.apple.security.*` entitlement identifiers. Returns `None` when
+    /// no boolean flags or custom entries are set.
+    pub fn to_plist_value(&self) -> Option<plist::Value> {
+        let mut dict = plist::Dictionary::new();
+        let mut insert_bool = |key: &str, value: Option<bool>| {
+            if let Some(v) = value {
+                dict.insert(key.to_string(), plist::Value::Boolean(v));
+            }
+        };
+        insert_bool("com.apple.security.app-sandbox", self.app_sandbox);
+        insert_bool("com.apple.security.network.client", self.network_client);
+        insert_bool("com.apple.security.network.server", self.network_server);
+        insert_bool("com.apple.security.cs.allow-jit", self.allow_jit);
+        insert_bool(
+            "com.apple.security.cs.allow-unsigned-executable-memory",
+            self.allow_unsigned_executable_memory,
+        );
+        insert_bool(
+            "com.apple.security.cs.disable-library-validation",
+            self.disable_library_validation,
+        );
+        insert_bool(
+            "com.apple.security.files.user-selected.read-only",
+            self.files_user_selected_read_only,
+        );
+        insert_bool(
+            "com.apple.security.files.user-selected.read-write",
+            self.files_user_selected_read_write,
+        );
+        for (k, v) in &self.custom {
+            dict.insert(k.clone(), toml_value_to_plist(v));
+        }
+        if dict.is_empty() {
+            None
+        } else {
+            Some(plist::Value::Dictionary(dict))
+        }
+    }
+}
+
+fn toml_value_to_plist(val: &toml::Value) -> plist::Value {
+    match val {
+        toml::Value::String(s) => plist::Value::String(s.clone()),
+        toml::Value::Integer(i) => plist::Value::Integer((*i).into()),
+        toml::Value::Float(f) => plist::Value::Real(*f),
+        toml::Value::Boolean(b) => plist::Value::Boolean(*b),
+        toml::Value::Datetime(dt) => plist::Value::String(dt.to_string()),
+        toml::Value::Array(items) => {
+            plist::Value::Array(items.iter().map(toml_value_to_plist).collect())
+        }
+        toml::Value::Table(tbl) => {
+            let mut d = plist::Dictionary::new();
+            for (k, v) in tbl {
+                d.insert(k.clone(), toml_value_to_plist(v));
+            }
+            plist::Value::Dictionary(d)
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MacosPlatformConfig {
@@ -176,4 +238,49 @@ pub struct WebPlatformConfig {
     pub address: Option<String>,
     pub watch: Option<Vec<PathBuf>>,
     pub watch_ignore: Option<Vec<PathBuf>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_entitlements_to_plist_maps_all_keys_and_custom_values() {
+        assert!(MacosEntitlementsConfig::default().to_plist_value().is_none());
+
+        let mut custom = std::collections::BTreeMap::new();
+        custom.insert(
+            "com.apple.security.device.audio-input".to_string(),
+            toml::Value::Boolean(true),
+        );
+        let cfg = MacosEntitlementsConfig {
+            app_sandbox: Some(false),
+            network_client: Some(true),
+            allow_jit: Some(true),
+            custom,
+            ..Default::default()
+        };
+        let plist_val = cfg.to_plist_value().expect("non-empty entitlements dict");
+        let dict = plist_val.as_dictionary().expect("dictionary");
+        assert_eq!(
+            dict.get("com.apple.security.app-sandbox")
+                .and_then(|v| v.as_boolean()),
+            Some(false)
+        );
+        assert_eq!(
+            dict.get("com.apple.security.network.client")
+                .and_then(|v| v.as_boolean()),
+            Some(true)
+        );
+        assert_eq!(
+            dict.get("com.apple.security.cs.allow-jit")
+                .and_then(|v| v.as_boolean()),
+            Some(true)
+        );
+        assert_eq!(
+            dict.get("com.apple.security.device.audio-input")
+                .and_then(|v| v.as_boolean()),
+            Some(true)
+        );
+    }
 }

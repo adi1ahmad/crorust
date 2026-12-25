@@ -8,10 +8,13 @@ pub mod tool_resolver;
 mod utils;
 
 pub use artifact::{CompilationArtifact, CompilationCrateKind};
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use config::{
     CargoBuildConfig, CargoEnvEntry, CargoEnvVarSpec, CargoTomlConfig, CargoWorkspaceConfig,
 };
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use env_builder::{CargoCompilationEnvironment, CompilationTool};
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use manifest::{
     CargoBinTarget, CargoLibTarget, CargoPackageManifest, CargoPackageSection,
     CargoWorkspacePackageMetadata, CargoWorkspaceSection, WorkspaceInheritable,

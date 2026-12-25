@@ -73,16 +73,24 @@ When compiling on Linux (case-sensitive ext4), Clang fails if the file on disk i
 
 [`fs::generate_clang_vfs_overlay`](https://github.com/adi1ahmad/crorust/blob/main/crates/crorust-common/src/fs.rs):
 1. Scans the sysroot directory tree.
-2. Emits a Clang YAML VFS overlay:
+2. Emits a Clang JSON/YAML VFS overlay with `'type': 'directory-remap'`:
    ```yaml
-   version: 0
-   case-sensitive: false
-   roots:
-     - name: "/path/to/sysroots/MacOSX.sdk"
-       type: directory
-       contents:
-         - name: "Foundation.h"
-           type: file
-           external-contents: "/path/to/sysroots/MacOSX.sdk/.../foundation.h"
+   {
+     'version': 0,
+     'case-sensitive': 'false',
+     'roots': [
+       {
+         'type': 'directory',
+         'name': '/path/to/sysroots/MacOSX.sdk',
+         'contents': [
+           {
+             'type': 'directory-remap',
+             'name': '.',
+             'external-contents': '/path/to/sysroots/MacOSX.sdk'
+           }
+         ]
+       }
+     ]
+   }
    ```
 3. Passes `-ivfsoverlay` to Clang, enabling case-insensitive header compilation on Linux workstations.

@@ -32,13 +32,13 @@ crorust cache clean
 # Clean everything including cached sysroots and compilers
 crorust cache clean --all
 
-# Prune stale downloads (.part files) and orphaned file locks
+# Prune stale downloads (.part-* files) and incomplete staging directories (> 1 hour old)
 crorust cache prune
 ```
 
 ### Safety Guarantees
 - `crorust cache clean` never deletes source code or tracked files.
-- `crorust cache prune` checks process IDs of active builds before removing locks, preventing accidental interference with concurrent running builds.
+- `crorust cache prune` only removes `.staging-*`, `.part-*`, and `tasks/.tmp*` entries older than 1 hour and deliberately preserves `.lock` files in `locks/` so Unix advisory `flock` inodes are never unlinked out from under active concurrent builds.
 
 ---
 

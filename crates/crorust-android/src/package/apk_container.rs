@@ -84,7 +84,8 @@ impl AndroidPackageContainer {
         manifest: AndroidXmlManifestDescriptor,
         _compress: bool,
     ) -> Result<Self> {
-        let zip = BoundaryZipArchive::new(&path)?;
+        let zip = BoundaryZipArchive::new(&path)
+            .with_context(|| format!("Failed creating APK archive `{}`", path.display()))?;
         Ok(Self {
             manifest,
             path,
@@ -190,7 +191,7 @@ impl AndroidPackageContainer {
             self.manifest.application.theme = Some(format!("@style/{theme_name}"));
         }
 
-        let xml = quick_xml::se::to_string(&self.manifest)?;
+        let xml = self.manifest.to_xml_string()?;
         let manifest_chunk = crate::manifest::compile_xml_with_symbols(&xml, &table, symbols)?;
         buf.clear();
         manifest_chunk.write(&mut buf)?;
@@ -327,12 +328,19 @@ impl AndroidPackageContainer {
         {
             let src_file = std::fs::File::open(apk_path)
                 .with_context(|| format!("Failed to open existing APK `{}`", apk_path.display()))?;
-            let mut archive = zip::ZipArchive::new(src_file)?;
-            let mut new_zip = BoundaryZipArchive::new(&staging_path)?;
+            let mut archive = zip::ZipArchive::new(src_file).with_context(|| {
+                format!(
+                    "Failed parsing existing APK `{}` as ZIP",
+                    apk_path.display()
+                )
+            })?;
+            let mut new_zip = BoundaryZipArchive::new(&staging_path).with_context(|| {
+                format!("Failed creating staged APK `{}`", staging_path.display())
+            })?;
             let mut entry_digests: BTreeMap<String, [u8; 32]> = BTreeMap::new();
 
             for i in 0..archive.len() {
-                let (name, is_lib, is_stored, is_dir) = {
+                let (name, is_lib, is_stored, is_dir, data_start) = {
                     let entry = archive.by_index_raw(i)?;
                     let name = entry.name()?.into_owned();
                     let is_lib = name.starts_with("lib/");
@@ -341,19 +349,33 @@ impl AndroidPackageContainer {
                         is_lib,
                         entry.compression() == zip::CompressionMethod::Stored,
                         entry.is_dir(),
+                        entry.data_start(),
                     )
                 };
                 if is_dir || is_lib || is_jar_signature_file(&name) {
                     continue;
                 }
                 if is_stored {
+                    let alignment = if data_start.is_some_and(|off| off % 16384 == 0) {
+                        16384
+                    } else if data_start.is_some_and(|off| off % 4096 == 0) {
+                        4096
+                    } else {
+                        4
+                    };
                     let mut entry = archive.by_index(i)?;
-                    new_zip.start_file(Path::new(&name), ArchiveEntryOptions::Aligned(4))?;
+                    new_zip
+                        .start_file(Path::new(&name), ArchiveEntryOptions::Aligned(alignment))?;
                     if sign_v1 {
                         let digest = copy_and_hash(&mut entry, &mut new_zip)?;
                         entry_digests.insert(name.clone(), digest);
                     } else {
-                        std::io::copy(&mut entry, &mut new_zip)?;
+                        std::io::copy(&mut entry, &mut new_zip).with_context(|| {
+                            format!(
+                                "Failed copying stored APK entry `{name}` into `{}`",
+                                staging_path.display()
+                            )
+                        })?;
                     }
                 } else {
                     if sign_v1 {
@@ -365,7 +387,12 @@ impl AndroidPackageContainer {
                         entry_digests.insert(name.clone(), out);
                     }
                     let entry = archive.by_index_raw(i)?;
-                    new_zip.add_zip_file(entry)?;
+                    new_zip.add_zip_file(entry).with_context(|| {
+                        format!(
+                            "Failed copying compressed APK entry `{name}` into `{}`",
+                            staging_path.display()
+                        )
+                    })?;
                 }
             }
 

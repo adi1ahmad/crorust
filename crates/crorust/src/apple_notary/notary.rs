@@ -332,7 +332,19 @@ fn fetch_submission_logs(
     );
     let parsed: SubmissionLogsResponse =
         serde_json::from_str(&text).context("Failed parsing Notary v2 /logs JSON")?;
+    let log_url = parsed.data.attributes.developer_log_url.trim();
+    let is_loopback_http = log_url.starts_with("http://127.0.0.1")
+        || log_url.starts_with("http://[::1]")
+        || log_url.starts_with("http://localhost");
+    anyhow::ensure!(
+        log_url.starts_with("https://") || is_loopback_http,
+        "Refusing non-HTTPS Notary v2 developerLogUrl: `{log_url}`"
+    );
     remaining_timeout(deadline, MAX_SINGLE_API_CALL_TIMEOUT, "developerLogUrl")?;
+    let no_redirect_client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("Failed building no-redirect HTTP client for developerLogUrl")?;
     let log_resp = send_with_retry_until(
         retry_policy,
         Some(deadline),
@@ -342,8 +354,8 @@ fn fetch_submission_logs(
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(1))
                 .min(MAX_SINGLE_API_CALL_TIMEOUT);
-            client
-                .get(&parsed.data.attributes.developer_log_url)
+            no_redirect_client
+                .get(log_url)
                 .timeout(call_timeout)
                 .send()
         },

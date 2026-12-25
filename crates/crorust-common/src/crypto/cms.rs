@@ -723,10 +723,18 @@ fn extract_timestamp_token_from_unsigned_attrs(mut ua_body: &[u8]) -> Result<Opt
     while !ua_body.is_empty() {
         let (attr_tlv, next) = split_next_der_tlv(ua_body)?;
         ua_body = next;
+        anyhow::ensure!(
+            attr_tlv.first() == Some(&0x30),
+            "CMS unsignedAttr must be SEQUENCE (0x30)"
+        );
         let attr_body = strip_der_tlv_header(attr_tlv)?;
         let (oid_tlv, val_rest) = split_next_der_tlv(attr_body)?;
         if oid_tlv == ms_oid || oid_tlv == rfc_oid {
             let (set_tlv, _) = split_next_der_tlv(val_rest)?;
+            anyhow::ensure!(
+                set_tlv.first() == Some(&0x31),
+                "CMS unsignedAttr values must be SET (0x31)"
+            );
             let set_body = strip_der_tlv_header(set_tlv)?;
             if !set_body.is_empty() {
                 let (token_tlv, _) = split_next_der_tlv(set_body)?;
@@ -900,7 +908,32 @@ pub fn encode_asn1_oid_der(arcs: &[u32]) -> Result<Vec<u8>> {
 
 /// Splits the first ASN.1 DER TLV from `input`, returning `(tlv_slice, remaining_slice)`.
 pub fn split_der_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
-    split_next_der_tlv(input)
+    anyhow::ensure!(input.len() >= 2, "Truncated ASN.1 DER TLV");
+    let first_len = input[1];
+    let (header_len, value_len) = if first_len < 0x80 {
+        (2usize, first_len as usize)
+    } else {
+        let num_octets = (first_len & 0x7F) as usize;
+        anyhow::ensure!(
+            num_octets > 0 && num_octets <= 4 && input.len() >= 2 + num_octets,
+            "Invalid ASN.1 DER definite length"
+        );
+        anyhow::ensure!(
+            input[2] != 0x00,
+            "Non-minimal DER length encoding (leading zero byte)"
+        );
+        let mut len = 0usize;
+        for &b in &input[2..2 + num_octets] {
+            len = (len << 8) | (b as usize);
+        }
+        anyhow::ensure!(len >= 128, "Non-minimal DER long-form length (< 128)");
+        (2 + num_octets, len)
+    };
+    let total = header_len
+        .checked_add(value_len)
+        .context("ASN.1 DER TLV length overflow")?;
+    anyhow::ensure!(total <= input.len(), "ASN.1 DER TLV exceeds input buffer");
+    Ok((&input[..total], &input[total..]))
 }
 
 /// Strips the outer ASN.1 DER tag + length header from a single TLV, returning the value slice.
@@ -917,10 +950,15 @@ pub fn strip_der_tlv_header(der: &[u8]) -> Result<&[u8]> {
             num_octets > 0 && num_octets <= 4 && der.len() >= 2 + num_octets,
             "Invalid DER definite length encoding"
         );
+        anyhow::ensure!(
+            der[2] != 0x00,
+            "Non-minimal DER length encoding (leading zero byte)"
+        );
         let mut len = 0usize;
         for &b in &der[2..2 + num_octets] {
             len = (len << 8) | (b as usize);
         }
+        anyhow::ensure!(len >= 128, "Non-minimal DER long-form length (< 128)");
         (2 + num_octets, len)
     };
     let total_len = header_len
@@ -1604,5 +1642,19 @@ mod tests {
         let md_vals = extract_signed_attr_values(&sa_der, OID_MESSAGE_DIGEST_ATTR)?;
         assert_eq!(md_vals.len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn test_non_minimal_der_lengths_rejected() {
+        // 0x81 0x05 for length 5 (< 128) is non-minimal BER, forbidden in DER
+        let non_min = [0x04, 0x81, 0x05, 1, 2, 3, 4, 5];
+        assert!(strip_der_tlv_header(&non_min).is_err());
+        assert!(split_der_tlv(&non_min).is_err());
+
+        // Leading zero in long-form length (0x82 0x00 0x80)
+        let mut lead_zero = vec![0x04, 0x82, 0x00, 0x80];
+        lead_zero.extend(vec![0u8; 128]);
+        assert!(strip_der_tlv_header(&lead_zero).is_err());
+        assert!(split_der_tlv(&lead_zero).is_err());
     }
 }

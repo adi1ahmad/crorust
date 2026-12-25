@@ -219,10 +219,11 @@ fn compiled_attr_to_proto_item(
 fn build_compiled_item_for_attr(
     name: &str,
     value: &str,
+    res_table: &ResourceCatalogTable,
     symbols: Option<&ResourceSymbols>,
 ) -> Option<ProtoWriter> {
-    let table = ResourceCatalogTable::default();
-    let compiled = compile_attr_value(name, value, &table, symbols, Strictness::Permissive).ok()?;
+    let compiled =
+        compile_attr_value(name, value, res_table, symbols, Strictness::Permissive).ok()?;
     compiled_attr_to_proto_item(value, compiled, symbols)
 }
 
@@ -309,9 +310,13 @@ impl ManifestDomVisitor for ProtoManifestVisitor<'_> {
                 if let Some(res_id) = attr.resource_id {
                     proto_attr.write_uint32(5, res_id);
                 }
-                if let Some(compiled) =
-                    build_compiled_item_for_attr(attr.name, attr.value.as_ref(), self.symbols)
-                {
+                let table = ResourceCatalogTable::default();
+                if let Some(compiled) = build_compiled_item_for_attr(
+                    attr.name,
+                    attr.value.as_ref(),
+                    &table,
+                    self.symbols,
+                ) {
                     // aapt.pb.XmlAttribute.compiled_item = 6
                     proto_attr.write_message(6, &compiled);
                 }
@@ -441,27 +446,9 @@ fn compiled_value_to_proto_item_for_table(
     let mut item = ProtoWriter::new();
     match cv {
         CompiledAttrValue::String(s) => {
-            if let Some(stripped) = s.strip_prefix('@') {
-                let normalized = stripped.strip_prefix('+').unwrap_or(stripped);
-                let mut ref_msg = ProtoWriter::new();
-                if let Some(id_val) = resolve_proto_ref_id(s, symbols) {
-                    ref_msg.write_uint32(2, id_val);
-                }
-                ref_msg.write_string(3, normalized);
-                item.write_message(1, &ref_msg);
-            } else if let Some(stripped) = s.strip_prefix('?') {
-                let mut ref_msg = ProtoWriter::new();
-                ref_msg.write_uint32(1, 1); // ATTRIBUTE
-                if let Some(id_val) = resolve_proto_ref_id(s, symbols) {
-                    ref_msg.write_uint32(2, id_val);
-                }
-                ref_msg.write_string(3, stripped);
-                item.write_message(1, &ref_msg);
-            } else {
-                let mut sv = ProtoWriter::new();
-                sv.write_string(1, s);
-                item.write_message(2, &sv);
-            }
+            let mut sv = ProtoWriter::new();
+            sv.write_string(1, s);
+            item.write_message(2, &sv);
         }
         other => {
             if let Some(w) = compiled_attr_to_proto_item("", other.clone(), symbols) {
@@ -726,6 +713,19 @@ pub fn encode_resource_table(
                     .entry((type_id, res_type.clone()))
                     .or_default()
                     .insert(entry_idx, res_name.clone());
+            }
+        }
+        if let Some(ref ir) = sym.table_ir {
+            for ((res_type, res_name), &pin_id) in &ir.public_pins {
+                let type_id = (pin_id >> 16) & 0xff;
+                let entry_idx = pin_id & 0xffff;
+                if type_id > 0 {
+                    grouped
+                        .entry((type_id, res_type.clone()))
+                        .or_default()
+                        .entry(entry_idx)
+                        .or_insert_with(|| res_name.clone());
+                }
             }
         }
 
@@ -1040,9 +1040,9 @@ pub fn encode_xml_resource_proto(
             if *res_id != 0 {
                 attr.write_uint32(5, *res_id);
             }
-            if let Some(compiled) =
-                build_compiled_item_for_resource_xml_attr(ns_uri, local_name, val, symbols)
-            {
+            if let Some(compiled) = build_compiled_item_for_resource_xml_attr(
+                ns_uri, local_name, val, res_table, symbols,
+            ) {
                 attr.write_message(6, &compiled);
             }
             elem.write_message(XML_ELEMENT_ATTRIBUTE, &attr);
@@ -1154,6 +1154,11 @@ pub fn encode_xml_resource_proto(
                     parent.pending_text.push_str(&t.xml10_content());
                 }
             }
+            Event::CData(t) => {
+                if let Some(parent) = stack.last_mut() {
+                    parent.pending_text.push_str(t.as_ref());
+                }
+            }
             Event::GeneralRef(r) => {
                 if let Some(parent) = stack.last_mut() {
                     if let Some(ch) = r.resolve_char_ref()? {
@@ -1175,6 +1180,7 @@ fn build_compiled_item_for_resource_xml_attr(
     ns_uri: &str,
     local_name: &str,
     val: &str,
+    res_table: &ResourceCatalogTable,
     symbols: Option<&ResourceSymbols>,
 ) -> Option<ProtoWriter> {
     // Only Android framework, res-auto/res/<pkg>, and unnamespaced attributes (e.g. style/layout)
@@ -1185,7 +1191,7 @@ fn build_compiled_item_for_resource_xml_attr(
     if !ns_uri.is_empty() && !is_android_or_app_ns {
         return None;
     }
-    build_compiled_item_for_attr(local_name, val, symbols)
+    build_compiled_item_for_attr(local_name, val, res_table, symbols)
 }
 
 fn resolve_proto_ref_id(val: &str, symbols: Option<&ResourceSymbols>) -> Option<u32> {

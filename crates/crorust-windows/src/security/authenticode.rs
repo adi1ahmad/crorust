@@ -1,16 +1,18 @@
 //! Windows MSIX Authenticode signature construction and verification.
 //!
-//! Verification in `v0.0.3` establishes **structural integrity and embedded-signer
-//! self-consistency**: the CMS `SignedData` cryptographically verifies against the
-//! certificate carried inside `AppxSignature.p7x`, and the declared `AXPC`/`AXCD`/`AXCT`/
-//! `AXBM`/`AXCI` digests match the actual ZIP archive contents. It does **not** validate the
-//! signer's X.509 chain against a trust store or compare the publisher DN against an expected
-//! identity; that authenticity policy (`TrustPolicy`) is deferred to `v0.0.4`.
+//! Verification establishes **structural integrity and embedded-signer self-consistency**:
+//! the CMS `SignedData` cryptographically verifies against the certificate carried inside
+//! `AppxSignature.p7x`, and the declared `AXPC`/`AXCD`/`AXCT`/`AXBM`/`AXCI` digests match the
+//! actual ZIP archive contents. For full X.509 chain and `Identity/@Publisher` authenticity
+//! validation under a [`TrustPolicy`], use [`verify_msix_authenticity`].
 
-use crate::package::block_map::MsixDigestAlgorithm;
+use crate::package::block_map::{
+    read_full_chunk, MsixBlockMapDescriptor, MsixDigestAlgorithm, BLOCK_SIZE,
+};
 use anyhow::{bail, ensure, Context, Result};
+use base64::prelude::*;
 use crorust_common::crypto::cms::{
-    strip_der_tlv_header as cms_strip_der_tlv_header, verify_cms_signed_data,
+    split_der_tlv, strip_der_tlv_header as cms_strip_der_tlv_header, verify_cms_signed_data,
     verify_cms_signed_data_detailed, CmsContentMode, CmsSignedDataBuilder, RsaCmsSigOidMode,
     TsaTransportCallback,
 };
@@ -24,9 +26,9 @@ use crorust_common::crypto::trust::{
 use crorust_common::crypto::tsa::{verify_tsa_token, TimestampAttrOid};
 use rasn::prelude::*;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 use zip::ZipArchive;
@@ -233,6 +235,10 @@ impl MsixIndirectDataEnvelopeContent {
     }
 
     fn detect_algorithm(&self) -> Result<MsixDigestAlgorithm> {
+        ensure!(
+            self.oid.len() == 1 || (self.oid.len() == 2 && matches!(self.oid[1], Open::Null)),
+            "SpcIndirectDataContent DigestInfo has invalid algorithm parameters"
+        );
         let Some(Open::ObjectIdentifier(oid)) = self.oid.first() else {
             bail!("SpcIndirectDataContent DigestInfo missing hash algorithm OID");
         };
@@ -260,20 +266,7 @@ pub fn strip_der_tlv_header(der: &[u8]) -> Result<&[u8]> {
         "Expected DER SEQUENCE tag 0x30, got 0x{:02x}",
         der.first().copied().unwrap_or(0)
     );
-    ensure!(der.len() >= 2, "DER TLV payload is too short");
-    let body = cms_strip_der_tlv_header(der)?;
-    if (der[1] & 0x80) != 0 {
-        ensure!(
-            der.len() >= 3 && der[2] != 0x00,
-            "Non-minimal DER length encoding (leading zero byte)"
-        );
-        ensure!(
-            body.len() >= 128,
-            "Non-minimal DER length encoding (length {} fits in short form)",
-            body.len()
-        );
-    }
-    Ok(body)
+    cms_strip_der_tlv_header(der)
 }
 
 pub fn compute_authenticode_envelope(
@@ -323,55 +316,31 @@ pub fn compute_authenticode_envelope_with_tsa(
     Ok(output_p7x)
 }
 
-fn split_next_der_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
-    ensure!(input.len() >= 2, "Truncated DER TLV");
-    let len_byte = input[1];
-    let (hdr_len, val_len) = if (len_byte & 0x80) == 0 {
-        (2usize, len_byte as usize)
-    } else {
-        let n = (len_byte & 0x7f) as usize;
-        ensure!(
-            n > 0 && n <= 4 && input.len() >= 2 + n,
-            "Invalid DER length"
-        );
-        let mut l = 0usize;
-        for &b in &input[2..2 + n] {
-            l = (l << 8) | (b as usize);
-        }
-        (2 + n, l)
-    };
-    let total = hdr_len
-        .checked_add(val_len)
-        .context("DER TLV length overflow")?;
-    ensure!(total <= input.len(), "DER TLV extends past input");
-    Ok((&input[..total], &input[total..]))
-}
-
 /// Extracts the raw DER-encoded `SpcIndirectDataContent` TLV from a CMS `ContentInfo(SignedData)`
 /// structure without requiring `rasn-cms`.
 fn extract_spc_indirect_data_der(cms_der: &[u8]) -> Result<&[u8]> {
     let ci_body = cms_strip_der_tlv_header(cms_der)?;
-    let (_ci_oid, ci_rest) = split_next_der_tlv(ci_body)?;
-    let (explicit_0, _) = split_next_der_tlv(ci_rest)?;
+    let (_ci_oid, ci_rest) = split_der_tlv(ci_body)?;
+    let (explicit_0, _) = split_der_tlv(ci_rest)?;
     ensure!(
         explicit_0.first() == Some(&0xA0),
         "AppxSignature.p7x ContentInfo missing [0] EXPLICIT SignedData"
     );
     let sd_tlv = cms_strip_der_tlv_header(explicit_0)?;
     let sd_body = cms_strip_der_tlv_header(sd_tlv)?;
-    let (_version, rest) = split_next_der_tlv(sd_body)?;
-    let (_digest_algs, rest) = split_next_der_tlv(rest)?;
-    let (encap_ci_tlv, _) = split_next_der_tlv(rest)?;
+    let (_version, rest) = split_der_tlv(sd_body)?;
+    let (_digest_algs, rest) = split_der_tlv(rest)?;
+    let (encap_ci_tlv, _) = split_der_tlv(rest)?;
 
     let encap_body = cms_strip_der_tlv_header(encap_ci_tlv)?;
-    let (encap_oid_tlv, encap_rest) = split_next_der_tlv(encap_body)?;
+    let (encap_oid_tlv, encap_rest) = split_der_tlv(encap_body)?;
     let decoded_oid: ObjectIdentifier = rasn::der::decode(encap_oid_tlv)
         .map_err(|e| anyhow::anyhow!("Failed decoding EncapsulatedContentInfo OID: {e}"))?;
     ensure!(
         decoded_oid == SPC_INDIRECT_DATA_OID,
         "Unexpected EncapsulatedContentInfo OID in AppxSignature.p7x: {decoded_oid:?}"
     );
-    let (econtent_0, _) = split_next_der_tlv(encap_rest)?;
+    let (econtent_0, _) = split_der_tlv(encap_rest)?;
     ensure!(
         econtent_0.first() == Some(&0xA0),
         "AppxSignature.p7x encapContentInfo content must be [0] EXPLICIT"
@@ -383,9 +352,8 @@ fn extract_spc_indirect_data_der(cms_der: &[u8]) -> Result<&[u8]> {
 /// its `SpcIndirectDataContent`, returning the declared MSIX digests.
 ///
 /// This checks **structural integrity and embedded-signer self-consistency** (the signature is
-/// verified using the certificate embedded in the CMS envelope). It does not validate that the
-/// certificate chains to a trusted root, that it was issued to the expected publisher DN, or
-/// that a timestamp chains to a trusted TSA; those authenticity checks land in `v0.0.4`.
+/// verified using the certificate embedded in the CMS envelope). For full X.509 trust-store,
+/// timestamp, and `Identity/@Publisher` DN validation, use [`verify_msix_authenticity`].
 pub fn parse_authenticode_signature(signature_data: &[u8]) -> Result<AuthenticodeDigests> {
     ensure!(
         signature_data.len() > 4 && signature_data[..4] == P7X_MAGIC_HEADER.to_be_bytes(),
@@ -403,6 +371,25 @@ fn parse_authenticode_digests_from_cms(cms_der: &[u8]) -> Result<AuthenticodeDig
     let encap_bytes = extract_spc_indirect_data_der(cms_der)?;
     let payload: MsixIndirectDataEnvelope = rasn::der::decode(encap_bytes)
         .map_err(|e| anyhow::anyhow!("Failed decoding SpcIndirectDataContent: {e}"))?;
+
+    let expected_sip_guid: [u8; 16] = [
+        0x4b, 0xdf, 0xc5, 0x0a, 0x07, 0xce, 0xe2, 0x4d, 0xb7, 0x6e, 0x23, 0xc8, 0x39, 0xa0, 0x9f,
+        0xd1,
+    ];
+    ensure!(
+        payload.sip_info.oid == SPC_SIPINFO_OID,
+        "Unexpected SpcIndirectDataContent type OID: {:?}",
+        payload.sip_info.oid
+    );
+    ensure!(
+        payload.sip_info.data.format_version == 0x0101_0000,
+        "Unexpected SPC_SIPINFO format_version: 0x{:08x}",
+        payload.sip_info.data.format_version
+    );
+    ensure!(
+        payload.sip_info.data.sip_guid.as_ref() == expected_sip_guid.as_slice(),
+        "Unexpected SPC_SIPINFO sip_guid"
+    );
 
     let algorithm = payload.content.detect_algorithm()?;
     let mut spc_slice = payload.content.payload.as_ref();
@@ -487,20 +474,28 @@ fn hash_reader_with_algorithm(
 ///
 /// Together with [`parse_authenticode_signature`], this proves structural integrity and
 /// embedded-signer self-consistency: the archive bytes match the digests bound by the envelope's
-/// own signer certificate. It intentionally does not establish publisher authenticity (X.509
-/// trust-store validation and expected-publisher-DN matching are deferred to `v0.0.4`).
+/// own signer certificate. For full X.509 trust-store and `Identity/@Publisher` DN validation,
+/// use [`verify_msix_authenticity`].
 pub fn verify_authenticode_digests_against_archive(
     path: &Path,
     digests: &AuthenticodeDigests,
 ) -> Result<()> {
-    use std::io::{Seek, SeekFrom};
+    let f = File::open(path)?;
+    verify_authenticode_digests_against_reader(f, digests)
+}
 
+pub fn verify_authenticode_digests_against_reader<R: Read + Seek>(
+    mut f: R,
+    digests: &AuthenticodeDigests,
+) -> Result<()> {
     let alg = digests.algorithm;
 
-    // 1. Verify AXBM (AppxBlockMap.xml), AXCT ([Content_Types].xml), and optional AXCI.
+    // 1. Verify AXBM (AppxBlockMap.xml), AXCT ([Content_Types].xml), optional AXCI, and
+    //    reject unauthenticated AppxMetadata/CodeIntegrity.cat.
+    let mut sig_end_from_zip = None;
     {
-        let f = File::open(path)?;
-        let mut zip = ZipArchive::new(f)?;
+        f.seek(SeekFrom::Start(0))?;
+        let mut zip = ZipArchive::new(&mut f)?;
 
         let mut bm_entry = zip
             .by_name("AppxBlockMap.xml")
@@ -517,10 +512,11 @@ pub fn verify_authenticode_digests_against_archive(
             actual_axbm == digests.axbm,
             "MSIX AXBM digest mismatch: AppxBlockMap.xml does not match AppxSignature.p7x"
         );
-        let blockmap_hash_method = parse_block_map_hash_method(&bm_bytes)?;
+        let block_map = MsixBlockMapDescriptor::from_xml(&bm_bytes)?;
         ensure!(
-            blockmap_hash_method == alg.hash_method_uri(),
-            "MSIX AppxBlockMap.xml HashMethod `{blockmap_hash_method}` does not match AppxSignature.p7x algorithm `{}`",
+            block_map.hash_method == alg.hash_method_uri(),
+            "MSIX AppxBlockMap.xml HashMethod `{}` does not match AppxSignature.p7x algorithm `{}`",
+            block_map.hash_method,
             alg.hash_method_uri()
         );
         drop(bm_entry);
@@ -551,12 +547,29 @@ pub fn verify_authenticode_digests_against_archive(
                 &actual_axci == expected_axci,
                 "MSIX AXCI digest mismatch: AppxMetadata/CodeIntegrity.cat does not match AppxSignature.p7x"
             );
+        } else {
+            for idx in 0..zip.len() {
+                let entry = zip.by_index(idx)?;
+                let norm = entry.name()?.replace('\\', "/").to_ascii_lowercase();
+                ensure!(
+                    norm != "appxmetadata/codeintegrity.cat",
+                    "MSIX archive contains unauthenticated AppxMetadata/CodeIntegrity.cat without AXCI digest"
+                );
+            }
         }
+        if let Ok(sig_entry) = zip.by_name("AppxSignature.p7x") {
+            sig_end_from_zip = Some(
+                sig_entry
+                    .data_start()
+                    .context("AppxSignature.p7x missing data_start")?
+                    .checked_add(sig_entry.compressed_size())
+                    .context("AppxSignature.p7x ZIP entry end overflow")?,
+            );
+        };
     }
 
     // 2. Verify AXPC (all Local File Headers + Payloads before AppxSignature.p7x) and
     //    AXCD (pre-signature Central Directory + pre-signature ZIP64/ZIP32 EOCD tail).
-    let mut f = File::open(path)?;
     let file_len = f.seek(SeekFrom::End(0))?;
     let loc = crorust_common::CentralDirectoryLocator::new(&mut f)
         .context("Failed locating ZIP Central Directory in MSIX archive")?;
@@ -581,11 +594,13 @@ pub fn verify_authenticode_digests_against_archive(
     let mut last_lfh_offset = 0u64;
     let mut seen_entries = 0u64;
     let mut seen_names = HashSet::new();
+    let mut lfh_records: Vec<(u64, u64, String)> = Vec::new();
     while pos < cd_bytes.len() {
         ensure!(
             pos + 46 <= cd_bytes.len() && &cd_bytes[pos..pos + 4] == b"PK\x01\x02",
             "Malformed Central Directory Header in MSIX archive"
         );
+        let comp_size_32 = u32::from_le_bytes(cd_bytes[pos + 20..pos + 24].try_into()?);
         let name_len = u16::from_le_bytes(cd_bytes[pos + 28..pos + 30].try_into()?) as usize;
         let extra_len = u16::from_le_bytes(cd_bytes[pos + 30..pos + 32].try_into()?) as usize;
         let comment_len = u16::from_le_bytes(cd_bytes[pos + 32..pos + 34].try_into()?) as usize;
@@ -602,10 +617,12 @@ pub fn verify_authenticode_digests_against_archive(
         let lfh_offset = resolve_cdh_lfh_offset(&cd_bytes, pos, name_len, extra_len)?;
         let entry_name =
             String::from_utf8_lossy(&cd_bytes[pos + 46..pos + 46 + name_len]).into_owned();
+        let norm_name = entry_name.replace('\\', "/").to_ascii_lowercase();
         ensure!(
-            seen_names.insert(entry_name.clone()),
+            seen_names.insert(norm_name),
             "MSIX archive contains duplicate ZIP entry `{entry_name}`"
         );
+        lfh_records.push((lfh_offset, u64::from(comp_size_32), entry_name.clone()));
         last_rec_start = pos;
         last_name = entry_name;
         last_lfh_offset = lfh_offset;
@@ -628,6 +645,47 @@ pub fn verify_authenticode_digests_against_archive(
         "AppxSignature.p7x LFH offset ({last_lfh_offset}) exceeds Central Directory start ({})",
         loc.cd_start
     );
+    if let Some(sig_end) = sig_end_from_zip {
+        ensure!(
+            sig_end == loc.cd_start,
+            "Unexpected gap or overlap between AppxSignature.p7x ({sig_end}) and Central Directory ({})",
+            loc.cd_start
+        );
+    }
+    lfh_records.pop();
+    for (lfh_off, comp_size_hint, name) in &lfh_records {
+        ensure!(
+            *lfh_off < last_lfh_offset,
+            "Out-of-order MSIX ZIP Local File Header ({lfh_off} >= {last_lfh_offset}) for `{name}`"
+        );
+        let mut lfh_hdr = [0u8; 30];
+        f.seek(SeekFrom::Start(*lfh_off))?;
+        f.read_exact(&mut lfh_hdr)?;
+        ensure!(
+            &lfh_hdr[0..4] == b"PK\x03\x04",
+            "Malformed Local File Header at {lfh_off} for `{name}`"
+        );
+        let lfh_name_len = u16::from_le_bytes(lfh_hdr[26..28].try_into()?) as u64;
+        let lfh_extra_len = u16::from_le_bytes(lfh_hdr[28..30].try_into()?) as u64;
+        let lfh_comp_32 = u32::from_le_bytes(lfh_hdr[18..22].try_into()?);
+        let min_comp = if lfh_comp_32 != u32::MAX {
+            u64::from(lfh_comp_32)
+        } else if *comp_size_hint != u64::from(u32::MAX) {
+            *comp_size_hint
+        } else {
+            0
+        };
+        let local_end = lfh_off
+            .checked_add(30)
+            .and_then(|v| v.checked_add(lfh_name_len))
+            .and_then(|v| v.checked_add(lfh_extra_len))
+            .and_then(|v| v.checked_add(min_comp))
+            .context("Local File Header end offset overflow")?;
+        ensure!(
+            local_end <= last_lfh_offset,
+            "MSIX ZIP Local File Header for `{name}` ({lfh_off}..{local_end}) overlaps or exceeds AppxSignature.p7x ({last_lfh_offset})"
+        );
+    }
 
     let pre_sig_cd = &cd_bytes[..last_rec_start];
     let pre_sig_cd_size = pre_sig_cd.len() as u64;
@@ -745,6 +803,147 @@ pub fn verify_authenticode_digests_against_archive(
         "MSIX AXPC digest mismatch: ZIP payload records do not match AppxSignature.p7x"
     );
 
+    // 3. Verify 1-to-1 AppxBlockMap.xml <File> / <Block> integrity against ZIP payload entries.
+    {
+        f.seek(SeekFrom::Start(0))?;
+        let mut zip = ZipArchive::new(&mut f)?;
+        let mut bm_entry = zip.by_name("AppxBlockMap.xml")?;
+        let mut bm_bytes = Vec::new();
+        (&mut bm_entry)
+            .take(MAX_XML_PART_BYTES + 1)
+            .read_to_end(&mut bm_bytes)?;
+        drop(bm_entry);
+        let block_map = MsixBlockMapDescriptor::from_xml(&bm_bytes)?;
+
+        let mut bm_files = HashMap::with_capacity(block_map.files.len());
+        for bm_file in block_map.files {
+            let norm = bm_file.name.replace('\\', "/").to_ascii_lowercase();
+            ensure!(
+                bm_files.insert(norm, bm_file).is_none(),
+                "AppxBlockMap.xml contains duplicate <File> entry"
+            );
+        }
+
+        let mut chunk_buf = vec![0u8; BLOCK_SIZE];
+        for idx in 0..zip.len() {
+            let mut entry = zip.by_index(idx)?;
+            if entry.is_dir() {
+                continue;
+            }
+            let raw_name = entry.name()?.into_owned();
+            let norm = raw_name.replace('\\', "/").to_ascii_lowercase();
+            if norm == "appxsignature.p7x"
+                || norm == "appxmetadata/codeintegrity.cat"
+                || norm == "appxblockmap.xml"
+                || norm == "[content_types].xml"
+            {
+                continue;
+            }
+
+            let bm_file = bm_files.remove(&norm).with_context(|| {
+                format!("MSIX payload entry `{raw_name}` is missing from AppxBlockMap.xml")
+            })?;
+            ensure!(
+                bm_file.size == entry.size(),
+                "AppxBlockMap.xml @Size mismatch for `{}`: expected {}, got {}",
+                bm_file.name,
+                entry.size(),
+                bm_file.size
+            );
+            let actual_lfh_size = u32::try_from(
+                entry
+                    .data_start()
+                    .context("ZIP entry missing data_start")?
+                    .checked_sub(entry.header_start())
+                    .context("ZIP entry data_start precedes header_start")?,
+            )
+            .context("ZIP entry LFH size exceeds u32")?;
+            ensure!(
+                bm_file.lfh_size == actual_lfh_size,
+                "AppxBlockMap.xml @LfhSize mismatch for `{}`: expected {actual_lfh_size}, got {}",
+                bm_file.name,
+                bm_file.lfh_size
+            );
+
+            if entry.size() == 0 {
+                ensure!(
+                    bm_file.blocks.is_empty(),
+                    "0-byte file `{}` must not declare <Block> entries in AppxBlockMap.xml",
+                    bm_file.name
+                );
+                continue;
+            }
+
+            let is_stored = entry.compression() == zip::CompressionMethod::Stored;
+            if is_stored {
+                for block in &bm_file.blocks {
+                    ensure!(
+                        block.size.is_none(),
+                        "Stored file `{}` must not declare @Size on <Block> in AppxBlockMap.xml",
+                        bm_file.name
+                    );
+                }
+            } else {
+                let mut sum_comp = 0u64;
+                for block in &bm_file.blocks {
+                    let bsize = block.size.with_context(|| {
+                        format!(
+                            "Deflated file `{}` missing @Size on <Block> in AppxBlockMap.xml",
+                            bm_file.name
+                        )
+                    })?;
+                    ensure!(
+                        bsize > 0,
+                        "Deflated file `{}` has zero-size <Block> in AppxBlockMap.xml",
+                        bm_file.name
+                    );
+                    sum_comp = sum_comp
+                        .checked_add(bsize)
+                        .context("AppxBlockMap.xml compressed block size sum overflow")?;
+                }
+                ensure!(
+                    sum_comp == entry.compressed_size(),
+                    "AppxBlockMap.xml compressed block size sum ({sum_comp}) != ZIP compressed size ({}) for `{}`",
+                    entry.compressed_size(),
+                    bm_file.name
+                );
+            }
+
+            let mut block_idx = 0usize;
+            loop {
+                let n = read_full_chunk(&mut entry, &mut chunk_buf)?;
+                if n == 0 {
+                    break;
+                }
+                let block = bm_file.blocks.get(block_idx).with_context(|| {
+                    format!(
+                        "AppxBlockMap.xml has too few <Block> entries for `{}`",
+                        bm_file.name
+                    )
+                })?;
+                let actual_hash = BASE64_STANDARD.encode(alg.hash_bytes(&chunk_buf[..n]));
+                ensure!(
+                    actual_hash == block.hash,
+                    "AppxBlockMap.xml <Block> {block_idx} hash mismatch for `{}`",
+                    bm_file.name
+                );
+                block_idx += 1;
+            }
+            ensure!(
+                block_idx == bm_file.blocks.len(),
+                "AppxBlockMap.xml has {} <Block> entries for `{}`, expected {block_idx}",
+                bm_file.blocks.len(),
+                bm_file.name
+            );
+        }
+
+        ensure!(
+            bm_files.is_empty(),
+            "AppxBlockMap.xml lists {} <File> entries missing from MSIX ZIP archive",
+            bm_files.len()
+        );
+    }
+
     Ok(())
 }
 
@@ -755,9 +954,15 @@ pub fn verify_authenticode_digests_against_archive(
 /// not prove the embedded certificate is trusted or belongs to the expected publisher. Use
 /// [`verify_msix_authenticity`] for full X.509 trust-store and publisher DN verification.
 pub fn verify_msix_integrity(path: &Path) -> Result<AuthenticodeDigests> {
-    let bytes = read_p7x_bytes_from_archive(path)?;
+    let f = File::open(path)?;
+    verify_msix_integrity_reader(f)
+}
+
+/// Reader-backed variant of [`verify_msix_integrity`].
+pub fn verify_msix_integrity_reader<R: Read + Seek>(mut reader: R) -> Result<AuthenticodeDigests> {
+    let bytes = read_p7x_bytes_from_reader(&mut reader)?;
     let digests = parse_authenticode_signature(&bytes)?;
-    verify_authenticode_digests_against_archive(path, &digests)?;
+    verify_authenticode_digests_against_reader(reader, &digests)?;
     Ok(digests)
 }
 
@@ -770,7 +975,18 @@ pub fn read_p7x_from_archive(path: &Path) -> Result<AuthenticodeDigests> {
 /// optional RFC 3161 timestamp token, X.509 certificate chain (`id-kp-codeSigning` EKU), and
 /// `AppxManifest.xml` `Identity/@Publisher` DN against `policy`.
 pub fn verify_msix_authenticity(path: &Path, policy: &TrustPolicy) -> Result<VerificationReport> {
-    let p7x_bytes = read_p7x_bytes_from_archive(path)?;
+    let f = File::open(path)?;
+    let mut report = verify_msix_authenticity_reader(f, policy)?;
+    report.artifact_path = path.to_path_buf();
+    Ok(report)
+}
+
+/// Reader-backed variant of [`verify_msix_authenticity`].
+pub fn verify_msix_authenticity_reader<R: Read + Seek>(
+    mut reader: R,
+    policy: &TrustPolicy,
+) -> Result<VerificationReport> {
+    let p7x_bytes = read_p7x_bytes_from_reader(&mut reader)?;
     ensure!(
         p7x_bytes.len() > 4 && p7x_bytes[..4] == P7X_MAGIC_HEADER.to_be_bytes(),
         "Invalid AppxSignature.p7x magic header"
@@ -780,13 +996,19 @@ pub fn verify_msix_authenticity(path: &Path, policy: &TrustPolicy) -> Result<Ver
         .context("AppxSignature.p7x CMS signature verification failed")?;
 
     let digests = parse_authenticode_digests_from_cms(cms_der)?;
-    verify_authenticode_digests_against_archive(path, &digests)?;
+    verify_authenticode_digests_against_reader(&mut reader, &digests)?;
 
+    let mut diagnostics = Vec::new();
     let timestamp = if let Some(ts_der) = signer.timestamp_token_der.as_deref() {
-        Some(
-            verify_tsa_token(ts_der, &signer.signature_bytes, None, policy)
-                .context("MSIX Authenticode RFC 3161 timestamp verification failed")?,
-        )
+        let ts = verify_tsa_token(ts_der, &signer.signature_bytes, None, policy)
+            .context("MSIX Authenticode RFC 3161 timestamp verification failed")?;
+        if !ts.tsa_trusted && !matches!(policy, TrustPolicy::IntegrityOnly) {
+            diagnostics.push(format!(
+                "MSIX RFC 3161 timestamp TSA `{}` is not trusted under TrustPolicy",
+                ts.tsa_subject
+            ));
+        }
+        Some(ts)
     } else {
         None
     };
@@ -812,11 +1034,17 @@ pub fn verify_msix_authenticity(path: &Path, policy: &TrustPolicy) -> Result<Ver
             }
         }
         TrustPolicy::PinnedFingerprints(allowed) => {
-            ensure!(
-                allowed.iter().any(|fp| fp.eq_ignore_ascii_case(&leaf_fp)),
-                "MSIX signer certificate fingerprint `{leaf_fp}` is not in PinnedFingerprints"
-            );
-            TrustStatus::Trusted
+            if allowed.iter().any(|fp| fp.eq_ignore_ascii_case(&leaf_fp)) {
+                TrustStatus::Trusted
+            } else if is_default_debug_cert_der(&signer.cert_der) {
+                diagnostics.push("MSIX package is signed with built-in CroRust debug key".into());
+                TrustStatus::DebugKey
+            } else {
+                diagnostics.push(format!(
+                    "MSIX signer certificate fingerprint `{leaf_fp}` is not in PinnedFingerprints"
+                ));
+                TrustStatus::Untrusted
+            }
         }
         TrustPolicy::X509TrustStore {
             roots_pem,
@@ -831,14 +1059,14 @@ pub fn verify_msix_authenticity(path: &Path, policy: &TrustPolicy) -> Result<Ver
                 .cloned()
                 .collect();
             let effective_check_time = match &timestamp {
-                Some(ts) => {
+                Some(ts) if ts.tsa_trusted => {
                     let secs = u64::try_from(ts.gen_time_unix)
                         .context("MSIX timestamp gen_time_unix is negative")?;
                     Some(UNIX_EPOCH + Duration::from_secs(secs))
                 }
-                None => *check_time,
+                _ => *check_time,
             };
-            verify_x509_chain(
+            match verify_x509_chain(
                 &signer.cert_der,
                 &intermediates,
                 roots_pem,
@@ -846,34 +1074,64 @@ pub fn verify_msix_authenticity(path: &Path, policy: &TrustPolicy) -> Result<Ver
                 effective_check_time,
                 *clock_skew,
                 false,
-            )
-            .context("MSIX signer X.509 chain verification failed")?;
-
-            if *require_publisher_match {
-                let publisher_dn = read_appx_manifest_publisher(path)?;
-                let publisher_rdns = parse_rfc4514_dn_to_rdns(&publisher_dn).with_context(|| {
-                    format!("Failed parsing AppxManifest.xml Identity/@Publisher DN `{publisher_dn}`")
-                })?;
-                let leaf_rdns = extract_x509_name_rdns(&leaf_cert.tbs_certificate.subject);
-                ensure!(
-                    leaf_rdns == publisher_rdns,
-                    "MSIX publisher mismatch: AppxManifest.xml Identity/@Publisher is `{publisher_dn}`, \
-                     but signing certificate Subject DN is `{}`",
-                    signer.subject_dn
-                );
+            ) {
+                Ok(chain_diags) => {
+                    diagnostics.extend(chain_diags);
+                    if *require_publisher_match {
+                        let publisher_dn = read_appx_manifest_publisher_from_reader(&mut reader)?;
+                        match parse_rfc4514_dn_to_rdns(&publisher_dn) {
+                            Ok(publisher_rdns) => {
+                                let leaf_rdns =
+                                    extract_x509_name_rdns(&leaf_cert.tbs_certificate.subject);
+                                if leaf_rdns == publisher_rdns {
+                                    TrustStatus::Trusted
+                                } else {
+                                    diagnostics.push(format!(
+                                        "MSIX publisher mismatch: AppxManifest.xml Identity/@Publisher is `{publisher_dn}`, \
+                                         but signing certificate Subject DN is `{}`",
+                                        signer.subject_dn
+                                    ));
+                                    if is_default_debug_cert_der(&signer.cert_der) {
+                                        TrustStatus::DebugKey
+                                    } else {
+                                        TrustStatus::Untrusted
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                diagnostics.push(format!(
+                                    "Failed parsing AppxManifest.xml Identity/@Publisher DN `{publisher_dn}`: {err:#}"
+                                ));
+                                TrustStatus::Untrusted
+                            }
+                        }
+                    } else {
+                        TrustStatus::Trusted
+                    }
+                }
+                Err(err) => {
+                    diagnostics.push(format!(
+                        "MSIX signer X.509 chain verification failed: {err:#}"
+                    ));
+                    if is_default_debug_cert_der(&signer.cert_der) {
+                        TrustStatus::DebugKey
+                    } else {
+                        TrustStatus::Untrusted
+                    }
+                }
             }
-
-            TrustStatus::Trusted
         }
         TrustPolicy::PinnedOpenPgpKeys { .. } => {
-            bail!(
+            diagnostics.push(
                 "PinnedOpenPgpKeys trust policy is not applicable to MSIX Authenticode signatures"
-            )
+                    .into(),
+            );
+            TrustStatus::Untrusted
         }
     };
 
     Ok(VerificationReport {
-        artifact_path: path.to_path_buf(),
+        artifact_path: std::path::PathBuf::from("<reader>"),
         verified_integrity: true,
         trust_status,
         signer: Some(VerifiedSigner {
@@ -882,13 +1140,13 @@ pub fn verify_msix_authenticity(path: &Path, policy: &TrustPolicy) -> Result<Ver
             key_algorithm,
         }),
         timestamp,
-        diagnostics: Vec::new(),
+        diagnostics,
     })
 }
 
-fn read_p7x_bytes_from_archive(path: &Path) -> Result<Vec<u8>> {
-    let f = File::open(path)?;
-    let mut zip = ZipArchive::new(f)?;
+fn read_p7x_bytes_from_reader<R: Read + Seek>(reader: &mut R) -> Result<Vec<u8>> {
+    reader.seek(SeekFrom::Start(0))?;
+    let mut zip = ZipArchive::new(reader)?;
     let mut r = zip.by_name("AppxSignature.p7x")?;
     let mut bytes = Vec::new();
     (&mut r).take(MAX_P7X_BYTES + 1).read_to_end(&mut bytes)?;
@@ -899,41 +1157,11 @@ fn read_p7x_bytes_from_archive(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn parse_block_map_hash_method(bm_bytes: &[u8]) -> Result<String> {
+fn read_appx_manifest_publisher_from_reader<R: Read + Seek>(reader: &mut R) -> Result<String> {
     use quick_xml::events::Event;
 
-    let mut reader = quick_xml::Reader::from_reader(bm_bytes);
-    let mut buf = Vec::new();
-    loop {
-        match reader
-            .read_event_into(&mut buf)
-            .context("Failed parsing AppxBlockMap.xml")?
-        {
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "BlockMap" => {
-                for attr in e.attributes() {
-                    let attr = attr.context("Malformed attribute in AppxBlockMap.xml BlockMap")?;
-                    if attr.key.local_name().as_ref() == "HashMethod" {
-                        let hash_method = attr
-                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                            .context("Failed decoding BlockMap/@HashMethod in AppxBlockMap.xml")?;
-                        return Ok(hash_method.into_owned());
-                    }
-                }
-                bail!("AppxBlockMap.xml BlockMap element is missing required HashMethod attribute");
-            }
-            Event::Eof => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    bail!("AppxBlockMap.xml is missing required BlockMap element")
-}
-
-fn read_appx_manifest_publisher(path: &Path) -> Result<String> {
-    use quick_xml::events::Event;
-
-    let f = File::open(path)?;
-    let mut zip = ZipArchive::new(f)?;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut zip = ZipArchive::new(reader)?;
     let mut entry = zip
         .by_name("AppxManifest.xml")
         .context("MSIX archive missing AppxManifest.xml")?;
@@ -1192,20 +1420,50 @@ mod tests {
   <Override PartName="/AppxManifest.xml" ContentType="application/vnd.ms-appx.manifest+xml" />
   <Override PartName="/AppxBlockMap.xml" ContentType="application/vnd.ms-appx.blockmap+xml" />
 </Types>"#;
-        let bm_xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<BlockMap xmlns="http://schemas.microsoft.com/appx/2010/blockmap" HashMethod="{blockmap_hash_method}"></BlockMap>"#
-        );
-
-        let alg = MsixDigestAlgorithm::Sha256;
+        let alg = MsixDigestAlgorithm::from_signer(signer);
+        let payload_bytes = b"hello-msix";
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+        // Measure exact LFH sizes for AppxManifest.xml and payload_1234.bin using a temporary ZIP.
+        let mut probe_buf = Cursor::new(Vec::<u8>::new());
+        {
+            let mut zw = ZipWriter::new(&mut probe_buf);
+            zw.start_file("AppxManifest.xml", opts)?;
+            zw.write_all(manifest_xml.as_bytes())?;
+            zw.start_file("payload_1234.bin", opts)?;
+            zw.write_all(payload_bytes)?;
+            zw.finish()?;
+        }
+        probe_buf.seek(SeekFrom::Start(0))?;
+        let mut probe_zip = ZipArchive::new(probe_buf)?;
+        let manifest_lfh = {
+            let e = probe_zip.by_name("AppxManifest.xml")?;
+            u32::try_from(e.data_start().unwrap() - e.header_start())?
+        };
+        let payload_lfh = {
+            let e = probe_zip.by_name("payload_1234.bin")?;
+            u32::try_from(e.data_start().unwrap() - e.header_start())?
+        };
+
+        let mut bm_builder =
+            crate::package::block_map::MsixBlockMapBuilder::new_with_algorithm(alg);
+        bm_builder.add_stored_entry(
+            Path::new("AppxManifest.xml"),
+            manifest_xml.as_bytes(),
+            manifest_lfh,
+        );
+        bm_builder.add_stored_entry(Path::new("payload_1234.bin"), payload_bytes, payload_lfh);
+        let mut bm_desc = bm_builder.finish();
+        bm_desc.hash_method = blockmap_hash_method.to_string();
+        let bm_xml = bm_desc.to_xml_string()?;
+
         let mut buf = Cursor::new(Vec::<u8>::new());
         {
             let mut zw = ZipWriter::new(&mut buf);
             zw.start_file("AppxManifest.xml", opts)?;
             zw.write_all(manifest_xml.as_bytes())?;
             zw.start_file("payload_1234.bin", opts)?;
-            zw.write_all(b"hello-msix")?;
+            zw.write_all(payload_bytes)?;
             zw.start_file("AppxBlockMap.xml", opts)?;
             zw.write_all(bm_xml.as_bytes())?;
             zw.start_file("[Content_Types].xml", opts)?;
@@ -1301,10 +1559,16 @@ mod tests {
             clock_skew: Duration::from_secs(60),
             require_publisher_match: true,
         };
-        let err = verify_msix_authenticity(&msix_path, &policy).unwrap_err();
+        let report = verify_msix_authenticity(&msix_path, &policy)?;
+        assert!(report.verified_integrity);
+        assert_eq!(report.trust_status, TrustStatus::Untrusted);
         assert!(
-            format!("{err:#}").contains("publisher mismatch"),
-            "unexpected error: {err:#}"
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("publisher mismatch")),
+            "expected publisher mismatch diagnostic, got: {:?}",
+            report.diagnostics
         );
         Ok(())
     }
@@ -1340,7 +1604,10 @@ mod tests {
             clock_skew: Duration::from_secs(60),
             require_publisher_match: true,
         };
-        assert!(verify_msix_authenticity(&msix_path, &policy).is_err());
+        let report = verify_msix_authenticity(&msix_path, &policy)?;
+        assert!(report.verified_integrity);
+        assert_eq!(report.trust_status, TrustStatus::Untrusted);
+        assert!(!report.diagnostics.is_empty());
         Ok(())
     }
 
@@ -1428,6 +1695,286 @@ mod tests {
             require_publisher_match: true,
         };
         assert!(verify_msix_authenticity(&msix_path, &policy).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_msix_authenticity_accepts_sha384_p384_blockmap() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let msix_path = dir.path().join("p384_sha384.msix");
+        let p384_kp = IdentityKeypair::test_ecdsa_p384_identity();
+        let publisher = "CN=CroRust Test P-384";
+
+        build_signed_fixture_msix(
+            &msix_path,
+            publisher,
+            MsixDigestAlgorithm::Sha384.hash_method_uri(),
+            &p384_kp,
+        )?;
+
+        let digests = verify_msix_integrity(&msix_path)?;
+        assert_eq!(digests.algorithm, MsixDigestAlgorithm::Sha384);
+
+        let fp = sha256_lower_hex(&p384_kp.certificate_chain_der()[0]);
+        let report =
+            verify_msix_authenticity(&msix_path, &TrustPolicy::PinnedFingerprints(vec![fp]))?;
+        assert!(report.verified_integrity);
+        assert_eq!(report.trust_status, TrustStatus::Trusted);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_msix_rejects_corrupted_block_hash_wrong_size_or_missing_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let signer = IdentityKeypair::debug_identity();
+        let publisher = "CN=CroRust Debug";
+
+        // 1. Corrupt <Block Hash="..."> and re-sign with valid AXBM/AXCD/AXPC.
+        let msix_bad_hash = dir.path().join("bad_hash.msix");
+        let manifest_xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"><Identity Name="CroRust.TestApp" Publisher="{publisher}" Version="1.0.0.0" ProcessorArchitecture="x64" /></Package>"#
+        );
+        let ct_xml = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml" /></Types>"#;
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let payload = b"hello-msix";
+
+        let mut probe = Cursor::new(Vec::<u8>::new());
+        {
+            let mut zw = ZipWriter::new(&mut probe);
+            zw.start_file("AppxManifest.xml", opts)?;
+            zw.write_all(manifest_xml.as_bytes())?;
+            zw.start_file("payload_1234.bin", opts)?;
+            zw.write_all(payload)?;
+            zw.finish()?;
+        }
+        probe.seek(SeekFrom::Start(0))?;
+        let mut pz = ZipArchive::new(probe)?;
+        let m_lfh = {
+            let e = pz.by_name("AppxManifest.xml")?;
+            u32::try_from(e.data_start().unwrap() - e.header_start())?
+        };
+        let p_lfh = {
+            let e = pz.by_name("payload_1234.bin")?;
+            u32::try_from(e.data_start().unwrap() - e.header_start())?
+        };
+
+        let alg = MsixDigestAlgorithm::Sha256;
+        let mut bm_builder =
+            crate::package::block_map::MsixBlockMapBuilder::new_with_algorithm(alg);
+        bm_builder.add_stored_entry(
+            Path::new("AppxManifest.xml"),
+            manifest_xml.as_bytes(),
+            m_lfh,
+        );
+        bm_builder.add_stored_entry(Path::new("payload_1234.bin"), payload, p_lfh);
+        let mut bm_desc = bm_builder.finish();
+        bm_desc.files[1].blocks[0].hash = BASE64_STANDARD.encode([0u8; 32]);
+        let bm_xml = bm_desc.to_xml_string()?;
+
+        let mut buf = Cursor::new(Vec::<u8>::new());
+        {
+            let mut zw = ZipWriter::new(&mut buf);
+            zw.start_file("AppxManifest.xml", opts)?;
+            zw.write_all(manifest_xml.as_bytes())?;
+            zw.start_file("payload_1234.bin", opts)?;
+            zw.write_all(payload)?;
+            zw.start_file("AppxBlockMap.xml", opts)?;
+            zw.write_all(bm_xml.as_bytes())?;
+            zw.start_file("[Content_Types].xml", opts)?;
+            zw.write_all(ct_xml.as_bytes())?;
+            zw.finish()?;
+        }
+        buf.seek(SeekFrom::Start(0))?;
+        let loc = crorust_common::CentralDirectoryLocator::new(&mut buf)?;
+        let raw_pre_sig = buf.into_inner();
+        let cd_start = loc.cd_start as usize;
+        let digests = AuthenticodeDigests {
+            algorithm: alg,
+            axci: None,
+            axbm: alg.hash_bytes(bm_xml.as_bytes()),
+            axct: alg.hash_bytes(ct_xml.as_bytes()),
+            axcd: alg.hash_bytes(&raw_pre_sig[cd_start..]),
+            axpc: alg.hash_bytes(&raw_pre_sig[..cd_start]),
+        };
+        let p7x = compute_authenticode_envelope(signer, &digests)?;
+        let mut out_cursor = Cursor::new(raw_pre_sig);
+        {
+            let mut zw = ZipWriter::new_append(&mut out_cursor)?;
+            zw.start_file("AppxSignature.p7x", opts)?;
+            zw.write_all(&p7x)?;
+            zw.finish()?;
+        }
+        std::fs::write(&msix_bad_hash, out_cursor.into_inner())?;
+        let err = verify_msix_integrity(&msix_bad_hash).unwrap_err();
+        assert!(format!("{err:#}").contains("hash mismatch"), "{err:#}");
+
+        // 2. Empty <BlockMap/> when payload_1234.bin is in ZIP -> Err (missing from AppxBlockMap.xml).
+        let msix_empty_bm = dir.path().join("empty_bm.msix");
+        let empty_bm = r#"<?xml version="1.0" encoding="UTF-8"?><BlockMap xmlns="http://schemas.microsoft.com/appx/2010/blockmap" HashMethod="http://www.w3.org/2001/04/xmlenc#sha256"></BlockMap>"#;
+        let mut buf2 = Cursor::new(Vec::<u8>::new());
+        {
+            let mut zw = ZipWriter::new(&mut buf2);
+            zw.start_file("AppxManifest.xml", opts)?;
+            zw.write_all(manifest_xml.as_bytes())?;
+            zw.start_file("payload_1234.bin", opts)?;
+            zw.write_all(payload)?;
+            zw.start_file("AppxBlockMap.xml", opts)?;
+            zw.write_all(empty_bm.as_bytes())?;
+            zw.start_file("[Content_Types].xml", opts)?;
+            zw.write_all(ct_xml.as_bytes())?;
+            zw.finish()?;
+        }
+        buf2.seek(SeekFrom::Start(0))?;
+        let loc2 = crorust_common::CentralDirectoryLocator::new(&mut buf2)?;
+        let raw2 = buf2.into_inner();
+        let cd2 = loc2.cd_start as usize;
+        let digests2 = AuthenticodeDigests {
+            algorithm: alg,
+            axci: None,
+            axbm: alg.hash_bytes(empty_bm.as_bytes()),
+            axct: alg.hash_bytes(ct_xml.as_bytes()),
+            axcd: alg.hash_bytes(&raw2[cd2..]),
+            axpc: alg.hash_bytes(&raw2[..cd2]),
+        };
+        let p7x2 = compute_authenticode_envelope(signer, &digests2)?;
+        let mut out2 = Cursor::new(raw2);
+        {
+            let mut zw = ZipWriter::new_append(&mut out2)?;
+            zw.start_file("AppxSignature.p7x", opts)?;
+            zw.write_all(&p7x2)?;
+            zw.finish()?;
+        }
+        std::fs::write(&msix_empty_bm, out2.into_inner())?;
+        let err2 = verify_msix_integrity(&msix_empty_bm).unwrap_err();
+        assert!(
+            format!("{err2:#}").contains("missing from AppxBlockMap.xml"),
+            "{err2:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_msix_rejects_out_of_order_lfh_after_signature() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let msix_path = dir.path().join("ooo_lfh.msix");
+        let signer = IdentityKeypair::debug_identity();
+        build_signed_fixture_msix(
+            &msix_path,
+            "CN=CroRust Debug",
+            MsixDigestAlgorithm::Sha256.hash_method_uri(),
+            signer,
+        )?;
+
+        // Point payload_1234.bin's CDH LFH offset to >= AppxSignature.p7x's LFH offset.
+        let mut raw = std::fs::read(&msix_path)?;
+        let mut cursor = Cursor::new(&raw);
+        let loc = crorust_common::CentralDirectoryLocator::new(&mut cursor)?;
+        let cd_start = loc.cd_start as usize;
+        let cd_end = cd_start + loc.cd_size as usize;
+        let needle = b"payload_1234.bin";
+        let name_pos = cd_start
+            + raw[cd_start..cd_end]
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .unwrap();
+        let cdh_start = name_pos - 46;
+        // Overwrite LFH offset (cdh_start + 42..46) with loc.cd_start as u32 (after AppxSignature.p7x).
+        raw[cdh_start + 42..cdh_start + 46].copy_from_slice(&(loc.cd_start as u32).to_le_bytes());
+        std::fs::write(&msix_path, &raw)?;
+
+        assert!(verify_msix_integrity(&msix_path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_msix_rejects_case_colliding_zip_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let msix_path = dir.path().join("case_collide.msix");
+        let signer = IdentityKeypair::debug_identity();
+        build_signed_fixture_msix(
+            &msix_path,
+            "CN=CroRust Debug",
+            MsixDigestAlgorithm::Sha256.hash_method_uri(),
+            signer,
+        )?;
+
+        // Rename `payload_1234.bin` (16 bytes) in CD to `appxmanifest.xml` (16 bytes, case-colliding).
+        let mut raw = std::fs::read(&msix_path)?;
+        let mut cursor = Cursor::new(&raw);
+        let loc = crorust_common::CentralDirectoryLocator::new(&mut cursor)?;
+        let cd_start = loc.cd_start as usize;
+        let cd_end = cd_start + loc.cd_size as usize;
+        let needle = b"payload_1234.bin";
+        let rel_idx = raw[cd_start..cd_end]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap();
+        raw[cd_start + rel_idx..cd_start + rel_idx + needle.len()]
+            .copy_from_slice(b"appxmanifest.xml");
+        std::fs::write(&msix_path, &raw)?;
+
+        let err = verify_msix_integrity(&msix_path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("duplicate ZIP entry"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_msix_rejects_unauthenticated_code_integrity_cat() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let msix_path = dir.path().join("unauth_ci.msix");
+        let signer = IdentityKeypair::debug_identity();
+        let publisher = "CN=CroRust Debug";
+        let manifest_xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?><Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"><Identity Name="CroRust.TestApp" Publisher="{publisher}" Version="1.0.0.0" ProcessorArchitecture="x64" /></Package>"#
+        );
+        let ct_xml = r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml" /></Types>"#;
+        let bm_xml = r#"<?xml version="1.0" encoding="UTF-8"?><BlockMap xmlns="http://schemas.microsoft.com/appx/2010/blockmap" HashMethod="http://www.w3.org/2001/04/xmlenc#sha256"></BlockMap>"#;
+
+        let alg = MsixDigestAlgorithm::Sha256;
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let mut buf = Cursor::new(Vec::<u8>::new());
+        {
+            let mut zw = ZipWriter::new(&mut buf);
+            zw.start_file("AppxManifest.xml", opts)?;
+            zw.write_all(manifest_xml.as_bytes())?;
+            zw.start_file("AppxMetadata/CodeIntegrity.cat", opts)?;
+            zw.write_all(b"unauthenticated-cat")?;
+            zw.start_file("AppxBlockMap.xml", opts)?;
+            zw.write_all(bm_xml.as_bytes())?;
+            zw.start_file("[Content_Types].xml", opts)?;
+            zw.write_all(ct_xml.as_bytes())?;
+            zw.finish()?;
+        }
+        buf.seek(SeekFrom::Start(0))?;
+        let loc = crorust_common::CentralDirectoryLocator::new(&mut buf)?;
+        let raw_pre_sig = buf.into_inner();
+        let cd_start = loc.cd_start as usize;
+        let digests = AuthenticodeDigests {
+            algorithm: alg,
+            axci: None, // Omit AXCI even though CodeIntegrity.cat is in the ZIP!
+            axbm: alg.hash_bytes(bm_xml.as_bytes()),
+            axct: alg.hash_bytes(ct_xml.as_bytes()),
+            axcd: alg.hash_bytes(&raw_pre_sig[cd_start..]),
+            axpc: alg.hash_bytes(&raw_pre_sig[..cd_start]),
+        };
+        let p7x = compute_authenticode_envelope(signer, &digests)?;
+        let mut out_cursor = Cursor::new(raw_pre_sig);
+        {
+            let mut zw = ZipWriter::new_append(&mut out_cursor)?;
+            zw.start_file("AppxSignature.p7x", opts)?;
+            zw.write_all(&p7x)?;
+            zw.finish()?;
+        }
+        std::fs::write(&msix_path, out_cursor.into_inner())?;
+
+        let err = verify_msix_integrity(&msix_path).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unauthenticated AppxMetadata/CodeIntegrity.cat"),
+            "{err:#}"
+        );
         Ok(())
     }
 }

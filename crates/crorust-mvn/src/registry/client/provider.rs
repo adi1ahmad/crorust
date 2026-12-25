@@ -9,6 +9,18 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::str::FromStr;
 
+fn parse_gradle_reject_range(raw: &str) -> Result<Range<SemverVersion>> {
+    let trimmed = raw.trim();
+    if trimmed == "+" {
+        return Ok(Range::any());
+    }
+    if trimmed.starts_with('[') || trimmed.starts_with('(') || trimmed.starts_with(']') {
+        return crate::interval::parse_version_constraint(trimmed);
+    }
+    let v = SemverVersion::from_str(trimmed)?;
+    Ok(Range::exact(v))
+}
+
 /// Inserts `(pkg, range)` into `deps`, intersecting with any existing range for `pkg` instead of
 /// silently overwriting earlier constraints when duplicate coordinates appear in a POM or manifest.
 pub(super) fn insert_or_intersect_dep<P: Eq + std::hash::Hash>(
@@ -410,7 +422,7 @@ impl<D: Download> DependencyProvider<SolverPackage, SemverVersion>
                 continue;
             }
 
-            let range = match dep.range() {
+            let mut range = match dep.range() {
                 Ok(r) => r,
                 Err(err) => {
                     tracing::warn!(
@@ -420,6 +432,19 @@ impl<D: Download> DependencyProvider<SolverPackage, SemverVersion>
                     continue;
                 }
             };
+            for rej in &dep.rejects {
+                match parse_gradle_reject_range(rej) {
+                    Ok(rejected) => {
+                        range = range.intersection(&rejected.negate());
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Ignoring unparseable Gradle reject `{rej}` on {:?}: {err}",
+                            child_coord
+                        );
+                    }
+                }
+            }
 
             let mut next_exclusions = inherited_exclusions.to_vec();
             for ex in dep.exclusions() {
@@ -429,109 +454,6 @@ impl<D: Download> DependencyProvider<SolverPackage, SemverVersion>
             }
             let child_pkg = SolverPackage::for_child(child_coord, next_exclusions);
             insert_or_intersect_dep(&mut deps, child_pkg, range);
-        }
-
-        Ok(Dependencies::Known(deps))
-    }
-}
-
-impl<D: Download> DependencyProvider<MavenCoordinates, SemverVersion> for RepositoryClient<D> {
-    fn choose_package_version<T: Borrow<MavenCoordinates>, U: Borrow<Range<SemverVersion>>>(
-        &self,
-        potential_packages: impl Iterator<Item = (T, U)>,
-    ) -> Result<(T, Option<SemverVersion>), Box<dyn Error>> {
-        let collected: Vec<(T, U)> = potential_packages.collect();
-
-        // Concurrently prefetch any missing metadata descriptors for candidates
-        let missing_candidates: Vec<&MavenCoordinates> = collected
-            .iter()
-            .map(|(pkg, _)| pkg.borrow())
-            .filter(|pkg| {
-                !self.pinned_dependencies.keys().any(|(c, _)| c == *pkg)
-                    && self
-                        .safe_cache_path(&pkg.file_name())
-                        .map(|p| !p.exists())
-                        .unwrap_or(false)
-            })
-            .collect();
-
-        if missing_candidates.len() > 1 {
-            use rayon::prelude::*;
-            missing_candidates.par_iter().for_each(|pkg| {
-                let _ = self.metadata(pkg);
-            });
-        }
-
-        let mut best_selection: Option<(_, Vec<_>)> = None;
-        for (pkg, range) in collected {
-            let available = self.versions(pkg.borrow(), range.borrow())?;
-            if let Some((_, ref prior)) = best_selection {
-                if prior.len() < available.len() {
-                    continue;
-                }
-            }
-            let can_short_circuit = available.len() < 2;
-            best_selection = Some((pkg, available));
-            if can_short_circuit {
-                break;
-            }
-        }
-
-        let (chosen_pkg, version_list) = best_selection
-            .ok_or_else(|| anyhow::anyhow!("No packages provided in candidate iteration"))?;
-        let primary_version = version_list.into_iter().next();
-        Ok((chosen_pkg, primary_version))
-    }
-
-    fn get_dependencies(
-        &self,
-        package: &MavenCoordinates,
-        version: &SemverVersion,
-    ) -> Result<Dependencies<MavenCoordinates, SemverVersion>, Box<dyn Error>> {
-        if let Some(pinned) = self
-            .pinned_dependencies
-            .get(&(package.clone(), version.clone()))
-        {
-            return Ok(pinned.clone());
-        }
-
-        let eff_pom = match self.resolve_effective_pom(RemoteArtifactRef::new(package, version), 0)
-        {
-            Ok(p) => p,
-            Err(err) => {
-                if !is_not_found_error(&err) {
-                    return Err(err.into());
-                }
-                tracing::warn!("POM descriptor not found for {package} {version}: {err}");
-                return Ok(Dependencies::Known(Default::default()));
-            }
-        };
-
-        let mut deps: pubgrub::solver::DependencyConstraints<MavenCoordinates, SemverVersion> =
-            Default::default();
-        for dep in &eff_pom.dependencies {
-            // Transitive Maven scope rules: only Compile and Runtime propagate transitively
-            if !matches!(
-                dep.effective_scope(),
-                DependencyScopeKind::Compile | DependencyScopeKind::Runtime
-            ) {
-                continue;
-            }
-            let coord = dep.package();
-            if coord == *package {
-                continue;
-            }
-            // Pure global root exclusions: safe for PubGrub memoization because
-            // `self.root_exclusions` is immutable throughout the solve.
-            if self.root_exclusions.iter().any(|ex| ex.matches(&coord)) {
-                continue;
-            }
-            match dep.range() {
-                Ok(r) => insert_or_intersect_dep(&mut deps, coord, r),
-                Err(err) => {
-                    tracing::warn!("Skipping dependency {:?} with invalid range: {err}", coord);
-                }
-            }
         }
 
         Ok(Dependencies::Known(deps))

@@ -137,7 +137,7 @@ pub fn build_timestamp_request(digest_oid: &[u32], digest: &[u8], nonce: u64) ->
 /// request nonce, and the self-consistency of the embedded CMS `SignedData` signature (verified
 /// against the certificate carried in the token itself). It does **not** validate a trusted TSA
 /// root chain, the `id-kp-timeStamping` Extended Key Usage, or `genTime` bounds; those
-/// authenticity checks are deferred to `v0.0.4`.
+/// authenticity checks are enforced via `verify_tsa_token(&token_der, &expected_digest, expected_nonce, &trust_policy)`.
 pub fn parse_and_verify_timestamp_response(
     resp_der: &[u8],
     expected_digest: &[u8],
@@ -177,7 +177,7 @@ pub fn parse_and_verify_timestamp_response(
     // detached_data = None because TSTInfo is carried inline. Legacy RSA+SHA-1 is permitted
     // here because Apple's production TSA (timestamp.apple.com) signs TimeStampToken
     // SignerInfo with SHA-1 + rsaEncryption even when TSTInfo.messageImprint uses SHA-256.
-    // X.509 chain/EKU/genTime trust enforcement is deferred to v0.0.4.
+    // Enforced via verify_tsa_token(&token_der, &expected_digest, expected_nonce, &trust_policy).
     crate::crypto::cms::verify_cms_signed_data_allow_legacy_sha1(tst_content_info_tlv, None)
         .context("TimeStampToken CMS signature verification failed")?;
 
@@ -357,7 +357,35 @@ fn verify_tst_info_inner(
                 3 // nonce
             }
             0xA0 => 4, // tsa
-            0xA1 => 5, // extensions
+            0xA1 => {
+                // RFC 3161 §2.4.2: TSTInfo.extensions [1] IMPLICIT Extensions (SEQUENCE OF Extension)
+                let mut exts_body = strip_der_tlv_header(tlv)?;
+                while !exts_body.is_empty() {
+                    let (ext_tlv, next_ext) = split_next_der_tlv(exts_body)?;
+                    exts_body = next_ext;
+                    anyhow::ensure!(
+                        ext_tlv.first() == Some(&0x30),
+                        "TSTInfo Extension must be SEQUENCE (0x30)"
+                    );
+                    let ext_body = strip_der_tlv_header(ext_tlv)?;
+                    let (oid_tlv, ext_rest) = split_next_der_tlv(ext_body)?;
+                    if let Some((second_tlv, _)) = (!ext_rest.is_empty())
+                        .then(|| split_next_der_tlv(ext_rest))
+                        .transpose()?
+                    {
+                        if second_tlv.first() == Some(&0x01) {
+                            let bool_val = strip_der_tlv_header(second_tlv)?;
+                            if bool_val == [0xFF] {
+                                bail!(
+                                    "Unsupported critical TSTInfo extension (OID TLV {:02x?})",
+                                    oid_tlv
+                                );
+                            }
+                        }
+                    }
+                }
+                5 // extensions
+            }
             other => bail!("Unexpected tag 0x{other:02x} in TSTInfo optional fields"),
         };
         anyhow::ensure!(
@@ -445,7 +473,7 @@ pub fn verify_tsa_token(
                 .filter(|c| c.as_slice() != verified_cms.cert_der.as_slice())
                 .cloned()
                 .collect();
-            verify_x509_chain(
+            let chain_ok = verify_x509_chain(
                 &verified_cms.cert_der,
                 &intermediates,
                 roots_pem,
@@ -453,8 +481,14 @@ pub fn verify_tsa_token(
                 *check_time,
                 *clock_skew,
                 true,
-            )?;
-            true
+            );
+            match chain_ok {
+                Ok(_) => true,
+                Err(err) => {
+                    tracing::debug!("TSA X.509 trust chain verification failed: {err:#}");
+                    false
+                }
+            }
         }
         TrustPolicy::PinnedFingerprints(fps) => {
             let leaf_fp = hex::encode(Sha256::digest(&verified_cms.cert_der));
@@ -475,10 +509,22 @@ fn verify_ess_signing_cert_binding(signed_attrs_der: &[u8], cert_der: &[u8]) -> 
     let v2_vals = extract_signed_attr_values(signed_attrs_der, OID_ESS_SIGNING_CERT_V2)?;
     if let Some(sc_v2_tlv) = v2_vals.first() {
         // SigningCertificateV2 ::= SEQUENCE { certs SEQUENCE OF ESSCertIDv2, ... }
+        anyhow::ensure!(
+            sc_v2_tlv.first() == Some(&0x30),
+            "SigningCertificateV2 must be SEQUENCE"
+        );
         let sc_body = strip_der_tlv_header(sc_v2_tlv)?;
         let (certs_seq_tlv, _) = split_next_der_tlv(sc_body)?;
+        anyhow::ensure!(
+            certs_seq_tlv.first() == Some(&0x30),
+            "SigningCertificateV2.certs must be SEQUENCE"
+        );
         let certs_body = strip_der_tlv_header(certs_seq_tlv)?;
         let (ess_id_tlv, _) = split_next_der_tlv(certs_body)?;
+        anyhow::ensure!(
+            ess_id_tlv.first() == Some(&0x30),
+            "ESSCertIDv2 must be SEQUENCE"
+        );
         let ess_id_body = strip_der_tlv_header(ess_id_tlv)?;
         let (first_tlv, rest) = split_next_der_tlv(ess_id_body)?;
         let (hash_oid, cert_hash_tlv) = if first_tlv.first() == Some(&0x30) {
@@ -514,10 +560,22 @@ fn verify_ess_signing_cert_binding(signed_attrs_der: &[u8], cert_der: &[u8]) -> 
     let v1_vals = extract_signed_attr_values(signed_attrs_der, OID_ESS_SIGNING_CERT)?;
     if let Some(sc_v1_tlv) = v1_vals.first() {
         // SigningCertificate ::= SEQUENCE { certs SEQUENCE OF ESSCertID, ... }
+        anyhow::ensure!(
+            sc_v1_tlv.first() == Some(&0x30),
+            "SigningCertificate must be SEQUENCE"
+        );
         let sc_body = strip_der_tlv_header(sc_v1_tlv)?;
         let (certs_seq_tlv, _) = split_next_der_tlv(sc_body)?;
+        anyhow::ensure!(
+            certs_seq_tlv.first() == Some(&0x30),
+            "SigningCertificate.certs must be SEQUENCE"
+        );
         let certs_body = strip_der_tlv_header(certs_seq_tlv)?;
         let (ess_id_tlv, _) = split_next_der_tlv(certs_body)?;
+        anyhow::ensure!(
+            ess_id_tlv.first() == Some(&0x30),
+            "ESSCertID must be SEQUENCE"
+        );
         let ess_id_body = strip_der_tlv_header(ess_id_tlv)?;
         let (cert_hash_tlv, _) = split_next_der_tlv(ess_id_body)?;
         anyhow::ensure!(
@@ -1049,6 +1107,34 @@ mod tests {
         .build_der_with_extras(None, &[valid_ess], &[])?;
         assert!(verify_tsa_token(&oob_token, sig_bytes, Some(nonce), &policy).is_err());
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_tsa_critical_a1_extension_rejected() -> Result<()> {
+        let sig_bytes = b"sig-payload";
+        let digest = Sha256::digest(sig_bytes).to_vec();
+        let mut tst_body = Vec::new();
+        tst_body.extend_from_slice(&[0x02, 0x01, 0x01]);
+        tst_body.extend_from_slice(&encode_oid_der(&[1, 2, 3, 4])?);
+        let hash_alg = encode_der_tlv(0x30, &encode_oid_der(OID_SHA256)?);
+        let hashed_msg = encode_der_tlv(0x04, &digest);
+        tst_body.extend_from_slice(&encode_der_tlv(0x30, &[hash_alg, hashed_msg].concat()));
+        tst_body.extend_from_slice(&[0x02, 0x01, 0x2A]);
+        tst_body.extend_from_slice(&encode_der_tlv(0x18, b"20250601000000Z"));
+        // Critical extension inside [1] EXPLICIT/IMPLICIT 0xA1
+        let ext = encode_der_tlv(
+            0x30,
+            &[
+                encode_oid_der(&[1, 2, 3, 99])?,
+                vec![0x01, 0x01, 0xFF],
+                encode_der_tlv(0x04, &[0x05, 0x00]),
+            ]
+            .concat(),
+        );
+        tst_body.extend_from_slice(&encode_der_tlv(0xA1, &ext));
+        let tst = encode_der_tlv(0x30, &tst_body);
+        assert!(verify_tst_info_inner(&tst, None, Some(sig_bytes), None).is_err());
         Ok(())
     }
 }

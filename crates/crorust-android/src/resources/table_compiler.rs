@@ -188,7 +188,10 @@ fn allocate_entry_slot(
             return idx;
         }
     }
-    let idx = max_entry_idx.map_or(0, |m| m + 1);
+    let mut idx = max_entry_idx.map_or(0, |m| m + 1);
+    while entry_map.contains_key(&idx) {
+        idx += 1;
+    }
     *max_entry_idx = Some(idx);
     name_to_entry_idx.insert(name.to_string(), idx);
     entry_map.insert(idx, (name.to_string(), BTreeMap::new()));
@@ -244,6 +247,20 @@ pub fn compile_resources(
             }
         }
         if let Some(ref ir) = sym.table_ir {
+            for ((res_type, _), &pin_id) in &ir.public_pins {
+                let tid = ((pin_id >> 16) & 0xff) as u8;
+                if tid > 0 && !name_to_type_id.contains_key(res_type) {
+                    if let Some(existing_type) = type_id_to_name.get(&tid) {
+                        anyhow::ensure!(
+                            existing_type == res_type,
+                            "Conflicting <public> type ID 0x{tid:02x}: `{existing_type}` vs `{res_type}`"
+                        );
+                    } else {
+                        type_id_to_name.insert(tid, res_type.clone());
+                        name_to_type_id.insert(res_type.clone(), tid);
+                    }
+                }
+            }
             for res_type in ir.entries.keys() {
                 if !name_to_type_id.contains_key(res_type) {
                     let next_tid = type_id_to_name.keys().copied().max().unwrap_or(0) + 1;
@@ -386,7 +403,8 @@ pub fn compile_resources(
         let mut name_to_entry_idx: BTreeMap<String, usize> = BTreeMap::new();
         let mut max_entry_idx: Option<usize> = None;
 
-        // 1. Seed exact entry indices from `symbols.id_map` first so ARSC IDs match `R.class`.
+        // 1. Seed exact entry indices from `symbols.id_map` and `ir.public_pins` first so
+        //    pinned/R.class IDs never collide with sequential allocation.
         if let Some(sym) = symbols {
             for ((res_type, name), &id) in &sym.id_map {
                 if res_type == type_name {
@@ -396,6 +414,24 @@ pub fn compile_resources(
                     entry_map
                         .entry(entry_idx)
                         .or_insert_with(|| (name.clone(), BTreeMap::new()));
+                }
+            }
+            if let Some(ref ir) = sym.table_ir {
+                for ((res_type, name), &pin_id) in &ir.public_pins {
+                    if res_type == type_name && ((pin_id >> 16) & 0xff) as u8 == type_id {
+                        let entry_idx = (pin_id & 0xffff) as usize;
+                        if let Some((existing_name, _)) = entry_map.get(&entry_idx) {
+                            anyhow::ensure!(
+                                existing_name == name || existing_name == &name.replace('.', "_"),
+                                "Conflicting <public> ID 0x{pin_id:08x} in `{type_name}`: `{existing_name}` vs `{name}`"
+                            );
+                        }
+                        max_entry_idx = Some(max_entry_idx.map_or(entry_idx, |m| m.max(entry_idx)));
+                        name_to_entry_idx.entry(name.clone()).or_insert(entry_idx);
+                        entry_map
+                            .entry(entry_idx)
+                            .or_insert_with(|| (name.clone(), BTreeMap::new()));
+                    }
                 }
             }
         }

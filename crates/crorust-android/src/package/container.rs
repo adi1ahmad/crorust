@@ -31,6 +31,21 @@ pub struct AndroidPackageSpec<'a> {
 
 pub use crorust_common::PackageOutputDescriptor;
 
+pub(crate) fn validate_single_path_segment(segment: &str, label: &str) -> Result<()> {
+    anyhow::ensure!(
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && !segment.contains(['/', '\\', '\0']),
+        "Invalid {label} `{segment}`: must be a single path segment without separators or traversal"
+    );
+    let mut comps = Path::new(segment).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => anyhow::bail!("Invalid {label} `{segment}`: must be a single normal path component"),
+    }
+}
+
 pub fn assemble_android_package(spec: &AndroidPackageSpec) -> Result<PackageOutputDescriptor> {
     let mut table = crate::resources::ResourceCatalogTable::default();
     let compiled_arsc = if let Some(catalog) = spec.resource_catalog {
@@ -49,7 +64,7 @@ pub fn assemble_android_package(spec: &AndroidPackageSpec) -> Result<PackageOutp
         None
     };
 
-    let xml = quick_xml::se::to_string(spec.manifest)?;
+    let xml = spec.manifest.to_xml_string()?;
     let manifest_chunk =
         crate::manifest::compile_xml_with_symbols(&xml, &table, spec.resource_catalog)
             .context("failed to compile AndroidManifest.xml into binary AXML")?;
@@ -58,6 +73,7 @@ pub fn assemble_android_package(spec: &AndroidPackageSpec) -> Result<PackageOutp
 
     let parent_dir = spec.output_path.parent().unwrap_or_else(|| Path::new("."));
     let intermediate_path = crorust_common::unique_temp_path(parent_dir, ".apk-unsealed");
+    let mut intermediate_guard = crorust_common::TempPathGuard::new(intermediate_path.clone());
     {
         let mut sink =
             AlignedArchiveSink::create_target(&intermediate_path).with_context(|| {
@@ -90,6 +106,8 @@ pub fn assemble_android_package(spec: &AndroidPackageSpec) -> Result<PackageOutp
         }
 
         for lib in spec.native_libraries {
+            validate_single_path_segment(&lib.abi, "native library ABI")?;
+            validate_single_path_segment(&lib.filename, "native library filename")?;
             let entry_name = format!("lib/{}/{}", lib.abi, lib.filename);
             sink.write_entry(
                 &entry_name,
@@ -113,6 +131,7 @@ pub fn assemble_android_package(spec: &AndroidPackageSpec) -> Result<PackageOutp
     let sealed_path = spec.output_path;
     crorust_common::atomic_replace_file(&intermediate_path, sealed_path)
         .context("failed to move signed archive to output destination")?;
+    intermediate_guard.disarm();
 
     let (sha256_hex, file_size_bytes) = crorust_common::hash_file_streaming(sealed_path)
         .with_context(|| {

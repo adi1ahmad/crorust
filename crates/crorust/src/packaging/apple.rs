@@ -174,6 +174,13 @@ impl PlatformPackager for MacosPackager {
                 None
             };
 
+            let entitlements = env
+                .manifest_config()
+                .macos_platform_config()
+                .entitlements
+                .as_ref()
+                .and_then(|e| e.to_plist_value());
+
             let (app_dir, app_desc) = if decision == IncrementalDecision::FullRebuild {
                 let icon_cache_dir = env.icon_cache_dir();
                 let metadata = env.manifest_config().macos_platform_config().info.clone();
@@ -193,6 +200,7 @@ impl PlatformPackager for MacosPackager {
                     icon_cache_dir: Some(&icon_cache_dir),
                     provisioning_profile_bytes: None,
                     extra_resources: &[],
+                    entitlements,
                 };
                 let mut forward = tsa_transport.as_mut().map(|cb| move |req: &[u8]| cb(req));
                 let desc = assemble_darwin_package_with_options(
@@ -215,6 +223,9 @@ impl PlatformPackager for MacosPackager {
                     app.register_existing_icon();
                 }
                 app.set_development_signing(is_development);
+                if let Some(ent) = entitlements {
+                    app.set_entitlements(ent);
+                }
                 app.stage_executable_binary(&main)?;
                 if let Some(lib) = cdylib {
                     app.stage_library(&lib)?;
@@ -416,12 +427,13 @@ impl PlatformPackager for IosPackager {
         let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
         let app_out = arch_dir.join(format!("{}.app", env.app_name()));
         let prev_stamp = PackagingStamp::load(&stamp_path);
+        let pkg_root = env.cargo_session().package_root_path();
         let asset_roots: Vec<PathBuf> = env
             .manifest_config()
             .ios_platform_config()
             .assets_car
             .iter()
-            .cloned()
+            .map(|p| if p.is_absolute() { p.clone() } else { pkg_root.join(p) })
             .collect();
         let current_stamp = PackagingStamp::compute_incremental(
             &ctx.config_bytes,
@@ -476,6 +488,13 @@ impl PlatformPackager for IosPackager {
                 None
             };
 
+            let entitlements = env
+                .manifest_config()
+                .macos_platform_config()
+                .entitlements
+                .as_ref()
+                .and_then(|e| e.to_plist_value());
+
             let (app_dir, app_desc) = if decision == IncrementalDecision::FullRebuild {
                 let icon_cache_dir = env.icon_cache_dir();
                 let metadata = env.manifest_config().ios_platform_config().info.clone();
@@ -503,6 +522,7 @@ impl PlatformPackager for IosPackager {
                     icon_cache_dir: Some(&icon_cache_dir),
                     provisioning_profile_bytes: env.build_target().apple_provisioning_profile(),
                     extra_resources: &extra_resources,
+                    entitlements: None,
                 };
                 let mut forward = tsa_transport.as_mut().map(|cb| move |req: &[u8]| cb(req));
                 let desc = assemble_darwin_package_with_options(
@@ -525,6 +545,9 @@ impl PlatformPackager for IosPackager {
                     app.register_existing_icon();
                 }
                 app.set_development_signing(is_development);
+                if let Some(ent) = entitlements {
+                    app.set_entitlements(ent);
+                }
                 app.stage_executable_binary(&main)?;
                 if let Some(provisioning_profile) = env.build_target().apple_provisioning_profile()
                 {

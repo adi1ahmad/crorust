@@ -117,3 +117,13 @@ Schemes v2 (`0x7109871a`), v3 (`0xf05368c0`), and v3.1 (`0x1b93ad61`, `POR_ATTR_
 
 ### Merkle Tree Hashing with Rayon
 To minimize signing latency on multi-gigabyte games or media applications, `crorust-android` splits Section 1, Section 3, and Section 4 into 1MB chunks. Parallel Rayon worker threads compute SHA-256 digests of each chunk concurrently. The leaf hashes are concatenated and hashed into a final root digest, which is signed by the developer's private key.
+
+---
+
+## 5. Module Layout & `R$styleable` Responsibility
+
+- `manifest/`: `manifest_dom.rs` (`AndroidXmlManifestDescriptor`, `visit_dom`, `to_xml_string`), `merger.rs` (`merge_manifests`, `merge_manifest_xml_str`), `axml_encoder.rs`, `typed_values.rs`.
+- `protocol/`: `chunks.rs`, `chunk_stream.rs`, `string_pool.rs` (`StringPoolBuilder`).
+- `resources/`: `values_parser.rs` (`ResourceTableIr`, `<public>` ID pins, `clean_android_string`), `table_compiler.rs`, `xml_resource_compiler.rs`, `nine_patch.rs`, `config_qualifier.rs`, `symbol_catalog.rs`, `attribute_index.rs`. Note: `ResourceTableIr::styleables` collects `<declare-styleable>` metadata without allocating a `0x7f` runtime `TypeId` (matching AOSP `aapt2`), while `R$styleable` Java/bytecode arrays are emitted by `crates/crorust`'s `RClassGenerator`.
+- `package/`: `container.rs`, `apk_container.rs`, `boundary_align.rs`, `jar_sign.rs`, `lineage.rs`, `authenticity/` (`mod.rs`, `merkle.rs`, `v2_v3_codec.rs`, `verify.rs`).
+- `aab/`: `mod.rs`, `proto.rs`, `sign.rs`.

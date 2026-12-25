@@ -4,12 +4,14 @@ mod merge;
 mod platforms;
 mod toolchain;
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use android::{
     AndroidActivityConfig, AndroidDebugIdentityConfig, AndroidGameActivityConfig,
     AndroidPlatformConfig, AndroidSdkLevels, AndroidSigningConfig, AndroidSigningSchemeConfig,
     GradleConfig, RepositoryEntry, DEFAULT_ANDROID_COMPILE_SDK, DEFAULT_ANDROID_MIN_SDK,
     DEFAULT_ANDROID_TARGET_SDK,
 };
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use platforms::{
     ContainerEntryAlignment, IosPlatformConfig, LinuxLibcVariant, LinuxPlatformConfig,
     MacosEntitlementsConfig, MacosPlatformConfig, PackagingAssetMapping, SquashfsBackend,

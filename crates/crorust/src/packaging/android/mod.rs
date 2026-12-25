@@ -3,10 +3,11 @@ mod bytecode;
 mod native_libs;
 mod stamp;
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use assemble::resolve_apk_default_theme;
 pub(crate) use stamp::compute_android_bytecode_stamp;
 
-use super::{PackagingContext, PackagingOutput, PlatformPackager};
+use super::{Deliverable, DeliverableKind, PackagingContext, PackagingOutput, PlatformPackager};
 use crate::core::env::SessionExecutionContext;
 use crate::core::target::{PackageFormat, TargetPlatform};
 use crate::packaging_cache::{IncrementalDecision, PackagingStamp};
@@ -99,7 +100,9 @@ impl PlatformPackager for AndroidPackager {
 
         if env.build_target().is_android_gradle_enabled() {
             assemble::assemble_via_gradle(env, ctx, libraries, &out)?;
-            return Ok(PackagingOutput::single(out));
+            let deliverable =
+                Deliverable::from_path(out.clone(), DeliverableKind::PrimaryPackage, true);
+            return Ok(PackagingOutput::single(out).with_deliverable(deliverable));
         }
 
         let stamp_path = ctx.platform_dir.join(PackagingStamp::FILE_NAME);
@@ -128,7 +131,8 @@ impl PlatformPackager for AndroidPackager {
             }
         }
 
-        Ok(PackagingOutput::single(out))
+        let deliverable = Deliverable::from_path(out.clone(), DeliverableKind::PrimaryPackage, true);
+        Ok(PackagingOutput::single(out).with_deliverable(deliverable))
     }
 
     fn verify(&self, artifact: &Path) -> Result<()> {

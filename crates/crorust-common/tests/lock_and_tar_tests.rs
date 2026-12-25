@@ -236,3 +236,80 @@ fn test_ingest_directory_recursive_with_opts_rejects_escaping_symlink() {
         "expected ArchiveSecurityError, got: {err:#}"
     );
 }
+
+fn build_tar_with_raw_hardlink(entry_path: &str, raw_target: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut out);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Link);
+        header.set_size(0);
+        header.set_mode(0o644);
+        let raw = header.as_gnu_mut().unwrap();
+        let name_b = entry_path.as_bytes();
+        raw.name[..name_b.len()].copy_from_slice(name_b);
+        raw.name[name_b.len()] = 0;
+        let link_b = raw_target.as_bytes();
+        raw.linkname[..link_b.len()].copy_from_slice(link_b);
+        raw.linkname[link_b.len()] = 0;
+        header.set_cksum();
+        builder.append(&header, std::io::empty()).unwrap();
+        builder.finish().unwrap();
+    }
+    out
+}
+
+#[test]
+fn test_tar_strip_rejects_leading_parent_and_root_and_handles_dot_prefix() {
+    use crorust_common::tar_archive::unpack_tar_reader_with_strip;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. `../evil.txt` with strip=1 must be rejected BEFORE stripping
+    let parent_tar = build_tar_with_raw_header("../evil.txt", b"escape", 0o644);
+    let err = unpack_tar_reader_with_strip(
+        Cursor::new(&parent_tar),
+        &tmp.path().join("out_parent"),
+        1,
+        ExtractionPolicy::default(),
+    )
+    .expect_err("../evil.txt with strip=1 must fail");
+    assert!(is_archive_security_error(&err), "got: {err:#}");
+
+    // 2. `/etc/passwd` with strip=1 must be rejected BEFORE stripping
+    let abs_tar = build_tar_with_raw_header("/etc/passwd", b"escape", 0o644);
+    let err = unpack_tar_reader_with_strip(
+        Cursor::new(&abs_tar),
+        &tmp.path().join("out_abs"),
+        1,
+        ExtractionPolicy::default(),
+    )
+    .expect_err("/etc/passwd with strip=1 must fail");
+    assert!(is_archive_security_error(&err), "got: {err:#}");
+
+    // 3. Hardlink target `../evil.txt` with strip=1 must be rejected BEFORE stripping
+    let hl_tar = build_tar_with_raw_hardlink("root/link.txt", "../evil.txt");
+    let err = unpack_tar_reader_with_strip(
+        Cursor::new(&hl_tar),
+        &tmp.path().join("out_hl"),
+        1,
+        ExtractionPolicy::default(),
+    )
+    .expect_err("hardlink ../evil.txt with strip=1 must fail");
+    assert!(is_archive_security_error(&err), "got: {err:#}");
+
+    // 4. `./root_dir/sub/hello.txt` with strip=1 must normalize `./` first and extract `sub/hello.txt`
+    let dot_tar = build_tar_with_raw_header("./root_dir/sub/hello.txt", b"hello-tar", 0o644);
+    let dot_out = tmp.path().join("out_dot");
+    unpack_tar_reader_with_strip(
+        Cursor::new(&dot_tar),
+        &dot_out,
+        1,
+        ExtractionPolicy::default(),
+    )
+    .expect("./root_dir/sub/hello.txt with strip=1 must succeed");
+    assert_eq!(
+        std::fs::read(dot_out.join("sub/hello.txt")).unwrap(),
+        b"hello-tar"
+    );
+}

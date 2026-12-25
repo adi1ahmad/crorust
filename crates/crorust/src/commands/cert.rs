@@ -241,7 +241,14 @@ pub fn generate_signing_certificate(
         .send()
         .context("Failed sending certificate signing request to App Store Connect")?;
     let status = resp.status();
-    let body = resp.text().unwrap_or_default();
+    let mut body_bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(resp, 1024 * 1024 + 1), &mut body_bytes)
+        .context("Failed reading App Store Connect response body")?;
+    anyhow::ensure!(
+        body_bytes.len() <= 1024 * 1024,
+        "App Store Connect POST /v1/certificates response exceeded 1 MiB limit"
+    );
+    let body = String::from_utf8_lossy(&body_bytes);
     anyhow::ensure!(
         status.is_success(),
         "App Store Connect POST /v1/certificates failed with HTTP {status}:\n{body}"
@@ -302,27 +309,30 @@ fn encode_pem_block(label: &str, der: &[u8]) -> String {
     out
 }
 
-fn decode_first_pem_block(pem_text: &str, required_label_substring: &str) -> Result<Vec<u8>> {
+fn decode_first_pem_block(
+    pem_text: &str,
+    required_label: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
     let mut in_block = false;
-    let mut b64 = String::new();
+    let mut b64 = Zeroizing::new(String::new());
+    let expected_begin = format!("-----BEGIN {required_label}-----");
+    let expected_end = format!("-----END {required_label}-----");
     for line in pem_text.lines() {
         let trimmed = line.trim();
         if !in_block {
-            if trimmed.starts_with("-----BEGIN ")
-                && trimmed.ends_with("-----")
-                && trimmed.contains(required_label_substring)
-            {
+            if trimmed == expected_begin {
                 in_block = true;
             }
-        } else if trimmed.starts_with("-----END ") {
-            return STANDARD
+        } else if trimmed == expected_end {
+            let decoded = STANDARD
                 .decode(b64.as_bytes())
-                .context("Invalid base64 inside PEM block");
+                .context("Invalid base64 inside PEM block")?;
+            return Ok(Zeroizing::new(decoded));
         } else {
             b64.push_str(trimmed);
         }
     }
-    bail!("No PEM block matching '{required_label_substring}' found")
+    bail!("No PEM block matching '{required_label}' found")
 }
 
 fn format_unix_utc_iso8601(unix_secs: i64) -> String {

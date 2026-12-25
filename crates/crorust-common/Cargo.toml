@@ -25,7 +25,7 @@ default = ["archive", "crypto", "imaging", "elf", "lock"]
 archive = ["dep:zip", "dep:walkdir", "lock"]
 tar = ["archive", "dep:tar"]
 lock = ["dep:fd-lock"]
-crypto = ["dep:ring", "dep:p384", "dep:pem", "dep:rasn", "dep:rasn-pkix", "dep:rasn-cms", "dep:zeroize"]
+crypto = ["dep:ring", "dep:p384", "dep:pem", "dep:rasn", "dep:rasn-pkix", "dep:rasn-cms", "dep:zeroize", "dep:serde"]
 imaging = ["dep:image", "dep:rayon"]
 elf = []
 
@@ -35,7 +35,6 @@ crorust-path-policy.workspace = true
 dunce.workspace = true
 getrandom.workspace = true
 hex.workspace = true
-serde.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
@@ -50,6 +49,7 @@ rasn-cms = { workspace = true, optional = true }
 rasn-pkix = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
 walkdir = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }

@@ -54,7 +54,7 @@ pub(crate) fn compute_android_bytecode_stamp(
         &deps_for_stamp,
         r_symbols_text,
         min_sdk,
-        sdk_levels.target_sdk,
+        sdk_levels.compile_sdk,
         desugar_enabled,
         desugar_rules_hash,
         root_package,
@@ -129,6 +129,33 @@ mod tests {
         std::fs::write(&tauri_kt, "abstract class TauriActivity { val v = 2 }")?;
         let stamp2 = compute_android_bytecode_stamp(&env, "")?;
         assert_ne!(stamp1, stamp2);
+
+        // Changing compile_sdk must invalidate AndroidBytecodeStamp.
+        let s1 = AndroidBytecodeStamp::compute(
+            &[],
+            &[],
+            "",
+            23,
+            34,
+            false,
+            None,
+            "com.example.app",
+            "17",
+            "2.1.0",
+        )?;
+        let s2 = AndroidBytecodeStamp::compute(
+            &[],
+            &[],
+            "",
+            23,
+            35,
+            false,
+            None,
+            "com.example.app",
+            "17",
+            "2.1.0",
+        )?;
+        assert_ne!(s1, s2);
         Ok(())
     }
 }

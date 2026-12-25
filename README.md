@@ -230,9 +230,9 @@ crorust run [flags]            # build, install, launch, stream logs (debug)
 crorust deploy [flags]         # build, package, launch (release)
 crorust debug [flags]          # attach an interactive LLDB session
 crorust cert inspect <file>    # certificate metadata and SHA-256
-crorust cert export-debug      # export the built-in Android or Windows debug cert
+crorust cert export-debug --out debug.cer  # export the built-in Android or Windows debug cert
 crorust cache info             # disk usage, active scope
-crorust cache prune            # remove incomplete downloads and stale locks
+crorust cache prune            # remove stale .staging-*/.part-*/>1h tmp entries (preserves active .lock inodes)
 crorust cache clean            # purge project cache and packaging output (--all, --cargo, --web)
 crorust cache import-xcode <Xcode.xip>   # import Apple SDKs from an Xcode archive
 crorust completions <shell>    # bash, zsh, fish, powershell

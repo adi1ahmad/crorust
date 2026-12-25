@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
 if command -v readelf >/dev/null 2>&1; then
     READELF="readelf"
 elif command -v llvm-readelf >/dev/null 2>&1; then
@@ -18,6 +21,25 @@ else
     echo "ERROR: neither llvm-objcopy nor objcopy found in PATH (required to embed .sha256_sig and .sig_key sections)" >&2
     exit 1
 fi
+
+HOST_TRIPLE="$(rustc -vV | awk '/^host:/{print $2}')"
+SYSROOT_LLD="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin/rust-lld"
+if [[ -x "$SYSROOT_LLD" ]]; then
+    RUST_LLD="$SYSROOT_LLD"
+elif command -v rust-lld >/dev/null 2>&1; then
+    RUST_LLD="$(command -v rust-lld)"
+else
+    echo "ERROR: rust-lld not found in rustc sysroot ($SYSROOT_LLD) or PATH" >&2
+    exit 1
+fi
+
+INSTALLED_TARGETS="$(rustup target list --installed)"
+for req_target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+    if ! grep -qx "$req_target" <<<"$INSTALLED_TARGETS"; then
+        echo "ERROR: missing rustup target '$req_target'. Run: rustup target add $req_target" >&2
+        exit 1
+    fi
+done
 
 zero16k="$(mktemp)"
 aarch64_pie_wrapper="$(mktemp)"
@@ -41,10 +63,13 @@ for a in "$@"; do
         *) args+=("$a") ;;
     esac
 done
-exec rust-lld "${args[@]}"
+exec "$CRORUST_RUST_LLD" "${args[@]}"
 EOF
 chmod +x "$aarch64_pie_wrapper"
 
+CARGO_HOME_DIR="${CARGO_HOME:-$HOME/.cargo}"
+RUST_SYSROOT="$(rustc --print sysroot)"
+REMAP_FLAGS="--remap-path-prefix ${ROOT}=/crorust --remap-path-prefix ${CARGO_HOME_DIR}=/cargo --remap-path-prefix ${RUST_SYSROOT}=/rustc-sysroot"
 TARGETS=("x86_64-unknown-linux-musl:runtime-x86_64" "aarch64-unknown-linux-musl:runtime-aarch64")
 
 for entry in "${TARGETS[@]}"; do
@@ -53,20 +78,18 @@ for entry in "${TARGETS[@]}"; do
     if [[ "$target" == "aarch64-unknown-linux-musl" ]]; then
         linker_flag="-C linker=$aarch64_pie_wrapper -C linker-flavor=ld.lld"
     else
-        linker_flag="-C linker=rust-lld -C linker-flavor=ld.lld"
+        linker_flag="-C linker=$RUST_LLD -C linker-flavor=ld.lld"
     fi
-    CARGO_PROFILE_RELEASE_LTO=fat \
-    CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
-    CARGO_PROFILE_RELEASE_PANIC=abort \
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-    CARGO_PROFILE_RELEASE_STRIP=symbols \
-    RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=pie $linker_flag" \
-        cargo build --release -p crorust-runtime-stub --target "$target"
+    CRORUST_RUST_LLD="$RUST_LLD" \
+    RUSTFLAGS="-C target-feature=+crt-static -C relocation-model=pie $linker_flag $REMAP_FLAGS" \
+        cargo build --profile stub-release --locked -p crorust-runtime-stub --target "$target"
 
-    if [[ -f ".cache/target/$target/release/crorust-runtime-stub" ]]; then
-        src=".cache/target/$target/release/crorust-runtime-stub"
+    if [[ -n "${CARGO_TARGET_DIR:-}" && -f "${CARGO_TARGET_DIR}/$target/stub-release/crorust-runtime-stub" ]]; then
+        src="${CARGO_TARGET_DIR}/$target/stub-release/crorust-runtime-stub"
+    elif [[ -f ".cache/target/$target/stub-release/crorust-runtime-stub" ]]; then
+        src=".cache/target/$target/stub-release/crorust-runtime-stub"
     else
-        src="target/$target/release/crorust-runtime-stub"
+        src="target/$target/stub-release/crorust-runtime-stub"
     fi
     dst="crates/crorust-linux/assets/$out_name"
     cp "$src" "$dst"

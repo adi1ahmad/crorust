@@ -28,46 +28,48 @@ impl SessionExecutionContext {
                 return dunce::simplified(&sdk).to_path_buf();
             }
         }
-        if let Ok(path) = std::env::var("ANDROID_HOME").map(PathBuf::from) {
-            if path.exists() {
-                return dunce::simplified(&path).to_path_buf();
+        if self.host_sdk_discovery_enabled() {
+            if let Ok(path) = std::env::var("ANDROID_HOME").map(PathBuf::from) {
+                if path.exists() {
+                    return dunce::simplified(&path).to_path_buf();
+                }
             }
-        }
-        if let Ok(path) = std::env::var("ANDROID_SDK_ROOT").map(PathBuf::from) {
-            if path.exists() {
-                return dunce::simplified(&path).to_path_buf();
+            if let Ok(path) = std::env::var("ANDROID_SDK_ROOT").map(PathBuf::from) {
+                if path.exists() {
+                    return dunce::simplified(&path).to_path_buf();
+                }
             }
-        }
-        let candidates: Vec<Option<PathBuf>> = if cfg!(target_os = "macos") {
-            vec![
-                dirs::home_dir().map(|h| h.join("Library").join("Android").join("sdk")),
-                Some(PathBuf::from("/opt/homebrew/share/android-sdk")),
-                Some(PathBuf::from("/usr/local/share/android-sdk")),
-            ]
-        } else if cfg!(target_os = "windows") {
-            vec![
-                dirs::data_local_dir().map(|d| d.join("Android").join("Sdk")),
-                dirs::home_dir()
-                    .map(|h| h.join("AppData").join("Local").join("Android").join("Sdk")),
-                std::env::var("ProgramFiles")
-                    .ok()
-                    .map(|p| PathBuf::from(p).join("Android").join("android-sdk")),
-                std::env::var("ProgramFiles(x86)")
-                    .ok()
-                    .map(|p| PathBuf::from(p).join("Android").join("android-sdk")),
-            ]
-        } else {
-            vec![
-                dirs::home_dir().map(|h| h.join("Android").join("Sdk")),
-                Some(PathBuf::from("/opt/android-sdk")),
-                Some(PathBuf::from("/usr/lib/android-sdk")),
-                Some(PathBuf::from("/opt/android-sdk-linux")),
-            ]
-        };
+            let candidates: Vec<Option<PathBuf>> = if cfg!(target_os = "macos") {
+                vec![
+                    dirs::home_dir().map(|h| h.join("Library").join("Android").join("sdk")),
+                    Some(PathBuf::from("/opt/homebrew/share/android-sdk")),
+                    Some(PathBuf::from("/usr/local/share/android-sdk")),
+                ]
+            } else if cfg!(target_os = "windows") {
+                vec![
+                    dirs::data_local_dir().map(|d| d.join("Android").join("Sdk")),
+                    dirs::home_dir()
+                        .map(|h| h.join("AppData").join("Local").join("Android").join("Sdk")),
+                    std::env::var("ProgramFiles")
+                        .ok()
+                        .map(|p| PathBuf::from(p).join("Android").join("android-sdk")),
+                    std::env::var("ProgramFiles(x86)")
+                        .ok()
+                        .map(|p| PathBuf::from(p).join("Android").join("android-sdk")),
+                ]
+            } else {
+                vec![
+                    dirs::home_dir().map(|h| h.join("Android").join("Sdk")),
+                    Some(PathBuf::from("/opt/android-sdk")),
+                    Some(PathBuf::from("/usr/lib/android-sdk")),
+                    Some(PathBuf::from("/opt/android-sdk-linux")),
+                ]
+            };
 
-        for candidate in candidates.into_iter().flatten() {
-            if candidate.exists() {
-                return dunce::simplified(&candidate).to_path_buf();
+            for candidate in candidates.into_iter().flatten() {
+                if candidate.exists() {
+                    return dunce::simplified(&candidate).to_path_buf();
+                }
             }
         }
         self.resolve_android_sdk()
@@ -78,6 +80,15 @@ impl SessionExecutionContext {
         let target_relative = Path::new("platforms")
             .join(format!("android-{sdk_version}"))
             .join("android.jar");
+
+        if self
+            .manifest_config()
+            .toolchain()
+            .get_platform_override(sdk_version)
+            .is_some()
+        {
+            return self.resolve_android_sdk().join(target_relative);
+        }
 
         let discovered_sdk = self.locate_android_sdk();
         let system_jar = discovered_sdk.join(&target_relative);
@@ -159,6 +170,9 @@ impl SessionExecutionContext {
                 return dunce::simplified(&sdk).to_path_buf();
             }
         }
+        if let Some(env_sdk) = env_override_apple_sdk("CRORUST_MACOS_SDK", "MACOSX_SDK_PATH") {
+            return env_sdk;
+        }
         let requested_ver = self
             .manifest_config()
             .macos_platform_config()
@@ -222,10 +236,18 @@ impl SessionExecutionContext {
             }
         }
 
+        let has_custom_override = self
+            .manifest_config()
+            .toolchain()
+            .get_android_ndk_override()
+            .is_some();
+
         if let Some(ndk_version) = expected_version {
-            let local_sdk_ndk = self.locate_android_sdk().join("ndk").join(ndk_version);
-            if local_sdk_ndk.exists() {
-                return resolve_ndk_sysroot(&local_sdk_ndk);
+            if !has_custom_override && self.host_sdk_discovery_enabled() {
+                let local_sdk_ndk = self.locate_android_sdk().join("ndk").join(ndk_version);
+                if local_sdk_ndk.exists() {
+                    return resolve_ndk_sysroot(&local_sdk_ndk);
+                }
             }
 
             let namespaced_ndk = self
@@ -239,14 +261,16 @@ impl SessionExecutionContext {
             }
         }
 
-        if let Ok(ndk) = std::env::var("ANDROID_NDK_HOME")
-            .or_else(|_| std::env::var("NDK_HOME"))
-            .map(PathBuf::from)
-        {
-            if ndk.exists()
-                && crate::toolchain::catalog::is_ndk_version_compatible(&ndk, expected_version)
+        if !has_custom_override && self.host_sdk_discovery_enabled() {
+            if let Ok(ndk) = std::env::var("ANDROID_NDK_HOME")
+                .or_else(|_| std::env::var("NDK_HOME"))
+                .map(PathBuf::from)
             {
-                return resolve_ndk_sysroot(&ndk);
+                if ndk.exists()
+                    && crate::toolchain::catalog::is_ndk_version_compatible(&ndk, expected_version)
+                {
+                    return resolve_ndk_sysroot(&ndk);
+                }
             }
         }
 
@@ -287,7 +311,18 @@ impl SessionExecutionContext {
             self.cache_directory().to_path_buf(),
             Self::global_cache_dir(),
         ];
-        crate::toolchain::host_discovery::locate_java_jdk_in_roots(&roots, 17).map(|t| t.path)
+        if self.host_sdk_discovery_enabled() {
+            crate::toolchain::host_discovery::locate_java_jdk_in_roots(&roots, 17).map(|t| t.path)
+        } else {
+            let (dir, _, _) =
+                crate::toolchain::host_discovery::locate_managed_tool_dir(&roots, &["jdk"])?;
+            for candidate in [dir.clone(), dir.join("Contents").join("Home")] {
+                if crate::toolchain::host_discovery::is_valid_jdk_home(&candidate, 17) {
+                    return Some(candidate);
+                }
+            }
+            None
+        }
     }
 
     pub fn locate_d8(&self) -> Result<PathBuf> {
@@ -321,15 +356,17 @@ impl SessionExecutionContext {
         }
 
         // Fallback: check PATH
-        let candidates = if cfg!(target_os = "windows") {
-            vec!["d8.bat", "d8.cmd", "d8.exe", "d8"]
-        } else {
-            vec!["d8"]
-        };
+        if self.host_sdk_discovery_enabled() {
+            let candidates = if cfg!(target_os = "windows") {
+                vec!["d8.bat", "d8.cmd", "d8.exe", "d8"]
+            } else {
+                vec!["d8"]
+            };
 
-        for candidate in candidates {
-            if let Ok(p) = which::which(candidate) {
-                return Ok(dunce::simplified(&p).to_path_buf());
+            for candidate in candidates {
+                if let Ok(p) = which::which(candidate) {
+                    return Ok(dunce::simplified(&p).to_path_buf());
+                }
             }
         }
 
@@ -342,9 +379,12 @@ impl SessionExecutionContext {
         if let Some(sdk) = self
             .resolve_configured_path(self.manifest_config().ios_platform_config().sdk.as_deref())
         {
-            if sdk.exists() {
+            if sdk.exists() && !looks_like_iphonesimulator_sdk(&sdk) {
                 return dunce::simplified(&sdk).to_path_buf();
             }
+        }
+        if let Some(env_sdk) = env_override_apple_sdk("CRORUST_IOS_SDK", "IPHONEOS_SDK_PATH") {
+            return env_sdk;
         }
         let requested_ver = self
             .manifest_config()
@@ -375,10 +415,15 @@ impl SessionExecutionContext {
     }
 
     pub fn resolve_ios_simulator_sdk(&self) -> PathBuf {
+        if let Some(env_sdk) =
+            env_override_apple_sdk("CRORUST_IOS_SIMULATOR_SDK", "IPHONESIMULATOR_SDK_PATH")
+        {
+            return env_sdk;
+        }
         if let Some(sdk) = self
             .resolve_configured_path(self.manifest_config().ios_platform_config().sdk.as_deref())
         {
-            if sdk.exists() {
+            if sdk.exists() && !looks_like_iphoneos_device_sdk(&sdk) {
                 return dunce::simplified(&sdk).to_path_buf();
             }
         }
@@ -545,6 +590,52 @@ fn resolve_cached_apple_sysroot_in(
         return dunce::simplified(&sdk_root).to_path_buf();
     }
     dunce::simplified(&default_versioned).to_path_buf()
+}
+
+fn env_override_apple_sdk(primary_var: &str, legacy_var: &str) -> Option<PathBuf> {
+    let raw = std::env::var(primary_var)
+        .or_else(|_| std::env::var(legacy_var))
+        .ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if crate::toolchain::apple_discovery::AppleSdkDiscovery::is_valid_apple_sdk(&path) {
+        Some(dunce::simplified(&path).to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn looks_like_iphoneos_device_sdk(path: &Path) -> bool {
+    if let Ok(settings) = std::fs::read_to_string(path.join("SDKSettings.json")) {
+        let lower = settings.to_ascii_lowercase();
+        if lower.contains("\"iphonesimulator\"") {
+            return false;
+        }
+        if lower.contains("\"iphoneos\"") {
+            return true;
+        }
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains("iphoneos"))
+}
+
+fn looks_like_iphonesimulator_sdk(path: &Path) -> bool {
+    if let Ok(settings) = std::fs::read_to_string(path.join("SDKSettings.json")) {
+        let lower = settings.to_ascii_lowercase();
+        if lower.contains("\"iphonesimulator\"") {
+            return true;
+        }
+        if lower.contains("\"iphoneos\"") {
+            return false;
+        }
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains("iphonesimulator"))
 }
 
 #[cfg(test)]

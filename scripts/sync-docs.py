@@ -32,6 +32,8 @@ PAIRS: list[tuple[str, str]] = [
     ("docs/packaging-internals.md", "crates/crorust/docs/packaging-internals.md"),
     ("docs/template-guide.md", "crates/crorust/docs/template-guide.md"),
     ("docs/signing-and-release.md", "crates/crorust/docs/signing-and-release.md"),
+    ("docs/crates/crorust.md", "crates/crorust/docs/crorust.md"),
+    ("docs/crates/cargo-and-toolchains.md", "crates/crorust/docs/cargo-and-toolchains.md"),
     ("docs/crates/crorust-common.md", "crates/crorust-common/docs/crorust-common.md"),
     ("docs/crates/android.md", "crates/crorust-android/docs/android.md"),
     ("docs/crates/apple.md", "crates/crorust-apple/docs/apple.md"),

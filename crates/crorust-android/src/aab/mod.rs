@@ -137,6 +137,7 @@ impl Aab {
     }
 
     pub fn add_lib(&mut self, abi: &str, lib_path: &Path) -> Result<()> {
+        crate::package::container::validate_single_path_segment(abi, "native library ABI")?;
         anyhow::ensure!(
             lib_path.is_file(),
             "Shared library does not exist: {:?}",
@@ -147,6 +148,10 @@ impl Aab {
             .context("Missing library filename")?
             .to_str()
             .context("Non-UTF8 library filename")?;
+        crate::package::container::validate_single_path_segment(
+            lib_name,
+            "native library filename",
+        )?;
         let dest = format!("base/lib/{}/{}", abi, lib_name);
         self.entries.insert(
             dest,
@@ -252,7 +257,8 @@ impl Aab {
             let skip_digest = is_jar_signature_file(&name);
             match source {
                 AabEntrySource::InMemory(data) => {
-                    zip.create_file(Path::new(&name), opts, &data)?;
+                    zip.create_file(Path::new(&name), opts, &data)
+                        .with_context(|| format!("Failed writing AAB entry `{name}`"))?;
                     if !skip_digest {
                         let mut out = [0u8; 32];
                         out.copy_from_slice(&Sha256::digest(&data));
@@ -261,14 +267,20 @@ impl Aab {
                 }
                 AabEntrySource::FilePath(path) => {
                     if skip_digest {
-                        zip.write_file_entry(&path, Path::new(&name), opts)?;
+                        zip.write_file_entry(&path, Path::new(&name), opts)
+                            .with_context(|| {
+                                format!("Failed writing AAB file entry `{}`", path.display())
+                            })?;
                     } else {
                         let digest = stream_file_into_zip_with_sha256(
                             &mut zip,
                             &path,
                             Path::new(&name),
                             opts,
-                        )?;
+                        )
+                        .with_context(|| {
+                            format!("Failed streaming AAB file entry `{}`", path.display())
+                        })?;
                         entry_digests.insert(name, digest);
                     }
                 }
@@ -342,6 +354,7 @@ mod tests {
                         value: Some("androidx.startup".to_string()),
                         resource: None,
                     }],
+                    ..Default::default()
                 }],
                 activities: vec![
                     ActivityComponentDescriptor {

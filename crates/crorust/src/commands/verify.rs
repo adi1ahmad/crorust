@@ -13,15 +13,15 @@ pub struct VerifyArgs {
     pub artifact: PathBuf,
 
     /// PEM file containing trusted root CA certificate(s) for X.509 chain verification
-    #[clap(long, value_name = "PEM")]
+    #[clap(long, value_name = "PEM", conflicts_with_all = ["pin_sha256", "pgp_key"])]
     pub trust_roots: Option<PathBuf>,
 
     /// Expected signer certificate SHA-256 or OpenPGP v4 fingerprint (repeatable)
-    #[clap(long, value_name = "HEX")]
+    #[clap(long, value_name = "HEX", conflicts_with = "trust_roots")]
     pub pin_sha256: Vec<String>,
 
     /// Armored OpenPGP public key file for AppImage signature verification
-    #[clap(long, value_name = "ASC")]
+    #[clap(long, value_name = "ASC", conflicts_with = "trust_roots")]
     pub pgp_key: Option<PathBuf>,
 
     /// Emit machine-readable JSON VerificationReport
@@ -30,6 +30,10 @@ pub struct VerifyArgs {
 }
 
 pub fn build_trust_policy(args: &VerifyArgs) -> Result<TrustPolicy> {
+    anyhow::ensure!(
+        args.trust_roots.is_none() || (args.pin_sha256.is_empty() && args.pgp_key.is_none()),
+        "`--trust-roots` cannot be combined with `--pin-sha256` or `--pgp-key`"
+    );
     if !args.pin_sha256.is_empty() && args.pgp_key.is_none() {
         return Ok(TrustPolicy::PinnedFingerprints(args.pin_sha256.clone()));
     }
@@ -70,16 +74,21 @@ fn verify_ipa(path: &Path, policy: &TrustPolicy) -> Result<VerificationReport> {
         "IPA archive {} is missing Payload/ directory",
         path.display()
     );
-    let mut app_bundle = None;
+    let mut app_bundles = Vec::new();
     for entry in std::fs::read_dir(&payload_dir)? {
         let entry = entry?;
         let p = entry.path();
         if p.is_dir() && p.extension().and_then(|s| s.to_str()) == Some("app") {
-            app_bundle = Some(p);
-            break;
+            app_bundles.push(p);
         }
     }
-    let app_bundle = app_bundle.with_context(|| {
+    anyhow::ensure!(
+        app_bundles.len() <= 1,
+        "IPA archive {} contains multiple Payload/*.app bundles ({})",
+        path.display(),
+        app_bundles.len()
+    );
+    let app_bundle = app_bundles.into_iter().next().with_context(|| {
         format!(
             "IPA archive {} does not contain a Payload/*.app bundle",
             path.display()
@@ -189,5 +198,25 @@ mod tests {
             build_trust_policy(&args).unwrap(),
             TrustPolicy::PinnedFingerprints(_)
         ));
+
+        let conflicting = VerifyArgs {
+            artifact: PathBuf::from("app.apk"),
+            trust_roots: Some(PathBuf::from("roots.pem")),
+            pin_sha256: vec!["deadbeef".to_string()],
+            pgp_key: None,
+            json: false,
+        };
+        assert!(build_trust_policy(&conflicting).is_err());
+
+        assert!(<crate::cli::CliArguments as clap::Parser>::try_parse_from([
+            "crorust",
+            "verify",
+            "app.apk",
+            "--trust-roots",
+            "roots.pem",
+            "--pin-sha256",
+            "deadbeef",
+        ])
+        .is_err());
     }
 }

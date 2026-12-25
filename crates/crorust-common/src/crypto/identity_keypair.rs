@@ -720,29 +720,7 @@ fn verify_key_matches_certificate(
     Ok(())
 }
 
-pub(crate) fn split_next_der_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
-    anyhow::ensure!(input.len() >= 2, "Truncated ASN.1 DER TLV");
-    let first_len = input[1];
-    let (header_len, value_len) = if first_len < 0x80 {
-        (2usize, first_len as usize)
-    } else {
-        let num_octets = (first_len & 0x7F) as usize;
-        anyhow::ensure!(
-            num_octets > 0 && num_octets <= 4 && input.len() >= 2 + num_octets,
-            "Invalid ASN.1 DER definite length"
-        );
-        let mut len = 0usize;
-        for &b in &input[2..2 + num_octets] {
-            len = (len << 8) | (b as usize);
-        }
-        (2 + num_octets, len)
-    };
-    let total = header_len
-        .checked_add(value_len)
-        .context("ASN.1 DER TLV length overflow")?;
-    anyhow::ensure!(total <= input.len(), "ASN.1 DER TLV exceeds input buffer");
-    Ok((&input[..total], &input[total..]))
-}
+pub(crate) use super::cms::split_der_tlv as split_next_der_tlv;
 
 fn strip_leading_zero_byte(bytes: &[u8]) -> Vec<u8> {
     if bytes.len() > 1 && bytes[0] == 0x00 {
@@ -859,6 +837,7 @@ pub fn extract_x509_name_rdns(name: &rasn_pkix::Name) -> Vec<Vec<(Vec<u32>, Stri
             attrs.push((oid, val));
         }
         if !attrs.is_empty() {
+            attrs.sort();
             out.push(attrs);
         }
     }
@@ -869,26 +848,46 @@ pub type X509RdnSequence = Vec<Vec<(Vec<u32>, String)>>;
 
 #[allow(clippy::type_complexity)]
 pub fn parse_rfc4514_dn_to_rdns(dn: &str) -> Result<X509RdnSequence> {
-    let trimmed = dn.trim();
+    let trimmed = trim_unescaped_dn_whitespace(dn);
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
     let rdn_strs = split_rfc4514_unescaped(trimmed, ',')?;
     let mut rdns = Vec::with_capacity(rdn_strs.len());
     for rdn_str in rdn_strs {
-        let atv_strs = split_rfc4514_unescaped(rdn_str.trim(), '+')?;
+        let atv_strs = split_rfc4514_unescaped(trim_unescaped_dn_whitespace(rdn_str), '+')?;
         let mut attrs = Vec::with_capacity(atv_strs.len());
         for atv_str in atv_strs {
             let (raw_key, raw_val) = atv_str.split_once('=').with_context(|| {
                 format!("Invalid RFC 4514 RDN attribute (missing '='): {atv_str}")
             })?;
             let oid = rfc4514_attr_name_to_oid(raw_key.trim())?;
-            let val = unescape_rfc4514_value(raw_val.trim())?;
+            let val = unescape_rfc4514_value(trim_unescaped_dn_whitespace(raw_val))?;
             attrs.push((oid, val));
         }
+        attrs.sort();
         rdns.push(attrs);
     }
     Ok(rdns)
+}
+
+fn trim_unescaped_dn_whitespace(s: &str) -> &str {
+    let s = s.trim_start();
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        let mut backslashes = 0usize;
+        let mut i = end - 1;
+        while i > 0 && bytes[i - 1] == b'\\' {
+            backslashes += 1;
+            i -= 1;
+        }
+        if backslashes % 2 == 1 {
+            break;
+        }
+        end -= 1;
+    }
+    &s[..end]
 }
 
 fn split_rfc4514_unescaped(input: &str, delim: char) -> Result<Vec<&str>> {
@@ -933,8 +932,9 @@ fn rfc4514_attr_name_to_oid(name: &str) -> Result<Vec<u32>> {
         "DC" => Ok(vec![0, 9, 2342, 19200300, 100, 1, 25]),
         "E" | "EMAILADDRESS" => Ok(vec![1, 2, 840, 113549, 1, 9, 1]),
         other => {
+            let oid_str = other.strip_prefix("OID.").unwrap_or(other);
             let mut arcs = Vec::new();
-            for part in other.split('.') {
+            for part in oid_str.split('.') {
                 let arc: u32 = part.parse().with_context(|| {
                     format!("Unsupported RFC 4514 attribute name or OID: {name}")
                 })?;
@@ -947,7 +947,8 @@ fn rfc4514_attr_name_to_oid(name: &str) -> Result<Vec<u32>> {
 }
 
 fn unescape_rfc4514_value(raw: &str) -> Result<String> {
-    let inner = if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+    let is_quoted = raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2;
+    let inner = if is_quoted {
         &raw[1..raw.len() - 1]
     } else {
         raw
@@ -955,7 +956,10 @@ fn unescape_rfc4514_value(raw: &str) -> Result<String> {
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\\' {
+        if is_quoted && c == '"' && chars.peek() == Some(&'"') {
+            chars.next();
+            out.push('"');
+        } else if c == '\\' {
             let next = chars
                 .next()
                 .context("Trailing backslash in RFC 4514 attribute value")?;
@@ -1271,6 +1275,24 @@ mod tests {
         let parsed_escaped = parse_rfc4514_dn_to_rdns(&formatted)?;
         assert_eq!(parsed_quoted, extracted);
         assert_eq!(parsed_escaped, extracted);
+        Ok(())
+    }
+
+    #[test]
+    fn test_rfc4514_windows_dn_trailing_space_doubled_quotes_and_oid_prefix() -> Result<()> {
+        let rdns = parse_rfc4514_dn_to_rdns(
+            r#"CN=Acme\ , O="Acme ""Pro"", Inc.", OID.2.5.4.15=Private Organization"#,
+        )?;
+        assert_eq!(rdns.len(), 3);
+        assert_eq!(rdns[0][0], (vec![2, 5, 4, 3], "Acme ".to_string()));
+        assert_eq!(
+            rdns[1][0],
+            (vec![2, 5, 4, 10], "Acme \"Pro\", Inc.".to_string())
+        );
+        assert_eq!(
+            rdns[2][0],
+            (vec![2, 5, 4, 15], "Private Organization".to_string())
+        );
         Ok(())
     }
 }

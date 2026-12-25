@@ -112,9 +112,7 @@ When `offline = true` is enabled, `crorust` will never initiate an HTTP request.
 
 On standard Linux distributions (Ubuntu, Fedora, Arch), dynamic executables expect the ELF interpreter at `/lib64/ld-linux-x86-64.so.2`. On NixOS, no `/lib64` directory exists; all libraries and interpreters reside in hash-indexed paths under `/nix/store/`.
 
-When `crorust` runs hermetic binaries (like Adoptium JDK 17 or Android NDK Clang) on NixOS, standard execution would immediately fail with `No such file or directory`. `crorust` automatically detects `/nix/store` environments and:
-1. Locates the active Nix dynamic linker.
-2. Uses `patchelf` or wraps execution with the system loader to ensure hermetic tools execute transparently without system containerization.
+When `crorust` runs hermetic dynamically-linked binaries (like Adoptium JDK 17 or Android NDK Clang) on NixOS, standard execution would fail with `No such file or directory` unless a dynamic linker stub is configured. `crorust` detects `/nix/store`, `NIX_LD`, and `IN_NIX_SHELL` environments and surfaces actionable NixOS guidance (`programs.nix-ld.enable = true;` or `flake.nix` `nix-ld` configuration) when dynamic execution fails.
 
 ---
 

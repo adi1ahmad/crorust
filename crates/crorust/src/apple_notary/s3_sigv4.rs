@@ -235,16 +235,21 @@ pub(crate) fn upload_file_to_s3_with_deadline(
     let mut region = DEFAULT_S3_REGION.to_string();
 
     if file_size <= opts.single_put_max_bytes {
-        let body: Arc<[u8]> = std::fs::read(file_path)
-            .with_context(|| format!("Failed reading upload payload {}", file_path.display()))?
-            .into();
-        let resp = send_s3_signed_with_region_retry(
+        let (payload_sha256_hex, _) = crorust_common::hash_file_streaming(file_path)
+            .with_context(|| format!("Failed hashing upload payload {}", file_path.display()))?;
+        let file = File::open(file_path)
+            .with_context(|| format!("Failed opening upload payload {}", file_path.display()))?;
+        let resp = send_s3_signed_payload_with_region_retry(
             client,
             Method::PUT,
             creds,
             &mut region,
             "",
-            body,
+            &payload_sha256_hex,
+            S3Payload::File {
+                file: &file,
+                size: file_size,
+            },
             Some("application/octet-stream"),
             opts,
             deadline,
@@ -305,15 +310,16 @@ fn upload_file_multipart(
                 file_path.display()
             )
         })?;
-        let mut buf = vec![0u8; opts.multipart_chunk_size];
         let mut part_number = 1usize;
         let mut etags = Vec::new();
 
         loop {
+            let mut buf = vec![0u8; opts.multipart_chunk_size];
             let n = read_full_chunk(&mut file, &mut buf)?;
             if n == 0 {
                 break;
             }
+            buf.truncate(n);
             let query = format!("partNumber={part_number}&uploadId={encoded_upload_id}");
             let resp = send_s3_signed_with_region_retry(
                 client,
@@ -321,7 +327,7 @@ fn upload_file_multipart(
                 creds,
                 region,
                 &query,
-                Arc::<[u8]>::from(&buf[..n]),
+                Arc::<[u8]>::from(buf),
                 Some("application/octet-stream"),
                 opts,
                 deadline,
@@ -342,8 +348,10 @@ fn upload_file_multipart(
     })();
 
     let abort_upload = |region: &mut String| {
-        // Best-effort AbortMultipartUpload so partial uploads don't leak.
+        // Best-effort AbortMultipartUpload with an independent 10s cleanup budget so
+        // an already-expired upload deadline does not leak partial S3 multipart uploads.
         let abort_query = format!("uploadId={encoded_upload_id}");
+        let abort_deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(10));
         let _ = send_s3_signed_with_region_retry(
             client,
             Method::DELETE,
@@ -353,7 +361,7 @@ fn upload_file_multipart(
             Arc::<[u8]>::default(),
             None,
             opts,
-            deadline,
+            abort_deadline,
         );
     };
 
@@ -413,6 +421,12 @@ fn read_full_chunk(file: &mut File, buf: &mut [u8]) -> Result<usize> {
     Ok(filled)
 }
 
+#[derive(Clone, Copy)]
+enum S3Payload<'a> {
+    Bytes(&'a Arc<[u8]>),
+    File { file: &'a File, size: u64 },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_s3_signed_with_region_retry(
     client: &Client,
@@ -430,15 +444,41 @@ fn send_s3_signed_with_region_retry(
     } else {
         hex::encode(Sha256::digest(&body[..]))
     };
+    send_s3_signed_payload_with_region_retry(
+        client,
+        method,
+        creds,
+        region,
+        canonical_query,
+        &payload_sha256_hex,
+        S3Payload::Bytes(&body),
+        content_type,
+        opts,
+        deadline,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn send_s3_signed_payload_with_region_retry(
+    client: &Client,
+    method: Method,
+    creds: &S3UploadCredentials,
+    region: &mut String,
+    canonical_query: &str,
+    payload_sha256_hex: &str,
+    payload: S3Payload<'_>,
+    content_type: Option<&str>,
+    opts: S3UploadOptions<'_>,
+    deadline: Option<std::time::Instant>,
+) -> Result<reqwest::blocking::Response> {
     let resp = send_s3_signed_once(
         client,
         method.clone(),
         creds,
         region,
         canonical_query,
-        &payload_sha256_hex,
-        Arc::clone(&body),
+        payload_sha256_hex,
+        payload,
         content_type,
         opts,
         deadline,
@@ -451,6 +491,10 @@ fn send_s3_signed_with_region_retry(
             .and_then(|v| v.to_str().ok())
             .filter(|r| !r.is_empty() && *r != region.as_str())
         {
+            anyhow::ensure!(
+                is_valid_s3_dns_label(redirect_region),
+                "Refusing S3 region redirect with invalid DNS label `{redirect_region}`"
+            );
             tracing::debug!(
                 from = %region,
                 to = %redirect_region,
@@ -463,8 +507,8 @@ fn send_s3_signed_with_region_retry(
                 creds,
                 region,
                 canonical_query,
-                &payload_sha256_hex,
-                body,
+                payload_sha256_hex,
+                payload,
                 content_type,
                 opts,
                 deadline,
@@ -475,6 +519,16 @@ fn send_s3_signed_with_region_retry(
     Ok(resp)
 }
 
+fn is_valid_s3_dns_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && !s.contains("..")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_s3_signed_once(
     client: &Client,
@@ -483,7 +537,7 @@ fn send_s3_signed_once(
     region: &str,
     canonical_query: &str,
     payload_sha256_hex: &str,
-    body: Arc<[u8]>,
+    payload: S3Payload<'_>,
     content_type: Option<&str>,
     opts: S3UploadOptions<'_>,
     deadline: Option<std::time::Instant>,
@@ -504,6 +558,15 @@ fn send_s3_signed_once(
         };
         (host_part, full_url)
     } else {
+        anyhow::ensure!(
+            is_valid_s3_dns_label(&creds.bucket),
+            "Refusing S3 request with invalid bucket DNS label `{}`",
+            creds.bucket
+        );
+        anyhow::ensure!(
+            is_valid_s3_dns_label(region),
+            "Refusing S3 request with invalid region DNS label `{region}`"
+        );
         let host = format!("{}.s3.{}.amazonaws.com", creds.bucket, region);
         let full_url = if canonical_query.is_empty() {
             format!("https://{host}{canonical_uri}")
@@ -567,12 +630,23 @@ fn send_s3_signed_once(
             if let Some(ct) = content_type {
                 req = req.header("content-type", ct);
             }
-            if !body.is_empty() {
-                let body_len = body.len() as u64;
-                req = req.body(reqwest::blocking::Body::sized(
-                    Cursor::new(Arc::clone(&body)),
-                    body_len,
-                ));
+            match payload {
+                S3Payload::Bytes(body) if !body.is_empty() => {
+                    let body_len = body.len() as u64;
+                    req = req.body(reqwest::blocking::Body::sized(
+                        Cursor::new(Arc::clone(body)),
+                        body_len,
+                    ));
+                }
+                S3Payload::File { file, size } if size > 0 => {
+                    use std::io::{Seek, SeekFrom};
+                    if let Ok(mut attempt_file) = file.try_clone() {
+                        if attempt_file.seek(SeekFrom::Start(0)).is_ok() {
+                            req = req.body(reqwest::blocking::Body::sized(attempt_file, size));
+                        }
+                    }
+                }
+                _ => {}
             }
             req.send()
         },

@@ -40,7 +40,7 @@ pub struct BuildServices {
 
 impl BuildServices {
     /// Constructs [`BuildServices`] from `env`, sharing the process-wide hardened
-    /// HTTP client and an owned, lifetime-free [`ToolchainManager`].
+    /// HTTP client and an owned, lifetime-free `ToolchainManager`.
     pub fn new(env: &SessionExecutionContext) -> Result<Self> {
         let http = Self::shared_http_client()?;
         let toolchain = Arc::new(ToolchainManager::new_with_client(env, http.clone())?);

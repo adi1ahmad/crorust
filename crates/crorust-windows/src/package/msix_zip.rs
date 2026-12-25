@@ -127,7 +127,7 @@ impl MsixZipWriter {
 
     /// Normalizes a ZIP entry path and ensures it does not collide (case-insensitively,
     /// matching Windows/MSIX packaging semantics) with any previously written entry.
-    fn check_unique_entry_key(&self, name: &str) -> Result<String> {
+    fn check_unique_entry_key(&self, name: &str) -> Result<(String, String)> {
         let slash_name = name.replace('\\', "/");
         let normalized = crorust_common::normalize_zip_entry_path(Path::new(&slash_name))?;
         let key = normalized.to_ascii_lowercase();
@@ -135,7 +135,17 @@ impl MsixZipWriter {
             !self.seen_names_lower.contains(&key),
             "Duplicate MSIX ZIP entry `{name}` (conflicts with existing entry `{normalized}`)"
         );
-        Ok(key)
+        Ok((normalized, key))
+    }
+
+    pub fn contains_entry(&self, name: &str) -> bool {
+        let slash_name = name.replace('\\', "/");
+        if let Ok(normalized) = crorust_common::normalize_zip_entry_path(Path::new(&slash_name)) {
+            self.seen_names_lower
+                .contains(&normalized.to_ascii_lowercase())
+        } else {
+            false
+        }
     }
 
     /// Writes a pre-encoded entry (either raw Deflate with `Z_SYNC_FLUSH` or Stored)
@@ -149,10 +159,10 @@ impl MsixZipWriter {
         payload: &[u8],
     ) -> Result<u32> {
         self.preflight_zip32_entry(name, Some(payload.len() as u64))?;
-        let entry_key = self.check_unique_entry_key(name)?;
+        let (normalized_name, entry_key) = self.check_unique_entry_key(name)?;
         let local_header_offset = u32::try_from(self.file.stream_position()?)
             .context("MSIX entry offset exceeds ZIP32 limits")?;
-        let name_bytes = name.as_bytes();
+        let name_bytes = normalized_name.as_bytes();
         let name_len =
             u16::try_from(name_bytes.len()).context("MSIX entry filename exceeds ZIP32 limits")?;
         let compressed_size =
@@ -176,7 +186,7 @@ impl MsixZipWriter {
 
         self.seen_names_lower.insert(entry_key);
         self.records.push(CentralDirRecord {
-            name: name.to_string(),
+            name: normalized_name,
             method,
             crc32,
             compressed_size,
@@ -254,11 +264,11 @@ impl MsixZipWriter {
         use std::io::SeekFrom;
 
         self.preflight_zip32_entry(name, known_len)?;
-        let entry_key = self.check_unique_entry_key(name)?;
+        let (normalized_name, entry_key) = self.check_unique_entry_key(name)?;
         let local_header_offset_u64 = self.file.stream_position()?;
         let local_header_offset = u32::try_from(local_header_offset_u64)
             .context("MSIX entry offset exceeds ZIP32 limits")?;
-        let name_bytes = name.as_bytes();
+        let name_bytes = normalized_name.as_bytes();
         let name_len =
             u16::try_from(name_bytes.len()).context("MSIX entry filename exceeds ZIP32 limits")?;
         let mut method = if compress {
@@ -401,7 +411,7 @@ impl MsixZipWriter {
 
         self.seen_names_lower.insert(entry_key);
         self.records.push(CentralDirRecord {
-            name: name.to_string(),
+            name: normalized_name,
             method,
             crc32,
             compressed_size,
@@ -442,18 +452,6 @@ impl MsixZipWriter {
             buf.write_all(name_bytes)?;
         }
         Ok(buf)
-    }
-
-    /// Computes (`AXPC`, `AXCD`) SHA-256 digests per Microsoft APPX/MSIX SIP specification.
-    #[allow(dead_code)]
-    pub fn compute_axpc_axcd(&mut self) -> Result<([u8; 32], [u8; 32])> {
-        let (axpc, axcd) =
-            self.compute_axpc_axcd_with_algorithm(super::block_map::MsixDigestAlgorithm::Sha256)?;
-        let mut p = [0u8; 32];
-        let mut c = [0u8; 32];
-        p.copy_from_slice(&axpc);
-        c.copy_from_slice(&axcd);
-        Ok((p, c))
     }
 
     /// Computes (`AXPC`, `AXCD`) digests using `algorithm` (`Sha256` or `Sha384`):
@@ -573,7 +571,7 @@ impl MsixZipWriter {
     }
 
     /// Writes the Central Directory and 98-byte ZIP64 EOCD tail, returning the underlying `File`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn finish_into_file(self) -> Result<File> {
         let (file, _, _) = self.finish_into_file_with_digest()?;
         Ok(file)

@@ -105,6 +105,16 @@ fn create_msix() -> anyhow::Result<()> {
         "Wrote {} ({} bytes)",
         descriptor.sha256, descriptor.file_size_bytes
     );
+
+    // For large assets, pass `WindowsPackageOptions::streaming_files` to stream directly
+    // from disk in 64 KiB chunks without loading payloads into memory:
+    let _opts = crorust_windows::WindowsPackageOptions {
+        streaming_files: &[(
+            Path::new("assets/large.pak"),
+            "assets/large.pak".to_string(),
+        )],
+        ..Default::default()
+    };
     Ok(())
 }
 ```

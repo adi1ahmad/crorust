@@ -53,7 +53,7 @@ pub mod utils;
 pub use aab::Aab;
 pub use manifest::{
     collect_aar_file_resources, collect_aar_strings, compile_manifest, compile_xml,
-    compile_xml_with_symbols, merge_manifests, ActivityComponentDescriptor,
+    compile_xml_with_symbols, merge_manifest_xml_str, merge_manifests, ActivityComponentDescriptor,
     AndroidApplicationDescriptor, AndroidCustomPermissionDescriptor, AndroidFeatureDescriptor,
     AndroidIntentFilterDataDescriptor, AndroidIntentFilterDescriptor, AndroidMetaDataDescriptor,
     AndroidPermissionDescriptor, AndroidProviderDescriptor, AndroidSdkDescriptor,
@@ -63,14 +63,17 @@ pub use package::{
     assemble_android_package, build_axml_tree, compute_apk_digest_parallel,
     compute_apk_digests_parallel, find_entry_point, inspect_signing_block_envelope, sign_apk_file,
     sign_apk_with_options, verify_apk_authenticity, verify_apk_boundary_alignments,
-    verify_apk_signature, verify_jar_authenticity, AndroidPackageContainer, AndroidPackageSpec,
+    verify_apk_signature, verify_apk_signature_reader, verify_jar_authenticity,
+    verify_jar_authenticity_reader, AndroidPackageContainer, AndroidPackageSpec,
     AndroidSigningScheme, ApkContentDigests, ApkSigningOptions, AppEntryPoint, AxmlAttribute,
     AxmlElement, NativeLibraryArtifact, PackageOutputDescriptor, SigningCertificateLineage,
     SigningCertificateNode, ANDROID_ARSC_ALIGNMENT, ANDROID_DEX_ALIGNMENT, ANDROID_SO_ALIGNMENT,
 };
+#[cfg(test)]
+pub use protocol::StreamingChunkWriter;
 pub use protocol::{
-    AndroidChunk, ChunkHeader, ChunkTag, ResourceIdentifier, ResourceValueType,
-    StreamingChunkWriter, StringPoolBuilder, TypedResourceValue,
+    AndroidChunk, ChunkHeader, ChunkTag, ResourceIdentifier, ResourceValueType, StringPoolBuilder,
+    TypedResourceValue,
 };
 pub use resources::{
     axml_chunk_to_proto_xml, clean_android_string, compile_mipmap_resources, compile_resources,

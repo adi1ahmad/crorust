@@ -312,7 +312,7 @@ impl ResourceConfig {
         if i < tokens.len() {
             if let Some(num) = tokens[i].strip_prefix("mnc") {
                 if let Ok(v) = num.parse::<u16>() {
-                    cfg.mnc = v;
+                    cfg.mnc = if v == 0 { 0xFFFF } else { v };
                     i += 1;
                 }
             }

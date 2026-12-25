@@ -77,9 +77,19 @@ impl CargoCompilationEnvironment {
         target: TargetCompilationUnit,
     ) -> Result<()> {
         let canonical_root = dunce::canonicalize(sdk_root)?;
-        let arch_dir_name = match target.target_arch() {
-            TargetArch::X64 => "x86_64",
-            TargetArch::Arm64 => "arm64",
+        let (primary_arch, fallback_arch) = match target.target_arch() {
+            TargetArch::X64 => ("x86_64", "x64"),
+            TargetArch::Arm64 => ("aarch64", "arm64"),
+        };
+        let resolve_case_insensitive = |relative: &str| -> PathBuf {
+            crorust_common::case_fold_lookup(&canonical_root, Path::new(relative))
+                .unwrap_or_else(|| canonical_root.join(relative))
+        };
+        let primary_crt_lib = resolve_case_insensitive(&format!("crt/lib/{primary_arch}"));
+        let arch_dir_name = if primary_crt_lib.is_dir() {
+            primary_arch
+        } else {
+            fallback_arch
         };
 
         self.configure_msvc_toolchain()?;
@@ -87,11 +97,6 @@ impl CargoCompilationEnvironment {
         // Suppress MSVC STL1000 static assertion ("Unexpected compiler version, expected Clang 19.0.0 or newer")
         // when compiling C++ sources (e.g. libmimalloc-sys) with Clang 18 on Linux/macOS cross-compilation hosts.
         self.define_macro_constant("_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "1");
-
-        let resolve_case_insensitive = |relative: &str| -> PathBuf {
-            crorust_common::case_fold_lookup(&canonical_root, Path::new(relative))
-                .unwrap_or_else(|| canonical_root.join(relative))
-        };
 
         let include_crt = resolve_case_insensitive("crt/include");
         let include_um = resolve_case_insensitive("sdk/include/um");
@@ -144,7 +149,8 @@ impl CargoCompilationEnvironment {
         let canonical_sdk = dunce::canonicalize(sdk_root)?;
         let triple_name = target.rust_target_triple()?;
 
-        #[cfg(not(target_os = "macos"))]
+        // Set SDKROOT unconditionally (including on macOS hosts) so a shell-level
+        // `SDKROOT=<MacOSX.sdk>` cannot leak into iOS C/Obj-C dependency builds.
         self.execution_command.env("SDKROOT", &canonical_sdk);
 
         let linker_flavor = if cfg!(target_os = "macos") {
@@ -206,7 +212,8 @@ impl CargoCompilationEnvironment {
         let canonical_sdk = dunce::canonicalize(sdk_root)?;
         let triple_name = target.rust_target_triple()?;
 
-        #[cfg(not(target_os = "macos"))]
+        // Set SDKROOT unconditionally (including on macOS hosts) so a shell-level
+        // `SDKROOT=<MacOSX.sdk>` cannot leak into iOS C/Obj-C dependency builds.
         self.execution_command.env("SDKROOT", &canonical_sdk);
 
         let linker_flavor = if cfg!(target_os = "macos") {
@@ -352,6 +359,7 @@ impl CargoCompilationEnvironment {
         &mut self,
         target: TargetCompilationUnit,
         musl_sysroot: Option<&Path>,
+        allow_host_discovery: bool,
     ) -> Result<()> {
         let triple_name = target.rust_target_triple()?;
         self.configure_llvm_toolchain(Some("lld"), &[])?;
@@ -364,7 +372,7 @@ impl CargoCompilationEnvironment {
                 let canonical = dunce::canonicalize(sysroot)?;
                 self.configure_sysroot_path(&canonical);
             }
-        } else if cfg!(target_os = "linux") {
+        } else if cfg!(target_os = "linux") && allow_host_discovery {
             let musl_inc_arch = match target.target_arch() {
                 TargetArch::X64 => "x86_64-linux-musl",
                 TargetArch::Arm64 => "aarch64-linux-musl",
@@ -684,6 +692,45 @@ mod tests {
         assert!(
             bindgen.contains("-ivfsoverlay"),
             "BINDGEN_EXTRA_CLANG_ARGS must use -ivfsoverlay on non-Windows: {bindgen}"
+        );
+    }
+
+    #[test]
+    fn windows_arm64_sysroot_prefers_xwin_aarch64_and_falls_back_to_arm64() {
+        let temp = tempfile::tempdir().unwrap();
+        let sdk_root = temp.path().join("Windows.sdk");
+        for sub in [
+            "crt/include",
+            "sdk/include/um",
+            "sdk/include/ucrt",
+            "sdk/include/shared",
+            "crt/lib/aarch64",
+            "sdk/lib/um/aarch64",
+            "sdk/lib/ucrt/aarch64",
+        ] {
+            std::fs::create_dir_all(sdk_root.join(sub)).unwrap();
+        }
+        let target = TargetCompilationUnit::new(
+            TargetPlatform::Windows,
+            TargetArch::Arm64,
+            TargetOpt::Release,
+        );
+        let mut env = CargoCompilationEnvironment::new(
+            target,
+            &[],
+            false,
+            temp.path(),
+            &temp.path().join("target"),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        env.attach_windows_sdk_sysroot(&sdk_root, target).unwrap();
+        let rustflags = env.build_encoded_rustflags();
+        assert!(
+            rustflags.contains("crt/lib/aarch64") && rustflags.contains("sdk/lib/ucrt/aarch64"),
+            "expected xwin aarch64 lib dirs in RUSTFLAGS, got: {rustflags}"
         );
     }
 }

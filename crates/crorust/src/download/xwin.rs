@@ -147,15 +147,18 @@ impl XWinManager {
             .join(format!(".complete.{}", self.arch))
             .exists()
             || self.target_dir.join(".complete").exists();
+        let fallback_arch = match self.arch.as_str() {
+            "x86_64" => Some("x64"),
+            "aarch64" => Some("arm64"),
+            _ => None,
+        };
+        let crt_lib = self.target_dir.join("crt").join("lib");
+        let has_arch_libs = crt_lib.join(&self.arch).is_dir()
+            || fallback_arch.is_some_and(|fb| crt_lib.join(fb).is_dir());
         has_marker
             && self.target_dir.join("crt").join("include").exists()
             && self.target_dir.join("sdk").join("include").exists()
-            && self
-                .target_dir
-                .join("crt")
-                .join("lib")
-                .join(&self.arch)
-                .exists()
+            && has_arch_libs
     }
 
     /// Ensures the Windows SDK sysroot is acquired and extracted.

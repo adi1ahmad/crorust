@@ -131,14 +131,34 @@ impl WindowsPackageManifestDocument {
         self.identity.merge(identity);
         self.properties.merge(properties);
 
-        if !resources.is_empty() {
-            self.resources = resources;
+        for r in resources.resource {
+            if let Some(existing) = self
+                .resources
+                .resource
+                .iter_mut()
+                .find(|e| e.language.eq_ignore_ascii_case(&r.language))
+            {
+                *existing = r;
+            } else {
+                self.resources.resource.push(r);
+            }
         }
-        if !dependencies.is_empty() {
-            self.dependencies = dependencies;
+        for tdf in dependencies.target_device_family {
+            if let Some(existing) = self
+                .dependencies
+                .target_device_family
+                .iter_mut()
+                .find(|e| e.name.eq_ignore_ascii_case(&tdf.name))
+            {
+                *existing = tdf;
+            } else {
+                self.dependencies.target_device_family.push(tdf);
+            }
         }
-        if !capabilities.is_empty() {
-            self.capabilities = capabilities;
+        for cap in capabilities {
+            if !self.capabilities.contains(&cap) {
+                self.capabilities.push(cap);
+            }
         }
         if !applications.is_empty() {
             self.applications = applications;
@@ -436,4 +456,55 @@ pub struct ManifestVisualElements {
         skip_serializing_if = "Option::is_none"
     )]
     pub square_44x44_logo: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_windows_manifest_merge_keyed_dedup_and_capability_preservation() {
+        let mut base = WindowsPackageManifestDocument {
+            capabilities: vec![ManifestCapability::Capability {
+                name: "internetClient".to_string(),
+            }],
+            dependencies: ManifestDependencyCollection {
+                target_device_family: vec![TargetPlatformFamilyConstraint {
+                    name: "Windows.Desktop".to_string(),
+                    min_version: "10.0.17763.0".to_string(),
+                    max_version: "10.0.22621.0".to_string(),
+                }],
+            },
+            ..Default::default()
+        };
+
+        let overlay = WindowsPackageManifestDocument {
+            capabilities: vec![ManifestCapability::Restricted {
+                name: "runFullTrust".to_string(),
+            }],
+            dependencies: ManifestDependencyCollection {
+                target_device_family: vec![
+                    TargetPlatformFamilyConstraint {
+                        name: "windows.desktop".to_string(),
+                        min_version: "10.0.19041.0".to_string(),
+                        max_version: "10.0.26100.0".to_string(),
+                    },
+                    TargetPlatformFamilyConstraint {
+                        name: "Windows.Universal".to_string(),
+                        min_version: "10.0.17763.0".to_string(),
+                        max_version: "10.0.22621.0".to_string(),
+                    },
+                ],
+            },
+            ..Default::default()
+        };
+
+        base.merge(overlay);
+        assert_eq!(base.capabilities.len(), 2);
+        assert_eq!(base.dependencies.target_device_family.len(), 2);
+        assert_eq!(
+            base.dependencies.target_device_family[0].min_version,
+            "10.0.19041.0"
+        );
+    }
 }

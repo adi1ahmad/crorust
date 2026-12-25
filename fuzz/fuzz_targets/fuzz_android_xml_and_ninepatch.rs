@@ -1,7 +1,7 @@
 #![no_main]
 
 use crorust_android::{
-    compile_xml, crunch_nine_patch_png, merge_manifests, AndroidXmlManifestDescriptor,
+    compile_xml, crunch_nine_patch_png, merge_manifest_xml_str, AndroidXmlManifestDescriptor,
     ResourceCatalogTable, ResourceConfig, ResourceTableIr,
 };
 use libfuzzer_sys::fuzz_target;
@@ -20,12 +20,7 @@ fuzz_target!(|data: &[u8]| {
         )];
         let _ = ir.parse_values_xml_batch(&inputs);
 
-        if let Ok(dir) = tempfile::tempdir() {
-            let manifest_path = dir.path().join("AndroidManifest.xml");
-            if std::fs::write(&manifest_path, xml).is_ok() {
-                let mut base = AndroidXmlManifestDescriptor::default();
-                let _ = merge_manifests(&mut base, &[manifest_path]);
-            }
-        }
+        let mut base = AndroidXmlManifestDescriptor::default();
+        let _ = merge_manifest_xml_str(&mut base, xml);
     }
 });

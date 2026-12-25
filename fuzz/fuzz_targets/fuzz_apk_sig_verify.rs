@@ -1,7 +1,7 @@
 #![no_main]
 
 use crorust_android::{
-    inspect_signing_block_envelope, verify_apk_signature, verify_jar_authenticity,
+    inspect_signing_block_envelope, verify_apk_signature_reader, verify_jar_authenticity_reader,
     SigningCertificateLineage,
 };
 use crorust_common::TrustPolicy;
@@ -15,10 +15,6 @@ fuzz_target!(|data: &[u8]| {
     let _ = SigningCertificateLineage::from_disk_bytes(data);
     let _ = SigningCertificateLineage::from_por_attr_bytes(data);
 
-    if let Ok(tmp) = tempfile::NamedTempFile::new() {
-        if std::fs::write(tmp.path(), data).is_ok() {
-            let _ = verify_apk_signature(tmp.path());
-            let _ = verify_jar_authenticity(tmp.path(), &TrustPolicy::IntegrityOnly);
-        }
-    }
+    let _ = verify_apk_signature_reader(Cursor::new(data), data.len() as u64);
+    let _ = verify_jar_authenticity_reader(Cursor::new(data), &TrustPolicy::IntegrityOnly);
 });

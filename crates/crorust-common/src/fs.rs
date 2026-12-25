@@ -164,7 +164,7 @@ pub fn generate_clang_vfs_overlay(
 
     yaml.push_str("  ]\n}\n");
 
-    if let Some(parent) = out_yaml_path.parent() {
+    if let Some(parent) = out_yaml_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(out_yaml_path, yaml)?;
@@ -172,13 +172,24 @@ pub fn generate_clang_vfs_overlay(
 }
 
 fn copy_via_sibling_temp(src: &Path, dst: &Path) -> std::io::Result<()> {
-    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let (mut tmp_file, sibling_tmp) =
         create_temp_file_nofollow(parent, ".replace-tmp-").map_err(std::io::Error::other)?;
     let mut guard = crate::temp::TempPathGuard::new(sibling_tmp.clone());
 
     let mut src_file = std::fs::File::open(src)?;
     std::io::copy(&mut src_file, &mut tmp_file)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let src_mode = src_file.metadata()?.permissions().mode() & 0o0777;
+        let mut perms = tmp_file.metadata()?.permissions();
+        perms.set_mode(src_mode);
+        tmp_file.set_permissions(perms)?;
+    }
     let _ = tmp_file.sync_all();
     drop(tmp_file);
 
@@ -283,20 +294,18 @@ pub fn hash_file_streaming(path: &Path) -> Result<(String, u64)> {
     Ok((hex::encode(hasher.finalize()), bytes_hashed))
 }
 
-/// Streams a file in 128 KiB chunks, zeroing any byte ranges in `zero_ranges` (`(start, len)`)
+/// Streams a reader in 128 KiB chunks, zeroing any byte ranges in `zero_ranges` (`(start, len)`)
 /// before feeding SHA-256. Returns `(lowercase_hex_digest, total_bytes_read)`.
-pub fn hash_file_streaming_zeroing_ranges(
-    path: &Path,
+pub fn hash_reader_streaming_zeroing_ranges<R: std::io::Read>(
+    mut reader: R,
     zero_ranges: &[(u64, u64)],
 ) -> Result<(String, u64)> {
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("Failed to open '{}' for streaming hash", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 131_072];
     let mut offset: u64 = 0;
 
     loop {
-        let n = file.read(&mut buf)?;
+        let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -315,6 +324,17 @@ pub fn hash_file_streaming_zeroing_ranges(
         offset = chunk_end;
     }
     Ok((hex::encode(hasher.finalize()), offset))
+}
+
+/// Streams a file in 128 KiB chunks, zeroing any byte ranges in `zero_ranges` (`(start, len)`)
+/// before feeding SHA-256. Returns `(lowercase_hex_digest, total_bytes_read)`.
+pub fn hash_file_streaming_zeroing_ranges(
+    path: &Path,
+    zero_ranges: &[(u64, u64)],
+) -> Result<(String, u64)> {
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open '{}' for streaming hash", path.display()))?;
+    hash_reader_streaming_zeroing_ranges(file, zero_ranges)
 }
 
 #[cfg(test)]
@@ -506,6 +526,25 @@ mod tests {
         let mut f = create_file_nofollow(&regular)?;
         std::io::Write::write_all(&mut f, b"ok")?;
         assert_eq!(std::fs::read(&regular)?, b"ok");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_via_sibling_temp_preserves_0o755_mode() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("src_exec");
+        let dst = dir.path().join("dst_exec");
+        std::fs::write(&src, b"#!/bin/sh\n")?;
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755))?;
+
+        copy_via_sibling_temp(&src, &dst)?;
+        let mode = std::fs::metadata(&dst)?.permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "copy_via_sibling_temp must preserve 0o755 mode"
+        );
         Ok(())
     }
 }

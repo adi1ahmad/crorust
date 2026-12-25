@@ -449,33 +449,59 @@ fn find_primary(
     None
 }
 
-#[cfg(unix)]
 fn make_shim(src: &Path, name: &str, shim_dir: &Path) -> Result<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
     std::fs::create_dir_all(shim_dir)?;
-    let link = shim_dir.join(name);
+    let host_name = crorust_common::host_executable_name(name);
+    let link = shim_dir.join(&host_name);
+    let sidecar = shim_dir.join(format!(".{host_name}.shim-src"));
+
     if std::fs::read_link(&link).ok().as_deref() == Some(src) {
         return Ok(link);
     }
 
-    // Create a unique temporary symlink in the same directory and atomically rename it into
-    // place so concurrent builds never observe a missing shim (ENOENT) or collide with EEXIST.
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_link = shim_dir.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp_link);
-    std::os::unix::fs::symlink(src, &tmp_link)?;
-    if let Err(err) = std::fs::rename(&tmp_link, &link) {
+    let expected_stamp = {
+        let meta = std::fs::metadata(src)?;
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{}\n{}\n{}", src.display(), meta.len(), mtime_secs)
+    };
+
+    if link.is_file() && std::fs::read_to_string(&sidecar).ok().as_deref() == Some(&expected_stamp)
+    {
+        return Ok(link);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_link = shim_dir.join(format!(".{host_name}.tmp.{}.{seq}", std::process::id()));
         let _ = std::fs::remove_file(&tmp_link);
-        return Err(err.into());
+        std::os::unix::fs::symlink(src, &tmp_link)?;
+        if let Err(err) = std::fs::rename(&tmp_link, &link) {
+            let _ = std::fs::remove_file(&tmp_link);
+            return Err(err.into());
+        }
+        let _ = std::fs::remove_file(&sidecar);
+    }
+    #[cfg(not(unix))]
+    {
+        if link.exists() || link.is_symlink() {
+            let _ = std::fs::remove_file(&link);
+        }
+        crorust_common::safe_symlink_or_copy(src, &link)?;
+        if std::fs::read_link(&link).is_err() {
+            let _ = std::fs::write(&sidecar, expected_stamp);
+        } else {
+            let _ = std::fs::remove_file(&sidecar);
+        }
     }
     Ok(link)
-}
-
-#[cfg(not(unix))]
-fn make_shim(_src: &Path, name: &str, _shim_dir: &Path) -> Result<PathBuf> {
-    bail!("`{name}` was not found and symlink shims are not supported on this host")
 }
 
 #[cfg(all(test, unix))]

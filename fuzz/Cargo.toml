@@ -89,3 +89,10 @@ path = "fuzz_targets/fuzz_android_xml_and_ninepatch.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_crypto_der_and_tsa"
+path = "fuzz_targets/fuzz_crypto_der_and_tsa.rs"
+test = false
+doc = false
+bench = false

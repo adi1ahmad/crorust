@@ -8,7 +8,9 @@ use std::path::PathBuf;
 
 pub mod registry;
 pub mod scaffold;
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use registry::{EntryPointKind, TemplateManifest, TemplateRegistry, TemplateTokenSpec};
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use scaffold::{
     extract_raw_template_archive, extract_zst_archive_file, init, ProjectNames, ScaffoldEngine,
     TemplateVariant,

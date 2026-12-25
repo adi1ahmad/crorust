@@ -203,7 +203,15 @@ impl ResourceTableIr {
                                     (get_attr(e, "name"), get_attr(e, "value"))
                                 {
                                     if let Some(v) = parse_int_or_hex(&val_str) {
-                                        def.symbols.insert(sym_name, v);
+                                        def.symbols.insert(sym_name.clone(), v);
+                                        self.insert_entry(
+                                            "id",
+                                            sym_name,
+                                            ResourceConfig::default(),
+                                            ResourceValueIr::Scalar(CompiledAttrValue::IntBoolean(
+                                                false,
+                                            )),
+                                        );
                                     }
                                 }
                             }
@@ -251,7 +259,15 @@ impl ResourceTableIr {
                                     (get_attr(e, "name"), get_attr(e, "value"))
                                 {
                                     if let Some(v) = parse_int_or_hex(&val_str) {
-                                        def.symbols.insert(sym_name, v);
+                                        def.symbols.insert(sym_name.clone(), v);
+                                        self.insert_entry(
+                                            "id",
+                                            sym_name,
+                                            ResourceConfig::default(),
+                                            ResourceValueIr::Scalar(CompiledAttrValue::IntBoolean(
+                                                false,
+                                            )),
+                                        );
                                     }
                                 }
                             }
@@ -593,6 +609,30 @@ impl ResourceTableIr {
                             }
                             _ => {}
                         }
+                    } else if tag == "item" {
+                        match &mut active {
+                            Some(ActiveElem::Style { items, .. }) => {
+                                if let Some(attr_name) = get_attr(e, "name") {
+                                    items.insert(attr_name, String::new());
+                                }
+                            }
+                            Some(ActiveElem::Plurals { items, .. }) => {
+                                if let Some(q_str) = get_attr(e, "quantity") {
+                                    if let Some(q_code) = plural_quantity_id(&q_str) {
+                                        items.insert(q_code, String::new());
+                                    }
+                                }
+                            }
+                            Some(ActiveElem::Array {
+                                is_integer,
+                                is_string,
+                                items,
+                                ..
+                            }) => {
+                                items.push(compile_array_item("", *is_integer, *is_string));
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 Event::Text(ref t) => {
@@ -901,25 +941,29 @@ pub fn expand_macros(
 /// Cleans an Android XML string value: strips whitespace-preserving double quotes,
 /// collapses unquoted whitespace, and unescapes `\n`, `\t`, `\'`, `\"`, `\\`, `\@`, `\?`, `\uXXXX`.
 pub fn clean_android_string(raw: &str) -> String {
+    fn flush_utf16(u16_buf: &mut Vec<u16>, out: &mut String) {
+        if u16_buf.is_empty() {
+            return;
+        }
+        for decoded in char::decode_utf16(u16_buf.drain(..)) {
+            out.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+    }
+
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     let mut in_quotes = false;
     let mut pending_space = false;
+    let mut u16_buf: Vec<u16> = Vec::new();
 
     while let Some(c) = chars.next() {
         if c == '\\' {
             if pending_space && !out.is_empty() {
+                flush_utf16(&mut u16_buf, &mut out);
                 out.push(' ');
                 pending_space = false;
             }
             match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('\'') => out.push('\''),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('@') => out.push('@'),
-                Some('?') => out.push('?'),
                 Some('u') => {
                     let mut hex = String::with_capacity(4);
                     for _ in 0..4 {
@@ -927,32 +971,46 @@ pub fn clean_android_string(raw: &str) -> String {
                             hex.push(h);
                         }
                     }
-                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                        }
+                    if let Ok(code) = u16::from_str_radix(&hex, 16) {
+                        u16_buf.push(code);
                     }
                 }
-                Some(other) => out.push(other),
+                Some(esc) => {
+                    flush_utf16(&mut u16_buf, &mut out);
+                    match esc {
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        '\'' => out.push('\''),
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '@' => out.push('@'),
+                        '?' => out.push('?'),
+                        other => out.push(other),
+                    }
+                }
                 None => {}
             }
-        } else if c == '"' {
-            if !in_quotes && pending_space && !out.is_empty() {
-                out.push(' ');
-            }
-            pending_space = false;
-            in_quotes = !in_quotes;
-        } else if !in_quotes && c.is_ascii_whitespace() {
-            pending_space = true;
         } else {
-            if pending_space && !out.is_empty() {
-                out.push(' ');
+            flush_utf16(&mut u16_buf, &mut out);
+            if c == '"' {
+                if !in_quotes && pending_space && !out.is_empty() {
+                    out.push(' ');
+                }
                 pending_space = false;
+                in_quotes = !in_quotes;
+            } else if !in_quotes && c.is_ascii_whitespace() {
+                pending_space = true;
+            } else {
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                    pending_space = false;
+                }
+                out.push(c);
             }
-            out.push(c);
         }
     }
 
+    flush_utf16(&mut u16_buf, &mut out);
     out
 }
 
@@ -977,13 +1035,19 @@ fn compile_scalar_ir(
     }
 
     // Check unescaped `@...` or `?attr/...` references
-    if trimmed.starts_with('@') && !raw.trim_start().starts_with("\\@") {
+    if trimmed.starts_with('@')
+        && !raw.trim_start().starts_with("\\@")
+        && super::symbol_catalog::ResourceIdentifierReference::parse(trimmed).is_ok()
+    {
         return Ok(ResourceValueIr::DeferredRef {
             raw: trimmed.to_string(),
             is_attr: false,
         });
     }
-    if trimmed.starts_with('?') && !raw.trim_start().starts_with("\\?") {
+    if trimmed.starts_with('?')
+        && !raw.trim_start().starts_with("\\?")
+        && super::symbol_catalog::ResourceIdentifierReference::parse(trimmed).is_ok()
+    {
         return Ok(ResourceValueIr::DeferredRef {
             raw: trimmed.to_string(),
             is_attr: true,

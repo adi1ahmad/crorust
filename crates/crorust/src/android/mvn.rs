@@ -200,7 +200,12 @@ impl<'a> AndroidMvnResolver<'a> {
         );
 
         let resolved = if let Some(locked) = crorust_mvn::MavenLockfile::load(&lockfile_path)?
-            .filter(|l| l.root_fingerprint == fingerprint)
+            .filter(|l| {
+                l.root_fingerprint == fingerprint
+                    && l.artifacts
+                        .iter()
+                        .all(|a| a.topo_order.is_some() && !a.sha256.is_empty())
+            })
         {
             tracing::info!(
                 "Using deterministic Maven lockfile ({} artifacts)",
@@ -280,8 +285,12 @@ impl<'a> AndroidMvnResolver<'a> {
                 raw_jars.push(file.clone());
             } else if file_name.ends_with(".aar") {
                 let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("aar");
-                let path_hash = hex::encode(Sha256::digest(file.to_string_lossy().as_bytes()));
-                let unique_dir_name = format!("{stem}-{}", &path_hash[..8]);
+                let content_hash = crorust_common::hash_file_streaming(file)
+                    .map(|(h, _)| h)
+                    .unwrap_or_else(|_| {
+                        hex::encode(Sha256::digest(file.to_string_lossy().as_bytes()))
+                    });
+                let unique_dir_name = format!("{stem}-{}", &content_hash[..8]);
                 active_stems.insert(unique_dir_name.clone());
                 let dest_folder = dest_root.join(&unique_dir_name);
                 let complete_marker = dest_folder.join(".complete");

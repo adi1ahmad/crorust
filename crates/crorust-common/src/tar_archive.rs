@@ -6,7 +6,7 @@ use crate::boundary_archive::{
 use crate::path::is_path_contained;
 use anyhow::{Context, Result};
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use tar::Archive;
 
 /// Controls platform-specific filtering and link handling during TAR extraction.
@@ -153,44 +153,6 @@ pub fn unpack_tar_reader_with_limits<R: Read>(
     unpack_tar_archive_with_limits(&mut archive, staging_dir, strip, policy, limits)
 }
 
-/// Sums regular file sizes under `path`, stopping early with `ArchiveSecurityError` if the
-/// accumulated size exceeds `remaining_budget`.
-fn measure_copy_bytes_within_budget(path: &Path, remaining_budget: u64) -> Result<u64> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_file() {
-        let len = meta.len();
-        if len > remaining_budget {
-            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                "TAR link copy fallback for '{}' ({len} bytes) exceeds remaining byte budget ({remaining_budget} bytes)",
-                path.display()
-            ))));
-        }
-        return Ok(len);
-    }
-    if meta.file_type().is_dir() {
-        let mut total: u64 = 0;
-        for entry in walkdir::WalkDir::new(path).follow_links(false) {
-            let entry = entry?;
-            if entry.file_type().is_file() {
-                let len = entry.metadata()?.len();
-                total = total.checked_add(len).ok_or_else(|| {
-                    anyhow::Error::new(ArchiveSecurityError(
-                        "TAR link copy fallback byte count overflow".into(),
-                    ))
-                })?;
-                if total > remaining_budget {
-                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                        "TAR directory link copy fallback for '{}' exceeds remaining byte budget ({remaining_budget} bytes)",
-                        path.display()
-                    ))));
-                }
-            }
-        }
-        return Ok(total);
-    }
-    Ok(0)
-}
-
 /// Unpacks a TAR archive into `staging_dir` under explicit `policy` and `limits`, enforcing
 /// traversal containment, symlink ancestor verification, entry/byte caps, and deferred link
 /// validation.
@@ -255,20 +217,17 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                 }
             }
         }
-        let mut stripped_path = PathBuf::new();
-        for comp in path.components().skip(strip) {
-            match comp {
-                Component::Normal(seg) => stripped_path.push(seg),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                        "unsafe TAR entry path `{}` after stripping {} component(s)",
-                        path.display(),
-                        strip
-                    ))));
-                }
+        let clean_path = match crorust_path_policy::validate_safe_relative_tar_path(&path) {
+            Ok(clean) => clean,
+            Err(crorust_path_policy::PathPolicyError::EmptyPath { .. }) if entry_type.is_dir() => {
+                // Benign top-level "." directory entry emitted by `tar -cf archive.tar .`
+                continue;
             }
-        }
+            Err(err) => {
+                return Err(anyhow::Error::new(ArchiveSecurityError::from(err)));
+            }
+        };
+        let stripped_path: PathBuf = clean_path.components().skip(strip).collect();
         if stripped_path.as_os_str().is_empty() {
             continue;
         }
@@ -310,7 +269,7 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
             if let Some(target) = entry.link_name()? {
                 deferred_hardlinks.push((out_path, target.into_owned()));
             }
-        } else {
+        } else if entry_type.is_file() {
             let effective_cap = tracker.remaining_entry_cap("TAR archive")?;
 
             let entry_mode = entry.header().mode().ok();
@@ -348,23 +307,30 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
             }
             #[cfg(not(unix))]
             let _ = entry_mode;
+        } else if entry_type == tar::EntryType::XGlobalHeader
+            || entry_type == tar::EntryType::XHeader
+            || entry_type == tar::EntryType::GNULongName
+            || entry_type == tar::EntryType::GNULongLink
+        {
+            continue;
+        } else {
+            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                "Rejected unsupported TAR entry type {:?} for '{}'",
+                entry_type,
+                path.display()
+            ))));
         }
     }
 
     for (hardlink_path, target_rel) in deferred_hardlinks {
-        let mut stripped_target = PathBuf::new();
-        for comp in target_rel.components().skip(strip) {
-            match comp {
-                Component::Normal(seg) => stripped_target.push(seg),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                        "unsafe TAR hardlink target `{}` after stripping {} component(s)",
-                        target_rel.display(),
-                        strip
-                    ))));
-                }
-            }
+        let clean_target = validate_safe_relative_tar_path(&target_rel)?;
+        let stripped_target: PathBuf = clean_target.components().skip(strip).collect();
+        if stripped_target.as_os_str().is_empty() {
+            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                "TAR hardlink target `{}` became empty after stripping {} component(s)",
+                target_rel.display(),
+                strip
+            ))));
         }
         let resolved_target = canonical_staging.join(&stripped_target);
         if let Ok(canon_target) = dunce::canonicalize(&resolved_target) {
@@ -379,7 +345,13 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
             ensure_no_symlink_ancestors(&canonical_staging, parent)?;
             std::fs::create_dir_all(parent)?;
         }
-        if hardlink_path.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(&hardlink_path) {
+            if meta.file_type().is_dir() {
+                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                    "TAR hardlink `{}` conflicts with existing directory",
+                    hardlink_path.display()
+                ))));
+            }
             let _ = std::fs::remove_file(&hardlink_path);
         }
         if let Ok(meta) = std::fs::symlink_metadata(&resolved_target) {
@@ -404,6 +376,35 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
         }
     }
 
+    struct SymlinkRollbackGuard {
+        created: Vec<PathBuf>,
+        committed: bool,
+    }
+    impl SymlinkRollbackGuard {
+        fn new() -> Self {
+            Self {
+                created: Vec::new(),
+                committed: false,
+            }
+        }
+        fn record(&mut self, path: PathBuf) {
+            self.created.push(path);
+        }
+        fn commit(&mut self) {
+            self.committed = true;
+        }
+    }
+    impl Drop for SymlinkRollbackGuard {
+        fn drop(&mut self) {
+            if !self.committed {
+                for p in self.created.iter().rev() {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+
+    let mut rollback = SymlinkRollbackGuard::new();
     let mut created_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (symlink_path, target_rel) in deferred_symlinks {
         if let Ok(existing_meta) = std::fs::symlink_metadata(&symlink_path) {
@@ -412,6 +413,10 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                     "tar symlink '{}' conflicts with existing directory",
                     symlink_path.display()
                 ))));
+            }
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&symlink_path);
             }
         }
 
@@ -448,6 +453,7 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
         };
 
         if native_success {
+            rollback.record(symlink_path.clone());
             created_symlinks.push((target_rel, symlink_path));
             continue;
         }
@@ -480,12 +486,14 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                 symlink_path.display()
             );
             let remaining = tracker.remaining_total_bytes("TAR symlink copy")?;
-            let copy_bytes = measure_copy_bytes_within_budget(&target, remaining)?;
+            let copy_bytes =
+                crate::boundary_archive::measure_copy_bytes_within_budget(&target, remaining)?;
             if target.is_dir() {
                 crate::symlink::copy_dir_all(&target, &symlink_path)?;
             } else {
                 std::fs::copy(&target, &symlink_path)?;
             }
+            rollback.record(symlink_path.clone());
             tracker.record_bytes(copy_bytes, "TAR symlink copy")?;
         } else {
             tracing::warn!(
@@ -497,6 +505,7 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
     }
 
     verify_extracted_symlinks_contained(&canonical_staging, &created_symlinks)?;
+    rollback.commit();
 
     Ok(())
 }

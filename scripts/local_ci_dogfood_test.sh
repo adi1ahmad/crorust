@@ -509,6 +509,18 @@ run_tier1() {
 
     run_step "T1" "Verify committed template.tar.zst matches templates/minimal" \
         bash "${WORKSPACE_ROOT}/scripts/verify-template-archive.sh"
+
+    run_step "T1" "Verify documentation mirrors are in sync" \
+        bash "${WORKSPACE_ROOT}/scripts/verify-docs-sync.sh"
+
+    run_step "T1" "Verify local markdown links and anchors" \
+        python3 "${WORKSPACE_ROOT}/scripts/verify-doc-links.py"
+
+    run_step "T1" "Verify AppImage runtime stubs" \
+        bash "${WORKSPACE_ROOT}/scripts/verify-appimage-runtimes.sh"
+
+    run_step "T1" "Unit-test CI log analyzer script" \
+        python3 -m unittest "${WORKSPACE_ROOT}/scripts/tests/test_analyze_ci_log.py"
 }
 
 # ------------------------------------------------------------------------------
@@ -812,6 +824,10 @@ run_tier4() {
             "$staged_bin" i --project templates/crorust.ruxt --cache-dir "$CACHE_DIR"
 
         # Build Leg
+        local extra_build_flags=()
+        if [ "$platform" = "android" ] || [ "$platform" = "windows" ] || [ "$platform" = "macos" ] || [ "$platform" = "ios" ]; then
+            extra_build_flags+=(--allow-debug-signing)
+        fi
         run_step "T4" "Build templates/crorust.ruxt (${platform}-${arch})" \
             "$staged_bin" build \
                 --project templates/crorust.ruxt \
@@ -819,6 +835,7 @@ run_tier4() {
                 --arch "$arch" \
                 --cache-dir "$CACHE_DIR" \
                 --release \
+                "${extra_build_flags[@]}" \
                 --verbose
 
         # Deep Inspection

@@ -166,7 +166,7 @@ pub fn run(env: &SessionExecutionContext, launch_args: &[String]) -> Result<()> 
                 build_trunk_serve_args(web_cfg, is_release, env.project_root_dir(), &dist_dir);
             merge_trunk_args(&mut serve_args, launch_args);
 
-            let mut trunk = std::process::Command::new(trunk_bin);
+            let mut trunk = crorust_common::create_platform_command(&trunk_bin);
             trunk.current_dir(env.project_root_dir());
             trunk.env_remove("RUSTUP_TOOLCHAIN");
             trunk.args(&serve_args);

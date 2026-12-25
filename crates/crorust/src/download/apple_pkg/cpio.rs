@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 struct CpioHeaderMeta {
     ino: u64,
     mode: u32,
+    nlink: u32,
+    devmajor: u32,
+    devminor: u32,
     filesize: u64,
     namesize: usize,
     pad_name_boundary: Option<usize>,
@@ -48,8 +51,12 @@ impl CpioExtractor {
             dunce::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
 
         let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut seen_inodes: std::collections::HashMap<u64, PathBuf> =
+        let mut seen_inodes: std::collections::HashMap<(u32, u32, u64), PathBuf> =
             std::collections::HashMap::new();
+        let mut deferred_hardlinks: std::collections::HashMap<
+            (u32, u32, u64),
+            Vec<(PathBuf, u32)>,
+        > = std::collections::HashMap::new();
         let mut magic = [0u8; 6];
         let mut tracker = crorust_common::ExtractionLimitTracker::new(limits);
         let mut saw_trailer = false;
@@ -94,6 +101,9 @@ impl CpioExtractor {
                 CpioHeaderMeta {
                     ino,
                     mode,
+                    nlink: 1,
+                    devmajor: 0,
+                    devminor: 0,
                     filesize,
                     namesize,
                     pad_name_boundary: None,
@@ -116,10 +126,25 @@ impl CpioExtractor {
                 let mode = u32::from_str_radix(mode_str.trim(), 16)
                     .context("Failed parsing CPIO newc mode")?;
 
+                let nlink_str =
+                    std::str::from_utf8(&rest[32..40]).context("Malformed CPIO newc nlink")?;
+                let nlink = u32::from_str_radix(nlink_str.trim(), 16)
+                    .context("Failed parsing CPIO newc nlink")?;
+
                 let filesize_str =
                     std::str::from_utf8(&rest[48..56]).context("Malformed CPIO newc filesize")?;
                 let filesize = u64::from_str_radix(filesize_str.trim(), 16)
                     .context("Failed parsing CPIO newc filesize")?;
+
+                let devmajor_str =
+                    std::str::from_utf8(&rest[56..64]).context("Malformed CPIO newc devmajor")?;
+                let devmajor = u32::from_str_radix(devmajor_str.trim(), 16)
+                    .context("Failed parsing CPIO newc devmajor")?;
+
+                let devminor_str =
+                    std::str::from_utf8(&rest[64..72]).context("Malformed CPIO newc devminor")?;
+                let devminor = u32::from_str_radix(devminor_str.trim(), 16)
+                    .context("Failed parsing CPIO newc devminor")?;
 
                 let namesize_str =
                     std::str::from_utf8(&rest[88..96]).context("Malformed CPIO newc namesize")?;
@@ -129,6 +154,9 @@ impl CpioExtractor {
                 CpioHeaderMeta {
                     ino,
                     mode,
+                    nlink,
+                    devmajor,
+                    devminor,
                     filesize,
                     namesize,
                     pad_name_boundary: Some(110),
@@ -176,9 +204,7 @@ impl CpioExtractor {
             }
 
             if clean.is_empty() || clean == "." {
-                if meta.pad_data {
-                    Self::skip_payload_padding(&mut reader, meta.filesize)?;
-                }
+                Self::skip_entry_payload(&mut reader, meta.filesize, 0, meta.pad_data)?;
                 continue;
             }
 
@@ -247,49 +273,34 @@ impl CpioExtractor {
                 deferred_symlinks.push((target_path, PathBuf::from(link_target_str)));
             } else {
                 // Hardlink optimization: in CPIO, repeated inodes emit filesize == 0
-                if meta.filesize == 0 && meta.ino != 0 && seen_inodes.contains_key(&meta.ino) {
-                    let src = &seen_inodes[&meta.ino];
+                let inode_key = (meta.devmajor, meta.devminor, meta.ino);
+                if meta.filesize == 0 && meta.ino != 0 && seen_inodes.contains_key(&inode_key) {
+                    let src = &seen_inodes[&inode_key];
                     if src == &target_path {
                         if meta.pad_data {
                             Self::skip_payload_padding(&mut reader, meta.filesize)?;
                         }
                         continue;
                     }
-                    if let Some(parent) = target_path.parent() {
-                        crorust_common::boundary_archive::ensure_no_symlink_ancestors(
-                            &canonical_dest,
-                            parent,
-                        )?;
-                        std::fs::create_dir_all(parent)?;
+                    Self::materialize_hardlink(
+                        &canonical_dest,
+                        src,
+                        &target_path,
+                        meta.mode,
+                        allow_os_hardlink,
+                        &mut tracker,
+                    )?;
+                    if meta.pad_data {
+                        Self::skip_payload_padding(&mut reader, meta.filesize)?;
                     }
-                    if let Ok(m) = std::fs::symlink_metadata(&target_path) {
-                        if m.file_type().is_symlink() {
-                            return Err(anyhow::Error::new(PkgSecurityError(format!(
-                                "Refusing to overwrite pre-existing symlink '{}'",
-                                target_path.display()
-                            ))));
-                        }
-                        if m.is_file() {
-                            std::fs::remove_file(&target_path)?;
-                        }
-                    }
-                    let linked = allow_os_hardlink && std::fs::hard_link(src, &target_path).is_ok();
-                    if !linked {
-                        let src_len = std::fs::metadata(src)?.len();
-                        tracker
-                            .check_additional_total_bytes(src_len, "CPIO hardlink copy")
-                            .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
-                        std::fs::copy(src, &target_path).with_context(|| {
-                            format!(
-                                "Failed hard linking `{}` to `{}`",
-                                target_path.display(),
-                                src.display()
-                            )
-                        })?;
-                        tracker
-                            .record_bytes(src_len, "CPIO hardlink copy")
-                            .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
-                    }
+                    continue;
+                } else if meta.filesize == 0 && meta.nlink > 1 && meta.ino != 0 {
+                    // SVR4 newc emits 0-byte placeholder entries first and attaches the payload
+                    // to the final entry sharing (devmajor, devminor, ino).
+                    deferred_hardlinks
+                        .entry(inode_key)
+                        .or_default()
+                        .push((target_path, meta.mode));
                     if meta.pad_data {
                         Self::skip_payload_padding(&mut reader, meta.filesize)?;
                     }
@@ -335,7 +346,22 @@ impl CpioExtractor {
                 }
 
                 if meta.filesize > 0 && meta.ino != 0 {
-                    seen_inodes.insert(meta.ino, target_path.clone());
+                    seen_inodes.insert(inode_key, target_path.clone());
+                    if let Some(pending) = deferred_hardlinks.remove(&inode_key) {
+                        for (link_dst, link_mode) in pending {
+                            if link_dst == target_path {
+                                continue;
+                            }
+                            Self::materialize_hardlink(
+                                &canonical_dest,
+                                &target_path,
+                                &link_dst,
+                                link_mode,
+                                allow_os_hardlink,
+                                &mut tracker,
+                            )?;
+                        }
+                    }
                 }
 
                 #[cfg(unix)]
@@ -354,7 +380,63 @@ impl CpioExtractor {
             saw_trailer,
             "Truncated CPIO archive: missing TRAILER!!! record"
         );
-        Self::resolve_symlinks(&canonical_dest, deferred_symlinks)?;
+        Self::resolve_symlinks(&canonical_dest, deferred_symlinks, &mut tracker)?;
+        Ok(())
+    }
+
+    fn materialize_hardlink(
+        canonical_dest: &Path,
+        src: &Path,
+        target_path: &Path,
+        mode: u32,
+        allow_os_hardlink: bool,
+        tracker: &mut crorust_common::ExtractionLimitTracker,
+    ) -> Result<()> {
+        if let Some(parent) = target_path.parent() {
+            crorust_common::boundary_archive::ensure_no_symlink_ancestors(canonical_dest, parent)?;
+            std::fs::create_dir_all(parent)?;
+        }
+        if let Ok(m) = std::fs::symlink_metadata(target_path) {
+            if m.file_type().is_symlink() {
+                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                    "Refusing to overwrite pre-existing symlink '{}'",
+                    target_path.display()
+                ))));
+            }
+            if m.is_file() {
+                std::fs::remove_file(target_path)?;
+            }
+        }
+        let linked = allow_os_hardlink && std::fs::hard_link(src, target_path).is_ok();
+        if !linked {
+            let src_len = std::fs::metadata(src)?.len();
+            tracker
+                .check_additional_total_bytes(src_len, "CPIO hardlink copy")
+                .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
+            std::fs::copy(src, target_path).with_context(|| {
+                format!(
+                    "Failed hard linking `{}` to `{}`",
+                    target_path.display(),
+                    src.display()
+                )
+            })?;
+            tracker
+                .record_bytes(src_len, "CPIO hardlink copy")
+                .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let safe_mode = mode & 0o0777;
+            if safe_mode != 0 {
+                let _ = std::fs::set_permissions(
+                    target_path,
+                    std::fs::Permissions::from_mode(safe_mode),
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
         Ok(())
     }
 
@@ -418,6 +500,7 @@ impl CpioExtractor {
     fn resolve_symlinks(
         canonical_dest: &Path,
         mut deferred: Vec<(PathBuf, PathBuf)>,
+        tracker: &mut crorust_common::ExtractionLimitTracker,
     ) -> Result<()> {
         let mut created_links: Vec<(PathBuf, PathBuf)> = Vec::new();
         let max_passes = 12;
@@ -445,7 +528,11 @@ impl CpioExtractor {
                     )?;
 
                 if let Some(parent) = link_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    crorust_common::boundary_archive::ensure_no_symlink_ancestors(
+                        canonical_dest,
+                        parent,
+                    )?;
+                    std::fs::create_dir_all(parent)?;
                 }
 
                 let base_parent = link_path.parent().unwrap_or(Path::new("."));
@@ -546,6 +633,10 @@ impl CpioExtractor {
 
                         crorust_common::copy_dir_all(&target, &link_path)?;
                     } else {
+                        let target_len = std::fs::metadata(&target)?.len();
+                        tracker
+                            .check_additional_total_bytes(target_len, "CPIO symlink copy")
+                            .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
                         std::fs::copy(&target, &link_path).with_context(|| {
                             format!(
                                 "Failed copying resolved symlink `{}` to `{}`",
@@ -553,6 +644,9 @@ impl CpioExtractor {
                                 link_path.display()
                             )
                         })?;
+                        tracker
+                            .record_bytes(target_len, "CPIO symlink copy")
+                            .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
                     }
                 } else {
                     remaining.push((link_path, target_rel));
@@ -576,6 +670,60 @@ impl CpioExtractor {
             canonical_dest,
             &created_links,
         )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_newc_entry(
+        out: &mut Vec<u8>,
+        ino: u32,
+        mode: u32,
+        nlink: u32,
+        name: &str,
+        data: &[u8],
+    ) {
+        let namesize = name.len() + 1;
+        let hdr =
+            format!(
+            "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            ino, mode, 0, 0, nlink, 0, data.len(), 0, 0, 0, 0, namesize, 0
+        );
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+
+    #[test]
+    fn test_newc_hardlink_backfill_and_dot_payload_skip() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut cpio = Vec::new();
+        // `.` entry with non-zero payload must be skipped cleanly without desynchronizing stream.
+        push_newc_entry(&mut cpio, 1, 0o040755, 2, ".", b"dot-junk");
+        // First hardlink entry has filesize == 0, nlink == 2.
+        push_newc_entry(&mut cpio, 42, 0o100644, 2, "a.txt", b"");
+        // Final hardlink entry carries the actual payload.
+        push_newc_entry(&mut cpio, 42, 0o100644, 2, "b.txt", b"hello hardlink");
+        push_newc_entry(&mut cpio, 0, 0, 1, "TRAILER!!!", b"");
+
+        CpioExtractor::extract_with_limits_for_test(
+            std::io::Cursor::new(cpio),
+            tmp.path(),
+            crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
+            false,
+        )?;
+        assert_eq!(std::fs::read(tmp.path().join("a.txt"))?, b"hello hardlink");
+        assert_eq!(std::fs::read(tmp.path().join("b.txt"))?, b"hello hardlink");
         Ok(())
     }
 }

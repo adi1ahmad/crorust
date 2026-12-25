@@ -3,213 +3,6 @@ version = 1
 root_fingerprint = "9cc0183f036baba9abcd9800b0153d0011870d16e942c078f21e8282d47662fe"
 
 [[artifact]]
-group = "androidx.activity"
-name = "activity"
-version = "1.12.4"
-packaging = "aar"
-scope = "compile"
-sha256 = "9919aced580e70e45a79969baf58a007cdf233117565320753cad82181cee8ca"
-url = "https://maven.google.com/androidx/activity/activity/1.12.4/activity-1.12.4.aar"
-
-[[artifact]]
-group = "androidx.annotation"
-name = "annotation"
-version = "1.9.1"
-packaging = "jar"
-scope = "compile"
-sha256 = "38322afa7345c37e29c65ec8852178ae1c26e23096a0634d07a4a3893931f58c"
-url = "https://maven.google.com/androidx/annotation/annotation/1.9.1/annotation-1.9.1.jar"
-
-[[artifact]]
-group = "androidx.annotation"
-name = "annotation-experimental"
-version = "1.5.1"
-packaging = "aar"
-scope = "compile"
-sha256 = "323a119b32e91d44e932fb97ed28eb568ca2a9d3ba57ec09392074b5c5e24ad4"
-url = "https://maven.google.com/androidx/annotation/annotation-experimental/1.5.1/annotation-experimental-1.5.1.aar"
-
-[[artifact]]
-group = "androidx.annotation"
-name = "annotation-jvm"
-version = "1.9.1"
-packaging = "jar"
-scope = "compile"
-sha256 = "1e343917ebf27ba96fe4dc52b1cad7fd32b738fbc6355bb6cd5b3b305d7212d0"
-url = "https://maven.google.com/androidx/annotation/annotation-jvm/1.9.1/annotation-jvm-1.9.1.jar"
-
-[[artifact]]
-group = "androidx.appcompat"
-name = "appcompat"
-version = "1.7.1"
-packaging = "aar"
-scope = "compile"
-sha256 = "2ad334a323b28046e89b738c77d184cb3dcca32a551ab048851b2fda23a3ba26"
-url = "https://maven.google.com/androidx/appcompat/appcompat/1.7.1/appcompat-1.7.1.aar"
-
-[[artifact]]
-group = "androidx.appcompat"
-name = "appcompat-resources"
-version = "1.7.1"
-packaging = "aar"
-scope = "compile"
-sha256 = "8e2db31224ca53b108c784da2b361959062716d416b210cfef3d5a3828306df0"
-url = "https://maven.google.com/androidx/appcompat/appcompat-resources/1.7.1/appcompat-resources-1.7.1.aar"
-
-[[artifact]]
-group = "androidx.arch.core"
-name = "core-common"
-version = "2.2.0"
-packaging = "jar"
-scope = "compile"
-sha256 = "65308a06b1c00ee186cb9e19321383f043b993813f1522c47f4a3e3303bdba41"
-url = "https://maven.google.com/androidx/arch/core/core-common/2.2.0/core-common-2.2.0.jar"
-
-[[artifact]]
-group = "androidx.arch.core"
-name = "core-runtime"
-version = "2.2.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "a1be5e0caa2b07623862af6ae21b3ab0718123245184d0e30dea81b53f990a47"
-url = "https://maven.google.com/androidx/arch/core/core-runtime/2.2.0/core-runtime-2.2.0.aar"
-
-[[artifact]]
-group = "androidx.collection"
-name = "collection"
-version = "1.5.0"
-packaging = "jar"
-scope = "compile"
-sha256 = "f5ffb8f461c4b5d6f2883a2c7047977773b31d5b23ef030c057514c0c9eceb47"
-url = "https://maven.google.com/androidx/collection/collection/1.5.0/collection-1.5.0.jar"
-
-[[artifact]]
-group = "androidx.collection"
-name = "collection-jvm"
-version = "1.5.0"
-packaging = "jar"
-scope = "compile"
-sha256 = "70b35924e4babcdffa37d0e575ee039c56a2d97123342624c48b603233704341"
-url = "https://maven.google.com/androidx/collection/collection-jvm/1.5.0/collection-jvm-1.5.0.jar"
-
-[[artifact]]
-group = "androidx.compose.runtime"
-name = "runtime-annotation"
-version = "1.10.6"
-packaging = "jar"
-scope = "compile"
-sha256 = "5d4ce82699f501a0c8e1e672658f1f8089534e06989bf253bdfab11e2c730595"
-url = "https://maven.google.com/androidx/compose/runtime/runtime-annotation/1.10.6/runtime-annotation-1.10.6.jar"
-
-[[artifact]]
-group = "androidx.compose.runtime"
-name = "runtime-annotation-android"
-version = "1.10.6"
-packaging = "aar"
-scope = "compile"
-sha256 = "41a0758b5cb7d9418aa87d8ce60b0cf0e59689938fa4efd0a4ae0a919ec3392c"
-url = "https://maven.google.com/androidx/compose/runtime/runtime-annotation-android/1.10.6/runtime-annotation-android-1.10.6.aar"
-
-[[artifact]]
-group = "androidx.compose.runtime"
-name = "runtime-annotation-jvm"
-version = "1.10.6"
-packaging = "jar"
-scope = "compile"
-sha256 = "f89dda8bcd73876d0fc16568844b2bd79443ee7ca62810874d25c7dcaa394bd6"
-url = "https://maven.google.com/androidx/compose/runtime/runtime-annotation-jvm/1.10.6/runtime-annotation-jvm-1.10.6.jar"
-
-[[artifact]]
-group = "androidx.concurrent"
-name = "concurrent-futures"
-version = "1.3.0"
-packaging = "jar"
-scope = "compile"
-sha256 = "9111fab38c19cac12f507ce1fed1875c155fd201f5cd5b8c7f3b7e2b18d3fc49"
-url = "https://maven.google.com/androidx/concurrent/concurrent-futures/1.3.0/concurrent-futures-1.3.0.jar"
-
-[[artifact]]
-group = "androidx.core"
-name = "core"
-version = "1.17.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "e1bd22bbcf5cee3a992dedb7d2d3c3b31c9f761c01e56d00ea443c8aaa981182"
-url = "https://maven.google.com/androidx/core/core/1.17.0/core-1.17.0.aar"
-
-[[artifact]]
-group = "androidx.core"
-name = "core-ktx"
-version = "1.17.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "4d23190b8623b8abb3c5247a0a7727eca347062d026335c427a09e82711b15f8"
-url = "https://maven.google.com/androidx/core/core-ktx/1.17.0/core-ktx-1.17.0.aar"
-
-[[artifact]]
-group = "androidx.core"
-name = "core-viewtree"
-version = "1.0.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "dc1b678d58ebcf2bfa1587be68ff826694ce3d221251b9ef30d4d4b36297e6de"
-url = "https://maven.google.com/androidx/core/core-viewtree/1.0.0/core-viewtree-1.0.0.aar"
-
-[[artifact]]
-group = "androidx.cursoradapter"
-name = "cursoradapter"
-version = "1.0.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "a81c8fe78815fa47df5b749deb52727ad11f9397da58b16017f4eb2c11e28564"
-url = "https://maven.google.com/androidx/cursoradapter/cursoradapter/1.0.0/cursoradapter-1.0.0.aar"
-
-[[artifact]]
-group = "androidx.customview"
-name = "customview"
-version = "1.2.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "40e98bb388cdf5c53a52699b1f78a5abdcf22de1e7c1be43b2c12fd6eadc6f9d"
-url = "https://maven.google.com/androidx/customview/customview/1.2.0/customview-1.2.0.aar"
-
-[[artifact]]
-group = "androidx.drawerlayout"
-name = "drawerlayout"
-version = "1.2.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "f4ba16c51d5182497fe128e298af930f0ec6bd5497c7440a4c67042d15dd7702"
-url = "https://maven.google.com/androidx/drawerlayout/drawerlayout/1.2.0/drawerlayout-1.2.0.aar"
-
-[[artifact]]
-group = "androidx.emoji2"
-name = "emoji2"
-version = "1.6.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "b137765770ef7e16095eac5d752804079c8446583172cd13f43bcc42421f16c4"
-url = "https://maven.google.com/androidx/emoji2/emoji2/1.6.0/emoji2-1.6.0.aar"
-
-[[artifact]]
-group = "androidx.emoji2"
-name = "emoji2-views-helper"
-version = "1.6.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "7bbd7efdb93e6d15b2adccc4584d94506c2465e24a4cde681afca503c57db186"
-url = "https://maven.google.com/androidx/emoji2/emoji2-views-helper/1.6.0/emoji2-views-helper-1.6.0.aar"
-
-[[artifact]]
-group = "androidx.fragment"
-name = "fragment"
-version = "1.8.9"
-packaging = "aar"
-scope = "compile"
-sha256 = "12de5b89ab6641c1d8da82b63dc816652622b06d2781b949b6fbd2dff9fac492"
-url = "https://maven.google.com/androidx/fragment/fragment/1.8.9/fragment-1.8.9.aar"
-
-[[artifact]]
 group = "androidx.games"
 name = "games-activity"
 version = "4.4.2"
@@ -217,231 +10,7 @@ packaging = "aar"
 scope = "compile"
 sha256 = "16069bb61a34e9cc7a4f6b4cef0ddb9e2f3f61fe781b282787f574f8880ba38e"
 url = "https://maven.google.com/androidx/games/games-activity/4.4.2/games-activity-4.4.2.aar"
-
-[[artifact]]
-group = "androidx.interpolator"
-name = "interpolator"
-version = "1.0.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "33193135a64fe21fa2c35eec6688f1a76e512606c0fc83dc1b689e37add7732a"
-url = "https://maven.google.com/androidx/interpolator/interpolator/1.0.0/interpolator-1.0.0.aar"
-
-[[artifact]]
-group = "androidx.lifecycle"
-name = "lifecycle-common"
-version = "2.10.0"
-packaging = "jar"
-scope = "compile"
-sha256 = "9d3a9980095b769deb4f328f7f325439b188147124d66dc42edd55e3e7beea37"
-url = "https://maven.google.com/androidx/lifecycle/lifecycle-common/2.10.0/lifecycle-common-2.10.0.jar"
-
-[[artifact]]
-group = "androidx.lifecycle"
-name = "lifecycle-common-jvm"
-version = "2.10.0"
-packaging = "jar"
-scope = "compile"
-sha256 = "15943082d87bcd78830398fa377f2c8b12643de290d0906ed8e49a2d335ddb54"
-url = "https://maven.google.com/androidx/lifecycle/lifecycle-common-jvm/2.10.0/lifecycle-common-jvm-2.10.0.jar"
-
-[[artifact]]
-group = "androidx.lifecycle"
-name = "lifecycle-livedata-core"
-version = "2.10.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "12dd61a9843ccebb4547d3ebe2f6d030ca8f6988d22f8fad19c0af93b4a97e95"
-url = "https://maven.google.com/androidx/lifecycle/lifecycle-livedata-core/2.10.0/lifecycle-livedata-core-2.10.0.aar"
-
-[[artifact]]
-group = "androidx.lifecycle"
-name = "lifecycle-process"
-version = "2.10.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "10bb5bb12773dca11d8343c014cfd17dfb40967d6ece37e8f15d04d8ceb0775c"
-url = "https://maven.google.com/androidx/lifecycle/lifecycle-process/2.10.0/lifecycle-process-2.10.0.aar"
-
-[[artifact]]
-group = "androidx.lifecycle"
-name = "lifecycle-runtime"
-version = "2.10.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "9c6ca66c29dff2da8dd60556de19614f9734020394ff994e5acbecddfa89bd85"
-url = "https://maven.google.com/androidx/lifecycle/lifecycle-runtime/2.10.0/lifecycle-runtime-2.10.0.aar"
-
-[[artifact]]
-group = "androidx.lifecycle"
-name = "lifecycle-runtime-android"
-version = "2.10.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "2193a1573d623f37b20c7d27d1a8f903a72f651cc6f32e5794f85dda744fee75"
-url = "https://maven.google.com/androidx/lifecycle/lifecycle-runtime-android/2.10.0/lifecycle-runtime-android-2.10.0.aar"
-
-[[artifact]]
-group = "androidx.lifecycle"
-name = "lifecycle-viewmodel"
-version = "2.10.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "4b809cf9eb7323d200504e95921feb777ff080215cadb8237742d5ed0ba5b792"
-url = "https://maven.google.com/androidx/lifecycle/lifecycle-viewmodel/2.10.0/lifecycle-viewmodel-2.10.0.aar"
-
-[[artifact]]
-group = "androidx.lifecycle"
-name = "lifecycle-viewmodel-android"
-version = "2.10.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "9303287030027ca0b8cf98a748ddeb121ec1bfa1312c0069428e4765bbabce78"
-url = "https://maven.google.com/androidx/lifecycle/lifecycle-viewmodel-android/2.10.0/lifecycle-viewmodel-android-2.10.0.aar"
-
-[[artifact]]
-group = "androidx.lifecycle"
-name = "lifecycle-viewmodel-savedstate"
-version = "2.10.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "1fa22720c87b0fb3c1224f8580cf69369f3cfc4d9921708bb9449f878c7cb3e9"
-url = "https://maven.google.com/androidx/lifecycle/lifecycle-viewmodel-savedstate/2.10.0/lifecycle-viewmodel-savedstate-2.10.0.aar"
-
-[[artifact]]
-group = "androidx.lifecycle"
-name = "lifecycle-viewmodel-savedstate-android"
-version = "2.10.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "19404239fa584322c2f81e9659e162bc011b746d29dc950a11d260624d83225e"
-url = "https://maven.google.com/androidx/lifecycle/lifecycle-viewmodel-savedstate-android/2.10.0/lifecycle-viewmodel-savedstate-android-2.10.0.aar"
-
-[[artifact]]
-group = "androidx.loader"
-name = "loader"
-version = "1.1.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "a83b597cd2409dc177f7f932f7c4082ef7b5508b69b6c4ba71607e75dbd99971"
-url = "https://maven.google.com/androidx/loader/loader/1.1.0/loader-1.1.0.aar"
-
-[[artifact]]
-group = "androidx.navigationevent"
-name = "navigationevent"
-version = "1.0.2"
-packaging = "aar"
-scope = "compile"
-sha256 = "3069f1643e26a990bb71023524c852bb02036b8f9c5dbca8a1ca782064243c3b"
-url = "https://maven.google.com/androidx/navigationevent/navigationevent/1.0.2/navigationevent-1.0.2.aar"
-
-[[artifact]]
-group = "androidx.navigationevent"
-name = "navigationevent-android"
-version = "1.0.2"
-packaging = "aar"
-scope = "compile"
-sha256 = "3fa191e3da2f6b601e944fb03a09a12278e49418dd1a9b22cd6b99f66e4283fd"
-url = "https://maven.google.com/androidx/navigationevent/navigationevent-android/1.0.2/navigationevent-android-1.0.2.aar"
-
-[[artifact]]
-group = "androidx.profileinstaller"
-name = "profileinstaller"
-version = "1.4.1"
-packaging = "aar"
-scope = "compile"
-sha256 = "b519f9317ded1e2c1c2993038c0692e30da326ca99097d9331ff2d3a5861a428"
-url = "https://maven.google.com/androidx/profileinstaller/profileinstaller/1.4.1/profileinstaller-1.4.1.aar"
-
-[[artifact]]
-group = "androidx.resourceinspection"
-name = "resourceinspection-annotation"
-version = "1.0.1"
-packaging = "jar"
-scope = "compile"
-sha256 = "8cff870ec6fb31db48a52f4a792335b4bf8de07e03bd37823181526433ccd5cb"
-url = "https://maven.google.com/androidx/resourceinspection/resourceinspection-annotation/1.0.1/resourceinspection-annotation-1.0.1.jar"
-
-[[artifact]]
-group = "androidx.savedstate"
-name = "savedstate"
-version = "1.4.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "db3817020ee9fd7e36b36c1c56bca232d3019a5e4cb21c4adaeb20c27f57605d"
-url = "https://maven.google.com/androidx/savedstate/savedstate/1.4.0/savedstate-1.4.0.aar"
-
-[[artifact]]
-group = "androidx.savedstate"
-name = "savedstate-android"
-version = "1.4.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "1656ce62cd233d488bdbbd42e533b80b22435b7a690acae6dbe7302392512c14"
-url = "https://maven.google.com/androidx/savedstate/savedstate-android/1.4.0/savedstate-android-1.4.0.aar"
-
-[[artifact]]
-group = "androidx.startup"
-name = "startup-runtime"
-version = "1.2.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "f51d361d17b30b09cfb9e2aebf301d113f99437cbf462a066092795fb60eddd2"
-url = "https://maven.google.com/androidx/startup/startup-runtime/1.2.0/startup-runtime-1.2.0.aar"
-
-[[artifact]]
-group = "androidx.tracing"
-name = "tracing"
-version = "1.3.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "87064cb2cf8c115f2938512dcb136967302c6c925012b67f929bcbf9e627c397"
-url = "https://maven.google.com/androidx/tracing/tracing/1.3.0/tracing-1.3.0.aar"
-
-[[artifact]]
-group = "androidx.tracing"
-name = "tracing-android"
-version = "1.3.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "f59782bbe3470a6b0c531cef262dd1fc9d9a0233490bb5e6d553e1fe6a1816b2"
-url = "https://maven.google.com/androidx/tracing/tracing-android/1.3.0/tracing-android-1.3.0.aar"
-
-[[artifact]]
-group = "androidx.vectordrawable"
-name = "vectordrawable"
-version = "1.2.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "4f44b94817ad266ed8641b0b8fab4e6d038902a62840bb6528473222e1cdcfc9"
-url = "https://maven.google.com/androidx/vectordrawable/vectordrawable/1.2.0/vectordrawable-1.2.0.aar"
-
-[[artifact]]
-group = "androidx.vectordrawable"
-name = "vectordrawable-animated"
-version = "1.2.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "a070bdd04222a040794e5e9fa4b778d575f7b8f4e84d06d9a38ec4d599770a69"
-url = "https://maven.google.com/androidx/vectordrawable/vectordrawable-animated/1.2.0/vectordrawable-animated-1.2.0.aar"
-
-[[artifact]]
-group = "androidx.versionedparcelable"
-name = "versionedparcelable"
-version = "1.2.1"
-packaging = "aar"
-scope = "compile"
-sha256 = "ed7224932d08144446ec8b58c56be83e04c23a0becd4f3f4d40084baab6c7b53"
-url = "https://maven.google.com/androidx/versionedparcelable/versionedparcelable/1.2.1/versionedparcelable-1.2.1.aar"
-
-[[artifact]]
-group = "androidx.viewpager"
-name = "viewpager"
-version = "1.1.0"
-packaging = "aar"
-scope = "compile"
-sha256 = "809f12e2cc3cdd4f9537bcae1824d5617a747b43a73d56f6e8f80a9873520807"
-url = "https://maven.google.com/androidx/viewpager/viewpager/1.1.0/viewpager-1.1.0.aar"
+topo_order = 0
 
 [[artifact]]
 group = "com.google.guava"
@@ -451,6 +20,7 @@ packaging = "jar"
 scope = "compile"
 sha256 = "e4ad7607e5c0477c6f890ef26a49cb8d1bb4dffb650bab4502afee64644e3069"
 url = "https://repo1.maven.org/maven2/com/google/guava/listenablefuture/1.0/listenablefuture-1.0.jar"
+topo_order = 1
 
 [[artifact]]
 group = "org.jetbrains"
@@ -460,6 +30,7 @@ packaging = "jar"
 scope = "compile"
 sha256 = "ebc7aec252ed0c7d2d04c039d7f00e69f7b86b1f493c741d67b3ef31b986b054"
 url = "https://repo1.maven.org/maven2/org/jetbrains/annotations/26.1.0/annotations-26.1.0.jar"
+topo_order = 2
 
 [[artifact]]
 group = "org.jetbrains.kotlin"
@@ -469,15 +40,177 @@ packaging = "jar"
 scope = "compile"
 sha256 = "d6f91b7b0f306cca299fec74fb7c34e4874d6f5ec5b925a0b4de21901e119c3f"
 url = "https://repo1.maven.org/maven2/org/jetbrains/kotlin/kotlin-stdlib/2.1.0/kotlin-stdlib-2.1.0.jar"
+topo_order = 3
 
 [[artifact]]
-group = "org.jetbrains.kotlinx"
-name = "kotlinx-coroutines-android"
-version = "1.10.2"
+group = "androidx.annotation"
+name = "annotation-experimental"
+version = "1.5.1"
+packaging = "aar"
+scope = "compile"
+sha256 = "323a119b32e91d44e932fb97ed28eb568ca2a9d3ba57ec09392074b5c5e24ad4"
+url = "https://maven.google.com/androidx/annotation/annotation-experimental/1.5.1/annotation-experimental-1.5.1.aar"
+topo_order = 4
+
+[[artifact]]
+group = "androidx.annotation"
+name = "annotation-jvm"
+version = "1.9.1"
 packaging = "jar"
 scope = "compile"
-sha256 = "e713f1f874244115a07571065cffa0f24f5e78300e9720fea16de3af1d75fd41"
-url = "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-android/1.10.2/kotlinx-coroutines-android-1.10.2.jar"
+sha256 = "1e343917ebf27ba96fe4dc52b1cad7fd32b738fbc6355bb6cd5b3b305d7212d0"
+url = "https://maven.google.com/androidx/annotation/annotation-jvm/1.9.1/annotation-jvm-1.9.1.jar"
+topo_order = 5
+
+[[artifact]]
+group = "androidx.annotation"
+name = "annotation"
+version = "1.9.1"
+packaging = "jar"
+scope = "compile"
+sha256 = "38322afa7345c37e29c65ec8852178ae1c26e23096a0634d07a4a3893931f58c"
+url = "https://maven.google.com/androidx/annotation/annotation/1.9.1/annotation-1.9.1.jar"
+topo_order = 6
+
+[[artifact]]
+group = "androidx.arch.core"
+name = "core-common"
+version = "2.2.0"
+packaging = "jar"
+scope = "compile"
+sha256 = "65308a06b1c00ee186cb9e19321383f043b993813f1522c47f4a3e3303bdba41"
+url = "https://maven.google.com/androidx/arch/core/core-common/2.2.0/core-common-2.2.0.jar"
+topo_order = 7
+
+[[artifact]]
+group = "androidx.arch.core"
+name = "core-runtime"
+version = "2.2.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "a1be5e0caa2b07623862af6ae21b3ab0718123245184d0e30dea81b53f990a47"
+url = "https://maven.google.com/androidx/arch/core/core-runtime/2.2.0/core-runtime-2.2.0.aar"
+topo_order = 8
+
+[[artifact]]
+group = "androidx.collection"
+name = "collection-jvm"
+version = "1.5.0"
+packaging = "jar"
+scope = "compile"
+sha256 = "70b35924e4babcdffa37d0e575ee039c56a2d97123342624c48b603233704341"
+url = "https://maven.google.com/androidx/collection/collection-jvm/1.5.0/collection-jvm-1.5.0.jar"
+topo_order = 9
+
+[[artifact]]
+group = "androidx.collection"
+name = "collection"
+version = "1.5.0"
+packaging = "jar"
+scope = "compile"
+sha256 = "f5ffb8f461c4b5d6f2883a2c7047977773b31d5b23ef030c057514c0c9eceb47"
+url = "https://maven.google.com/androidx/collection/collection/1.5.0/collection-1.5.0.jar"
+topo_order = 10
+
+[[artifact]]
+group = "androidx.compose.runtime"
+name = "runtime-annotation-android"
+version = "1.10.6"
+packaging = "aar"
+scope = "compile"
+sha256 = "41a0758b5cb7d9418aa87d8ce60b0cf0e59689938fa4efd0a4ae0a919ec3392c"
+url = "https://maven.google.com/androidx/compose/runtime/runtime-annotation-android/1.10.6/runtime-annotation-android-1.10.6.aar"
+topo_order = 11
+
+[[artifact]]
+group = "androidx.compose.runtime"
+name = "runtime-annotation-jvm"
+version = "1.10.6"
+packaging = "jar"
+scope = "compile"
+sha256 = "f89dda8bcd73876d0fc16568844b2bd79443ee7ca62810874d25c7dcaa394bd6"
+url = "https://maven.google.com/androidx/compose/runtime/runtime-annotation-jvm/1.10.6/runtime-annotation-jvm-1.10.6.jar"
+topo_order = 12
+
+[[artifact]]
+group = "androidx.compose.runtime"
+name = "runtime-annotation"
+version = "1.10.6"
+packaging = "jar"
+scope = "compile"
+sha256 = "5d4ce82699f501a0c8e1e672658f1f8089534e06989bf253bdfab11e2c730595"
+url = "https://maven.google.com/androidx/compose/runtime/runtime-annotation/1.10.6/runtime-annotation-1.10.6.jar"
+topo_order = 13
+
+[[artifact]]
+group = "androidx.core"
+name = "core-viewtree"
+version = "1.0.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "dc1b678d58ebcf2bfa1587be68ff826694ce3d221251b9ef30d4d4b36297e6de"
+url = "https://maven.google.com/androidx/core/core-viewtree/1.0.0/core-viewtree-1.0.0.aar"
+topo_order = 14
+
+[[artifact]]
+group = "androidx.cursoradapter"
+name = "cursoradapter"
+version = "1.0.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "a81c8fe78815fa47df5b749deb52727ad11f9397da58b16017f4eb2c11e28564"
+url = "https://maven.google.com/androidx/cursoradapter/cursoradapter/1.0.0/cursoradapter-1.0.0.aar"
+topo_order = 15
+
+[[artifact]]
+group = "androidx.interpolator"
+name = "interpolator"
+version = "1.0.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "33193135a64fe21fa2c35eec6688f1a76e512606c0fc83dc1b689e37add7732a"
+url = "https://maven.google.com/androidx/interpolator/interpolator/1.0.0/interpolator-1.0.0.aar"
+topo_order = 16
+
+[[artifact]]
+group = "androidx.resourceinspection"
+name = "resourceinspection-annotation"
+version = "1.0.1"
+packaging = "jar"
+scope = "compile"
+sha256 = "8cff870ec6fb31db48a52f4a792335b4bf8de07e03bd37823181526433ccd5cb"
+url = "https://maven.google.com/androidx/resourceinspection/resourceinspection-annotation/1.0.1/resourceinspection-annotation-1.0.1.jar"
+topo_order = 17
+
+[[artifact]]
+group = "androidx.tracing"
+name = "tracing-android"
+version = "1.3.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "f59782bbe3470a6b0c531cef262dd1fc9d9a0233490bb5e6d553e1fe6a1816b2"
+url = "https://maven.google.com/androidx/tracing/tracing-android/1.3.0/tracing-android-1.3.0.aar"
+topo_order = 18
+
+[[artifact]]
+group = "androidx.tracing"
+name = "tracing"
+version = "1.3.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "87064cb2cf8c115f2938512dcb136967302c6c925012b67f929bcbf9e627c397"
+url = "https://maven.google.com/androidx/tracing/tracing/1.3.0/tracing-1.3.0.aar"
+topo_order = 19
+
+[[artifact]]
+group = "androidx.startup"
+name = "startup-runtime"
+version = "1.2.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "f51d361d17b30b09cfb9e2aebf301d113f99437cbf462a066092795fb60eddd2"
+url = "https://maven.google.com/androidx/startup/startup-runtime/1.2.0/startup-runtime-1.2.0.aar"
+topo_order = 20
 
 [[artifact]]
 group = "org.jetbrains.kotlinx"
@@ -487,6 +220,57 @@ packaging = "jar"
 scope = "compile"
 sha256 = "5ca175b38df331fd64155b35cd8cae1251fa9ee369709b36d42e0a288ccce3fd"
 url = "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-core-jvm/1.10.2/kotlinx-coroutines-core-jvm-1.10.2.jar"
+topo_order = 21
+
+[[artifact]]
+group = "org.jetbrains.kotlinx"
+name = "kotlinx-coroutines-android"
+version = "1.10.2"
+packaging = "jar"
+scope = "compile"
+sha256 = "e713f1f874244115a07571065cffa0f24f5e78300e9720fea16de3af1d75fd41"
+url = "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-coroutines-android/1.10.2/kotlinx-coroutines-android-1.10.2.jar"
+topo_order = 22
+
+[[artifact]]
+group = "androidx.lifecycle"
+name = "lifecycle-viewmodel-android"
+version = "2.10.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "9303287030027ca0b8cf98a748ddeb121ec1bfa1312c0069428e4765bbabce78"
+url = "https://maven.google.com/androidx/lifecycle/lifecycle-viewmodel-android/2.10.0/lifecycle-viewmodel-android-2.10.0.aar"
+topo_order = 23
+
+[[artifact]]
+group = "androidx.lifecycle"
+name = "lifecycle-viewmodel"
+version = "2.10.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "4b809cf9eb7323d200504e95921feb777ff080215cadb8237742d5ed0ba5b792"
+url = "https://maven.google.com/androidx/lifecycle/lifecycle-viewmodel/2.10.0/lifecycle-viewmodel-2.10.0.aar"
+topo_order = 24
+
+[[artifact]]
+group = "androidx.navigationevent"
+name = "navigationevent-android"
+version = "1.0.2"
+packaging = "aar"
+scope = "compile"
+sha256 = "3fa191e3da2f6b601e944fb03a09a12278e49418dd1a9b22cd6b99f66e4283fd"
+url = "https://maven.google.com/androidx/navigationevent/navigationevent-android/1.0.2/navigationevent-android-1.0.2.aar"
+topo_order = 25
+
+[[artifact]]
+group = "androidx.navigationevent"
+name = "navigationevent"
+version = "1.0.2"
+packaging = "aar"
+scope = "compile"
+sha256 = "3069f1643e26a990bb71023524c852bb02036b8f9c5dbca8a1ca782064243c3b"
+url = "https://maven.google.com/androidx/navigationevent/navigationevent/1.0.2/navigationevent-1.0.2.aar"
+topo_order = 26
 
 [[artifact]]
 group = "org.jetbrains.kotlinx"
@@ -496,6 +280,7 @@ packaging = "jar"
 scope = "compile"
 sha256 = "d3c94e9d829bba6e0c4cd3ae478a40846dd49d5475d6707877be853976afe416"
 url = "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-core-jvm/1.8.0/kotlinx-serialization-core-jvm-1.8.0.jar"
+topo_order = 27
 
 [[artifact]]
 group = "org.jspecify"
@@ -505,3 +290,274 @@ packaging = "jar"
 scope = "compile"
 sha256 = "070d75f261fe4c5b8202508366715f7f2d4660f88c8ef7e6d3575e48c9683b66"
 url = "https://repo1.maven.org/maven2/org/jspecify/jspecify/1.0.1/jspecify-1.0.1.jar"
+topo_order = 28
+
+[[artifact]]
+group = "androidx.concurrent"
+name = "concurrent-futures"
+version = "1.3.0"
+packaging = "jar"
+scope = "compile"
+sha256 = "9111fab38c19cac12f507ce1fed1875c155fd201f5cd5b8c7f3b7e2b18d3fc49"
+url = "https://maven.google.com/androidx/concurrent/concurrent-futures/1.3.0/concurrent-futures-1.3.0.jar"
+topo_order = 29
+
+[[artifact]]
+group = "androidx.lifecycle"
+name = "lifecycle-common-jvm"
+version = "2.10.0"
+packaging = "jar"
+scope = "compile"
+sha256 = "15943082d87bcd78830398fa377f2c8b12643de290d0906ed8e49a2d335ddb54"
+url = "https://maven.google.com/androidx/lifecycle/lifecycle-common-jvm/2.10.0/lifecycle-common-jvm-2.10.0.jar"
+topo_order = 30
+
+[[artifact]]
+group = "androidx.lifecycle"
+name = "lifecycle-common"
+version = "2.10.0"
+packaging = "jar"
+scope = "compile"
+sha256 = "9d3a9980095b769deb4f328f7f325439b188147124d66dc42edd55e3e7beea37"
+url = "https://maven.google.com/androidx/lifecycle/lifecycle-common/2.10.0/lifecycle-common-2.10.0.jar"
+topo_order = 31
+
+[[artifact]]
+group = "androidx.lifecycle"
+name = "lifecycle-livedata-core"
+version = "2.10.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "12dd61a9843ccebb4547d3ebe2f6d030ca8f6988d22f8fad19c0af93b4a97e95"
+url = "https://maven.google.com/androidx/lifecycle/lifecycle-livedata-core/2.10.0/lifecycle-livedata-core-2.10.0.aar"
+topo_order = 32
+
+[[artifact]]
+group = "androidx.profileinstaller"
+name = "profileinstaller"
+version = "1.4.1"
+packaging = "aar"
+scope = "compile"
+sha256 = "b519f9317ded1e2c1c2993038c0692e30da326ca99097d9331ff2d3a5861a428"
+url = "https://maven.google.com/androidx/profileinstaller/profileinstaller/1.4.1/profileinstaller-1.4.1.aar"
+topo_order = 33
+
+[[artifact]]
+group = "androidx.lifecycle"
+name = "lifecycle-runtime-android"
+version = "2.10.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "2193a1573d623f37b20c7d27d1a8f903a72f651cc6f32e5794f85dda744fee75"
+url = "https://maven.google.com/androidx/lifecycle/lifecycle-runtime-android/2.10.0/lifecycle-runtime-android-2.10.0.aar"
+topo_order = 34
+
+[[artifact]]
+group = "androidx.lifecycle"
+name = "lifecycle-runtime"
+version = "2.10.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "9c6ca66c29dff2da8dd60556de19614f9734020394ff994e5acbecddfa89bd85"
+url = "https://maven.google.com/androidx/lifecycle/lifecycle-runtime/2.10.0/lifecycle-runtime-2.10.0.aar"
+topo_order = 35
+
+[[artifact]]
+group = "androidx.lifecycle"
+name = "lifecycle-process"
+version = "2.10.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "10bb5bb12773dca11d8343c014cfd17dfb40967d6ece37e8f15d04d8ceb0775c"
+url = "https://maven.google.com/androidx/lifecycle/lifecycle-process/2.10.0/lifecycle-process-2.10.0.aar"
+topo_order = 36
+
+[[artifact]]
+group = "androidx.versionedparcelable"
+name = "versionedparcelable"
+version = "1.2.1"
+packaging = "aar"
+scope = "compile"
+sha256 = "ed7224932d08144446ec8b58c56be83e04c23a0becd4f3f4d40084baab6c7b53"
+url = "https://maven.google.com/androidx/versionedparcelable/versionedparcelable/1.2.1/versionedparcelable-1.2.1.aar"
+topo_order = 37
+
+[[artifact]]
+group = "androidx.core"
+name = "core"
+version = "1.17.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "e1bd22bbcf5cee3a992dedb7d2d3c3b31c9f761c01e56d00ea443c8aaa981182"
+url = "https://maven.google.com/androidx/core/core/1.17.0/core-1.17.0.aar"
+topo_order = 38
+
+[[artifact]]
+group = "androidx.core"
+name = "core-ktx"
+version = "1.17.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "4d23190b8623b8abb3c5247a0a7727eca347062d026335c427a09e82711b15f8"
+url = "https://maven.google.com/androidx/core/core-ktx/1.17.0/core-ktx-1.17.0.aar"
+topo_order = 39
+
+[[artifact]]
+group = "androidx.customview"
+name = "customview"
+version = "1.2.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "40e98bb388cdf5c53a52699b1f78a5abdcf22de1e7c1be43b2c12fd6eadc6f9d"
+url = "https://maven.google.com/androidx/customview/customview/1.2.0/customview-1.2.0.aar"
+topo_order = 40
+
+[[artifact]]
+group = "androidx.drawerlayout"
+name = "drawerlayout"
+version = "1.2.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "f4ba16c51d5182497fe128e298af930f0ec6bd5497c7440a4c67042d15dd7702"
+url = "https://maven.google.com/androidx/drawerlayout/drawerlayout/1.2.0/drawerlayout-1.2.0.aar"
+topo_order = 41
+
+[[artifact]]
+group = "androidx.emoji2"
+name = "emoji2"
+version = "1.6.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "b137765770ef7e16095eac5d752804079c8446583172cd13f43bcc42421f16c4"
+url = "https://maven.google.com/androidx/emoji2/emoji2/1.6.0/emoji2-1.6.0.aar"
+topo_order = 42
+
+[[artifact]]
+group = "androidx.emoji2"
+name = "emoji2-views-helper"
+version = "1.6.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "7bbd7efdb93e6d15b2adccc4584d94506c2465e24a4cde681afca503c57db186"
+url = "https://maven.google.com/androidx/emoji2/emoji2-views-helper/1.6.0/emoji2-views-helper-1.6.0.aar"
+topo_order = 43
+
+[[artifact]]
+group = "androidx.loader"
+name = "loader"
+version = "1.1.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "a83b597cd2409dc177f7f932f7c4082ef7b5508b69b6c4ba71607e75dbd99971"
+url = "https://maven.google.com/androidx/loader/loader/1.1.0/loader-1.1.0.aar"
+topo_order = 44
+
+[[artifact]]
+group = "androidx.savedstate"
+name = "savedstate-android"
+version = "1.4.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "1656ce62cd233d488bdbbd42e533b80b22435b7a690acae6dbe7302392512c14"
+url = "https://maven.google.com/androidx/savedstate/savedstate-android/1.4.0/savedstate-android-1.4.0.aar"
+topo_order = 45
+
+[[artifact]]
+group = "androidx.savedstate"
+name = "savedstate"
+version = "1.4.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "db3817020ee9fd7e36b36c1c56bca232d3019a5e4cb21c4adaeb20c27f57605d"
+url = "https://maven.google.com/androidx/savedstate/savedstate/1.4.0/savedstate-1.4.0.aar"
+topo_order = 46
+
+[[artifact]]
+group = "androidx.lifecycle"
+name = "lifecycle-viewmodel-savedstate-android"
+version = "2.10.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "19404239fa584322c2f81e9659e162bc011b746d29dc950a11d260624d83225e"
+url = "https://maven.google.com/androidx/lifecycle/lifecycle-viewmodel-savedstate-android/2.10.0/lifecycle-viewmodel-savedstate-android-2.10.0.aar"
+topo_order = 47
+
+[[artifact]]
+group = "androidx.lifecycle"
+name = "lifecycle-viewmodel-savedstate"
+version = "2.10.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "1fa22720c87b0fb3c1224f8580cf69369f3cfc4d9921708bb9449f878c7cb3e9"
+url = "https://maven.google.com/androidx/lifecycle/lifecycle-viewmodel-savedstate/2.10.0/lifecycle-viewmodel-savedstate-2.10.0.aar"
+topo_order = 48
+
+[[artifact]]
+group = "androidx.activity"
+name = "activity"
+version = "1.12.4"
+packaging = "aar"
+scope = "compile"
+sha256 = "9919aced580e70e45a79969baf58a007cdf233117565320753cad82181cee8ca"
+url = "https://maven.google.com/androidx/activity/activity/1.12.4/activity-1.12.4.aar"
+topo_order = 49
+
+[[artifact]]
+group = "androidx.vectordrawable"
+name = "vectordrawable"
+version = "1.2.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "4f44b94817ad266ed8641b0b8fab4e6d038902a62840bb6528473222e1cdcfc9"
+url = "https://maven.google.com/androidx/vectordrawable/vectordrawable/1.2.0/vectordrawable-1.2.0.aar"
+topo_order = 50
+
+[[artifact]]
+group = "androidx.vectordrawable"
+name = "vectordrawable-animated"
+version = "1.2.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "a070bdd04222a040794e5e9fa4b778d575f7b8f4e84d06d9a38ec4d599770a69"
+url = "https://maven.google.com/androidx/vectordrawable/vectordrawable-animated/1.2.0/vectordrawable-animated-1.2.0.aar"
+topo_order = 51
+
+[[artifact]]
+group = "androidx.appcompat"
+name = "appcompat-resources"
+version = "1.7.1"
+packaging = "aar"
+scope = "compile"
+sha256 = "8e2db31224ca53b108c784da2b361959062716d416b210cfef3d5a3828306df0"
+url = "https://maven.google.com/androidx/appcompat/appcompat-resources/1.7.1/appcompat-resources-1.7.1.aar"
+topo_order = 52
+
+[[artifact]]
+group = "androidx.viewpager"
+name = "viewpager"
+version = "1.1.0"
+packaging = "aar"
+scope = "compile"
+sha256 = "809f12e2cc3cdd4f9537bcae1824d5617a747b43a73d56f6e8f80a9873520807"
+url = "https://maven.google.com/androidx/viewpager/viewpager/1.1.0/viewpager-1.1.0.aar"
+topo_order = 53
+
+[[artifact]]
+group = "androidx.fragment"
+name = "fragment"
+version = "1.8.9"
+packaging = "aar"
+scope = "compile"
+sha256 = "12de5b89ab6641c1d8da82b63dc816652622b06d2781b949b6fbd2dff9fac492"
+url = "https://maven.google.com/androidx/fragment/fragment/1.8.9/fragment-1.8.9.aar"
+topo_order = 54
+
+[[artifact]]
+group = "androidx.appcompat"
+name = "appcompat"
+version = "1.7.1"
+packaging = "aar"
+scope = "compile"
+sha256 = "2ad334a323b28046e89b738c77d184cb3dcca32a551ab048851b2fda23a3ba26"
+url = "https://maven.google.com/androidx/appcompat/appcompat/1.7.1/appcompat-1.7.1.aar"
+topo_order = 55

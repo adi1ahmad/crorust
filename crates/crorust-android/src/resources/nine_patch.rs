@@ -144,7 +144,11 @@ where
 {
     let pixels: Vec<bool> = range.map(|c| pixel_at(c) == OPAQUE_RED).collect();
     let leading = pixels.iter().take_while(|&&r| r).count() as i32;
-    let trailing = pixels.iter().rev().take_while(|&&r| r).count() as i32;
+    let trailing = if leading as usize == pixels.len() {
+        0
+    } else {
+        pixels.iter().rev().take_while(|&&r| r).count() as i32
+    };
     (leading, trailing)
 }
 

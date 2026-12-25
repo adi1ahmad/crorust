@@ -79,7 +79,8 @@ fn test_android_ndk_host_prebuilt_tag_resolution() -> anyhow::Result<()> {
     let expected_dir = ndk.join("toolchains/llvm/prebuilt").join(host_tag);
     std::fs::create_dir_all(expected_dir.join("sysroot/usr/lib"))?;
 
-    assert!(expected_dir.join("sysroot").exists());
+    let resolved = crorust::core::resolve_ndk_sysroot(&ndk);
+    assert_eq!(resolved, expected_dir.join("sysroot"));
     Ok(())
 }
 
@@ -137,4 +138,25 @@ fn test_cargo_config_env_stays_child_only() -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+#[test]
+fn test_macos_entitlements_config_to_plist_value() {
+    let mut cfg = crorust::config::MacosEntitlementsConfig::default();
+    assert!(cfg.to_plist_value().is_none());
+
+    cfg.app_sandbox = Some(true);
+    cfg.network_client = Some(true);
+    let plist_val = cfg.to_plist_value().expect("non-empty entitlements");
+    let dict = plist_val.as_dictionary().expect("dictionary");
+    assert_eq!(
+        dict.get("com.apple.security.app-sandbox")
+            .and_then(|v| v.as_boolean()),
+        Some(true)
+    );
+    assert_eq!(
+        dict.get("com.apple.security.network.client")
+            .and_then(|v| v.as_boolean()),
+        Some(true)
+    );
 }

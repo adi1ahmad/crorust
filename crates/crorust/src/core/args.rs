@@ -179,14 +179,14 @@ pub struct PlatformTargetArguments {
     #[clap(long, short = 'p', help_heading = "Target Platform & Architecture")]
     pub platform: Option<TargetPlatform>,
 
-    /// Target architecture: arm64, x64
+    /// Target architecture(s): arm64, x64 (repeatable for multi-arch builds)
     #[clap(
         long,
         short = 'a',
         requires = "platform",
         help_heading = "Target Platform & Architecture"
     )]
-    pub arch: Option<TargetArch>,
+    pub arch: Vec<TargetArch>,
 
     /// Target Apple iOS Simulator runtime instead of physical device
     #[clap(long, help_heading = "Target Platform & Architecture")]
@@ -354,7 +354,8 @@ impl PlatformTargetArguments {
             return Ok(Some(IdentityKeypair::load_from_pem_file(pem_path)?));
         }
         if let Ok(pem_env_content) = std::env::var("CRORUST_PEM") {
-            return Ok(Some(IdentityKeypair::new(&pem_env_content)?));
+            let secret = zeroize::Zeroizing::new(pem_env_content);
+            return Ok(Some(IdentityKeypair::new(&secret)?));
         }
         Ok(None)
     }
@@ -456,8 +457,14 @@ impl PlatformTargetArguments {
         store: Option<AppStore>,
         device: Option<&TargetDevice>,
     ) -> Result<Vec<TargetArch>> {
-        if let Some(explicit_arch) = self.arch {
-            return Ok(vec![explicit_arch]);
+        if !self.arch.is_empty() {
+            let mut deduped = Vec::new();
+            for &arch in &self.arch {
+                if !deduped.contains(&arch) {
+                    deduped.push(arch);
+                }
+            }
+            return Ok(deduped);
         }
         if platform == TargetPlatform::Web {
             return Ok(vec![TargetArch::X64]);
@@ -540,7 +547,7 @@ impl PlatformTargetArguments {
         if self.simulator
             || (platform == TargetPlatform::Ios && manifest_sim)
             || is_sim_device
-            || (platform == TargetPlatform::Ios && self.arch == Some(TargetArch::X64))
+            || (platform == TargetPlatform::Ios && self.arch.contains(&TargetArch::X64))
         {
             Some(AppleTargetEnv::Simulator)
         } else if platform == TargetPlatform::Ios {
@@ -590,9 +597,26 @@ impl PlatformTargetArguments {
         let device = self.resolve_target_device(mode, store, cache_dir, offline)?;
         let platform = self.resolve_deployment_platform(store, device.as_ref())?;
         let archs = self.resolve_target_architectures(platform, store, device.as_ref())?;
+        anyhow::ensure!(
+            archs.len() <= 1 || mode == BuildMode::Build,
+            "Multiple target architectures ({}) are only supported with `crorust build`.",
+            archs.iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         let apple_env = self.resolve_apple_environment(platform, device.as_ref(), config);
         let format = self.resolve_packaging_container(config, platform, opt, store, apple_env);
         validate_target_plan(platform, format, store, apple_env, &archs)?;
+        if platform == TargetPlatform::Linux
+            && format == PackageFormat::Appimage
+            && config.linux_platform_config().compression
+                == Some(crorust_linux::SquashfsCompression::Xz)
+        {
+            anyhow::bail!(
+                "SquashFS XZ compression (`[linux] compression = \"xz\"`) is not supported by the pure-Rust FUSE-free AppImage runtime; use `\"gzip\"` (the default)."
+            );
+        }
         let android_gradle = self.gradle || config.android_platform_config().use_gradle();
         let provisioning_profile = self.resolve_apple_profile()?;
         let linux_libc = self.resolve_linux_standard_library(platform, config);
@@ -811,7 +835,7 @@ mod tests {
         let macos_store_args = PlatformTargetArguments {
             platform: Some(TargetPlatform::Macos),
             store: Some(AppStore::Apple),
-            arch: Some(TargetArch::Arm64),
+            arch: vec![TargetArch::Arm64],
             ..Default::default()
         };
         let macos_target = macos_store_args.build_target_with_mode(&config, BuildMode::Build)?;
@@ -969,5 +993,30 @@ mod tests {
                 "error for {platform}/{format}/store={store:?} should mention `{expected_fragment}`: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn test_cli_parses_multi_arch_linux_flags_and_rejects_xz() {
+        let cli = <crate::cli::CliArguments as clap::Parser>::try_parse_from([
+            "crorust", "build", "-p", "linux", "--format", "appimage", "-a", "x64", "-a", "arm64",
+        ])
+        .expect("multi-arch -a x64 -a arm64 must parse");
+        let crate::cli::CliSubcommand::Build { args, .. } = cli.selected_command else {
+            panic!("expected Build");
+        };
+        assert_eq!(args.build_target.arch, vec![TargetArch::X64, TargetArch::Arm64]);
+
+        let cfg = ManifestConfig {
+            linux: crate::config::LinuxPlatformConfig {
+                compression: Some(crorust_linux::SquashfsCompression::Xz),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = args
+            .build_target
+            .build_target_with_mode_and_cache(&cfg, BuildMode::Build, None, true)
+            .expect_err("SquashfsCompression::Xz must be rejected pre-build");
+        assert!(err.to_string().contains("XZ compression"));
     }
 }

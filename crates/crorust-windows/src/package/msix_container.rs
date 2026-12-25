@@ -254,7 +254,14 @@ impl WindowsPackageContainer {
 
     #[cfg(feature = "experimental-mrm")]
     pub fn generate_pri(&mut self) -> Result<()> {
-        let mut builder = MrmPriPackageBuilder::new("App");
+        let pkg_id = self
+            .manifest
+            .identity
+            .name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("App");
+        let mut builder = MrmPriPackageBuilder::new(pkg_id);
         for (scope, file_name, candidates) in &self.icon_variants {
             builder.add_asset_scale_variants(scope, file_name, candidates);
         }
@@ -438,8 +445,14 @@ impl WindowsPackageContainer {
                 }
             }
             for (rel_path, w, h) in needed_logos {
-                let png = synthesize_transparent_png(w, h)?;
-                self.add_data(Path::new(rel_path), &png, ArchiveEntryOptions::Compressed)?;
+                if !self
+                    .zip
+                    .as_ref()
+                    .is_some_and(|z| z.contains_entry(rel_path))
+                {
+                    let png = synthesize_transparent_png(w, h)?;
+                    self.add_data(Path::new(rel_path), &png, ArchiveEntryOptions::Compressed)?;
+                }
             }
         }
 
@@ -521,7 +534,7 @@ impl WindowsPackageContainer {
             alg,
             bm_digest,
             ct_digest,
-            self.compress,
+            None,
             tsa_client,
         )?;
         atomic_replace_file(&self.staging_path, &self.path)?;
@@ -574,6 +587,7 @@ impl WindowsPackageContainer {
             let mut content_types = OpcContentTypesBuilder::default();
             let mut block_map = MsixBlockMapBuilder::new_with_algorithm(alg);
             let mut saw_appx_manifest = false;
+            let mut axci_digest: Option<Vec<u8>> = None;
 
             let mut updated_names_lower =
                 std::collections::HashSet::with_capacity(updated_binaries.len());
@@ -645,9 +659,18 @@ impl WindowsPackageContainer {
                         saw_appx_manifest = true;
                         let mut cursor = std::io::Cursor::new(&manifest_bytes);
                         new_zip.write_streamed_entry(&name, &mut cursor, compress, alg, true)?
+                    } else if name.eq_ignore_ascii_case("AppxMetadata/CodeIntegrity.cat") {
+                        let mut ci_bytes = Vec::new();
+                        entry.read_to_end(&mut ci_bytes)?;
+                        axci_digest = Some(alg.hash_bytes(&ci_bytes));
+                        let mut cursor = std::io::Cursor::new(&ci_bytes);
+                        new_zip.write_streamed_entry(&name, &mut cursor, compress, alg, true)?
                     } else {
                         new_zip.write_streamed_entry(&name, &mut entry, compress, alg, true)?
                     };
+                if name.eq_ignore_ascii_case("AppxMetadata/CodeIntegrity.cat") {
+                    continue;
+                }
                 if compress && uncompressed_size > 0 {
                     block_map.add_compressed_entry(entry_path, uncompressed_size, lfh_size, blocks);
                 } else {
@@ -718,7 +741,7 @@ impl WindowsPackageContainer {
                 alg,
                 bm_digest,
                 ct_digest,
-                compress,
+                axci_digest,
                 tsa_client,
             )?;
         }
@@ -839,11 +862,14 @@ pub fn format_windows_x500_dn(name: &rasn_pkix::Name) -> String {
                 [2, 5, 4, 9] => "STREET".to_string(),
                 [1, 2, 840, 113549, 1, 9, 1] => "E".to_string(),
                 [0, 9, 2342, 19200300, 100, 1, 25] => "DC".to_string(),
-                other => other
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join("."),
+                other => format!(
+                    "OID.{}",
+                    other
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(".")
+                ),
             };
             let raw_val = decode_directory_string(atv.value.as_bytes());
             let quoted = format_windows_x500_rdn_value(&raw_val);
@@ -915,7 +941,7 @@ fn sign_and_finish_writer(
     algorithm: MsixDigestAlgorithm,
     block_map_hash: Vec<u8>,
     content_types_hash: Vec<u8>,
-    compress: bool,
+    axci: Option<Vec<u8>>,
     tsa_client: Option<TsaTransportCallback<'_>>,
 ) -> Result<(String, u64)> {
     let (axpc, axcd) = writer.compute_axpc_axcd_with_algorithm(algorithm)?;
@@ -926,7 +952,7 @@ fn sign_and_finish_writer(
         axcd,
         axct: content_types_hash,
         axbm: block_map_hash,
-        axci: None,
+        axci,
     };
 
     let p7x_envelope = compute_authenticode_envelope_with_tsa(signer, &digest_spec, tsa_client)
@@ -934,7 +960,6 @@ fn sign_and_finish_writer(
 
     // Store AppxSignature.p7x uncompressed (matching jsign) to avoid Z_SYNC_FLUSH deflate
     // artifacts in AppxSip.dll's signature reader.
-    let _ = compress;
     write_msix_entry(
         &mut writer,
         PACKAGE_SIGNATURE_PART,

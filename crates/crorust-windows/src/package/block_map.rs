@@ -107,6 +107,14 @@ impl MsixBlockMapDescriptor {
         let body = quick_xml::se::to_string(self)?;
         Ok(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>{body}"))
     }
+
+    pub fn from_xml(xml_bytes: &[u8]) -> Result<Self> {
+        let xml_bytes = xml_bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(xml_bytes);
+        let xml_str = std::str::from_utf8(xml_bytes)
+            .map_err(|e| anyhow::anyhow!("AppxBlockMap.xml is not valid UTF-8: {e}"))?;
+        quick_xml::de::from_str(xml_str)
+            .map_err(|e| anyhow::anyhow!("Failed parsing AppxBlockMap.xml: {e}"))
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -269,8 +277,8 @@ impl SyncFlushBlockDeflator {
     }
 
     /// Compresses a single block (`<= BLOCK_SIZE` bytes), flushing with `FlushCompress::Finish`
-    /// on the final block and `FlushCompress::Sync` on intermediate blocks, and forwards each
-    /// produced compressed slice alongside the running uncompressed byte count.
+    /// on the final block and `FlushCompress::Full` (`Z_FULL_FLUSH`) on intermediate blocks, and
+    /// forwards each produced compressed slice alongside the running uncompressed byte count.
     pub(crate) fn push_block<F>(
         &mut self,
         chunk: &[u8],
@@ -288,7 +296,7 @@ impl SyncFlushBlockDeflator {
         let flush = if is_last {
             FlushCompress::Finish
         } else {
-            FlushCompress::Sync
+            FlushCompress::Full
         };
 
         let mut consumed = 0usize;
@@ -305,7 +313,7 @@ impl SyncFlushBlockDeflator {
             on_compressed(&self.scratch[..produced], self.total_uncompressed)?;
 
             match flush {
-                FlushCompress::Sync => {
+                FlushCompress::Full => {
                     if consumed == chunk.len() && produced < self.scratch.len() {
                         break;
                     }
@@ -395,4 +403,45 @@ pub fn deflate_blocks_sync_flush_with_algorithm(
         })?;
 
     Ok((compressed_out, crc32, records))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn z_full_flush_allows_independent_block_decompression() -> Result<()> {
+        // 150 KiB of repeated-pattern data so LZ77 would normally back-reference across 64 KiB
+        // boundaries if Z_SYNC_FLUSH were used instead of Z_FULL_FLUSH.
+        let pattern = b"CRORUST_MSIX_BLOCKMAP_PATTERN_0123456789_ABCDEF_";
+        let mut payload = Vec::with_capacity(150 * 1024);
+        while payload.len() < 150 * 1024 {
+            payload.extend_from_slice(pattern);
+        }
+        payload.truncate(150 * 1024);
+
+        let (compressed, _crc, blocks) = deflate_blocks_sync_flush(&payload)?;
+        assert_eq!(blocks.len(), 3);
+
+        // Slice block 1 (offset = blocks[0].size, len = blocks[1].size) and inflate with a
+        // fresh Decompress::new(false) without feeding block 0.
+        let b0_len = blocks[0].size.expect("block 0 compressed size") as usize;
+        let b1_len = blocks[1].size.expect("block 1 compressed size") as usize;
+        let b1_slice = &compressed[b0_len..b0_len + b1_len];
+
+        let mut decompressor = flate2::Decompress::new(false);
+        let mut out = vec![0u8; BLOCK_SIZE + 1024];
+        let status = decompressor.decompress(b1_slice, &mut out, flate2::FlushDecompress::Sync)?;
+        assert!(
+            matches!(status, flate2::Status::Ok | flate2::Status::StreamEnd),
+            "unexpected decompress status: {status:?}"
+        );
+        assert_eq!(decompressor.total_out() as usize, BLOCK_SIZE);
+        assert_eq!(
+            &out[..BLOCK_SIZE],
+            &payload[BLOCK_SIZE..BLOCK_SIZE * 2],
+            "independently inflated block 1 must match original payload slice"
+        );
+        Ok(())
+    }
 }

@@ -167,7 +167,7 @@ pub struct EffectivePom {
     pub version: String,
     pub packaging: String,
     pub properties: HashMap<String, String>,
-    pub managed_versions: HashMap<(String, String), ManagedDependencySpec>,
+    pub managed_versions: HashMap<(String, String, String, String), ManagedDependencySpec>,
     pub dependencies: Vec<DependencyRequirement>,
     pub has_gradle_metadata_marker: bool,
 }

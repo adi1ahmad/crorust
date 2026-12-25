@@ -20,11 +20,37 @@ pub const KOLY_SIG_SIZE_POS: usize = 304;
 /// from malformed `koly` trailers.
 const MAX_DMG_SUPERBLOB_SIZE: u64 = 64 * 1024 * 1024;
 
+fn parse_s8ch_cdhashes(inner: &[u8]) -> Result<Vec<[u8; 20]>> {
+    anyhow::ensure!(
+        inner.len() >= 16 && &inner[0..4] == b"s8ch",
+        "CloudKit ticket payload does not begin with 's8ch' magic header"
+    );
+    let _version = u32::from_le_bytes(inner[4..8].try_into().unwrap());
+    let _flags = u32::from_le_bytes(inner[8..12].try_into().unwrap());
+    let count = u32::from_le_bytes(inner[12..16].try_into().unwrap()) as usize;
+    let entries_len = count
+        .checked_mul(20)
+        .context("CloudKit s8ch hash count overflow")?;
+    let expected_len = 16usize
+        .checked_add(entries_len)
+        .context("CloudKit s8ch payload length overflow")?;
+    anyhow::ensure!(
+        inner.len() == expected_len,
+        "CloudKit s8ch payload length {} does not match header count {count} (expected {expected_len})",
+        inner.len()
+    );
+    let mut hashes = Vec::with_capacity(count);
+    for chunk in inner[16..].as_chunks::<20>().0 {
+        hashes.push(*chunk);
+    }
+    Ok(hashes)
+}
+
 /// Validates that `ticket_bytes` is a well-formed DER/BER CMS `SignedData` envelope
-/// returned by Apple CloudKit (`com.apple.gk.ticket-delivery`) with non-empty
-/// encapsulated ticket content.
+/// returned by Apple CloudKit (`com.apple.gk.ticket-delivery`) with a valid `s8ch` payload.
 pub fn validate_cloudkit_cms_ticket(ticket_bytes: &[u8]) -> Result<()> {
-    let _ = extract_and_verify_cloudkit_ticket_payload(ticket_bytes)?;
+    let inner = extract_and_verify_cloudkit_ticket_payload(ticket_bytes)?;
+    let _ = parse_s8ch_cdhashes(&inner)?;
     Ok(())
 }
 
@@ -35,13 +61,110 @@ pub fn validate_cloudkit_cms_ticket_for_cdhash(
     expected_cdhash_20: &[u8; 20],
 ) -> Result<()> {
     let inner = extract_and_verify_cloudkit_ticket_payload(ticket_bytes)?;
+    let hashes = parse_s8ch_cdhashes(&inner)?;
     anyhow::ensure!(
-        inner
-            .windows(20)
-            .any(|w| w == expected_cdhash_20.as_slice()),
+        hashes.iter().any(|h| h == expected_cdhash_20),
         "CloudKit s8ch ticket payload does not contain artifact 20-byte CDHash"
     );
     Ok(())
+}
+
+/// Validates a CloudKit CMS notarization ticket against an optional 20-byte CDHash and
+/// evaluates signer authenticity under `policy` (`ADR-0003`).
+pub fn validate_cloudkit_cms_ticket_with_policy(
+    ticket_bytes: &[u8],
+    expected_cdhash_20: Option<&[u8; 20]>,
+    policy: &crorust_common::crypto::trust::TrustPolicy,
+) -> Result<crorust_common::crypto::trust::VerificationReport> {
+    use crorust_common::crypto::cms::verify_cms_signed_data_detailed;
+    use crorust_common::crypto::trust::{
+        is_default_debug_cert_der, verify_x509_chain, TrustPolicy, TrustStatus, VerificationReport,
+        VerifiedSigner,
+    };
+
+    anyhow::ensure!(
+        ticket_bytes.first() == Some(&0x30),
+        "CloudKit ticket must begin with ASN.1 DER/BER SEQUENCE (0x30)"
+    );
+    let inner = crorust_common::crypto::cms::extract_cms_ber_encapsulated_content(ticket_bytes)
+        .context("CloudKit ticket is not a valid CMS SignedData envelope")?;
+    let hashes = parse_s8ch_cdhashes(&inner)?;
+    if let Some(expected) = expected_cdhash_20 {
+        anyhow::ensure!(
+            hashes.iter().any(|h| h == expected),
+            "CloudKit s8ch ticket payload does not contain artifact 20-byte CDHash"
+        );
+    }
+
+    let cms_signer = verify_cms_signed_data_detailed(ticket_bytes, None, false)
+        .context("CloudKit CMS ticket signature verification failed")?;
+    let fp = hex::encode(Sha256::digest(&cms_signer.cert_der));
+    let mut diagnostics = Vec::new();
+    let trust_status = match policy {
+        TrustPolicy::IntegrityOnly => TrustStatus::IntegrityOnly,
+        TrustPolicy::PinnedFingerprints(allowed) => {
+            if allowed.iter().any(|a| a.eq_ignore_ascii_case(&fp)) {
+                TrustStatus::Trusted
+            } else if is_default_debug_cert_der(&cms_signer.cert_der) {
+                diagnostics.push("Ticket is signed with built-in CroRust debug key".into());
+                TrustStatus::DebugKey
+            } else {
+                diagnostics.push(format!("Ticket signer {fp} is not in PinnedFingerprints"));
+                TrustStatus::Untrusted
+            }
+        }
+        TrustPolicy::X509TrustStore {
+            roots_pem,
+            check_time,
+            clock_skew,
+            ..
+        } => {
+            let intermediates: &[Vec<u8>] = if cms_signer.chain_der.len() > 1 {
+                &cms_signer.chain_der[1..]
+            } else {
+                &[]
+            };
+            match verify_x509_chain(
+                &cms_signer.cert_der,
+                intermediates,
+                roots_pem,
+                None,
+                *check_time,
+                *clock_skew,
+                false,
+            ) {
+                Ok(diags) => {
+                    diagnostics.extend(diags);
+                    TrustStatus::Trusted
+                }
+                Err(err) => {
+                    diagnostics.push(format!("Ticket X.509 trust validation failed: {err:#}"));
+                    if is_default_debug_cert_der(&cms_signer.cert_der) {
+                        TrustStatus::DebugKey
+                    } else {
+                        TrustStatus::Untrusted
+                    }
+                }
+            }
+        }
+        TrustPolicy::PinnedOpenPgpKeys { .. } => {
+            diagnostics.push("OpenPGP policy is not applicable to CloudKit CMS tickets".into());
+            TrustStatus::Untrusted
+        }
+    };
+
+    Ok(VerificationReport {
+        artifact_path: std::path::PathBuf::new(),
+        verified_integrity: true,
+        trust_status,
+        signer: Some(VerifiedSigner {
+            subject_dn: cms_signer.subject_dn,
+            fingerprint_sha256: fp,
+            key_algorithm: "CMS".to_string(),
+        }),
+        timestamp: None,
+        diagnostics,
+    })
 }
 
 fn extract_and_verify_cloudkit_ticket_payload(ticket_bytes: &[u8]) -> Result<Vec<u8>> {
@@ -63,12 +186,17 @@ fn extract_and_verify_cloudkit_ticket_payload(ticket_bytes: &[u8]) -> Result<Vec
 /// Staples a validated CloudKit notarization ticket to a macOS `.app` bundle at
 /// `<app_dir>/Contents/CodeResources` using an atomic file replacement.
 pub fn staple_ticket_to_app(app_dir: &Path, ticket_bytes: &[u8]) -> Result<()> {
-    validate_cloudkit_cms_ticket(ticket_bytes)?;
     anyhow::ensure!(
         app_dir.is_dir(),
         "Expected .app bundle directory at {}",
         app_dir.display()
     );
+    let cdhash_hex = extract_cdhash_20_hex(app_dir)?;
+    let cdhash_bytes = hex::decode(&cdhash_hex)?;
+    let expected_cdhash: [u8; 20] = cdhash_bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Invalid 20-byte CDHash"))?;
+    validate_cloudkit_cms_ticket_for_cdhash(ticket_bytes, &expected_cdhash)?;
 
     let contents_dir = app_dir.join("Contents");
     anyhow::ensure!(
@@ -103,8 +231,6 @@ pub fn staple_ticket_to_app(app_dir: &Path, ticket_bytes: &[u8]) -> Result<()> {
 /// by inserting or replacing `CSSLOT_TICKETSLOT` (`0x0001_0002`) in the embedded
 /// `CS_SuperBlob` and updating the 512-byte `koly` trailer via atomic replacement.
 pub fn staple_ticket_to_dmg(dmg_path: &Path, ticket_bytes: &[u8]) -> Result<()> {
-    validate_cloudkit_cms_ticket(ticket_bytes)?;
-
     let mut file = File::open(dmg_path)
         .with_context(|| format!("Failed opening DMG for stapling: {}", dmg_path.display()))?;
     let metadata = file.metadata()?;
@@ -121,6 +247,12 @@ pub fn staple_ticket_to_dmg(dmg_path: &Path, ticket_bytes: &[u8]) -> Result<()> 
         read_dmg_signature_region(&mut file, file_len, dmg_path)?;
 
     let mut entries = parse_superblob(&superblob_bytes)?;
+    let cd_blob = find_sha256_codedirectory(&entries)
+        .context("DMG CS_SuperBlob is missing SHA-256 CS_CodeDirectory")?;
+    let cdhash_full = Sha256::digest(cd_blob);
+    let mut expected_cdhash = [0u8; 20];
+    expected_cdhash.copy_from_slice(&cdhash_full[..20]);
+    validate_cloudkit_cms_ticket_for_cdhash(ticket_bytes, &expected_cdhash)?;
     // Strip any pre-existing ticket slot so re-stapling is idempotent.
     entries.retain(|(slot, _)| *slot != CSSLOT_TICKETSLOT);
 
@@ -238,9 +370,21 @@ fn read_dmg_signature_region(
         .checked_add(sig_size)
         .context("DMG code signature offset + size overflow")?;
     anyhow::ensure!(
-        sig_end <= file_len - KOLY_SIZE as u64,
-        "DMG code signature region ({sig_offset}..{sig_end}) overlaps koly trailer"
+        sig_end == file_len - KOLY_SIZE as u64,
+        "DMG code signature region ({sig_offset}..{sig_end}) must abut koly trailer at {}",
+        file_len - KOLY_SIZE as u64
     );
+    let xml_offset = u64::from_be_bytes(koly[216..224].try_into().unwrap());
+    let xml_len = u64::from_be_bytes(koly[224..232].try_into().unwrap());
+    if xml_len > 0 {
+        let xml_end = xml_offset
+            .checked_add(xml_len)
+            .context("DMG xmlOffset + xmlLength overflow")?;
+        anyhow::ensure!(
+            xml_end <= sig_offset,
+            "DMG xml ({xml_offset}..{xml_end}) overlaps code signature ({sig_offset})"
+        );
+    }
 
     let sig_size_usize = usize::try_from(sig_size)
         .context("DMG code signature size exceeds platform address space")?;
@@ -265,12 +409,8 @@ fn validate_koly_trailer(koly: &[u8; KOLY_SIZE]) -> Result<()> {
 }
 
 fn resolve_bundle_main_executable(app_dir: &Path) -> Result<std::path::PathBuf> {
-    let macos_plist = app_dir.join("Contents").join("Info.plist");
-    let (plist_path, is_macos) = if macos_plist.is_file() {
-        (macos_plist, true)
-    } else {
-        (app_dir.join("Info.plist"), false)
-    };
+    let (resource_root, plist_path, is_macos, _) =
+        crate::codesign::bundle::resolve_bundle_root(app_dir);
 
     let bytes = std::fs::read(&plist_path)
         .with_context(|| format!("Failed reading Info.plist at {}", plist_path.display()))?;
@@ -282,15 +422,18 @@ fn resolve_bundle_main_executable(app_dir: &Path) -> Result<std::path::PathBuf> 
         .and_then(|v| v.as_string())
         .filter(|s| !s.is_empty())
         .context("CFBundleExecutable missing from Info.plist")?;
+    crate::codesign::bundle::validate_bundle_executable_name(exe_name)?;
 
     let exe_path = if is_macos {
-        app_dir.join("Contents").join("MacOS").join(exe_name)
+        resource_root.join("MacOS").join(exe_name)
     } else {
-        app_dir.join(exe_name)
+        resource_root.join(exe_name)
     };
+    let meta = std::fs::symlink_metadata(&exe_path)
+        .with_context(|| format!("Bundle executable not found at {}", exe_path.display()))?;
     anyhow::ensure!(
-        exe_path.is_file(),
-        "Bundle executable not found at {}",
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "Bundle executable must be a regular file (not a symlink) at {}",
         exe_path.display()
     );
     Ok(exe_path)
@@ -322,6 +465,18 @@ mod tests {
     use crorust_common::{IdentityKeypair, SigningKeyAlgorithm};
 
     const OID_DATA: &[u32] = &[1, 2, 840, 113549, 1, 7, 1];
+
+    fn make_s8ch_payload(cdhashes: &[[u8; 20]]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 + cdhashes.len() * 20);
+        out.extend_from_slice(b"s8ch");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(cdhashes.len() as u32).to_le_bytes());
+        for h in cdhashes {
+            out.extend_from_slice(h);
+        }
+        out
+    }
 
     fn make_mock_cloudkit_cms_ticket(payload: &[u8]) -> Vec<u8> {
         let signer = IdentityKeypair::debug_identity();
@@ -374,7 +529,8 @@ mod tests {
 
     #[test]
     fn test_validate_cloudkit_cms_ticket_accepts_cms_and_rejects_raw_s8ch() {
-        let valid_ticket = make_mock_cloudkit_cms_ticket(b"s8ch-mock-notarization-ticket");
+        let cdhash = [0x42u8; 20];
+        let valid_ticket = make_mock_cloudkit_cms_ticket(&make_s8ch_payload(&[cdhash]));
         validate_cloudkit_cms_ticket(&valid_ticket).expect("valid CMS ticket must pass");
 
         // Raw non-CMS payload (missing 0x30 SEQUENCE envelope) must fail.
@@ -399,17 +555,13 @@ mod tests {
 
         // Ticket with matching 20-byte CDHash passes validate_cloudkit_cms_ticket_for_cdhash,
         // while a mismatched CDHash or tampered CMS byte fails.
-        let cdhash = [0x42u8; 20];
-        let mut s8ch_payload = b"s8ch-header-".to_vec();
-        s8ch_payload.extend_from_slice(&cdhash);
-        let cdhash_ticket = make_mock_cloudkit_cms_ticket(&s8ch_payload);
-        validate_cloudkit_cms_ticket_for_cdhash(&cdhash_ticket, &cdhash)
+        validate_cloudkit_cms_ticket_for_cdhash(&valid_ticket, &cdhash)
             .expect("ticket containing matching 20-byte CDHash must pass");
         assert!(
-            validate_cloudkit_cms_ticket_for_cdhash(&cdhash_ticket, &[0x99u8; 20]).is_err(),
+            validate_cloudkit_cms_ticket_for_cdhash(&valid_ticket, &[0x99u8; 20]).is_err(),
             "mismatched CDHash must fail"
         );
-        let mut tampered = cdhash_ticket.clone();
+        let mut tampered = valid_ticket.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 0xFF;
         assert!(
@@ -422,9 +574,34 @@ mod tests {
     fn test_staple_ticket_to_app_writes_contents_coderesources() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let app_dir = tmp.path().join("Demo.app");
-        std::fs::create_dir_all(app_dir.join("Contents"))?;
+        let macos_dir = app_dir.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos_dir)?;
 
-        let ticket = make_mock_cloudkit_cms_ticket(b"s8ch-app-ticket");
+        let plist = crate::plist::DarwinPropertyList::new_macos_app(
+            "com.example.demo",
+            "Demo",
+            "demo_bin",
+            "1.0.0",
+        );
+        plist.write_to_file(&app_dir.join("Contents/Info.plist"))?;
+
+        let cd = make_mock_codedirectory_sha256();
+        let cdhash: [u8; 20] = Sha256::digest(&cd)[..20].try_into().unwrap();
+        let sb = encode_superblob(vec![(CSSLOT_CODEDIRECTORY, cd)])?;
+        let dataoff: u32 = 64;
+        let mut macho = vec![0u8; dataoff as usize + sb.len()];
+        macho[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        macho[16..20].copy_from_slice(&1u32.to_le_bytes());
+        macho[20..24].copy_from_slice(&16u32.to_le_bytes());
+        macho[32..36].copy_from_slice(&0x1du32.to_le_bytes());
+        macho[36..40].copy_from_slice(&16u32.to_le_bytes());
+        macho[40..44].copy_from_slice(&dataoff.to_le_bytes());
+        macho[44..48].copy_from_slice(&(sb.len() as u32).to_be_bytes()); // wait: LE!
+        macho[44..48].copy_from_slice(&(sb.len() as u32).to_le_bytes());
+        macho[dataoff as usize..].copy_from_slice(&sb);
+        std::fs::write(macos_dir.join("demo_bin"), &macho)?;
+
+        let ticket = make_mock_cloudkit_cms_ticket(&make_s8ch_payload(&[cdhash]));
         staple_ticket_to_app(&app_dir, &ticket)?;
 
         let written = std::fs::read(app_dir.join("Contents/CodeResources"))?;
@@ -438,7 +615,8 @@ mod tests {
         let dmg_path = tmp.path().join("Demo.dmg");
 
         let cd = make_mock_codedirectory_sha256();
-        let expected_cdhash = hex::encode(&Sha256::digest(&cd)[..20]);
+        let cdhash: [u8; 20] = Sha256::digest(&cd)[..20].try_into().unwrap();
+        let expected_cdhash = hex::encode(cdhash);
         let initial_sb = encode_superblob(vec![(CSSLOT_CODEDIRECTORY, cd)])?;
 
         let sig_offset = 1024u64;
@@ -446,7 +624,10 @@ mod tests {
 
         assert_eq!(extract_cdhash_20_hex(&dmg_path)?, expected_cdhash);
 
-        let ticket1 = make_mock_cloudkit_cms_ticket(&vec![b'L'; 512]);
+        let mut payload1 = make_s8ch_payload(&[cdhash]);
+        payload1.extend_from_slice(&vec![0x11u8; 400]); // longer ticket? No, s8ch length must match count!
+        let hashes_many: Vec<[u8; 20]> = std::iter::repeat_n(cdhash, 25).collect();
+        let ticket1 = make_mock_cloudkit_cms_ticket(&make_s8ch_payload(&hashes_many));
         staple_ticket_to_dmg(&dmg_path, &ticket1)?;
 
         // Verify ticket slot is present and CDHash is unchanged.
@@ -462,7 +643,7 @@ mod tests {
 
         // Re-stapling a SHORTER ticket replaces the slot atomically with exact length
         // (no stale trailing bytes left past the new koly trailer).
-        let ticket2 = make_mock_cloudkit_cms_ticket(b"short");
+        let ticket2 = make_mock_cloudkit_cms_ticket(&make_s8ch_payload(&[cdhash]));
         staple_ticket_to_dmg(&dmg_path, &ticket2)?;
         let sb_after_2 = extract_superblob_from_file(&dmg_path)?;
         let entries_2 = parse_superblob(&sb_after_2)?;

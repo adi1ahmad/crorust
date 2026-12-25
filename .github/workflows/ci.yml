@@ -291,9 +291,19 @@ jobs:
         shell: bash
         run: cargo publish --workspace --dry-run --locked
 
+      - name: Check default-feature public API & fuzz crate
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: |
+          cargo clippy -p crorust -p crorust-common -p crorust-windows --no-default-features --locked -- -D warnings
+          RUSTDOCFLAGS="--html-in-header docs/mermaid-header.html -D warnings -D rustdoc::broken_intra_doc_links" cargo doc -p crorust --no-deps --no-default-features --locked
+          cargo check --manifest-path fuzz/Cargo.toml --offline --locked
+
       - name: Supply-chain license & advisory check (cargo-deny)
         if: needs.changes.outputs.code == 'true'
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
+        with:
+          arguments: --all-features check
 
       - name: Security advisory audit (cargo-audit)
         if: needs.changes.outputs.code == 'true'
@@ -302,7 +312,9 @@ jobs:
           if ! command -v cargo-audit >/dev/null 2>&1; then
             cargo install --locked cargo-audit || cargo install cargo-audit
           fi
-          cargo audit
+          cargo audit --deny unsound --deny yanked -f Cargo.lock
+          cargo audit --deny unsound --deny yanked -f fuzz/Cargo.lock
+          cargo audit --deny unsound --deny yanked -f templates/crorust.ruxt/Cargo.lock
 
   msrv-check:
     name: "Tier 1: MSRV Check (Rust 1.90)"

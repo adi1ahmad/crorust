@@ -243,3 +243,20 @@ fn test_eocd_comment_spoofing_rejected() {
     trailing.extend_from_slice(&[0xAA; 16]);
     assert!(locate_central_directory_anchor(&mut Cursor::new(&trailing)).is_err());
 }
+
+#[test]
+fn central_directory_locator_detects_zip64_locator_without_sentinels() {
+    // Non-sentinel standard EOCD (entries=10, offset=128) preceded by a valid ZIP64 EOCD Locator + Record
+    let data = build_synthetic_zip64(128, 64, 10, 128, 1, None);
+    let mut cur = Cursor::new(data);
+    let loc = CentralDirectoryLocator::new(&mut cur)
+        .expect("non-sentinel EOCD with ZIP64 locator must be detected");
+    assert!(loc.is_zip64);
+    assert_eq!(loc.cd_start, 128);
+    assert_eq!(loc.cd_size, 64);
+    assert_eq!(loc.zip64_eocd_start, Some(192));
+
+    // Non-sentinel EOCD with corrupt/out-of-bounds ZIP64 locator must be rejected
+    let bad = build_synthetic_zip64(64, 32, 10, 64, 1, Some(999_999));
+    assert!(CentralDirectoryLocator::new(&mut Cursor::new(bad)).is_err());
+}

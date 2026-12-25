@@ -2,6 +2,7 @@
 # See https://embarkstudios.github.io/cargo-deny/checks/cfg.html
 
 [advisories]
+yanked = "deny"
 ignore = []
 
 [licenses]

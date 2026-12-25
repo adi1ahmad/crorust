@@ -486,28 +486,63 @@ impl AndroidChunk {
             Self::TableType(header, offsets, entries) => {
                 let header_size = u16::try_from(20usize + header.config_payload.len())
                     .context("TableType header_size exceeded u16::MAX")?;
-                let mut entries_bytes = Vec::new();
-                for e in entries.iter().flatten() {
-                    e.write(&mut entries_bytes)?;
-                }
                 let is_sparse = (header.configuration_flags & 0x01) != 0;
                 let is_offset16 = (header.configuration_flags & 0x02) != 0;
 
+                let mut entries_bytes = Vec::new();
+                let mut recomputed_offsets = Vec::with_capacity(offsets.len());
+                let mut sparse_idx = 0usize;
+                for (slot_idx, opt_entry) in entries.iter().enumerate() {
+                    if let Some(e) = opt_entry {
+                        let rel_off = entries_bytes.len();
+                        e.write(&mut entries_bytes)?;
+                        if is_sparse {
+                            let idx_part = offsets
+                                .get(sparse_idx)
+                                .map(|&raw| raw & 0xFFFF)
+                                .unwrap_or(slot_idx as u32);
+                            let word_off =
+                                u32::from(u16::try_from(rel_off / 4).context(
+                                    "TableType FLAG_SPARSE entry exceeded u16::MAX words",
+                                )?);
+                            recomputed_offsets.push((word_off << 16) | idx_part);
+                            sparse_idx += 1;
+                        } else if is_offset16 {
+                            let word_off = u32::from(u16::try_from(rel_off / 4).context(
+                                "TableType FLAG_OFFSET16 entry exceeded u16::MAX words",
+                            )?);
+                            recomputed_offsets.push(word_off);
+                        } else {
+                            recomputed_offsets.push(u32::try_from(rel_off)?);
+                        }
+                    } else if !is_sparse {
+                        recomputed_offsets.push(if is_offset16 { 0xFFFF } else { 0xFFFF_FFFF });
+                    }
+                }
+                let active_offsets = if recomputed_offsets.len() == offsets.len() {
+                    &recomputed_offsets[..]
+                } else {
+                    &offsets[..]
+                };
+
                 let (offsets_byte_len, pad_len) = if is_offset16 && !is_sparse {
-                    let raw_len = offsets
+                    let raw_len = active_offsets
                         .len()
                         .checked_mul(2)
                         .context("TableType offsets overflow")?;
                     let pad = (4 - (raw_len % 4)) % 4;
                     (raw_len, pad)
                 } else {
-                    let raw_len = offsets
+                    let raw_len = active_offsets
                         .len()
                         .checked_mul(4)
                         .context("TableType offsets overflow")?;
                     (raw_len, 0)
                 };
 
+                let entries_byte_offset =
+                    u32::try_from(usize::from(header_size) + offsets_byte_len + pad_len)
+                        .context("TableType entries_byte_offset exceeded u32::MAX")?;
                 let chunk_size = u32::try_from(
                     usize::from(header_size) + offsets_byte_len + pad_len + entries_bytes.len(),
                 )
@@ -520,11 +555,11 @@ impl AndroidChunk {
                 write_u8(w, header.configuration_flags)?;
                 write_u16_le(w, header.reserved_word)?;
                 write_u32_le(w, header.total_entry_count)?;
-                write_u32_le(w, header.entries_byte_offset)?;
+                write_u32_le(w, entries_byte_offset)?;
                 w.write_all(&header.config_payload)?;
 
                 if is_offset16 && !is_sparse {
-                    for &offset in offsets {
+                    for &offset in active_offsets {
                         let off16 = u16::try_from(offset)
                             .context("TableType FLAG_OFFSET16 entry exceeded u16::MAX")?;
                         write_u16_le(w, off16)?;
@@ -533,7 +568,7 @@ impl AndroidChunk {
                         write_u8(w, 0)?;
                     }
                 } else {
-                    for &offset in offsets {
+                    for &offset in active_offsets {
                         write_u32_le(w, offset)?;
                     }
                 }
@@ -1047,6 +1082,7 @@ impl ResourceTableEntry {
             "ResourceTableEntry truncated: need at least 8 bytes, have {avail}"
         );
 
+        let entry_start = r.stream_position()?;
         let first_word = read_u16_le(r)?;
         let entry_flags = read_u16_le(r)?;
 
@@ -1124,6 +1160,12 @@ impl ResourceTableEntry {
             let entry_value = TypedResourceValue::read(r)?;
             ResourceTableValue::Simple(entry_value)
         };
+        if entry_byte_size >= 8 {
+            let expected_end = entry_start.saturating_add(u64::from(entry_byte_size));
+            if expected_end <= chunk_end && r.stream_position()? != expected_end {
+                r.seek(SeekFrom::Start(expected_end))?;
+            }
+        }
         Ok(Self {
             entry_byte_size,
             entry_flags,

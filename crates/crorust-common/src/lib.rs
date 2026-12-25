@@ -24,13 +24,13 @@
 //! ```
 //!
 //! ## Core Modules
-//! - [`archive_directory`]: Central directory search and EOCD record discovery.
-//! - [`boundary_archive`]: Alignment-aware ZIP sink injecting padding into extra fields.
-//! - [`elf_resolver`]: Pure-Rust ELF parser querying `DT_NEEDED` dynamic library tags.
+//! - `archive_directory`: Central directory search and EOCD record discovery.
+//! - `boundary_archive`: Alignment-aware ZIP sink injecting padding into extra fields.
+//! - `elf_resolver`: Pure-Rust ELF parser querying `DT_NEEDED` dynamic library tags.
 //! - [`fs`]: Filesystem utilities, case-fold caching, and Clang YAML VFS overlay emission.
-//! - [`identity_keypair`]: RSA PKCS#1 v1.5 signer and self-signed X.509 certificate generation.
+//! - `identity_keypair`: RSA PKCS#1 v1.5 signer and self-signed X.509 certificate generation.
 //! - [`path`]: Host and target executable path normalization.
-//! - [`raster_transform`]: Image resampling and canvas scaling.
+//! - `raster_transform`: Image resampling and canvas scaling.
 //! - [`mod@symlink`]: Cross-platform symlink creation with copy fallback for unprivileged Windows NTFS.
 //! - [`temp`]: RAII-guarded temporary path lifecycle manager.
 //! - [`manual`]: In-depth architectural guide for shared CroRust primitives.
@@ -82,9 +82,10 @@ pub use archive_directory::{locate_central_directory_anchor, CentralDirectoryLoc
 #[cfg(feature = "archive")]
 pub use boundary_archive::{
     normalize_zip_entry_path, unpack_archive_stream, unpack_archive_stream_with_limits,
-    unpack_archive_stream_with_strip, unpack_single_entry_secure, AlignedArchiveSink,
-    ArchiveEntryOptions, ArchiveExtractionLimits, ArchiveSecurityError, BoundaryZipArchive,
-    EntryCompressionStrategy, ExtractionLimitTracker,
+    unpack_archive_stream_with_strip, unpack_single_entry_secure,
+    unpack_single_entry_to_file_secure, AlignedArchiveSink, ArchiveEntryOptions,
+    ArchiveExtractionLimits, ArchiveSecurityError, BoundaryZipArchive, EntryCompressionStrategy,
+    ExtractionLimitTracker,
 };
 #[cfg(feature = "crypto")]
 pub use crypto::identity_keypair::{

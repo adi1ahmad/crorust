@@ -38,11 +38,37 @@ impl<'a> SdkToolchainFetcher<'a> {
                     self.fetch_linux_sysroot()?;
                 }
             }
-            TargetPlatform::Windows if host_platform != TargetPlatform::Windows => {
-                self.fetch_windows_sdk()?;
+            TargetPlatform::Windows => {
+                let has_override = self
+                    .session_env()
+                    .manifest_config()
+                    .toolchain()
+                    .get_windows_sdk_override()
+                    .is_some();
+                let host_arch = TargetArch::detect_host().unwrap_or(TargetArch::X64);
+                let targets_arm64_cross = host_platform == TargetPlatform::Windows
+                    && host_arch != TargetArch::Arm64
+                    && self
+                        .session_env()
+                        .build_target()
+                        .target_architectures()
+                        .contains(&TargetArch::Arm64)
+                    && crate::toolchain::host_discovery::detect_host_windows_sdk()
+                        .is_none_or(|sdk| !sdk.has_arm64_libs);
+                if host_platform != TargetPlatform::Windows || has_override || targets_arm64_cross {
+                    self.fetch_windows_sdk()?;
+                }
             }
-            TargetPlatform::Macos if host_platform != TargetPlatform::Macos => {
-                self.fetch_macos_sdk()?;
+            TargetPlatform::Macos => {
+                let has_override = self
+                    .session_env()
+                    .manifest_config()
+                    .toolchain()
+                    .get_macos_sdk_override()
+                    .is_some();
+                if host_platform != TargetPlatform::Macos || has_override {
+                    self.fetch_macos_sdk()?;
+                }
             }
             TargetPlatform::Android => {
                 self.fetch_android_ndk()?;
@@ -84,7 +110,37 @@ impl<'a> SdkToolchainFetcher<'a> {
         if !crorust_common::is_path_contained(&norm_output, &norm_cache) {
             return true;
         }
-        output.join(".complete").is_file()
+        if output.join(".complete").is_file() {
+            return true;
+        }
+        // `resolve_android_ndk()` returns `<ndk_root>/toolchains/llvm/prebuilt/<host_tag>/sysroot`
+        // (5 directory levels beneath `<ndk_root>`), whereas `extract_atomic` writes `.complete`
+        // at `<ndk_root>/.complete`.
+        if norm_output.file_name().and_then(|n| n.to_str()) == Some("sysroot")
+            && norm_output.join("usr").join("lib").is_dir()
+        {
+            let prebuilt_dir = norm_output.ancestors().nth(2);
+            let llvm_dir = norm_output.ancestors().nth(3);
+            let toolchains_dir = norm_output.ancestors().nth(4);
+            let ndk_root = norm_output.ancestors().nth(5);
+            if prebuilt_dir
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                == Some("prebuilt")
+                && llvm_dir
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("llvm")
+                && toolchains_dir
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("toolchains")
+                && ndk_root.is_some_and(|root| root.join(".complete").is_file())
+            {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn is_sdk_valid_with_hash(&self, output: &Path, expected_sha256: &str) -> bool {
@@ -250,7 +306,34 @@ impl<'a> SdkToolchainFetcher<'a> {
 
     pub fn fetch_windows_sdk(&self) -> Result<()> {
         let output = self.env.resolve_windows_sdk();
-        if self.is_sdk_satisfied(&output) {
+        let arches = self.env.build_target().target_architectures();
+        let norm_output = dunce::canonicalize(&output).unwrap_or_else(|_| output.clone());
+        let norm_cache = dunce::canonicalize(self.env.cache_directory())
+            .unwrap_or_else(|_| self.env.cache_directory().to_path_buf());
+        let external_sdk_ready =
+            output.exists() && !crorust_common::is_path_contained(&norm_output, &norm_cache);
+        let cached_arches_ready = if arches.is_empty() {
+            xwin::XWinManager::new(self.env).is_installed()
+        } else {
+            let version = self
+                .env
+                .manifest_config()
+                .windows_platform_config()
+                .sdk_version();
+            arches.iter().all(|arch| {
+                let xwin_mgr = xwin::XWinManager::with_cache_dir_and_arch(
+                    self.env.cache_directory(),
+                    version,
+                    xwin::xwin_arch_str(*arch),
+                    self.env.is_offline(),
+                );
+                xwin_mgr.is_installed()
+            })
+        };
+        if external_sdk_ready || self.is_sdk_satisfied(&output) || cached_arches_ready {
+            // Note: `self.is_sdk_satisfied(&output)` returns true for custom `.complete` sysroots
+            // (which cover all arches) and external SDKs; `cached_arches_ready` covers xwin's
+            // per-arch `.complete.<arch>` markers.
             return Ok(());
         }
 
@@ -502,6 +585,24 @@ impl<'a> SdkToolchainFetcher<'a> {
         }
 
         let artifact = catalog::ToolCatalog::get_ndk();
+        if let Some(requested_ver) = self
+            .env
+            .manifest_config()
+            .android_platform_config()
+            .ndk_version
+            .as_deref()
+        {
+            if requested_ver != artifact.version.as_ref() {
+                anyhow::bail!(
+                    "Requested Android NDK version `{requested_ver}` is not installed locally and \
+                     does not match the built-in catalog NDK version (`{}`).\n\
+                     Configure `[toolchain.android.ndk]` in `manifest.toml` with a download URL \
+                     for NDK `{requested_ver}`, or install NDK `{requested_ver}` locally and set \
+                     `[android] ndk = \"/path/to/ndk\"` or `ANDROID_NDK_HOME`.",
+                    artifact.version
+                );
+            }
+        }
         self.tool_manager.ensure_tool(&artifact)?;
         Ok(())
     }
@@ -586,23 +687,27 @@ impl<'a> SdkToolchainFetcher<'a> {
             }
 
             if archive_path.exists() {
-                if let Some(expected) = config.sha256.as_deref().filter(|d| !d.is_empty()) {
-                    if let Err(err) =
-                        super::http::verify_file_digest_streaming(&archive_path, expected)
-                    {
-                        if self.env.is_offline() {
-                            anyhow::bail!(
-                                "Offline mode: cached {} `{}` failed digest verification: {err}",
+                let expected = config.sha256.as_deref().filter(|d| !d.is_empty());
+                if !self.env.skip_artifact_verification() {
+                    if let Some(expected_digest) = expected {
+                        if let Err(err) = super::http::verify_file_digest_streaming(
+                            &archive_path,
+                            expected_digest,
+                        ) {
+                            if self.env.is_offline() {
+                                anyhow::bail!(
+                                    "Offline mode: cached {} `{}` failed digest verification: {err}",
+                                    label,
+                                    archive_path.display()
+                                );
+                            }
+                            tracing::warn!(
+                                "Removing cached {} `{}` with mismatched digest: {err}",
                                 label,
                                 archive_path.display()
                             );
+                            let _ = std::fs::remove_file(&archive_path);
                         }
-                        tracing::warn!(
-                            "Removing cached {} `{}` with mismatched digest: {err}",
-                            label,
-                            archive_path.display()
-                        );
-                        let _ = std::fs::remove_file(&archive_path);
                     }
                 }
             }
@@ -616,7 +721,20 @@ impl<'a> SdkToolchainFetcher<'a> {
                         archive_path.display()
                     );
                 }
-                let verifier = VerifiableDownload::new(&config.url, config.sha256.as_deref());
+                let expected = config.sha256.as_deref().filter(|d| !d.is_empty());
+                if expected.is_none() {
+                    tracing::warn!(
+                        "Downloading unpinned custom {} from `{}` without a `sha256` digest.",
+                        label,
+                        config.url
+                    );
+                }
+                let verify_hash = if self.env.skip_artifact_verification() {
+                    None
+                } else {
+                    expected
+                };
+                let verifier = VerifiableDownload::new(&config.url, verify_hash);
                 verifier.download(&self.client, &archive_path)?;
             }
             Ok(())
@@ -1030,6 +1148,59 @@ url = "https://mirror.example.invalid/iPhoneOS16.5.sdk.tar.xz"
             env_cached.resolve_ios_sdk(),
             dunce::simplified(&cached_sdk).to_path_buf(),
             "complete cached iOS SDK must take precedence over host Xcode discovery"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn is_sdk_satisfied_recognizes_ndk_root_complete_five_levels_above_sysroot() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let env = make_offline_test_env(tmp.path(), "", false)?.with_host_sdk_discovery_disabled();
+        let fetcher = SdkToolchainFetcher::new(&env)?;
+
+        let ndk_root = env
+            .cache_directory()
+            .join("tools")
+            .join(env.cargo_session().host_triple())
+            .join("ndk")
+            .join("27.2.12479018");
+        let sysroot = ndk_root
+            .join("toolchains")
+            .join("llvm")
+            .join("prebuilt")
+            .join("linux-x86_64")
+            .join("sysroot");
+        std::fs::create_dir_all(sysroot.join("usr").join("lib"))?;
+
+        assert!(
+            !fetcher.is_sdk_satisfied(&sysroot),
+            "missing root .complete must not satisfy"
+        );
+        std::fs::write(ndk_root.join(".complete"), b"ok\n")?;
+        assert!(
+            fetcher.is_sdk_satisfied(&sysroot),
+            "NDK root .complete 5 levels above sysroot must satisfy is_sdk_satisfied"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_android_ndk_rejects_mismatched_ndk_version_without_override() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let env = make_offline_test_env(
+            tmp.path(),
+            "[android]\nndk_version = \"25.1.8937393\"\n",
+            false,
+        )?
+        .with_host_sdk_discovery_disabled();
+        let fetcher = SdkToolchainFetcher::new(&env)?;
+        let err = fetcher
+            .fetch_android_ndk()
+            .expect_err("mismatched ndk_version must bail instead of downloading catalog NDK");
+        assert!(
+            err.to_string().contains("25.1.8937393")
+                && err.to_string().contains("[toolchain.android.ndk]"),
+            "unexpected error: {err:#}"
         );
         Ok(())
     }

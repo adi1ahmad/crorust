@@ -4,10 +4,14 @@ use crorust_common::cms::{
     extract_cms_ber_encapsulated_content, split_der_tlv, strip_der_tlv_header,
     verify_cms_signed_data,
 };
+use crorust_common::{TrustPolicy, DEFAULT_DEBUG_PEM};
 use crorust_windows::mrm::MrmPriPackage;
-use crorust_windows::{parse_authenticode_signature, verify_msix_integrity};
+use crorust_windows::{
+    parse_authenticode_signature, verify_msix_authenticity_reader, verify_msix_integrity_reader,
+};
 use libfuzzer_sys::fuzz_target;
 use std::io::Cursor;
+use std::time::{Duration, UNIX_EPOCH};
 
 fuzz_target!(|data: &[u8]| {
     let _ = parse_authenticode_signature(data);
@@ -19,9 +23,15 @@ fuzz_target!(|data: &[u8]| {
     let mut cursor = Cursor::new(data);
     let _ = MrmPriPackage::read(&mut cursor);
 
-    if let Ok(tmp) = tempfile::NamedTempFile::new() {
-        if std::fs::write(tmp.path(), data).is_ok() {
-            let _ = verify_msix_integrity(tmp.path());
-        }
-    }
+    let _ = verify_msix_integrity_reader(Cursor::new(data));
+    let _ = verify_msix_authenticity_reader(Cursor::new(data), &TrustPolicy::IntegrityOnly);
+    let _ = verify_msix_authenticity_reader(
+        Cursor::new(data),
+        &TrustPolicy::X509TrustStore {
+            roots_pem: vec![DEFAULT_DEBUG_PEM.as_bytes().to_vec()],
+            check_time: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            clock_skew: Duration::from_secs(300),
+            require_publisher_match: true,
+        },
+    );
 });

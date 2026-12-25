@@ -1,4 +1,5 @@
 #![allow(missing_docs)]
+#![cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 
 //! # crorust: Universal Cross-Compilation & Packaging Orchestrator
 //!
@@ -28,13 +29,13 @@
 //! ```
 //!
 //! ## Core Subsystems
-//! - [`cargo`]: Environment synthesis (`RUSTFLAGS`, `CFLAGS`), linker wiring, and compiler driving.
-//! - [`commands`]: Implementations of all subcommands (`build`, `run`, `deploy`, `debug`, `i`, `devices`, `cert`, `cache`).
-//! - [`core`]: Contracts, argument types, target models, and path sanitization.
-//! - [`devices`]: Device bridge controllers for Android (ADB), Apple (`libimobiledevice`, `simctl`), and local hosts.
-//! - [`toolchain`]: Unified toolchain facade for catalog discovery, streaming SHA-256 verification, cross-process `fd-lock` provisioning, and LLVM/sysroot wiring.
-//! - [`packaging`]: Dispatch layer invoking format bundlers (`crorust-android`, `crorust-apple`, `crorust-windows`, `crorust-linux`).
-//! - [`task`]: Terminal progress bars and spinners powered by `indicatif`.
+//! - `cargo`: Environment synthesis (`RUSTFLAGS`, `CFLAGS`), linker wiring, and compiler driving.
+//! - `commands`: Implementations of all subcommands (`build`, `run`, `deploy`, `debug`, `i`, `devices`, `cert`, `cache`).
+//! - `core`: Contracts, argument types, target models, and path sanitization.
+//! - `devices`: Device bridge controllers for Android (ADB), Apple (`libimobiledevice`, `simctl`), and local hosts.
+//! - `toolchain`: Unified toolchain facade for catalog discovery, streaming SHA-256 verification, cross-process `fd-lock` provisioning, and LLVM/sysroot wiring.
+//! - `packaging`: Dispatch layer invoking format bundlers (`crorust-android`, `crorust-apple`, `crorust-windows`, `crorust-linux`).
+//! - `task`: Terminal progress bars and spinners powered by `indicatif`.
 //! - [`docs`]: Comprehensive architectural guides and operational manuals.
 
 macro_rules! internal_mod {
@@ -61,6 +62,28 @@ internal_mod!(packaging_cache);
 internal_mod!(task);
 internal_mod!(toolchain);
 
+// Stable ADR-0006 public orchestration surface (available without `unstable-internals`).
+pub use crate::cli::TemplateCommands;
+pub use crate::commands::build::{build, build_with_services};
+pub use crate::commands::cache::CacheSubcommand;
+pub use crate::commands::cert::CertSubcommand;
+pub use crate::commands::devices::DevicesArgs;
+pub use crate::commands::i::IArgs;
+pub use crate::commands::template::TemplateVariant;
+pub use crate::commands::verify::VerifyArgs;
+pub use crate::config::ManifestConfig;
+pub use crate::core::args::{
+    BuildMode, CargoPipelineArguments, PlatformTargetArguments, ProjectBuildArguments,
+};
+pub use crate::core::env::SessionExecutionContext;
+pub use crate::core::plan::{BuildPlan, ResolvedProject};
+pub use crate::core::services::BuildServices;
+pub use crate::core::target::{
+    PackageFormat, SessionBuildTarget, TargetArch, TargetCompilationUnit, TargetOpt, TargetPlatform,
+};
+pub use crate::packaging::{BuildWarning, Deliverable, DeliverableKind, PackagingReport};
+pub use crorust_common::{TrustPolicy, VerificationReport};
+
 macro_rules! internal_reexports {
     ($vis:vis) => {
         #[allow(unused_imports)]
@@ -69,21 +92,14 @@ macro_rules! internal_reexports {
             CompilationCrateKind,
         };
         #[allow(unused_imports)]
-        $vis use crate::commands::i::{run_system_i_check, IArgs, SystemIEngine};
-        #[allow(unused_imports)]
-        $vis use crate::core::args::{
-            BuildMode, CargoPipelineArguments, PlatformTargetArguments, ProjectBuildArguments,
-        };
+        $vis use crate::commands::i::{run_system_i_check, SystemIEngine};
         #[allow(unused_imports)]
         $vis use crate::core::env::{
             resolve_ndk_sysroot, sanitize_path, AndroidNdkRoot, AndroidSdkRoot, AppleSdkSysroot,
-            SessionExecutionContext, WindowsSdkDirectory,
+            WindowsSdkDirectory,
         };
         #[allow(unused_imports)]
-        $vis use crate::core::target::{
-            AppStore, AppleTargetEnv, LinuxLibcVariant, PackageFormat, SessionBuildTarget,
-            TargetArch, TargetCompilationUnit, TargetOpt, TargetPlatform,
-        };
+        $vis use crate::core::target::{AppStore, AppleTargetEnv, LinuxLibcVariant};
         #[allow(unused_imports)]
         $vis use crate::devices::{AndroidDebugBridgeController, DeviceBackend, TargetDevice};
         #[allow(unused_imports)]

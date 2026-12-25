@@ -4,8 +4,10 @@ mod probe;
 mod provision;
 mod system_install;
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use audit::SideloadItem;
 pub use cache_audit::audit_and_clean_cache;
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use provision::{determine_info_target_cache, UNIVERSAL_TARGET_TRIPLES};
 
 use crate::core::target::{TargetArch, TargetCompilationUnit, TargetOpt, TargetPlatform};
@@ -279,7 +281,14 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
         .as_ref()
         .filter(|p| *p != &target_cache)
         .map(|p| crate::commands::cache::compute_dir_size(p));
-    let global_size = crate::commands::cache::compute_dir_size(&global_cache);
+    let global_size = if global_cache == target_cache {
+        active_cache_size
+    } else if project_cache.as_ref() == Some(&global_cache) {
+        project_cache_size
+            .unwrap_or_else(|| crate::commands::cache::compute_dir_size(&global_cache))
+    } else {
+        crate::commands::cache::compute_dir_size(&global_cache)
+    };
 
     if !args.json {
         println!("\nCache Diagnostics:");

@@ -100,6 +100,12 @@ pub fn verify_apple_cms_cdhash_attrs(signed_attrs_der: &[u8], cd_blob: &[u8]) ->
     let cdhash_20 = &cdhash_full[..20];
 
     let plist_vals = extract_signed_attr_values(signed_attrs_der, OID_APPLE_CD_HASHES_PLIST)?;
+    let der_vals = extract_signed_attr_values(signed_attrs_der, OID_APPLE_CD_HASHES_DER)?;
+    anyhow::ensure!(
+        !plist_vals.is_empty() || !der_vals.is_empty(),
+        "Apple CMS signedAttrs missing both 1.2.840.113635.100.9.1 and 1.2.840.113635.100.9.2"
+    );
+
     for val_tlv in &plist_vals {
         anyhow::ensure!(
             val_tlv.first() == Some(&0x04),
@@ -123,45 +129,51 @@ pub fn verify_apple_cms_cdhash_attrs(signed_attrs_der: &[u8], cd_blob: &[u8]) ->
         );
     }
 
-    let der_vals = extract_signed_attr_values(signed_attrs_der, OID_APPLE_CD_HASHES_DER)?;
-    let expected_sha256_oid = encode_asn1_oid_der(OID_SHA256)?;
-    for val_tlv in &der_vals {
+    if !der_vals.is_empty() {
+        let expected_sha256_oid = encode_asn1_oid_der(OID_SHA256)?;
+        let mut found_sha256 = false;
+        for val_tlv in &der_vals {
+            anyhow::ensure!(
+                val_tlv.first() == Some(&0x30),
+                "Apple CMS attribute 1.2.840.113635.100.9.2 must be a DER SEQUENCE"
+            );
+            let seq_body = strip_der_tlv_header(val_tlv)?;
+            let (oid_tlv, rest) = split_der_tlv(seq_body)?;
+            let (hash_tlv, trailing) = split_der_tlv(rest)?;
+            anyhow::ensure!(
+                trailing.is_empty(),
+                "Trailing bytes in Apple CMS 1.2.840.113635.100.9.2 SEQUENCE"
+            );
+            anyhow::ensure!(
+                hash_tlv.first() == Some(&0x04),
+                "Apple CMS attribute 1.2.840.113635.100.9.2 digest must be an OCTET STRING"
+            );
+            if oid_tlv == expected_sha256_oid.as_slice() {
+                let actual_hash = strip_der_tlv_header(hash_tlv)?;
+                anyhow::ensure!(
+                    actual_hash == cdhash_full.as_slice(),
+                    "Apple CMS 1.2.840.113635.100.9.2 CDHash mismatch"
+                );
+                found_sha256 = true;
+            }
+        }
         anyhow::ensure!(
-            val_tlv.first() == Some(&0x30),
-            "Apple CMS attribute 1.2.840.113635.100.9.2 must be a DER SEQUENCE"
-        );
-        let seq_body = strip_der_tlv_header(val_tlv)?;
-        let (oid_tlv, rest) = split_der_tlv(seq_body)?;
-        anyhow::ensure!(
-            oid_tlv == expected_sha256_oid.as_slice(),
-            "Apple CMS attribute 1.2.840.113635.100.9.2 digest algorithm is not SHA-256"
-        );
-        let (hash_tlv, trailing) = split_der_tlv(rest)?;
-        anyhow::ensure!(
-            trailing.is_empty(),
-            "Trailing bytes in Apple CMS 1.2.840.113635.100.9.2 SEQUENCE"
-        );
-        anyhow::ensure!(
-            hash_tlv.first() == Some(&0x04),
-            "Apple CMS attribute 1.2.840.113635.100.9.2 digest must be an OCTET STRING"
-        );
-        let actual_hash = strip_der_tlv_header(hash_tlv)?;
-        anyhow::ensure!(
-            actual_hash == cdhash_full.as_slice(),
-            "Apple CMS 1.2.840.113635.100.9.2 CDHash mismatch"
+            found_sha256,
+            "Apple CMS attribute 1.2.840.113635.100.9.2 is missing a SHA-256 CDHash entry"
         );
     }
 
     Ok(())
 }
 
-/// Cryptographically verifies an Apple detached CMS `SignedData` over `cd_blob`, checks
-/// Apple's CDHash signed attributes, validates any embedded RFC 3161 timestamp, and evaluates
-/// the signer against `policy`.
+/// Cryptographically verifies an Apple detached CMS `SignedData` over `slot0_cd_blob`, checks
+/// Apple's CDHash signed attributes against `sha256_cd_blob`, validates any embedded RFC 3161
+/// timestamp, and evaluates the signer against `policy`.
 #[allow(clippy::type_complexity)]
 pub(crate) fn evaluate_apple_cms_trust(
     cms_der: &[u8],
-    cd_blob: &[u8],
+    slot0_cd_blob: &[u8],
+    sha256_cd_blob: &[u8],
     policy: &TrustPolicy,
 ) -> Result<(
     TrustStatus,
@@ -169,12 +181,14 @@ pub(crate) fn evaluate_apple_cms_trust(
     Option<VerifiedTimestamp>,
     Vec<String>,
 )> {
-    let cms_signer = verify_cms_signed_data_detailed(cms_der, Some(cd_blob), false)
+    let cms_signer = verify_cms_signed_data_detailed(cms_der, Some(slot0_cd_blob), false)
         .context("CMS SignedData cryptographic verification failed")?;
 
-    if let Some(ref signed_attrs) = cms_signer.signed_attrs_der {
-        verify_apple_cms_cdhash_attrs(signed_attrs, cd_blob)?;
-    }
+    let signed_attrs = cms_signer
+        .signed_attrs_der
+        .as_deref()
+        .context("Apple CMS SignedData is missing required signedAttrs")?;
+    verify_apple_cms_cdhash_attrs(signed_attrs, sha256_cd_blob)?;
 
     let fingerprint_sha256 = hex::encode(Sha256::digest(&cms_signer.cert_der));
     let key_algorithm = parse_x509_certificate_summaries(&cms_signer.cert_der)

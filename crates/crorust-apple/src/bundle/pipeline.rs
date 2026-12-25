@@ -25,6 +25,7 @@ pub struct DarwinPackageOptions<'a> {
     pub icon_cache_dir: Option<&'a Path>,
     pub provisioning_profile_bytes: Option<&'a [u8]>,
     pub extra_resources: &'a [(&'a Path, &'a Path)],
+    pub entitlements: Option<plist::Value>,
 }
 
 pub use crorust_common::PackageOutputDescriptor;
@@ -54,6 +55,9 @@ pub fn assemble_darwin_package_with_options(
     }
     if let Some(is_dev) = opts.development_signing {
         bundle.set_development_signing(is_dev);
+    }
+    if let Some(ref entitlements) = opts.entitlements {
+        bundle.set_entitlements(entitlements.clone());
     }
 
     bundle
@@ -106,23 +110,38 @@ pub fn assemble_darwin_package_with_options(
     let mut total_size = 0u64;
     let mut buffer = [0u8; 131072];
 
-    let mut file_paths: Vec<PathBuf> = Vec::new();
-    for entry in walkdir::WalkDir::new(&appdir) {
+    let mut entries: Vec<(String, PathBuf, bool)> = Vec::new();
+    for entry in walkdir::WalkDir::new(&appdir).follow_links(false) {
         let entry = entry.with_context(|| {
             format!(
                 "failed walking Darwin bundle directory `{}`",
                 appdir.display()
             )
         })?;
-        if entry.file_type().is_file() {
-            file_paths.push(entry.into_path());
+        let ft = entry.file_type();
+        if ft.is_file() || ft.is_symlink() {
+            let path = entry.into_path();
+            let rel = path.strip_prefix(&appdir).unwrap_or(&path);
+            let normalized = rel.to_string_lossy().replace('\\', "/");
+            entries.push((normalized, path, ft.is_symlink()));
         }
     }
-    file_paths.sort();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for path in file_paths {
-        let rel = path.strip_prefix(&appdir).unwrap_or(&path);
-        let normalized = rel.to_string_lossy().replace('\\', "/");
+    for (normalized, path, is_symlink) in entries {
+        if is_symlink {
+            hasher.update(b"L");
+            hasher.update(normalized.as_bytes());
+            hasher.update([0u8]);
+            let target = std::fs::read_link(&path).with_context(|| {
+                format!("failed reading symlink `{}` for hashing", path.display())
+            })?;
+            let target_norm = target.to_string_lossy().replace('\\', "/");
+            hasher.update(target_norm.as_bytes());
+            hasher.update([0u8]);
+            continue;
+        }
+        hasher.update(b"F");
         hasher.update(normalized.as_bytes());
         hasher.update([0u8]);
         let mut f = std::fs::File::open(&path).with_context(|| {

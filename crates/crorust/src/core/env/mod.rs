@@ -125,13 +125,13 @@ impl SessionExecutionContext {
 
     pub(crate) fn host_sdk_discovery_enabled(&self) -> bool {
         #[cfg(test)]
-        {
-            !self.disable_host_sdk_discovery
+        if self.disable_host_sdk_discovery {
+            return false;
         }
-        #[cfg(not(test))]
-        {
-            true
-        }
+        !matches!(
+            std::env::var("CRORUST_DISABLE_HOST_SDK_DISCOVERY").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        )
     }
 
     #[cfg(test)]

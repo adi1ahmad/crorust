@@ -66,7 +66,7 @@ MyApp.app/
     ├── MacOS/
     │   └── my_app                    # 64-bit Mach-O executable (0o755 permissions)
     ├── Resources/
-    │   └── AppIcon.icns              # Multi-resolution ICNS icon (16x16 to 512x512)
+    │   └── AppIcon.icns              # Multi-resolution ICNS icon (16x16 to 1024x1024)
     ├── Frameworks/
     │   └── libhelper.dylib           # Dynamic link libraries
     └── Info.plist                    # Bundle metadata (CFBundleIdentifier, etc.)
@@ -78,7 +78,7 @@ iOS bundles use a flat structure without `Contents/`:
 MyApp.app/
 ├── my_app                            # Mach-O executable
 ├── Info.plist                        # Bundle metadata
-├── AppIcon60x60@2x.png               # Pre-scaled iOS icons
+├── icon_120x120.png                  # Pre-scaled iOS icons (icon_{size}x{size}.png)
 ├── embedded.mobileprovision          # Apple mobile provisioning profile
 └── _CodeSignature/
     └── CodeResources                 # XML plist containing resource SHA-256 hashes

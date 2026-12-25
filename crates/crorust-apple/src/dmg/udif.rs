@@ -21,7 +21,6 @@ pub(crate) const BLKX_TERM: u32 = 0xFFFF_FFFF;
 
 const SECTOR_SIZE: usize = 512;
 const CHUNK_SECTORS: usize = 2048; // 1 MiB per UDZO chunk
-const CHUNK_BYTES: usize = CHUNK_SECTORS * SECTOR_SIZE;
 
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -274,7 +273,6 @@ fn stream_partition_udzo<R: Read, W: Write>(
     name: String,
     start_lba: u64,
     sector_count: u64,
-    _scratch: &mut Vec<u8>,
 ) -> Result<BlkxPartitionDescriptor> {
     struct CompressedUdzoChunk {
         entry_type: u32,
@@ -524,7 +522,6 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
     let mut out = BufWriter::with_capacity(128 * 1024, out_file);
     let mut data_fork_offset = 0u64;
     let mut data_fork_crc = Crc32Hasher::new();
-    let mut scratch = Vec::with_capacity(CHUNK_BYTES);
 
     let mut partitions = Vec::with_capacity(6);
 
@@ -537,7 +534,6 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         "Protective Master Boot Record (MBR : 0)".to_string(),
         0,
         1,
-        &mut scratch,
     )?);
 
     partitions.push(stream_partition_udzo(
@@ -549,7 +545,6 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         "GPT Header (Primary GPT Header : 1)".to_string(),
         1,
         1,
-        &mut scratch,
     )?);
 
     partitions.push(stream_partition_udzo(
@@ -561,7 +556,6 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         "GPT Partition Data (Primary GPT Table : 2)".to_string(),
         2,
         32,
-        &mut scratch,
     )?);
 
     partitions.push(stream_partition_udzo(
@@ -573,7 +567,6 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         format!("{volume_name} (Apple_HFS : 3)"),
         hfs_first_lba,
         hfs_sectors,
-        &mut scratch,
     )?);
 
     partitions.push(stream_partition_udzo(
@@ -585,7 +578,6 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         "GPT Partition Data (Backup GPT Table : 4)".to_string(),
         backup_table_lba,
         32,
-        &mut scratch,
     )?);
 
     partitions.push(stream_partition_udzo(
@@ -597,7 +589,6 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         "GPT Header (Backup GPT Header : 5)".to_string(),
         backup_hdr_lba,
         1,
-        &mut scratch,
     )?);
 
     let data_fork_len = data_fork_offset;

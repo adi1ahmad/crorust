@@ -26,7 +26,6 @@ backhand.workspace = true
 base64.workspace = true
 crorust-common = { workspace = true, features = ["crypto", "elf"] }
 serde.workspace = true
-tracing.workspace = true
 walkdir.workspace = true
 which.workspace = true
 

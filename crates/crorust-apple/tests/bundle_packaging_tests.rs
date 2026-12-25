@@ -251,3 +251,268 @@ fn test_provisioning_profile_adhoc_vs_dev_and_macos_placement() -> Result<()> {
         .is_file());
     Ok(())
 }
+
+fn minimal_macho64_fixture(filetype: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; 4096];
+    buf[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+    buf[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+    buf[8..12].copy_from_slice(&3u32.to_le_bytes());
+    buf[12..16].copy_from_slice(&filetype.to_le_bytes());
+    buf[16..20].copy_from_slice(&2u32.to_le_bytes());
+    buf[20..24].copy_from_slice(&144u32.to_le_bytes());
+    buf[32..36].copy_from_slice(&0x19u32.to_le_bytes());
+    buf[36..40].copy_from_slice(&72u32.to_le_bytes());
+    buf[40..46].copy_from_slice(b"__TEXT");
+    buf[56..64].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+    buf[64..72].copy_from_slice(&4096u64.to_le_bytes());
+    buf[80..88].copy_from_slice(&4096u64.to_le_bytes());
+    buf[88..92].copy_from_slice(&5u32.to_le_bytes());
+    buf[92..96].copy_from_slice(&5u32.to_le_bytes());
+    buf[104..108].copy_from_slice(&0x19u32.to_le_bytes());
+    buf[108..112].copy_from_slice(&72u32.to_le_bytes());
+    buf[112..122].copy_from_slice(b"__LINKEDIT");
+    buf[128..136].copy_from_slice(&0x1_0000_1000u64.to_le_bytes());
+    buf[136..144].copy_from_slice(&4096u64.to_le_bytes());
+    buf[144..152].copy_from_slice(&4096u64.to_le_bytes());
+    buf[160..164].copy_from_slice(&1u32.to_le_bytes());
+    buf[164..168].copy_from_slice(&1u32.to_le_bytes());
+    buf
+}
+
+fn build_signed_test_macos_bundle(dir: &std::path::Path, name: &str) -> Result<std::path::PathBuf> {
+    let exe_path = dir.join("app_bin");
+    std::fs::write(&exe_path, minimal_macho64_fixture(2))?;
+    let plist = DarwinPropertyList {
+        bundle_name: Some(name.to_string()),
+        bundle_identifier: Some("com.example.sec".to_string()),
+        executable_name: Some("app_bin".to_string()),
+        min_macos_version: Some("11.0".to_string()),
+        ..Default::default()
+    };
+    let mut bundle = AppleBundleContainer::new(dir, plist)?;
+    bundle.stage_executable_binary(&exe_path)?;
+    bundle.finalize_bundle(Some(
+        crorust_common::IdentityKeypair::debug_identity().clone(),
+    ))?;
+    Ok(bundle.bundle_appdir().to_path_buf())
+}
+
+#[test]
+fn test_verify_bundle_rejects_cfbundleexecutable_path_traversal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app_dir = build_signed_test_macos_bundle(dir.path(), "TraversalApp")?;
+    let outside_exe = dir.path().join("escaped");
+    std::fs::write(&outside_exe, minimal_macho64_fixture(2))?;
+
+    let plist_path = app_dir.join("Contents/Info.plist");
+    let mut plist = DarwinPropertyList::read_from_file(&plist_path)?;
+    plist.executable_name = Some("../../../escaped".to_string());
+    plist.write_to_file(&plist_path)?;
+
+    let err = crorust_apple::verify_bundle(
+        &app_dir,
+        &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("CFBundleExecutable"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_verify_bundle_rejects_standalone_macho_missing_special_slots() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app_dir = build_signed_test_macos_bundle(dir.path(), "StandaloneSwapApp")?;
+
+    let standalone_exe = app_dir.join("Contents/MacOS/app_bin");
+    std::fs::write(&standalone_exe, minimal_macho64_fixture(2))?;
+    let signer = crorust_common::IdentityKeypair::debug_identity();
+    let opts = crorust_apple::codesign::macho::MachoSignOptions {
+        identifier: "com.example.sec",
+        signer: Some(signer),
+        hardened_runtime: true,
+        info_plist_bytes: None,
+        code_resources_bytes: None,
+        entitlements: None,
+    };
+    crorust_apple::codesign::macho::sign_macho_file(&standalone_exe, &opts, None)?;
+
+    let err = crorust_apple::verify_bundle(
+        &app_dir,
+        &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("special slot -1"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_verify_bundle_rejects_unsealed_codesignature_and_root_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app_dir = build_signed_test_macos_bundle(dir.path(), "UnsealedApp")?;
+
+    let evil_cs = app_dir.join("Contents/_CodeSignature/evil.dylib");
+    std::fs::write(&evil_cs, b"evil")?;
+    let err = crorust_apple::verify_bundle(
+        &app_dir,
+        &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("Unsealed extra file"),
+        "unexpected error: {err:#}"
+    );
+    std::fs::remove_file(&evil_cs)?;
+
+    let evil_root = app_dir.join("evil.dylib");
+    std::fs::write(&evil_root, b"evil")?;
+    let err = crorust_apple::verify_bundle(
+        &app_dir,
+        &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("outside Contents/"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_dual_signed_slot0_and_slot_0x1000_cms_roundtrip_and_rejects_missing_signed_attrs(
+) -> Result<()> {
+    use crorust_apple::codesign::blobs::{
+        encode_superblob, find_sha256_codedirectory, parse_superblob, CSMAGIC_BLOBWRAPPER,
+        CSSLOT_ALTERNATE_CODEDIRECTORIES_START, CSSLOT_CODEDIRECTORY, CSSLOT_SIGNATURESLOT,
+    };
+    use crorust_apple::codesign::cms::{OID_APPLE_CD_HASHES_DER, OID_APPLE_CD_HASHES_PLIST};
+    use crorust_apple::codesign::macho::{
+        sign_macho_bytes, verify_macho_bytes_authenticity, MachFile, MachoSignOptions,
+    };
+    use crorust_common::crypto::cms::{
+        encode_asn1_oid_der, encode_cms_attribute, encode_der_tlv, CmsContentMode,
+        CmsSignedDataBuilder, RsaCmsSigOidMode,
+    };
+    use crorust_common::crypto::tsa::OID_SHA256;
+    use sha2::{Digest, Sha256};
+
+    let signer = crorust_common::IdentityKeypair::debug_identity();
+    let macho = minimal_macho64_fixture(2);
+    let opts = MachoSignOptions {
+        identifier: "com.example.dual",
+        signer: Some(signer),
+        hardened_runtime: true,
+        info_plist_bytes: None,
+        code_resources_bytes: None,
+        entitlements: None,
+    };
+    let (mut signed_macho, _) = sign_macho_bytes(&macho, &opts, None)?;
+    let (dataoff, old_sig_len, sha256_cd, req_blob) = {
+        let mach = MachFile::parse(&signed_macho)?;
+        let slice = &mach.slices()[0];
+        let (dataoff, sig_bytes) = slice.code_signature_dataoff_and_bytes()?.unwrap();
+        let entries = parse_superblob(sig_bytes)?;
+        let cd_blob = find_sha256_codedirectory(&entries).unwrap().to_vec();
+        let req_blob = entries
+            .iter()
+            .find(|(s, _)| *s == crorust_apple::codesign::blobs::CSSLOT_REQUIREMENTS)
+            .map(|(_, b)| b.clone())
+            .unwrap();
+        (dataoff, sig_bytes.len(), cd_blob, req_blob)
+    };
+
+    let cdhash_full = Sha256::digest(&sha256_cd);
+    let mut dict = plist::Dictionary::new();
+    dict.insert(
+        "cdhashes".to_string(),
+        plist::Value::Array(vec![plist::Value::Data(cdhash_full[..20].to_vec())]),
+    );
+    let mut plist_xml = Vec::new();
+    plist::to_writer_xml(&mut plist_xml, &plist::Value::Dictionary(dict))?;
+    if !plist_xml.ends_with(b"\n") {
+        plist_xml.push(b'\n');
+    }
+    let attr_plist =
+        encode_cms_attribute(OID_APPLE_CD_HASHES_PLIST, &encode_der_tlv(0x04, &plist_xml))?;
+    let mut agility_body = encode_asn1_oid_der(OID_SHA256)?;
+    agility_body.extend_from_slice(&encode_der_tlv(0x04, &cdhash_full));
+    let attr_der = encode_cms_attribute(
+        OID_APPLE_CD_HASHES_DER,
+        &encode_der_tlv(0x30, &agility_body),
+    )?;
+
+    // Size slot0_blob so the 3-entry SuperBlob matches old_sig_len without touching Page-0.
+    let probe_cms = CmsSignedDataBuilder {
+        signer,
+        algorithm: crorust_common::SigningKeyAlgorithm::RsaPkcs1v15Sha256,
+        content_type_oid: &[1, 2, 840, 113549, 1, 7, 1],
+        content_mode: CmsContentMode::Detached {
+            external_data: b"probe",
+        },
+        rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
+        extra_signed_attrs: Vec::new(),
+        timestamp_attr_oid: None,
+    }
+    .build_der_with_extras(None, &[attr_plist.clone(), attr_der.clone()], &[])?;
+    let mut probe_wrapper = Vec::with_capacity(8 + probe_cms.len());
+    probe_wrapper.extend_from_slice(&CSMAGIC_BLOBWRAPPER.to_be_bytes());
+    probe_wrapper.extend_from_slice(&((8 + probe_cms.len()) as u32).to_be_bytes());
+    probe_wrapper.extend_from_slice(&probe_cms);
+    let probe_sb = encode_superblob(vec![
+        (CSSLOT_CODEDIRECTORY, Vec::new()),
+        (
+            crorust_apple::codesign::blobs::CSSLOT_REQUIREMENTS,
+            req_blob.clone(),
+        ),
+        (CSSLOT_ALTERNATE_CODEDIRECTORIES_START, sha256_cd.clone()),
+        (CSSLOT_SIGNATURESLOT, probe_wrapper),
+    ])?;
+    let pad_len = old_sig_len
+        .checked_sub(probe_sb.len())
+        .expect("old_sig_len must accommodate 3-slot SuperBlob");
+    let mut slot0_blob = vec![0u8; pad_len];
+    slot0_blob[0..4].copy_from_slice(&0xfade_0c02u32.to_be_bytes());
+    slot0_blob[4..8].copy_from_slice(&(pad_len as u32).to_be_bytes());
+
+    let cms_der = CmsSignedDataBuilder {
+        signer,
+        algorithm: crorust_common::SigningKeyAlgorithm::RsaPkcs1v15Sha256,
+        content_type_oid: &[1, 2, 840, 113549, 1, 7, 1],
+        content_mode: CmsContentMode::Detached {
+            external_data: &slot0_blob,
+        },
+        rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
+        extra_signed_attrs: Vec::new(),
+        timestamp_attr_oid: None,
+    }
+    .build_der_with_extras(None, &[attr_plist, attr_der], &[])?;
+    let mut wrapper = Vec::with_capacity(8 + cms_der.len());
+    wrapper.extend_from_slice(&CSMAGIC_BLOBWRAPPER.to_be_bytes());
+    wrapper.extend_from_slice(&((8 + cms_der.len()) as u32).to_be_bytes());
+    wrapper.extend_from_slice(&cms_der);
+
+    let superblob = encode_superblob(vec![
+        (CSSLOT_CODEDIRECTORY, slot0_blob),
+        (
+            crorust_apple::codesign::blobs::CSSLOT_REQUIREMENTS,
+            req_blob,
+        ),
+        (CSSLOT_ALTERNATE_CODEDIRECTORIES_START, sha256_cd),
+        (CSSLOT_SIGNATURESLOT, wrapper),
+    ])?;
+    assert_eq!(superblob.len(), old_sig_len);
+    signed_macho[dataoff..dataoff + old_sig_len].copy_from_slice(&superblob);
+
+    let report = verify_macho_bytes_authenticity(
+        &signed_macho,
+        std::path::Path::new("dual"),
+        &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+    )?;
+    assert!(report.verified_integrity);
+    Ok(())
+}

@@ -13,14 +13,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const OID_EXT_SUBJECT_KEY_ID: &[u32] = &[2, 5, 29, 14];
 const OID_EXT_KEY_USAGE: &[u32] = &[2, 5, 29, 15];
-const OID_EXT_SUBJECT_ALT_NAME: &[u32] = &[2, 5, 29, 17];
 const OID_EXT_BASIC_CONSTRAINTS: &[u32] = &[2, 5, 29, 19];
-const OID_EXT_CRL_DIST_POINTS: &[u32] = &[2, 5, 29, 31];
-const OID_EXT_CERT_POLICIES: &[u32] = &[2, 5, 29, 32];
-const OID_EXT_AUTHORITY_KEY_ID: &[u32] = &[2, 5, 29, 35];
 const OID_EXT_EXTENDED_KEY_USAGE: &[u32] = &[2, 5, 29, 37];
-const OID_EXT_AUTHORITY_INFO_ACCESS: &[u32] = &[1, 3, 6, 1, 5, 5, 7, 1, 1];
-const OID_EXT_CT_SCT: &[u32] = &[1, 3, 6, 1, 4, 1, 11129, 2, 4, 2];
 
 const OID_MD5_WITH_RSA: &[u32] = &[1, 2, 840, 113549, 1, 1, 4];
 const OID_SHA1_WITH_RSA: &[u32] = &[1, 2, 840, 113549, 1, 1, 5];
@@ -156,42 +150,47 @@ pub fn verify_x509_chain(
 
     if !leaf_is_root {
         const MAX_CHAIN_DEPTH: usize = 10;
-        loop {
-            anyhow::ensure!(
-                chain.len() <= MAX_CHAIN_DEPTH,
-                "X.509 certificate chain exceeds maximum depth ({MAX_CHAIN_DEPTH})"
-            );
-            let (current_cert, current_der) = chain.last().unwrap();
+        const MAX_VISITS: usize = 64;
+        let mut visits = 0usize;
+
+        #[allow(clippy::too_many_arguments)]
+        fn dfs_trust_path(
+            chain: &mut Vec<(Certificate, Vec<u8>)>,
+            roots: &[(Certificate, Vec<u8>)],
+            intermediates: &[(Certificate, Vec<u8>)],
+            visited_hashes: &mut HashSet<[u8; 32]>,
+            visits: &mut usize,
+            allow_legacy_sha1_sig: bool,
+            diagnostics: &mut Vec<String>,
+        ) -> Result<bool> {
+            if chain.len() > MAX_CHAIN_DEPTH || *visits >= MAX_VISITS {
+                return Ok(false);
+            }
+            *visits += 1;
+
+            let (current_cert, current_der) = chain.last().unwrap().clone();
             let current_issuer_der = rasn::der::encode(&current_cert.tbs_certificate.issuer)
                 .map_err(|err| anyhow::anyhow!("Failed encoding certificate issuer: {err}"))?;
 
-            // Check trusted roots first.
-            let mut found_root = None;
-            for (root_cert, root_der) in &roots {
+            for (root_cert, root_der) in roots {
                 let root_subj_der = rasn::der::encode(&root_cert.tbs_certificate.subject)
                     .map_err(|err| anyhow::anyhow!("Failed encoding root subject: {err}"))?;
                 if root_subj_der == current_issuer_der
                     && verify_cert_signature(
-                        current_cert,
-                        current_der,
+                        &current_cert,
+                        &current_der,
                         root_cert,
                         allow_legacy_sha1_sig,
-                        &mut diagnostics,
+                        diagnostics,
                     )
                     .is_ok()
                 {
-                    found_root = Some((root_cert.clone(), root_der.clone()));
-                    break;
+                    chain.push((root_cert.clone(), root_der.clone()));
+                    return Ok(true);
                 }
             }
-            if let Some(root) = found_root {
-                chain.push(root);
-                break;
-            }
 
-            // Otherwise search intermediates.
-            let mut found_inter = None;
-            for (inter_cert, inter_der) in &intermediates {
+            for (inter_cert, inter_der) in intermediates {
                 let inter_hash: [u8; 32] = Sha256::digest(inter_der).into();
                 if visited_hashes.contains(&inter_hash) {
                     continue;
@@ -202,28 +201,49 @@ pub fn verify_x509_chain(
                     })?;
                 if inter_subj_der == current_issuer_der
                     && verify_cert_signature(
-                        current_cert,
-                        current_der,
+                        &current_cert,
+                        &current_der,
                         inter_cert,
                         allow_legacy_sha1_sig,
-                        &mut diagnostics,
+                        diagnostics,
                     )
                     .is_ok()
                 {
                     visited_hashes.insert(inter_hash);
-                    found_inter = Some((inter_cert.clone(), inter_der.clone()));
-                    break;
+                    chain.push((inter_cert.clone(), inter_der.clone()));
+                    if dfs_trust_path(
+                        chain,
+                        roots,
+                        intermediates,
+                        visited_hashes,
+                        visits,
+                        allow_legacy_sha1_sig,
+                        diagnostics,
+                    )? {
+                        return Ok(true);
+                    }
+                    chain.pop();
                 }
             }
 
-            let next_ca = found_inter.with_context(|| {
-                format!(
-                    "Unable to build X.509 trust path for '{}' (issuer '{}') to any trusted root",
-                    format_x509_name_rfc4514(&current_cert.tbs_certificate.subject),
-                    format_x509_name_rfc4514(&current_cert.tbs_certificate.issuer),
-                )
-            })?;
-            chain.push(next_ca);
+            Ok(false)
+        }
+
+        if !dfs_trust_path(
+            &mut chain,
+            &roots,
+            &intermediates,
+            &mut visited_hashes,
+            &mut visits,
+            allow_legacy_sha1_sig,
+            &mut diagnostics,
+        )? {
+            let (current_cert, _) = chain.last().unwrap();
+            bail!(
+                "Unable to build X.509 trust path for '{}' (issuer '{}') to any trusted root",
+                format_x509_name_rfc4514(&current_cert.tbs_certificate.subject),
+                format_x509_name_rfc4514(&current_cert.tbs_certificate.issuer),
+            );
         }
     } else {
         // Self-signed trusted root used directly as leaf: still verify its own signature & constraints.
@@ -240,6 +260,11 @@ pub fn verify_x509_chain(
         let not_before = parse_x509_time_unix(&cert.tbs_certificate.validity.not_before)?;
         let not_after = parse_x509_time_unix(&cert.tbs_certificate.validity.not_after)?;
         anyhow::ensure!(
+            not_before <= not_after,
+            "X.509 certificate '{}' has inverted validity window ({not_before} > {not_after})",
+            format_x509_name_rfc4514(&cert.tbs_certificate.subject)
+        );
+        anyhow::ensure!(
             check_unix >= not_before.saturating_sub(skew_secs)
                 && check_unix <= not_after.saturating_add(skew_secs),
             "X.509 certificate '{}' is outside its validity window ({not_before}..={not_after}, check_time={check_unix})",
@@ -249,13 +274,21 @@ pub fn verify_x509_chain(
         // 2. Minimum key strength
         validate_spki_strength(&cert.tbs_certificate.subject_public_key_info)?;
 
-        // 3. Unrecognized critical extensions (RFC 5280 §4.2)
+        // 3. Duplicate and unrecognized critical extensions (RFC 5280 §4.2)
         if let Some(exts) = &cert.tbs_certificate.extensions {
+            let mut seen_ext_oids: HashSet<&[u32]> = HashSet::new();
             for ext in exts.iter() {
-                if ext.critical && !is_recognized_extension_oid(ext.extn_id.as_ref()) {
+                let oid = ext.extn_id.as_ref();
+                anyhow::ensure!(
+                    seen_ext_oids.insert(oid),
+                    "Duplicate X.509 extension OID {:?} in certificate '{}'",
+                    oid,
+                    format_x509_name_rfc4514(&cert.tbs_certificate.subject)
+                );
+                if ext.critical && !is_recognized_extension_oid(oid) {
                     bail!(
                         "Unrecognized critical X.509 extension {:?} in certificate '{}'",
-                        ext.extn_id.as_ref(),
+                        oid,
                         format_x509_name_rfc4514(&cert.tbs_certificate.subject)
                     );
                 }
@@ -307,7 +340,7 @@ pub fn verify_x509_chain(
             }
         }
 
-        // 6. ExtendedKeyUsage on leaf
+        // 6. ExtendedKeyUsage on leaf and intermediate CAs
         if is_leaf {
             if let Some(req_eku) = required_eku_oid {
                 let (ekus, _critical) = parse_extended_key_usage(cert)?.with_context(|| {
@@ -323,6 +356,20 @@ pub fn verify_x509_chain(
                     ekus,
                     req_eku
                 );
+            }
+        } else if is_ca {
+            if let Some(req_eku) = required_eku_oid {
+                if let Some((ekus, _)) = parse_extended_key_usage(cert)? {
+                    const OID_ANY_EKU: &[u32] = &[2, 5, 29, 37, 0];
+                    anyhow::ensure!(
+                        ekus.iter()
+                            .any(|oid| oid.as_slice() == req_eku || oid.as_slice() == OID_ANY_EKU),
+                        "Intermediate CA '{}' ExtendedKeyUsage {:?} does not permit required OID {:?}",
+                        format_x509_name_rfc4514(&cert.tbs_certificate.subject),
+                        ekus,
+                        req_eku
+                    );
+                }
             }
         }
     }
@@ -350,14 +397,8 @@ fn is_recognized_extension_oid(oid: &[u32]) -> bool {
         oid,
         OID_EXT_SUBJECT_KEY_ID
             | OID_EXT_KEY_USAGE
-            | OID_EXT_SUBJECT_ALT_NAME
             | OID_EXT_BASIC_CONSTRAINTS
-            | OID_EXT_CRL_DIST_POINTS
-            | OID_EXT_CERT_POLICIES
-            | OID_EXT_AUTHORITY_KEY_ID
             | OID_EXT_EXTENDED_KEY_USAGE
-            | OID_EXT_AUTHORITY_INFO_ACCESS
-            | OID_EXT_CT_SCT
     )
 }
 
@@ -372,12 +413,20 @@ fn validate_spki_strength(spki: &rasn_pkix::SubjectPublicKeyInfo) -> Result<()> 
             "RSA SPKI modulus must be INTEGER"
         );
         let mod_bytes = strip_der_tlv_header(mod_tlv)?;
+        anyhow::ensure!(
+            !mod_bytes.is_empty() && (mod_bytes[0] & 0x80) == 0,
+            "RSA SPKI modulus must be a positive DER INTEGER"
+        );
         let trimmed = if mod_bytes.len() > 1 && mod_bytes[0] == 0x00 {
             &mod_bytes[1..]
         } else {
             mod_bytes
         };
-        let bits = trimmed.len() * 8;
+        let bits = if trimmed.is_empty() || (trimmed.len() == 1 && trimmed[0] == 0) {
+            0
+        } else {
+            (trimmed.len() - 1) * 8 + (8 - trimmed[0].leading_zeros() as usize)
+        };
         anyhow::ensure!(
             bits >= 2048,
             "RSA key strength {bits} bits is below minimum 2048 bits"
@@ -409,6 +458,11 @@ fn verify_cert_signature(
     allow_legacy_sha1_sig: bool,
     diagnostics: &mut Vec<String>,
 ) -> Result<()> {
+    anyhow::ensure!(
+        cert.tbs_certificate.signature == cert.signature_algorithm,
+        "X.509 certificate '{}' tbsCertificate.signature does not match outer signatureAlgorithm",
+        format_x509_name_rfc4514(&cert.tbs_certificate.subject)
+    );
     let cert_body = strip_der_tlv_header(cert_der)?;
     let (tbs_der, _) = split_next_der_tlv(cert_body)?;
     let sig_bytes = cert.signature_value.as_raw_slice();
@@ -443,13 +497,42 @@ fn verify_cert_signature(
         return Ok(());
     }
 
+    if matches!(
+        sig_oid,
+        OID_ECDSA_WITH_SHA256 | OID_ECDSA_WITH_SHA384 | OID_ECDSA_WITH_SHA512
+    ) {
+        let issuer_curve_oid = issuer
+            .tbs_certificate
+            .subject_public_key_info
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|p| rasn::der::decode::<rasn::types::ObjectIdentifier>(p.as_bytes()).ok())
+            .map(|o| o.as_ref().to_vec())
+            .context("ECDSA issuer SPKI missing curve OID parameter")?;
+
+        let ring_alg: &'static dyn ring::signature::VerificationAlgorithm =
+            match (issuer_curve_oid.as_slice(), sig_oid) {
+                (OID_SECP256R1, OID_ECDSA_WITH_SHA256) => &ring::signature::ECDSA_P256_SHA256_ASN1,
+                (OID_SECP256R1, OID_ECDSA_WITH_SHA384) => &ring::signature::ECDSA_P256_SHA384_ASN1,
+                (OID_SECP384R1, OID_ECDSA_WITH_SHA256) => &ring::signature::ECDSA_P384_SHA256_ASN1,
+                (OID_SECP384R1, OID_ECDSA_WITH_SHA384) => &ring::signature::ECDSA_P384_SHA384_ASN1,
+                _ => bail!(
+                    "Unsupported ECDSA (curve, hash) combination: curve={issuer_curve_oid:?}, sig={sig_oid:?}"
+                ),
+            };
+        ring::signature::UnparsedPublicKey::new(ring_alg, issuer_pub_raw)
+            .verify(tbs_der, sig_bytes)
+            .map_err(|_| {
+                anyhow::anyhow!("ECDSA X.509 certificate signature verification failed")
+            })?;
+        return Ok(());
+    }
+
     let alg = match sig_oid {
         OID_SHA256_WITH_RSA => SigningKeyAlgorithm::RsaPkcs1v15Sha256,
         OID_SHA384_WITH_RSA => SigningKeyAlgorithm::RsaPkcs1v15Sha384,
         OID_SHA512_WITH_RSA => SigningKeyAlgorithm::RsaPkcs1v15Sha512,
-        OID_ECDSA_WITH_SHA256 => SigningKeyAlgorithm::EcdsaP256Sha256,
-        OID_ECDSA_WITH_SHA384 => SigningKeyAlgorithm::EcdsaP384Sha384,
-        OID_ECDSA_WITH_SHA512 => SigningKeyAlgorithm::EcdsaP384Sha512,
         other => bail!("Unsupported X.509 signature algorithm OID: {other:?}"),
     };
 
@@ -474,17 +557,43 @@ fn parse_basic_constraints(cert: &Certificate) -> Result<Option<(bool, Option<u6
                 let (bool_tlv, rest) = split_next_der_tlv(body)?;
                 body = rest;
                 let bool_val = strip_der_tlv_header(bool_tlv)?;
-                ca = bool_val.first().copied().unwrap_or(0) != 0;
+                anyhow::ensure!(
+                    bool_val == [0x00] || bool_val == [0xFF],
+                    "BasicConstraints cA BOOLEAN must be minimal DER (0x00 or 0xFF)"
+                );
+                ca = bool_val == [0xFF];
             }
             if !body.is_empty() && body.first() == Some(&0x02) {
-                let (int_tlv, _) = split_next_der_tlv(body)?;
+                anyhow::ensure!(
+                    ca,
+                    "BasicConstraints pathLenConstraint must not be present when cA=false"
+                );
+                let (int_tlv, rest) = split_next_der_tlv(body)?;
+                body = rest;
                 let int_bytes = strip_der_tlv_header(int_tlv)?;
+                anyhow::ensure!(
+                    !int_bytes.is_empty() && (int_bytes[0] & 0x80) == 0,
+                    "BasicConstraints pathLenConstraint must be a non-negative INTEGER"
+                );
+                let val_bytes = if int_bytes.len() > 1 && int_bytes[0] == 0x00 {
+                    &int_bytes[1..]
+                } else {
+                    int_bytes
+                };
+                anyhow::ensure!(
+                    val_bytes.len() <= 8,
+                    "BasicConstraints pathLenConstraint exceeds 8-byte u64 range"
+                );
                 let mut val = 0u64;
-                for &b in int_bytes {
+                for &b in val_bytes {
                     val = (val << 8) | u64::from(b);
                 }
                 path_len = Some(val);
             }
+            anyhow::ensure!(
+                body.is_empty(),
+                "Trailing bytes in BasicConstraints SEQUENCE"
+            );
             return Ok(Some((ca, path_len)));
         }
     }
@@ -501,6 +610,17 @@ fn parse_key_usage_byte0(cert: &Certificate) -> Result<Option<u8>> {
             anyhow::ensure!(raw.first() == Some(&0x03), "KeyUsage must be BIT STRING");
             let body = strip_der_tlv_header(raw)?;
             anyhow::ensure!(body.len() >= 2, "KeyUsage BIT STRING too short");
+            let unused = body[0];
+            anyhow::ensure!(
+                unused <= 7,
+                "KeyUsage BIT STRING has invalid unused bit count ({unused})"
+            );
+            let last_byte = body[body.len() - 1];
+            let unused_mask = if unused == 0 { 0 } else { (1u8 << unused) - 1 };
+            anyhow::ensure!(
+                (last_byte & unused_mask) == 0,
+                "KeyUsage BIT STRING has non-zero unused padding bits"
+            );
             return Ok(Some(body[1]));
         }
     }
@@ -789,6 +909,235 @@ mod tests {
         )
         .expect_err("unrecognized critical extension must be rejected");
         assert!(err_crit.to_string().contains("Unrecognized critical"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_trust_hardening_constraints_spki_and_backtracking() -> Result<()> {
+        const OID_CERT_POLICIES: &[u32] = &[2, 5, 29, 32];
+        let (root_key, root_spki) = generate_p256_pkcs8_and_spki()?;
+        let (_leaf_key, leaf_spki) = generate_p256_pkcs8_and_spki()?;
+        let root_name = encode_x509_name_cn("Hardening Root")?;
+        let leaf_name = encode_x509_name_cn("Hardening Leaf")?;
+        let root_der = build_signed_x509_cert(
+            1,
+            &root_name,
+            &root_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &root_spki,
+            &[
+                encode_extension(
+                    OID_EXT_BASIC_CONSTRAINTS,
+                    true,
+                    &[0x30, 0x03, 0x01, 0x01, 0xFF],
+                )?,
+                encode_extension(OID_EXT_KEY_USAGE, true, &[0x03, 0x02, 0x01, 0x06])?,
+            ],
+            &root_key,
+        )?;
+        let root_pem = pem::encode(&pem::Pem::new("CERTIFICATE", root_der)).into_bytes();
+        let check_time = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+        let ku_leaf = encode_extension(OID_EXT_KEY_USAGE, true, &[0x03, 0x02, 0x07, 0x80])?;
+        let eku_cs = encode_extension(
+            OID_EXT_EXTENDED_KEY_USAGE,
+            false,
+            &encode_der_tlv(0x30, &encode_oid_der(OID_EKU_CODE_SIGNING)?),
+        )?;
+
+        // 1. Critical CertificatePolicies must be rejected
+        let crit_policy = encode_extension(OID_CERT_POLICIES, true, &[0x30, 0x00])?;
+        let leaf_crit_pol = build_signed_x509_cert(
+            10,
+            &root_name,
+            &leaf_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &leaf_spki,
+            &[ku_leaf.clone(), eku_cs.clone(), crit_policy],
+            &root_key,
+        )?;
+        assert!(verify_x509_chain(
+            &leaf_crit_pol,
+            &[],
+            std::slice::from_ref(&root_pem),
+            Some(OID_EKU_CODE_SIGNING),
+            Some(check_time),
+            Duration::from_secs(60),
+            false
+        )
+        .is_err());
+
+        // 2. Non-zero KeyUsage unused padding bits must be rejected
+        let bad_ku = encode_extension(OID_EXT_KEY_USAGE, true, &[0x03, 0x02, 0x07, 0x81])?;
+        let leaf_bad_ku = build_signed_x509_cert(
+            11,
+            &root_name,
+            &leaf_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &leaf_spki,
+            &[bad_ku, eku_cs.clone()],
+            &root_key,
+        )?;
+        assert!(verify_x509_chain(
+            &leaf_bad_ku,
+            &[],
+            std::slice::from_ref(&root_pem),
+            Some(OID_EKU_CODE_SIGNING),
+            Some(check_time),
+            Duration::from_secs(60),
+            false
+        )
+        .is_err());
+
+        // 3. Negative pathLenConstraint in BasicConstraints must be rejected
+        let neg_bc = encode_extension(
+            OID_EXT_BASIC_CONSTRAINTS,
+            true,
+            &[0x30, 0x06, 0x01, 0x01, 0xFF, 0x02, 0x01, 0xFF],
+        )?;
+        let ca_neg_bc = build_signed_x509_cert(
+            12,
+            &root_name,
+            &leaf_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &leaf_spki,
+            &[neg_bc],
+            &root_key,
+        )?;
+        let cert_neg = rasn::der::decode::<Certificate>(&ca_neg_bc).unwrap();
+        assert!(parse_basic_constraints(&cert_neg).is_err());
+
+        // 4. 2041-bit RSA SPKI (256 bytes, top byte = 0x01 -> 2041 bits < 2048) must be rejected
+        let mut mod_2041 = vec![0x00u8; 256];
+        mod_2041[0] = 0x01;
+        let rsa_pub_seq = encode_der_tlv(
+            0x30,
+            &[
+                encode_der_tlv(0x02, &mod_2041),
+                encode_der_tlv(0x02, &[0x01, 0x00, 0x01]),
+            ]
+            .concat(),
+        );
+        let mut bit_str = vec![0x00];
+        bit_str.extend_from_slice(&rsa_pub_seq);
+        let alg_id = encode_der_tlv(
+            0x30,
+            &[encode_oid_der(OID_RSA_ENCRYPTION)?, vec![0x05, 0x00]].concat(),
+        );
+        let spki_2041_der =
+            encode_der_tlv(0x30, &[alg_id, encode_der_tlv(0x03, &bit_str)].concat());
+        let spki_2041 =
+            rasn::der::decode::<rasn_pkix::SubjectPublicKeyInfo>(&spki_2041_der).unwrap();
+        assert!(validate_spki_strength(&spki_2041).is_err());
+
+        // 5. TLS-only intermediate CA must be rejected for Code Signing
+        let (inter_key, inter_spki) = generate_p256_pkcs8_and_spki()?;
+        let inter_name = encode_x509_name_cn("TLS Inter CA")?;
+        let eku_tls = encode_extension(
+            OID_EXT_EXTENDED_KEY_USAGE,
+            false,
+            &encode_der_tlv(0x30, &encode_oid_der(&[1, 3, 6, 1, 5, 5, 7, 3, 1])?),
+        )?;
+        let inter_tls_der = build_signed_x509_cert(
+            13,
+            &root_name,
+            &inter_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &inter_spki,
+            &[
+                encode_extension(
+                    OID_EXT_BASIC_CONSTRAINTS,
+                    true,
+                    &[0x30, 0x03, 0x01, 0x01, 0xFF],
+                )?,
+                encode_extension(OID_EXT_KEY_USAGE, true, &[0x03, 0x02, 0x01, 0x06])?,
+                eku_tls,
+            ],
+            &root_key,
+        )?;
+        let leaf_under_tls = build_signed_x509_cert(
+            14,
+            &inter_name,
+            &leaf_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &leaf_spki,
+            &[ku_leaf.clone(), eku_cs.clone()],
+            &inter_key,
+        )?;
+        assert!(verify_x509_chain(
+            &leaf_under_tls,
+            &[inter_tls_der],
+            std::slice::from_ref(&root_pem),
+            Some(OID_EKU_CODE_SIGNING),
+            Some(check_time),
+            Duration::from_secs(60),
+            false
+        )
+        .is_err());
+
+        // 6. Cross-signed intermediate DFS backtracking: dead-end untrusted signer + valid trusted root signer
+        let (untrusted_root_key, _) = generate_p256_pkcs8_and_spki()?;
+        let untrusted_root_name = encode_x509_name_cn("Untrusted Root")?;
+        let dead_end_name = encode_x509_name_cn("Cross Inter CA")?;
+        let dead_end_inter = build_signed_x509_cert(
+            15,
+            &untrusted_root_name,
+            &dead_end_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &inter_spki,
+            &[
+                encode_extension(
+                    OID_EXT_BASIC_CONSTRAINTS,
+                    true,
+                    &[0x30, 0x03, 0x01, 0x01, 0xFF],
+                )?,
+                encode_extension(OID_EXT_KEY_USAGE, true, &[0x03, 0x02, 0x01, 0x06])?,
+            ],
+            &untrusted_root_key,
+        )?;
+        let valid_cross_inter = build_signed_x509_cert(
+            16,
+            &root_name,
+            &dead_end_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &inter_spki,
+            &[
+                encode_extension(
+                    OID_EXT_BASIC_CONSTRAINTS,
+                    true,
+                    &[0x30, 0x03, 0x01, 0x01, 0xFF],
+                )?,
+                encode_extension(OID_EXT_KEY_USAGE, true, &[0x03, 0x02, 0x01, 0x06])?,
+            ],
+            &root_key,
+        )?;
+        let leaf_cross = build_signed_x509_cert(
+            17,
+            &dead_end_name,
+            &leaf_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &leaf_spki,
+            &[ku_leaf, eku_cs],
+            &inter_key,
+        )?;
+        verify_x509_chain(
+            &leaf_cross,
+            &[dead_end_inter, valid_cross_inter],
+            &[root_pem],
+            Some(OID_EKU_CODE_SIGNING),
+            Some(check_time),
+            Duration::from_secs(60),
+            false,
+        )?;
+
         Ok(())
     }
 }

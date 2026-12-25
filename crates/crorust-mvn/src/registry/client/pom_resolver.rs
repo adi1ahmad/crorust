@@ -68,21 +68,25 @@ impl<D: Download> RepositoryClient<D> {
             let raw_pom = self.pom(artifact)?;
             let mut properties: HashMap<String, String> = HashMap::new();
             let mut parent_managed: HashMap<
-                (String, String),
+                (String, String, String, String),
                 crate::model::pom::ManagedDependencySpec,
             > = HashMap::new();
             let mut parent_dependencies: Vec<DependencyRequirement> = Vec::new();
 
             // Pass 1: Inherit from <parent> chain
             if let Some(ref parent) = raw_pom.parent {
+                let parent_ver_raw =
+                    interpolate_properties(parent.version.trim(), &raw_pom.properties);
                 let parent_ver =
-                    SemverVersion::from_str(parent.version.trim()).with_context(|| {
+                    SemverVersion::from_str(parent_ver_raw.trim()).with_context(|| {
                         format!(
                             "Invalid parent POM version `{}` in {artifact}",
                             parent.version
                         )
                     })?;
-                let parent_coord = MavenCoordinates::new(parent.group.trim(), parent.name.trim());
+                let parent_group = interpolate_properties(parent.group.trim(), &raw_pom.properties);
+                let parent_name = interpolate_properties(parent.name.trim(), &raw_pom.properties);
+                let parent_coord = MavenCoordinates::new(parent_group.trim(), parent_name.trim());
                 let parent_ref = RemoteArtifactRef::new(&parent_coord, &parent_ver);
                 match self.resolve_effective_pom_inner(parent_ref, depth + 1, visiting, chain) {
                     Ok(parent_eff) => {
@@ -127,9 +131,18 @@ impl<D: Download> RepositoryClient<D> {
             properties.insert("project.version".to_string(), version.clone());
             properties.insert("pom.version".to_string(), version.clone());
 
+            let norm_type = |t: Option<&str>| -> String {
+                t.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "jar".to_string())
+            };
+            let norm_cls =
+                |c: Option<&str>| -> String { c.map(str::trim).unwrap_or("").to_string() };
+
             // Pass 2 & 3: Expand <dependencyManagement> (direct entries + BOM imports; first-declared wins)
             let mut direct_managed: HashMap<
-                (String, String),
+                (String, String, String, String),
                 crate::model::pom::ManagedDependencySpec,
             > = HashMap::new();
             let mut bom_imports: Vec<(MavenCoordinates, SemverVersion)> = Vec::new();
@@ -145,11 +158,28 @@ impl<D: Download> RepositoryClient<D> {
                     .scope
                     .as_deref()
                     .map(|raw| interpolate_properties(raw, &properties));
+                let t = dep
+                    .artifact_type
+                    .as_deref()
+                    .map(|raw| interpolate_properties(raw, &properties));
                 let c = dep
                     .classifier
                     .as_deref()
                     .map(|raw| interpolate_properties(raw, &properties));
-                if dep.is_bom_import() {
+                let is_bom = s
+                    .as_deref()
+                    .is_some_and(|sv| sv.trim().eq_ignore_ascii_case("import"))
+                    && t.as_deref()
+                        .is_some_and(|tv| tv.trim().eq_ignore_ascii_case("pom"));
+                let interpolated_exclusions: Vec<DependencyExclusion> = dep
+                    .exclusions()
+                    .iter()
+                    .map(|ex| DependencyExclusion {
+                        group: interpolate_properties(&ex.group, &properties),
+                        name: interpolate_properties(&ex.name, &properties),
+                    })
+                    .collect();
+                if is_bom {
                     if let Some(bom_v_str) = v {
                         match SemverVersion::from_str(&bom_v_str) {
                             Ok(bom_ver) => {
@@ -162,16 +192,20 @@ impl<D: Download> RepositoryClient<D> {
                             }
                         }
                     }
-                } else if v.is_some() || s.is_some() || c.is_some() || !dep.exclusions().is_empty()
+                } else if v.is_some()
+                    || s.is_some()
+                    || c.is_some()
+                    || !interpolated_exclusions.is_empty()
                 {
-                    direct_managed.entry((g, n)).or_insert(
-                        crate::model::pom::ManagedDependencySpec {
+                    let key = (g, n, norm_type(t.as_deref()), norm_cls(c.as_deref()));
+                    direct_managed
+                        .entry(key)
+                        .or_insert(crate::model::pom::ManagedDependencySpec {
                             version: v,
                             scope: s,
                             classifier: c,
-                            exclusions: dep.exclusions().to_vec(),
-                        },
-                    );
+                            exclusions: interpolated_exclusions,
+                        });
                 }
             }
 
@@ -198,32 +232,53 @@ impl<D: Download> RepositoryClient<D> {
                 managed_versions.entry(k).or_insert(v);
             }
 
-            let apply_managed =
-                |dep: &mut DependencyRequirement,
-                 table: &HashMap<(String, String), crate::model::pom::ManagedDependencySpec>,
-                 override_existing: bool| {
-                    let key = (dep.group.to_string(), dep.name.to_string());
-                    if let Some(managed) = table.get(&key) {
-                        if override_existing || dep.version.is_none() {
-                            if let Some(ref managed_ver) = managed.version {
-                                dep.version = Some(managed_ver.clone());
-                            }
-                        }
-                        if override_existing || dep.scope.is_none() {
-                            if let Some(ref managed_scope) = managed.scope {
-                                dep.scope = Some(managed_scope.clone());
-                            }
-                        }
-                        if override_existing || dep.classifier.is_none() {
-                            if let Some(ref managed_cls) = managed.classifier {
-                                dep.classifier = Some(managed_cls.clone());
-                            }
-                        }
-                        if dep.exclusions.exclusions.is_empty() && !managed.exclusions.is_empty() {
-                            dep.exclusions.exclusions = managed.exclusions.clone();
+            let apply_managed = |dep: &mut DependencyRequirement,
+                                 table: &HashMap<
+                (String, String, String, String),
+                crate::model::pom::ManagedDependencySpec,
+            >,
+                                 override_existing: bool| {
+                let t_key = norm_type(dep.artifact_type.as_deref());
+                let c_key = norm_cls(dep.classifier.as_deref());
+                let exact_key = (
+                    dep.group.to_string(),
+                    dep.name.to_string(),
+                    t_key.clone(),
+                    c_key.clone(),
+                );
+                let managed = table.get(&exact_key).or_else(|| {
+                    if c_key.is_empty() && t_key != "jar" {
+                        table.get(&(
+                            dep.group.to_string(),
+                            dep.name.to_string(),
+                            "jar".to_string(),
+                            String::new(),
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(managed) = managed {
+                    if override_existing || dep.version.is_none() {
+                        if let Some(ref managed_ver) = managed.version {
+                            dep.version = Some(managed_ver.clone());
                         }
                     }
-                };
+                    if override_existing || dep.scope.is_none() {
+                        if let Some(ref managed_scope) = managed.scope {
+                            dep.scope = Some(managed_scope.clone());
+                        }
+                    }
+                    if override_existing || dep.classifier.is_none() {
+                        if let Some(ref managed_cls) = managed.classifier {
+                            dep.classifier = Some(managed_cls.clone());
+                        }
+                    }
+                    if dep.exclusions.exclusions.is_empty() && !managed.exclusions.is_empty() {
+                        dep.exclusions.exclusions = managed.exclusions.clone();
+                    }
+                }
+            };
 
             // Interpolate direct <dependencies> and fill missing versions/scopes from managed_versions
             let mut dependencies = Vec::new();
@@ -231,6 +286,16 @@ impl<D: Download> RepositoryClient<D> {
             for mut dep in raw_pom.dependencies.dependencies.clone() {
                 let g = interpolate_properties(&dep.group, &properties);
                 let n = interpolate_properties(&dep.name, &properties);
+                if let Some(ref opt) = dep.optional {
+                    dep.optional = Some(interpolate_properties(opt, &properties));
+                }
+                if let Some(ref t) = dep.artifact_type {
+                    dep.artifact_type = Some(interpolate_properties(t, &properties));
+                }
+                for ex in &mut dep.exclusions.exclusions {
+                    ex.group = interpolate_properties(&ex.group, &properties);
+                    ex.name = interpolate_properties(&ex.name, &properties);
+                }
                 child_declared_coords.insert((g.clone(), n.clone()));
                 if dep.is_optional() {
                     continue;
@@ -331,6 +396,7 @@ impl<D: Download> RepositoryClient<D> {
                             classifier: None,
                             optional: None,
                             exclusions: Default::default(),
+                            rejects: Vec::new(),
                         });
                     }
                 }
@@ -377,6 +443,8 @@ impl<D: Download> RepositoryClient<D> {
                                         .entry((
                                             constraint.group.clone(),
                                             constraint.module.clone(),
+                                            "jar".to_string(),
+                                            String::new(),
                                         ))
                                         .or_default();
                                     if entry.version.is_none() {
@@ -401,6 +469,7 @@ impl<D: Download> RepositoryClient<D> {
                                         classifier: None,
                                         optional: None,
                                         exclusions: Default::default(),
+                                        rejects: Vec::new(),
                                     });
                                 }
                             }
@@ -461,8 +530,22 @@ impl<D: Download> RepositoryClient<D> {
                                         && d.name.as_ref() == gdep.module
                                         && d.classifier == cls
                                 }) {
-                                    if existing.version.is_none() && ver_opt.is_some() {
+                                    let is_strict = gdep
+                                        .version
+                                        .as_ref()
+                                        .and_then(|v| v.strictly.as_ref())
+                                        .is_some();
+                                    if (is_strict || existing.version.is_none())
+                                        && ver_opt.is_some()
+                                    {
                                         existing.version = ver_opt;
+                                    }
+                                    if let Some(ref gv) = gdep.version {
+                                        for rej in &gv.rejects {
+                                            if !existing.rejects.contains(rej) {
+                                                existing.rejects.push(rej.clone());
+                                            }
+                                        }
                                     }
                                     for ex in mapped_exclusions {
                                         if !existing.exclusions.exclusions.contains(&ex) {
@@ -481,6 +564,11 @@ impl<D: Download> RepositoryClient<D> {
                                         exclusions: crate::model::dependency::ExclusionContainer {
                                             exclusions: mapped_exclusions,
                                         },
+                                        rejects: gdep
+                                            .version
+                                            .as_ref()
+                                            .map(|v| v.rejects.clone())
+                                            .unwrap_or_default(),
                                     };
                                     apply_managed(&mut req, &managed_versions, false);
                                     dependencies.push(req);

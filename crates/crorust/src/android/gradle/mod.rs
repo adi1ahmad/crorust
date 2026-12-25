@@ -457,7 +457,7 @@ pub fn build(
     std::fs::write(app_mod_dir.join("build.gradle"), build_gradle_body)?;
     std::fs::write(
         src_main_dir.join("AndroidManifest.xml"),
-        quick_xml::se::to_string(&app_manifest)?,
+        app_manifest.to_xml_string()?,
     )?;
 
     copy_android_kotlin_sources(&env.android_kotlin_source_dirs(), &kt_dest)?;
@@ -531,6 +531,36 @@ pub fn build(
             let bin_path = nested.join("bin").join(bin_name);
             (nested, bin_path)
         }
+    } else if let Some(gradle_desc) =
+        crate::toolchain::catalog::ToolCatalog::get_gradle(gradle_version)
+    {
+        let bin_name = if cfg!(target_os = "windows") {
+            "gradle.bat"
+        } else {
+            "gradle"
+        };
+        let manager = crate::toolchain::manager::ToolManager::new(env)?;
+        if let Some(extracted) = manager.find_installed(&gradle_desc) {
+            let bin_path = extracted.join("bin").join(bin_name);
+            (extracted, bin_path)
+        } else if !env.is_offline() {
+            let extracted = manager.ensure_tool(&gradle_desc)?;
+            let bin_path = extracted.join("bin").join(bin_name);
+            (extracted, bin_path)
+        } else if let Ok(bin) = which::which("gradle") {
+            let real = dunce::canonicalize(&bin).unwrap_or(bin);
+            let root = real
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| real.clone());
+            (root, real)
+        } else {
+            anyhow::bail!(
+                "Offline mode enabled: Gradle `{}` is not cached and `gradle` is not on PATH.",
+                gradle_version
+            );
+        }
     } else if let Ok(bin) = which::which("gradle") {
         let real = dunce::canonicalize(&bin).unwrap_or(bin);
         let root = real
@@ -540,22 +570,12 @@ pub fn build(
             .unwrap_or_else(|| real.clone());
         (root, real)
     } else {
-        let gradle_desc = crate::toolchain::catalog::ToolCatalog::get_gradle(gradle_version)
-            .with_context(|| {
-                format!(
-                    "Gradle version `{}` is not in the built-in catalog (supported: 8.7, 8.8). \
-                     Set `[android.gradle] distribution_url` to use a custom Gradle archive.",
-                    gradle_version
-                )
-            })?;
-        let manager = crate::toolchain::manager::ToolManager::new(env)?;
-        let extracted = manager.ensure_tool(&gradle_desc)?;
-        let bin_path = if cfg!(target_os = "windows") {
-            extracted.join("bin").join("gradle.bat")
-        } else {
-            extracted.join("bin").join("gradle")
-        };
-        (extracted, bin_path)
+        anyhow::bail!(
+            "Gradle version `{}` is not in the built-in catalog (supported: 8.7, 8.8) and \
+             `gradle` was not found on PATH. Set `[android.gradle] distribution_url` to use a \
+             custom Gradle archive.",
+            gradle_version
+        );
     };
 
     let mut execution = crorust_common::create_platform_command(&gradle_binary);

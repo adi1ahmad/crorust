@@ -1,6 +1,7 @@
 mod r_bytecode;
 mod r_generator;
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use r_bytecode::RClassBytecodeWriter;
 pub(crate) use r_generator::validate_java_package_name;
 pub use r_generator::RClassGenerator;
@@ -604,33 +605,49 @@ impl<'a> AndroidBytecodeCompiler<'a> {
     }
 
     fn locate_kotlinc(&self, config: &AndroidPlatformConfig) -> Result<PathBuf> {
-        let path_candidates: &[&str] = if cfg!(target_os = "windows") {
-            &["kotlinc.bat", "kotlinc.cmd", "kotlinc.exe", "kotlinc"]
+        let kotlin_ver = config.kotlin_version.as_deref().unwrap_or("2.1.0");
+        let bin_name = if cfg!(target_os = "windows") {
+            "kotlinc.bat"
         } else {
-            &["kotlinc"]
+            "kotlinc"
         };
-        for candidate in path_candidates {
-            if let Ok(bin) = which::which(candidate) {
-                return Ok(bin);
+
+        // 1. Prefer the hermetic versioned ToolCatalog archive so the project's pinned
+        //    `kotlin_version` is deterministic across developer machines and CI.
+        if let Some(artifact) = crate::toolchain::catalog::ToolCatalog::get_kotlinc(kotlin_ver) {
+            let tool_mgr = crate::toolchain::manager::ToolManager::new(self.env)?;
+            if let Some(root) = tool_mgr.find_installed(&artifact) {
+                let bin = root.join("bin").join(bin_name);
+                if bin.exists() {
+                    return Ok(bin);
+                }
+            }
+            if !self.env.is_offline() {
+                let root = tool_mgr.ensure_tool(&artifact)?;
+                let bin = root.join("bin").join(bin_name);
+                if bin.exists() {
+                    return Ok(bin);
+                }
             }
         }
 
-        let kotlin_ver = config.kotlin_version.as_deref().unwrap_or("2.1.0");
-        if let Some(artifact) = crate::toolchain::catalog::ToolCatalog::get_kotlinc(kotlin_ver) {
-            let tool_mgr = crate::toolchain::manager::ToolManager::new(self.env)?;
-            let root = tool_mgr.ensure_tool(&artifact)?;
-            let bin = if cfg!(target_os = "windows") {
-                root.join("bin").join("kotlinc.bat")
+        // 2. Fall back to system PATH when the requested version is not in ToolCatalog
+        //    or when running offline without a cached hermetic installation.
+        if self.env.host_sdk_discovery_enabled() {
+            let path_candidates: &[&str] = if cfg!(target_os = "windows") {
+                &["kotlinc.bat", "kotlinc.cmd", "kotlinc.exe", "kotlinc"]
             } else {
-                root.join("bin").join("kotlinc")
+                &["kotlinc"]
             };
-            if bin.exists() {
-                return Ok(bin);
+            for candidate in path_candidates {
+                if let Ok(bin) = which::which(candidate) {
+                    return Ok(bin);
+                }
             }
         }
 
         anyhow::bail!(
-            "kotlinc not found on system PATH and not available in ToolCatalog for version `{}`",
+            "kotlinc `{}` is not installed in the hermetic cache and not found on system PATH",
             kotlin_ver
         );
     }

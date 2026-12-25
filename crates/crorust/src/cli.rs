@@ -150,7 +150,7 @@ pub enum CliSubcommand {
         name = "cache",
         after_help = "EXAMPLES:
   crorust cache info                       Show active cache scope and disk usage
-  crorust cache prune                      Delete incomplete downloads and stale locks
+  crorust cache prune                      Delete stale incomplete downloads and staging dirs (> 1h)
   crorust cache clean                      Purge all project caches and packaging artifacts
   crorust cache clean --cargo              Purge only Cargo target compilation cache
   crorust cache clean --web                Purge only Web static compilation output
@@ -335,7 +335,10 @@ impl CliSubcommand {
                     return Ok(());
                 }
                 let services = crate::core::services::BuildServices::new(&env)?;
-                commands::build_with_services(&env, &plan, &services)?;
+                let report = commands::build_with_services(&env, &plan, &services)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
             }
             Self::Run { args, launch_args } => {
                 let env = SessionExecutionContext::new_with_context(args, false)?;

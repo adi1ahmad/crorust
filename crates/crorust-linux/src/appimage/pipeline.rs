@@ -30,7 +30,11 @@ pub fn assemble_linux_package_with_options(
     spec: &LinuxPackageSpec,
     opts: &LinuxPackageOptions,
 ) -> Result<PackageOutputDescriptor> {
-    let parent = spec.output_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = spec
+        .output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent).with_context(|| {
         format!(
             "failed to create output parent directory at {}",

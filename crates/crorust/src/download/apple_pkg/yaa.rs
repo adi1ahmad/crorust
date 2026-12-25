@@ -11,14 +11,18 @@ use std::path::{Path, PathBuf};
 /// Xcode `.xip` archives. Parses 6-byte header (`magic[4] + header_size: u16 LE`) and
 /// field tags (`TYP1`, `PATP`, `LNKP`, `DATA`/`DATB`, `MOD1`/`MOD2`) while enforcing
 /// destination path containment.
-pub(crate) struct YaaExtractor;
+pub struct YaaExtractor;
 
 impl YaaExtractor {
-    pub(crate) fn extract(yaa_path: &Path, destination: &Path) -> Result<()> {
+    pub fn extract(yaa_path: &Path, destination: &Path) -> Result<()> {
+        let reader = std::io::BufReader::new(File::open(yaa_path)?);
+        Self::extract_reader(reader, destination)
+    }
+
+    pub fn extract_reader<R: Read>(mut reader: R, destination: &Path) -> Result<()> {
         let limits = crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE;
         std::fs::create_dir_all(destination)?;
         let canonical_dest = dunce::canonicalize(destination)?;
-        let mut reader = std::io::BufReader::new(File::open(yaa_path)?);
         let mut hdr_prefix = [0u8; 6];
         let mut pending_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut tracker = crorust_common::ExtractionLimitTracker::new(limits);
@@ -403,6 +407,10 @@ impl YaaExtractor {
                         &lnk_target,
                     )?;
                 if let Some(parent) = link_path.parent() {
+                    crorust_common::boundary_archive::ensure_no_symlink_ancestors(
+                        &canonical_dest,
+                        parent,
+                    )?;
                     std::fs::create_dir_all(parent)?;
                 }
                 match crorust_common::symlink::copy_symlink_entry(

@@ -403,7 +403,12 @@ impl AlignedArchiveSink<File> {
                 let file_len = std::fs::metadata(&path)
                     .with_context(|| format!("failed reading metadata for {}", path.display()))?
                     .len();
-                self.preflight_zip32_guard(&name, Some(file_len))?;
+                let align_val = if let ArchiveEntryOptions::Aligned(align) = opts {
+                    u64::from(align)
+                } else {
+                    0
+                };
+                self.start_entry_accounting(&name, align_val, Some(file_len))?;
                 let mut file_opts = self
                     .base_file_options(method)
                     .system(System::Unix)
@@ -417,9 +422,8 @@ impl AlignedArchiveSink<File> {
                 let mut handle = File::open(&path).with_context(|| {
                     format!("failed opening file payload at {}", path.display())
                 })?;
-                let written = std::io::copy(&mut handle, &mut self.archive_writer)
+                std::io::copy(&mut handle, self)
                     .with_context(|| format!("failed streaming payload for '{name}'"))?;
-                self.record_written_entry(&name, written)?;
             }
         }
         Ok(())
@@ -444,7 +448,15 @@ impl AlignedArchiveSink<Cursor<Vec<u8>>> {
 
 impl<W: Write + Seek> Write for AlignedArchiveSink<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.archive_writer.write(buf)
+        let n = self.archive_writer.write(buf)?;
+        self.cumulative_bytes = self.cumulative_bytes.saturating_add(n as u64);
+        if !self.allow_zip64 && self.cumulative_bytes > self.max_zip32_bytes {
+            return Err(std::io::Error::other(format!(
+                "ZIP32 4 GiB size limit ({} bytes) exceeded while streaming entry",
+                self.max_zip32_bytes
+            )));
+        }
+        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -532,6 +544,29 @@ impl<W: Write + Seek> AlignedArchiveSink<W> {
         Ok(())
     }
 
+    fn start_entry_accounting(
+        &mut self,
+        entry_name: &str,
+        alignment: u64,
+        additional_bytes: Option<u64>,
+    ) -> Result<()> {
+        self.preflight_zip32_guard(entry_name, additional_bytes)?;
+        self.entry_count += 1;
+        let overhead = 30u64
+            .saturating_add(46)
+            .saturating_add((entry_name.len() as u64).saturating_mul(2))
+            .saturating_add(alignment);
+        self.cumulative_bytes = self.cumulative_bytes.saturating_add(overhead);
+        if !self.allow_zip64 {
+            anyhow::ensure!(
+                self.cumulative_bytes <= self.max_zip32_bytes,
+                "ZIP32 4 GiB size limit ({} bytes) exceeded before streaming '{entry_name}'",
+                self.max_zip32_bytes
+            );
+        }
+        Ok(())
+    }
+
     pub fn write_entry_reader<R: Read>(
         &mut self,
         name: &str,
@@ -540,7 +575,7 @@ impl<W: Write + Seek> AlignedArchiveSink<W> {
     ) -> Result<u64> {
         let align_val = strategy.boundary_alignment();
         let method_kind = strategy.resolved_compression_method();
-        self.preflight_zip32_guard(name, None)?;
+        self.start_entry_accounting(name, u64::from(align_val), None)?;
         let entry_opts = self.base_file_options(method_kind);
 
         if align_val > 1 {
@@ -561,9 +596,13 @@ impl<W: Write + Seek> AlignedArchiveSink<W> {
                 .with_context(|| format!("failed creating zip entry '{name}'"))?;
         }
 
-        let written = std::io::copy(reader, &mut self.archive_writer)
-            .with_context(|| format!("failed streaming payload for '{name}'"))?;
-        self.record_written_entry(name, written)?;
+        let written = std::io::copy(reader, self).map_err(|err| {
+            if err.to_string().contains("ZIP32 4 GiB") {
+                anyhow::Error::new(err)
+            } else {
+                anyhow::Error::new(err).context(format!("failed streaming payload for '{name}'"))
+            }
+        })?;
         Ok(written)
     }
 
@@ -647,6 +686,13 @@ impl<W: Write + Seek> AlignedArchiveSink<W> {
     }
 
     pub fn finalize(self) -> Result<W> {
+        if !self.allow_zip64 {
+            anyhow::ensure!(
+                self.cumulative_bytes.saturating_add(22) <= self.max_zip32_bytes,
+                "ZIP32 4 GiB size limit ({} bytes) exceeded at EOCD finalization",
+                self.max_zip32_bytes
+            );
+        }
         Ok(self.archive_writer.finish()?)
     }
 }
@@ -706,7 +752,12 @@ pub fn unpack_archive_stream_with_limits(
             continue;
         }
 
-        let output_destination = destination_dir.join(&stripped);
+        let output_destination = canonical_dest.join(&stripped);
+        if !is_path_contained(&output_destination, &canonical_dest) {
+            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                "Zip Slip path traversal detected for '{name_string}'"
+            ))));
+        }
 
         // Security: Verify existing ancestor directories are strictly contained BEFORE
         // create_dir_all so a pre-existing escaping symlink cannot create directories outside root.
@@ -827,6 +878,37 @@ pub fn unpack_archive_stream_with_limits(
         }
     }
 
+    struct SymlinkRollbackGuard {
+        created: Vec<PathBuf>,
+        committed: bool,
+    }
+
+    impl SymlinkRollbackGuard {
+        fn new() -> Self {
+            Self {
+                created: Vec::new(),
+                committed: false,
+            }
+        }
+        fn record(&mut self, path: PathBuf) {
+            self.created.push(path);
+        }
+        fn commit(&mut self) {
+            self.committed = true;
+        }
+    }
+
+    impl Drop for SymlinkRollbackGuard {
+        fn drop(&mut self) {
+            if !self.committed {
+                for path in self.created.iter().rev() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+
+    let mut rollback = SymlinkRollbackGuard::new();
     for (target_path, link_path) in &pending_symlinks {
         if let Ok(existing_meta) = std::fs::symlink_metadata(link_path) {
             if existing_meta.file_type().is_dir() {
@@ -838,12 +920,83 @@ pub fn unpack_archive_stream_with_limits(
         }
         let resolved_src =
             validate_contained_symlink_target(&canonical_dest, link_path, target_path)?;
-        crate::symlink::copy_symlink_entry(target_path, &resolved_src, link_path)?;
+        let native_ok = {
+            #[cfg(unix)]
+            {
+                if let Ok(m) = std::fs::symlink_metadata(link_path) {
+                    if !m.file_type().is_dir() {
+                        let _ = std::fs::remove_file(link_path);
+                    }
+                }
+                std::os::unix::fs::symlink(target_path, link_path).is_ok()
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        };
+        if native_ok {
+            rollback.record(link_path.clone());
+            continue;
+        }
+
+        if resolved_src.exists() {
+            let remaining = tracker.remaining_total_bytes("ZIP symlink copy")?;
+            let copy_bytes = measure_copy_bytes_within_budget(&resolved_src, remaining)?;
+            crate::symlink::copy_symlink_entry(target_path, &resolved_src, link_path)?;
+            rollback.record(link_path.clone());
+            tracker.record_bytes(copy_bytes, "ZIP symlink copy")?;
+        } else {
+            tracing::warn!(
+                "Dangling symlink in ZIP archive: `{}` -> `{}` (skipped)",
+                link_path.display(),
+                target_path.display()
+            );
+        }
     }
 
     verify_extracted_symlinks_contained(&canonical_dest, &pending_symlinks)?;
+    rollback.commit();
 
     Ok(())
+}
+
+/// Sums regular file sizes under `path`, stopping early with `ArchiveSecurityError` if the
+/// accumulated size exceeds `remaining_budget`.
+pub(crate) fn measure_copy_bytes_within_budget(path: &Path, remaining_budget: u64) -> Result<u64> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_file() {
+        let len = meta.len();
+        if len > remaining_budget {
+            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                "Archive link copy fallback for '{}' ({len} bytes) exceeds remaining byte budget ({remaining_budget} bytes)",
+                path.display()
+            ))));
+        }
+        return Ok(len);
+    }
+    if meta.file_type().is_dir() {
+        let mut total: u64 = 0;
+        for entry in walkdir::WalkDir::new(path).follow_links(false) {
+            let entry = entry?;
+            if entry.file_type().is_file() {
+                let len = entry.metadata()?.len();
+                total = total.checked_add(len).ok_or_else(|| {
+                    anyhow::Error::new(ArchiveSecurityError(
+                        "Archive link copy fallback byte count overflow".into(),
+                    ))
+                })?;
+                if total > remaining_budget {
+                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                        "Archive directory link copy fallback for '{}' exceeds remaining byte budget ({remaining_budget} bytes)",
+                        path.display()
+                    ))));
+                }
+            }
+        }
+        return Ok(total);
+    }
+    Ok(0)
 }
 
 /// Resolves `start_dir` + `rel_target` step by step, following any existing
@@ -968,6 +1121,48 @@ pub fn unpack_single_entry_secure(archive_path: &Path, entry_name: &str) -> Resu
     Ok(buffer)
 }
 
+/// Extracts a single named entry from a ZIP archive directly to `dest_path` while enforcing
+/// Zip Slip path validation and a strict `max_bytes` decompression budget.
+pub fn unpack_single_entry_to_file_secure(
+    archive_path: &Path,
+    entry_name: &str,
+    dest_path: &Path,
+    max_bytes: u64,
+) -> Result<u64> {
+    anyhow::ensure!(
+        !entry_name.is_empty()
+            && !entry_name.starts_with('/')
+            && !entry_name.starts_with('\\')
+            && !entry_name.split(['/', '\\']).any(|seg| seg == ".."),
+        "Rejected unsafe archive entry path: '{entry_name}'"
+    );
+    let file = File::open(archive_path)
+        .with_context(|| format!("Failed opening archive `{}`", archive_path.display()))?;
+    let mut archive = ZipArchive::new(file)?;
+    let entry = archive.by_name(entry_name).with_context(|| {
+        format!(
+            "Entry `{entry_name}` not found in `{}`",
+            archive_path.display()
+        )
+    })?;
+    anyhow::ensure!(
+        !entry.is_dir(),
+        "Archive entry `{entry_name}` is a directory"
+    );
+    if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut limited = entry.take(max_bytes.saturating_add(1));
+    let mut out = crate::fs::create_file_nofollow(dest_path)?;
+    let copied = std::io::copy(&mut limited, &mut out)?;
+    anyhow::ensure!(
+        copied <= max_bytes,
+        "Archive entry `{entry_name}` exceeds max_bytes budget ({max_bytes} bytes)"
+    );
+    out.sync_all()?;
+    Ok(copied)
+}
+
 pub fn normalize_zip_entry_path(dest: &Path) -> Result<String> {
     crorust_path_policy::normalize_zip_entry_path(dest)
         .map_err(|err| anyhow::Error::new(ArchiveSecurityError::from(err)))
@@ -1037,8 +1232,9 @@ impl BoundaryZipArchive {
 
     pub fn start_file(&mut self, dest: &Path, opts: ArchiveEntryOptions) -> Result<()> {
         let normalized = normalize_zip_entry_path(dest)?;
-        self.0.preflight_zip32_guard(&normalized, None)?;
         let align = opts.boundary_alignment();
+        self.0
+            .start_entry_accounting(&normalized, u64::from(align), None)?;
         let method = match opts {
             ArchiveEntryOptions::Compressed => CompressionMethod::Deflated,
             _ => CompressionMethod::Stored,
@@ -1050,7 +1246,6 @@ impl BoundaryZipArchive {
         } else {
             self.0.archive_writer.start_file(&normalized, file_opts)?;
         }
-        self.0.record_written_entry(&normalized, 0)?;
         Ok(())
     }
 
@@ -1631,6 +1826,55 @@ mod security_tests {
             assert_eq!(std::fs::read(&outside)?, b"keep");
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_zip32_guard_rejects_oversized_uncompressed_reader() -> Result<()> {
+        let mut sink = AlignedArchiveSink::in_memory().with_zip32_limits_for_test(256, 100);
+        let payload = vec![0xAAu8; 300];
+        let mut reader = Cursor::new(payload);
+        let err = sink
+            .write_entry_reader(
+                "streamed.bin",
+                &mut reader,
+                EntryCompressionStrategy::StoredBoundaryAligned(1),
+            )
+            .expect_err("streaming reader exceeding ZIP32 byte budget must fail mid-stream");
+        assert!(
+            err.to_string().contains("ZIP32") || err.to_string().contains("failed streaming"),
+            "unexpected error: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_into_symlinked_destination_dir_uses_canonical_root() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let zip_path = dir.path().join("sample.zip");
+        {
+            let f = File::create(&zip_path)?;
+            let mut writer = ZipWriter::new(f);
+            writer.start_file("sub/hello.txt", SimpleFileOptions::default())?;
+            writer.write_all(b"hello-canon")?;
+            writer.finish()?;
+        }
+        let real_dest = dir.path().join("real_dest");
+        std::fs::create_dir_all(&real_dest)?;
+        let symlink_dest = dir.path().join("link_dest");
+        std::os::unix::fs::symlink(&real_dest, &symlink_dest)?;
+
+        unpack_archive_stream_with_limits(
+            &zip_path,
+            &symlink_dest,
+            0,
+            ArchiveExtractionLimits::DEFAULT,
+        )?;
+        assert_eq!(
+            std::fs::read(real_dest.join("sub/hello.txt"))?,
+            b"hello-canon"
+        );
         Ok(())
     }
 }

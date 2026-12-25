@@ -30,3 +30,8 @@ crorust.log
 # Python cache & bytecode
 __pycache__/
 *.py[cod]
+
+# Fuzzing generated outputs (cargo-fuzz)
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/

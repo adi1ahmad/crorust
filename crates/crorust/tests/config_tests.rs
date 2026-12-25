@@ -943,7 +943,7 @@ libc = "musl"
     .unwrap();
     let linux_args = PlatformTargetArguments {
         platform: Some(TargetPlatform::Linux),
-        arch: Some(TargetArch::X64),
+        arch: vec![TargetArch::X64],
         ..Default::default()
     };
     let linux_target = linux_args
@@ -963,7 +963,7 @@ simulator = true
     .unwrap();
     let ios_args = PlatformTargetArguments {
         platform: Some(TargetPlatform::Ios),
-        arch: Some(TargetArch::Arm64),
+        arch: vec![TargetArch::Arm64],
         ..Default::default()
     };
     let ios_target = ios_args

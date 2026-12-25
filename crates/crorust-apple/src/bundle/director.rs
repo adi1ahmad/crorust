@@ -26,6 +26,8 @@ pub struct AppBundleDirector {
     entitlements: Option<Value>,
     is_development: bool,
     icon_cache_dir: Option<PathBuf>,
+    profile_dev_certs: Option<Vec<Vec<u8>>>,
+    profile_team_ids: Option<Vec<String>>,
 }
 
 impl AppBundleDirector {
@@ -62,6 +64,8 @@ impl AppBundleDirector {
             entitlements: None,
             is_development: false,
             icon_cache_dir: None,
+            profile_dev_certs: None,
+            profile_team_ids: None,
         })
     }
 
@@ -198,14 +202,21 @@ impl AppBundleDirector {
     }
 
     pub fn stage_bundle_executable(&mut self, source_binary: &Path) -> Result<()> {
-        let file_name = source_binary
-            .file_name()
-            .and_then(|n| n.to_str())
-            .with_context(|| format!("Invalid binary path: {}", source_binary.display()))?;
+        let target_name = if let Some(ref exe) = self.plist.executable_name {
+            crate::codesign::bundle::validate_bundle_executable_name(exe)?;
+            exe.clone()
+        } else {
+            let file_name = source_binary
+                .file_name()
+                .and_then(|n| n.to_str())
+                .with_context(|| format!("Invalid binary path: {}", source_binary.display()))?;
+            crate::codesign::bundle::validate_bundle_executable_name(file_name)?;
+            file_name.to_string()
+        };
 
         let exe_dir = self.bundle_executable_dir();
         std::fs::create_dir_all(&exe_dir)?;
-        let destination = exe_dir.join(file_name);
+        let destination = exe_dir.join(&target_name);
         std::fs::copy(source_binary, &destination)?;
 
         #[cfg(unix)]
@@ -215,7 +226,7 @@ impl AppBundleDirector {
         }
 
         if self.plist.executable_name.is_none() {
-            self.plist.executable_name = Some(file_name.to_string());
+            self.plist.executable_name = Some(target_name);
         }
 
         Ok(())
@@ -254,12 +265,22 @@ impl AppBundleDirector {
         if path.is_dir() {
             crorust_common::copy_dir_all(path, &dest)?;
         } else {
-            std::fs::copy(path, dest)?;
+            std::fs::copy(path, &dest)?;
+            #[cfg(unix)]
+            if is_macho_file(&dest) {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = std::fs::metadata(&dest)?.permissions();
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&dest, perms)?;
+            }
         }
         Ok(())
     }
 
     pub fn write_embedded_provisioning_profile(&mut self, profile_cms_bytes: &[u8]) -> Result<()> {
+        crorust_common::crypto::cms::verify_cms_signed_data(profile_cms_bytes, None)
+            .context("Provisioning profile CMS signature verification failed")?;
+
         // Apple Developer Portal `.mobileprovision` CMS envelopes use BER (often with
         // indefinite-length encodings), which strict DER decoding rejects.
         let raw_xml = extract_cms_ber_encapsulated_content(profile_cms_bytes)
@@ -271,6 +292,31 @@ impl AppBundleDirector {
         let dict = parsed_profile
             .as_dictionary()
             .context("Provisioning profile root is not a dictionary")?;
+
+        if let Some(exp) = dict.get("ExpirationDate").and_then(|v| v.as_date()) {
+            let exp_time: std::time::SystemTime = exp.into();
+            anyhow::ensure!(
+                exp_time > std::time::SystemTime::now(),
+                "Provisioning profile has expired"
+            );
+        }
+
+        self.profile_dev_certs = dict
+            .get("DeveloperCertificates")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_data().map(|d| d.to_vec()))
+                    .collect()
+            });
+        self.profile_team_ids = dict
+            .get("TeamIdentifier")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_string().map(|s| s.to_string()))
+                    .collect()
+            });
 
         let bundle_id = self
             .plist
@@ -360,15 +406,34 @@ impl AppBundleDirector {
         }
 
         let has_identity = signer.is_some();
-        if !has_identity && !self.main_executable_is_macho() {
-            tracing::debug!(
-                bundle = %self.appdir.display(),
-                "Skipping ad-hoc codesign for non-Mach-O bundle executable"
-            );
-            return Ok(());
-        }
+        anyhow::ensure!(
+            self.main_executable_is_macho(),
+            "Bundle main executable `{}` is not a valid Mach-O binary; cannot seal/sign bundle",
+            self.appdir.display()
+        );
 
-        if let Some(ref _identity) = signer {
+        if let Some(ref identity) = signer {
+            if let Some(ref dev_certs) = self.profile_dev_certs {
+                if !dev_certs.is_empty() {
+                    let leaf_der = &identity.certificate_chain_der()[0];
+                    anyhow::ensure!(
+                        dev_certs.iter().any(|c| c.as_slice() == leaf_der.as_slice()),
+                        "Signing certificate is not listed in embedded provisioning profile DeveloperCertificates"
+                    );
+                }
+            }
+            if let Some(ref teams) = self.profile_team_ids {
+                if !teams.is_empty() {
+                    let signer_team =
+                        crate::codesign::requirements::extract_team_id_from_signer(identity);
+                    anyhow::ensure!(
+                        signer_team
+                            .as_deref()
+                            .is_some_and(|t| teams.iter().any(|pt| pt == t)),
+                        "Signing certificate TeamIdentifier ({signer_team:?}) does not match provisioning profile TeamIdentifier ({teams:?})"
+                    );
+                }
+            }
             let bundle_id = self
                 .plist
                 .bundle_identifier

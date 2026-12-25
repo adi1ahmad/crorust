@@ -64,6 +64,26 @@ fn build_live_appimage(
     stub_len
 }
 
+fn retry_etxtbsy<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for attempt in 0..10 {
+        match op() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 9 => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            res => return res,
+        }
+    }
+    unreachable!()
+}
+
+fn run_output(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    retry_etxtbsy(|| cmd.output())
+}
+
+fn spawn_cmd(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    retry_etxtbsy(|| cmd.spawn())
+}
+
 fn list_mount_dirs(tmp_root: &Path) -> Vec<PathBuf> {
     fs::read_dir(tmp_root)
         .expect("read TMPDIR")
@@ -83,9 +103,7 @@ fn test_runtime_stub_version_offset_and_signature_flags() {
     let appimage = dir.path().join("probe.AppImage");
     let expected_offset = build_live_appimage(&appimage, b"#!/bin/sh\nexit 0\n", &[]);
 
-    let ver = Command::new(&appimage)
-        .arg("--appimage-version")
-        .output()
+    let ver = run_output(Command::new(&appimage).arg("--appimage-version"))
         .expect("run --appimage-version");
     assert!(
         ver.status.success(),
@@ -98,9 +116,7 @@ fn test_runtime_stub_version_offset_and_signature_flags() {
         "unexpected --appimage-version stdout: {ver_stdout}"
     );
 
-    let off = Command::new(&appimage)
-        .arg("--appimage-offset")
-        .output()
+    let off = run_output(Command::new(&appimage).arg("--appimage-offset"))
         .expect("run --appimage-offset");
     assert!(
         off.status.success(),
@@ -113,9 +129,7 @@ fn test_runtime_stub_version_offset_and_signature_flags() {
         .expect("parse --appimage-offset");
     assert_eq!(parsed_offset, expected_offset);
 
-    let sig = Command::new(&appimage)
-        .arg("--appimage-signature")
-        .output()
+    let sig = run_output(Command::new(&appimage).arg("--appimage-signature"))
         .expect("run --appimage-signature");
     assert!(
         sig.status.success(),
@@ -137,11 +151,12 @@ fn test_runtime_stub_extract_and_refuses_symlink_escape() {
     // 1. Normal --appimage-extract into clean directory succeeds.
     let clean_work = dir.path().join("clean_work");
     fs::create_dir_all(&clean_work).expect("create clean_work");
-    let out = Command::new(&appimage)
-        .arg("--appimage-extract")
-        .current_dir(&clean_work)
-        .output()
-        .expect("run --appimage-extract");
+    let out = run_output(
+        Command::new(&appimage)
+            .arg("--appimage-extract")
+            .current_dir(&clean_work),
+    )
+    .expect("run --appimage-extract");
     assert!(
         out.status.success(),
         "--appimage-extract failed: {}",
@@ -161,11 +176,12 @@ fn test_runtime_stub_extract_and_refuses_symlink_escape() {
     let planted_symlink = attack_work.join("squashfs-root");
     std::os::unix::fs::symlink(&victim_dir, &planted_symlink).expect("plant symlink");
 
-    let attack_out = Command::new(&appimage)
-        .arg("--appimage-extract")
-        .current_dir(&attack_work)
-        .output()
-        .expect("run --appimage-extract against symlink");
+    let attack_out = run_output(
+        Command::new(&appimage)
+            .arg("--appimage-extract")
+            .current_dir(&attack_work),
+    )
+    .expect("run --appimage-extract against symlink");
     assert!(
         !attack_out.status.success(),
         "--appimage-extract must refuse pre-existing symlink ./squashfs-root"
@@ -194,11 +210,12 @@ fn test_runtime_stub_extract_and_refuses_symlink_escape() {
     std::os::unix::fs::symlink(dir.path().join("does_not_exist"), &broken_symlink)
         .expect("plant broken symlink");
 
-    let broken_out = Command::new(&appimage)
-        .arg("--appimage-extract")
-        .current_dir(&broken_work)
-        .output()
-        .expect("run --appimage-extract against broken symlink");
+    let broken_out = run_output(
+        Command::new(&appimage)
+            .arg("--appimage-extract")
+            .current_dir(&broken_work),
+    )
+    .expect("run --appimage-extract against broken symlink");
     assert!(
         !broken_out.status.success(),
         "--appimage-extract must refuse broken symlink ./squashfs-root"
@@ -233,16 +250,17 @@ exit 0
     build_live_appimage(&appimage, apprun, &[]);
 
     let raw_non_utf8 = OsStr::from_bytes(b"raw-\xff\xfe-arg");
-    let out = Command::new(&appimage)
-        .arg("--appimage-extract-and-run")
-        .arg("--my-flag")
-        .arg(raw_non_utf8)
-        .current_dir(&work_dir)
-        .env("TMPDIR", &isolated_tmp)
-        .env("TEST_ENV_OUT", &env_capture)
-        .env("TEST_ARGS_OUT", &args_capture)
-        .output()
-        .expect("run --appimage-extract-and-run");
+    let out = run_output(
+        Command::new(&appimage)
+            .arg("--appimage-extract-and-run")
+            .arg("--my-flag")
+            .arg(raw_non_utf8)
+            .current_dir(&work_dir)
+            .env("TMPDIR", &isolated_tmp)
+            .env("TEST_ENV_OUT", &env_capture)
+            .env("TEST_ARGS_OUT", &args_capture),
+    )
+    .expect("run --appimage-extract-and-run");
 
     assert!(
         out.status.success(),
@@ -326,13 +344,14 @@ exec sleep 30
     let appimage = dir.path().join("signal.AppImage");
     build_live_appimage(&appimage, apprun, &[]);
 
-    let mut child = Command::new(&appimage)
-        .env("TMPDIR", &isolated_tmp)
-        .env("TEST_READY_MARKER", &ready_marker)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn signal test AppImage");
+    let mut child = spawn_cmd(
+        Command::new(&appimage)
+            .env("TMPDIR", &isolated_tmp)
+            .env("TEST_READY_MARKER", &ready_marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped()),
+    )
+    .expect("spawn signal test AppImage");
 
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ready_marker.exists() {
