@@ -154,6 +154,7 @@ runs:
         fi
         for f in templates/*/template.toml; do
           read -r TMPL TOOLCHAIN < <(python3 -c 'import sys, tomllib; t=tomllib.load(open(sys.argv[1],"rb"))["template"]; print(t["id"], t.get("rust_toolchain","stable"))' "$f")
+          TOOLCHAIN="${TOOLCHAIN%$'\r'}"
           if [ "$TMPL" = "minimal" ]; then
             continue
           fi
