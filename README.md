@@ -530,6 +530,7 @@ Host packages, installed by your own package manager with `crorust i --fix --sys
 | | [Configuration manual](docs/configuration-guide.md) | Every `manifest.toml` table and field |
 | | [Reference template](docs/template-guide.md) | `templates/crorust.ruxt` (egui, wgpu, Android JNI) |
 | | [Caching and CI](docs/cache-and-ci.md) | Cache scopes, pruning, the 18-job host-to-target CI matrix |
+| | [AI Agent Skills](docs/agent-skills.md) | Cross-harness `agentskills.io` skills for Antigravity, Claude Code, Hermes, Cursor & Codex (`npx skills add adi1ahmad/crorust`) |
 | **Crates** | [crorust](docs/crates/crorust.md) · [cargo and toolchains](docs/crates/cargo-and-toolchains.md) | CLI, Cargo env synthesis, tool resolution |
 | | [crorust-android](docs/crates/android.md) · [crorust-apple](docs/crates/apple.md) | AXML/ARSC/APK v2 · `.app`, codesign, notarization |
 | | [crorust-windows](docs/crates/windows.md) · [crorust-linux](docs/crates/linux.md) | MSIX and block maps · AppDir and AppImage |

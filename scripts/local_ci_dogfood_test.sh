@@ -529,6 +529,12 @@ run_tier1() {
     run_step "T1" "Verify local markdown links and anchors" \
         python3 "${WORKSPACE_ROOT}/scripts/verify-doc-links.py"
 
+    run_step "T1" "Verify Agent Skills spec & CLI parity" \
+        python3 "${WORKSPACE_ROOT}/scripts/verify-agent-skills.py"
+
+    run_step "T1" "Run Agent Skills validator unit tests" \
+        python3 -m unittest "${WORKSPACE_ROOT}/scripts/tests/test_verify_agent_skills.py"
+
     run_step "T1" "Verify AppImage runtime stubs" \
         bash "${WORKSPACE_ROOT}/scripts/verify-appimage-runtimes.sh"
 

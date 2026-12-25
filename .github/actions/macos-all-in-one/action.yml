@@ -220,10 +220,13 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        run_bounded() {
+          perl -e 'my $t = shift; $SIG{ALRM} = sub { exit 124 }; alarm $t; exec @ARGV or exit 127;' "$@"
+        }
         tar -xf staged_artifacts/macos/ruxt-macos-arm64.app.tar -C staged_artifacts/macos
-        bash scripts/verify-containers/verify_apple.sh macos staged_artifacts/macos
+        run_bounded 180 bash scripts/verify-containers/verify_apple.sh macos staged_artifacts/macos
         tar -xf staged_artifacts/ios/ruxt-ios-arm64.app.tar -C staged_artifacts/ios
-        bash scripts/verify-containers/verify_apple.sh ios staged_artifacts/ios
+        run_bounded 180 bash scripts/verify-containers/verify_apple.sh ios staged_artifacts/ios
         rm -rf staged_artifacts/macos staged_artifacts/ios
 
     - name: Record Apple self-verify status
@@ -428,8 +431,8 @@ runs:
                 if len(tars) != 1:
                     raise RuntimeError(f"Expected 1 {plat} .app.tar for {slug}, found {len(tars)}")
                 tar_dir = os.path.dirname(tars[0])
-                subprocess.check_call(["tar", "-xf", tars[0], "-C", tar_dir])
-                subprocess.check_call(["bash", "scripts/verify-containers/verify_apple.sh", plat, tar_dir])
+                subprocess.check_call(["tar", "-xf", tars[0], "-C", tar_dir], timeout=60)
+                subprocess.check_call(["bash", "scripts/verify-containers/verify_apple.sh", plat, tar_dir], timeout=180)
             shutil.rmtree(base, ignore_errors=True)
 
         results = {k: None for k in HOSTS}

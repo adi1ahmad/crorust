@@ -233,11 +233,24 @@ runs:
           CI_CERT_DIR="${RUNNER_TEMP}/crorust-ci-dmg-cert"
           mkdir -p "$CI_CERT_DIR"
           trap 'rm -rf "$CI_CERT_DIR"' EXIT
+          cat > "$CI_CERT_DIR/codesign.cnf" <<'EOF'
+        [req]
+        default_bits = 2048
+        default_md = sha256
+        prompt = no
+        distinguished_name = dn
+        x509_extensions = codesign_ext
+
+        [dn]
+        CN = CroRust CI Test Signer
+
+        [codesign_ext]
+        keyUsage = critical, digitalSignature
+        extendedKeyUsage = codeSigning
+        subjectKeyIdentifier = hash
+        EOF
           MSYS_NO_PATHCONV=1 openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-            -subj "/CN=CroRust CI Test Signer" \
-            -addext "basicConstraints=critical,CA:FALSE" \
-            -addext "keyUsage=critical,digitalSignature" \
-            -addext "extendedKeyUsage=codeSigning" \
+            -config "$CI_CERT_DIR/codesign.cnf" \
             -keyout "$CI_CERT_DIR/key.pem" \
             -out "$CI_CERT_DIR/cert.crt"
           cat "$CI_CERT_DIR/key.pem" "$CI_CERT_DIR/cert.crt" > "$CI_CERT_DIR/combined.pem"
@@ -541,7 +554,12 @@ runs:
             APPDIR=$(find templates/crorust.ruxt -type d -name "*AppDir" -print | awk 'NR==1{print}')
             APPIMAGE=$(find templates/crorust.ruxt -type f -name "*.AppImage" -print | awk 'NR==1{print}')
             test -n "$APPDIR"
-            cp -a "$APPDIR" "$STAGED_DIR/ruxt-linux-${ARCH}.AppDir"
+            if [ "${RUNNER_OS:-}" = "Windows" ]; then
+              # MSYS2 `cp -a` fails on relative symlinks like `.DirIcon` when visited before their target.
+              cp -RL "$APPDIR" "$STAGED_DIR/ruxt-linux-${ARCH}.AppDir"
+            else
+              cp -a "$APPDIR" "$STAGED_DIR/ruxt-linux-${ARCH}.AppDir"
+            fi
             test -n "$APPIMAGE"
             cp "$APPIMAGE" "$STAGED_DIR/ruxt-linux-${ARCH}.AppImage"
             ;;

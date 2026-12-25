@@ -185,6 +185,12 @@ jobs:
         shell: bash
         run: python3 scripts/verify-doc-links.py
 
+      - name: Verify Agent Skills spec and CLI parity
+        shell: bash
+        run: |
+          python3 scripts/verify-agent-skills.py
+          python3 -m unittest scripts/tests/test_verify_agent_skills.py
+
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
@@ -399,7 +405,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e7d3746bcb086 # v31
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes

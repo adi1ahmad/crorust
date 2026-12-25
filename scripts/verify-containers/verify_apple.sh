@@ -16,20 +16,27 @@ TMP_KEYCHAIN=""
 CI_CERT=""
 ORIG_KEYCHAINS=()
 
+# Portable timeout helper (stock macOS has no GNU timeout, but always ships perl).
+run_with_timeout() {
+  local secs="$1"
+  shift
+  perl -e 'my $t = shift; $SIG{ALRM} = sub { exit 124 }; alarm $t; exec @ARGV or exit 127;' "$secs" "$@"
+}
+
 cleanup() {
   if [ -n "$DISK_DEV" ]; then
-    hdiutil detach "$DISK_DEV" -force >/dev/null 2>&1 || true
+    run_with_timeout 20 hdiutil detach "$DISK_DEV" -force >/dev/null 2>&1 || true
     DISK_DEV=""
   fi
   if [ -n "$CI_CERT" ]; then
-    sudo security remove-trusted-cert -d "$CI_CERT" >/dev/null 2>&1 || true
+    run_with_timeout 20 sudo -n security remove-trusted-cert -d "$CI_CERT" >/dev/null 2>&1 || true
     CI_CERT=""
   fi
   if [ -n "$TMP_KEYCHAIN" ]; then
     if [ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]; then
-      security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+      run_with_timeout 15 security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
     fi
-    security delete-keychain "$TMP_KEYCHAIN" >/dev/null 2>&1 || true
+    run_with_timeout 15 security delete-keychain "$TMP_KEYCHAIN" >/dev/null 2>&1 || true
     TMP_KEYCHAIN=""
   fi
   if [ -n "$TMP_KC_DIR" ]; then
@@ -42,6 +49,8 @@ trap cleanup EXIT
 if [ "$PLATFORM" = "macos" ] && [ -f "$DIR/ci-test-signer.crt" ]; then
   CI_CERT="$DIR/ci-test-signer.crt"
   echo "==> Importing ephemeral CI signer cert into temporary keychain: $CI_CERT"
+  # Pre-authorize admin trust-settings edits so headless macOS runners never block on a GUI SecurityAgent prompt.
+  run_with_timeout 15 sudo -n security authorizationdb write com.apple.trust-settings.admin allow >/dev/null 2>&1 || true
   # macOS BSD mktemp only expands trailing X characters, so allocate a directory.
   TMP_KC_DIR="$(mktemp -d /tmp/crorust-ci-verify.XXXXXX)"
   TMP_KEYCHAIN="$TMP_KC_DIR/verify.keychain-db"
@@ -53,7 +62,7 @@ if [ "$PLATFORM" = "macos" ] && [ -f "$DIR/ci-test-signer.crt" ]; then
     [ -n "$kc" ] && ORIG_KEYCHAINS+=("$kc")
   done < <(security list-keychains -d user | sed 's/^[[:space:]]*//')
   security list-keychains -d user -s "$TMP_KEYCHAIN" ${ORIG_KEYCHAINS[@]+"${ORIG_KEYCHAINS[@]}"}
-  sudo security add-trusted-cert -d -r trustRoot -k "$TMP_KEYCHAIN" "$CI_CERT"
+  run_with_timeout 20 sudo -n security add-trusted-cert -d -r trustRoot -k "$TMP_KEYCHAIN" "$CI_CERT"
 fi
 
 APP=$(find "$DIR" -maxdepth 2 -type d -name "*.app" -print | awk 'NR==1{print}')
@@ -108,7 +117,7 @@ if [ "$PLATFORM" = "macos" ]; then
   /usr/bin/codesign --verify --deep --strict --verbose=4 "$MOUNTED_APP"
   test -x "$MOUNTED_APP/Contents/MacOS/$EXE_NAME" || { echo "FAIL: mounted executable lost +x mode" >&2; exit 1; }
 
-  hdiutil detach "$DISK_DEV" -force >/dev/null 2>&1 || true
+  run_with_timeout 20 hdiutil detach "$DISK_DEV" -force >/dev/null 2>&1 || true
   DISK_DEV=""
   echo "PASS: macOS .app, --smoke execution, HFSX .dmg, and mounted bundle verified ($DIR)"
 else
