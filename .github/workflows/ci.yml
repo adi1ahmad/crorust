@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       macos_runner:
-        description: "macOS runner override ('auto' uses vars.MACOS_RUNNER or defaults to macos-15; 'disabled' skips macOS host jobs)"
+        description: "macOS runner override ('auto' uses vars.MACOS_RUNNER or defaults to macos-15 with macos-26 failover; 'disabled' skips macOS host jobs)"
         type: choice
         default: auto
         options:
@@ -50,6 +50,8 @@ jobs:
       code: ${{ steps.filter.outputs.code }}
       macos_runner: ${{ steps.macos_runner.outputs.runner }}
       macos_runner_os: ${{ steps.macos_runner.outputs.runner_os }}
+      macos_fallback_runner: ${{ steps.macos_runner.outputs.fallback_runner }}
+      macos_fallback_os: ${{ steps.macos_runner.outputs.fallback_os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -85,24 +87,29 @@ jobs:
             echo "code=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Resolve macOS runner
+      - name: Resolve macOS runner & automatic fallback
         id: macos_runner
         shell: bash
         env:
           INPUT_RUNNER: ${{ inputs.macos_runner }}
           VAR_RUNNER: ${{ vars.MACOS_RUNNER }}
+          VAR_FALLBACK: ${{ vars.MACOS_FALLBACK_RUNNER }}
         run: |
           set -euo pipefail
+          EXPLICIT_PIN=false
           if [[ -n "${INPUT_RUNNER}" && "${INPUT_RUNNER}" != "auto" ]]; then
             RUNNER="${INPUT_RUNNER}"
             SOURCE="workflow_dispatch input"
-          elif [[ -n "${VAR_RUNNER}" ]]; then
+            EXPLICIT_PIN=true
+          elif [[ -n "${VAR_RUNNER}" && "${VAR_RUNNER}" != "auto" ]]; then
             RUNNER="${VAR_RUNNER}"
             SOURCE="repository variable vars.MACOS_RUNNER"
+            EXPLICIT_PIN=true
           else
             RUNNER="macos-15"
-            SOURCE="default"
+            SOURCE="default (auto)"
           fi
+
           case "${RUNNER}" in
             macos-15|macos-26)
               RUNNER_OS="${RUNNER}"
@@ -112,22 +119,58 @@ jobs:
               RUNNER_OS="ubuntu-24.04"
               ;;
             *)
-              echo "FAIL: Unsupported macOS runner '${RUNNER}' (from ${SOURCE}). Allowed: macos-15, macos-26, disabled." >&2
+              echo "FAIL: Unsupported macOS runner '${RUNNER}' (from ${SOURCE}). Allowed: auto, macos-15, macos-26, disabled." >&2
               exit 1
               ;;
           esac
-          echo "Resolved macOS runner: ${RUNNER} (runner_os=${RUNNER_OS}, source: ${SOURCE})"
+
+          # Automatically fail over to macos-26 when primary is auto-selected macos-15
+          # (or explicitly configured via vars.MACOS_FALLBACK_RUNNER).
+          if [[ "${RUNNER}" == "disabled" ]]; then
+            FALLBACK="disabled"
+            FALLBACK_OS="ubuntu-24.04"
+          elif [[ -n "${VAR_FALLBACK}" ]]; then
+            case "${VAR_FALLBACK}" in
+              macos-15|macos-26)
+                if [[ "${VAR_FALLBACK}" == "${RUNNER}" ]]; then
+                  FALLBACK="disabled"
+                  FALLBACK_OS="ubuntu-24.04"
+                else
+                  FALLBACK="${VAR_FALLBACK}"
+                  FALLBACK_OS="${VAR_FALLBACK}"
+                fi
+                ;;
+              disabled|none|off|false)
+                FALLBACK="disabled"
+                FALLBACK_OS="ubuntu-24.04"
+                ;;
+              *)
+                echo "FAIL: Unsupported vars.MACOS_FALLBACK_RUNNER '${VAR_FALLBACK}'." >&2
+                exit 1
+                ;;
+            esac
+          elif [[ "${EXPLICIT_PIN}" == "false" && "${RUNNER}" == "macos-15" ]]; then
+            FALLBACK="macos-26"
+            FALLBACK_OS="macos-26"
+          else
+            FALLBACK="disabled"
+            FALLBACK_OS="ubuntu-24.04"
+          fi
+
+          echo "Resolved macOS runner: ${RUNNER} (fallback: ${FALLBACK}, source: ${SOURCE})"
           echo "runner=${RUNNER}" >> "$GITHUB_OUTPUT"
           echo "runner_os=${RUNNER_OS}" >> "$GITHUB_OUTPUT"
+          echo "fallback_runner=${FALLBACK}" >> "$GITHUB_OUTPUT"
+          echo "fallback_os=${FALLBACK_OS}" >> "$GITHUB_OUTPUT"
 
   # ============================================================================
-  # TIER 1: Code Quality, Docs Sync, MSRV & Multi-Host Workspace Tests
+  # TIER 1: Fast Gates, CLI Staging (Linux + Windows) & Unified macOS All-in-One
   # ============================================================================
-  tier1-lint-and-unit-tests-linux:
-    name: "Tier 1: Tests & Quality (ubuntu-24.04)"
+  tier1-linux:
+    name: "Tier 1: Tests, Quality & CLI (ubuntu-24.04)"
     needs: [changes]
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -152,7 +195,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> .cache/target"
-          shared-key: "crorust-workspace-dev-v2-ubuntu-24.04"
+          shared-key: "crorust-workspace-v3-ubuntu-24.04"
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
 
@@ -186,7 +229,7 @@ jobs:
       - name: Verify CI helper script unit tests
         if: needs.changes.outputs.code == 'true'
         shell: bash
-        run: python3 -m unittest scripts/tests/test_analyze_ci_log.py
+        run: python3 -m unittest discover -s scripts/tests -v
 
       - name: Verify RUST_NIGHTLY parity with templates/crorust.ruxt/rust-toolchain.toml
         if: needs.changes.outputs.code == 'true'
@@ -286,7 +329,29 @@ jobs:
           cargo audit --deny unsound --deny yanked -f fuzz/Cargo.lock
           cargo audit --deny unsound --deny yanked -f templates/crorust.ruxt/Cargo.lock
 
-  msrv-check:
+      - name: Compile, strip & verify Linux release CLI
+        if: needs.changes.outputs.code == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p crorust
+          mkdir -p bin
+          cp .cache/target/release/crorust bin/crorust
+          strip bin/crorust
+          echo "Stripped CLI binary size: $(stat -c%s bin/crorust) bytes"
+          ./bin/crorust --version
+          ./bin/crorust i
+
+      - name: Upload Linux CLI artifact
+        if: needs.changes.outputs.code == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: crorust-linux-x64
+          path: bin/crorust
+          retention-days: 5
+          if-no-files-found: error
+
+  tier1-msrv:
     name: "Tier 1: MSRV Check (Rust 1.90)"
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
@@ -321,7 +386,7 @@ jobs:
         shell: bash
         run: cargo check --workspace --all-targets --all-features --locked
 
-  tier1-nix-flake-check:
+  tier1-nix:
     name: "Tier 1: Nix Flake & Shell Check (ubuntu-24.04)"
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
@@ -334,7 +399,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Nix
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e7d3746bcb086 # v31
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -347,64 +412,12 @@ jobs:
         shell: bash
         run: nix-instantiate --parse shell.nix default.nix nix/package.nix nix/wrapper.nix >/dev/null
 
-  tier1-tests-macos:
-    name: "Tier 1: Tests (${{ needs.changes.outputs.macos_runner }})"
-    needs: [changes]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.macos_runner != 'disabled'
-    runs-on: ${{ needs.changes.outputs.macos_runner_os }}
-    continue-on-error: true
-    timeout-minutes: 25
-    outputs:
-      started: ${{ steps.acquire.outputs.started }}
-      completed: ${{ steps.complete.outputs.completed }}
-    steps:
-      - name: Record macOS runner acquired
-        id: acquire
-        shell: bash
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          components: clippy
-
-      - name: Configure Cargo Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: ". -> .cache/target"
-          shared-key: "crorust-workspace-dev-v2-${{ needs.changes.outputs.macos_runner }}"
-          cache-on-failure: false
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
-
-      - name: Workspace Clippy Lints (macOS)
-        shell: bash
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-
-      - name: Workspace Unit & Integration Tests
-        shell: bash
-        run: cargo test --workspace --all-features --locked --no-fail-fast
-
-      - name: Verify committed template.tar.zst matches templates/minimal
-        shell: bash
-        run: bash scripts/verify-template-archive.sh
-
-      - name: Record macOS job completed
-        id: complete
-        shell: bash
-        run: echo "completed=true" >> "$GITHUB_OUTPUT"
-
-  tier1-tests-windows:
-    name: "Tier 1: Tests (windows-2025)"
+  tier1-windows:
+    name: "Tier 1: Tests & CLI (windows-2025)"
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
       RUSTFLAGS: "-C linker=rust-lld.exe"
     steps:
@@ -426,7 +439,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> .cache/target"
-          shared-key: "crorust-workspace-dev-v2-windows-2025"
+          shared-key: "crorust-workspace-v3-windows-2025"
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
 
@@ -442,38 +455,47 @@ jobs:
         shell: bash
         run: bash scripts/verify-template-archive.sh
 
-  # ============================================================================
-  # TIER 2: Fast CLI Binary Staging (Independent per host OS)
-  # ============================================================================
-  tier2-build-cli-linux:
-    name: "Tier 2: Build CLI (ubuntu-24.04)"
-    needs: [changes, tier1-lint-and-unit-tests-linux]
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
+      - name: Compile, strip & verify Windows release CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p crorust
+          mkdir -p bin
+          cp .cache/target/release/crorust.exe bin/crorust.exe
+          if command -v llvm-strip >/dev/null 2>&1; then
+            llvm-strip bin/crorust.exe || true
+          fi
+          ./bin/crorust.exe --version
+          ./bin/crorust.exe i
 
-      - name: Build & stage Linux CLI
-        uses: ./.github/actions/build-cli-release
+      - name: Upload Windows CLI artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          os: ubuntu-24.04
-          artifact: crorust-linux-x64
-          bin: crorust
+          name: crorust-windows-x64
+          path: bin/crorust.exe
+          retention-days: 5
+          if-no-files-found: error
 
-  tier2-build-cli-macos:
-    name: "Tier 2: Build CLI (${{ needs.changes.outputs.macos_runner }})"
-    needs: [changes, tier1-tests-macos]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.macos_runner != 'disabled' && needs.tier1-tests-macos.outputs.completed == 'true'
+  macos-ci:
+    name: "Tier 1-3: Unified macOS CI (${{ needs.changes.outputs.macos_runner }})"
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.macos_runner != 'disabled'
     runs-on: ${{ needs.changes.outputs.macos_runner_os }}
     continue-on-error: true
-    timeout-minutes: 35
+    timeout-minutes: 100
     outputs:
       started: ${{ steps.acquire.outputs.started }}
       completed: ${{ steps.complete.outputs.completed }}
+      smoke_ok: ${{ steps.pipeline.outputs.smoke_ok }}
+      dogfood_macos_ok: ${{ steps.pipeline.outputs.dogfood_macos_ok }}
+      dogfood_ios_ok: ${{ steps.pipeline.outputs.dogfood_ios_ok }}
+      dogfood_android_ok: ${{ steps.pipeline.outputs.dogfood_android_ok }}
+      dogfood_web_ok: ${{ steps.pipeline.outputs.dogfood_web_ok }}
+      dogfood_linux_ok: ${{ steps.pipeline.outputs.dogfood_linux_ok }}
+      dogfood_windows_ok: ${{ steps.pipeline.outputs.dogfood_windows_ok }}
+      verify_apple_self_ok: ${{ steps.pipeline.outputs.verify_apple_self_ok }}
+      verify_apple_linux_ok: ${{ steps.pipeline.outputs.verify_apple_linux_ok }}
+      verify_apple_windows_ok: ${{ steps.pipeline.outputs.verify_apple_windows_ok }}
     steps:
       - name: Record macOS runner acquired
         id: acquire
@@ -485,46 +507,77 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build & stage macOS CLI
-        uses: ./.github/actions/build-cli-release
+      - name: Run unified macOS pipeline
+        id: pipeline
+        uses: ./.github/actions/macos-all-in-one
         with:
-          os: ${{ needs.changes.outputs.macos_runner }}
-          artifact: crorust-macos-arm64
-          bin: crorust
+          runner_label: ${{ needs.changes.outputs.macos_runner }}
+          nightly: ${{ env.RUST_NIGHTLY }}
+          gh_token: ${{ github.token }}
 
       - name: Record macOS job completed
         id: complete
         shell: bash
         run: echo "completed=true" >> "$GITHUB_OUTPUT"
 
-  tier2-build-cli-windows:
-    name: "Tier 2: Build CLI (windows-2025)"
-    needs: [changes, tier1-tests-windows]
-    if: needs.changes.outputs.code == 'true'
-    runs-on: windows-2025
-    timeout-minutes: 35
+  macos-ci-fallback:
+    name: "Tier 1-3: Unified macOS CI Fallback (${{ needs.changes.outputs.macos_fallback_runner }})"
+    needs: [changes, macos-ci]
+    if: >-
+      always() &&
+      needs.changes.outputs.code == 'true' &&
+      needs.changes.outputs.macos_runner != 'disabled' &&
+      needs.changes.outputs.macos_fallback_runner != 'disabled' &&
+      needs.macos-ci.outputs.started != 'true'
+    runs-on: ${{ needs.changes.outputs.macos_fallback_os }}
+    continue-on-error: true
+    timeout-minutes: 100
+    outputs:
+      started: ${{ steps.acquire.outputs.started }}
+      completed: ${{ steps.complete.outputs.completed }}
+      smoke_ok: ${{ steps.pipeline.outputs.smoke_ok }}
+      dogfood_macos_ok: ${{ steps.pipeline.outputs.dogfood_macos_ok }}
+      dogfood_ios_ok: ${{ steps.pipeline.outputs.dogfood_ios_ok }}
+      dogfood_android_ok: ${{ steps.pipeline.outputs.dogfood_android_ok }}
+      dogfood_web_ok: ${{ steps.pipeline.outputs.dogfood_web_ok }}
+      dogfood_linux_ok: ${{ steps.pipeline.outputs.dogfood_linux_ok }}
+      dogfood_windows_ok: ${{ steps.pipeline.outputs.dogfood_windows_ok }}
+      verify_apple_self_ok: ${{ steps.pipeline.outputs.verify_apple_self_ok }}
+      verify_apple_linux_ok: ${{ steps.pipeline.outputs.verify_apple_linux_ok }}
+      verify_apple_windows_ok: ${{ steps.pipeline.outputs.verify_apple_windows_ok }}
     steps:
+      - name: Record macOS runner acquired
+        id: acquire
+        shell: bash
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
-      - name: Build & stage Windows CLI
-        uses: ./.github/actions/build-cli-release
+      - name: Run unified macOS pipeline
+        id: pipeline
+        uses: ./.github/actions/macos-all-in-one
         with:
-          os: windows-2025
-          artifact: crorust-windows-x64
-          bin: crorust.exe
+          runner_label: ${{ needs.changes.outputs.macos_fallback_runner }}
+          nightly: ${{ env.RUST_NIGHTLY }}
+          gh_token: ${{ github.token }}
+
+      - name: Record macOS job completed
+        id: complete
+        shell: bash
+        run: echo "completed=true" >> "$GITHUB_OUTPUT"
 
   # ============================================================================
-  # TIER 3: Stable-Rust Scaffolding E2E Smoke Tests (Independent per host OS)
+  # TIER 2: Parallel Scaffolding Smoke Tests & Cross-Platform Dogfood Matrix
   # ============================================================================
-  tier3-scaffolding-smoke-test-linux:
-    name: "Tier 3: Scaffolding E2E Smoke Test (ubuntu-24.04)"
-    needs: [changes, tier2-build-cli-linux]
+  tier2-smoke-linux:
+    name: "Tier 2: Scaffolding E2E Smoke Test (ubuntu-24.04)"
+    needs: [changes, tier1-linux]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -538,45 +591,12 @@ jobs:
           artifact: crorust-linux-x64
           bin: crorust
 
-  tier3-scaffolding-smoke-test-macos:
-    name: "Tier 3: Scaffolding E2E Smoke Test (${{ needs.changes.outputs.macos_runner }})"
-    needs: [changes, tier2-build-cli-macos]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.macos_runner != 'disabled' && needs.tier2-build-cli-macos.outputs.completed == 'true'
-    runs-on: ${{ needs.changes.outputs.macos_runner_os }}
-    continue-on-error: true
-    timeout-minutes: 25
-    outputs:
-      started: ${{ steps.acquire.outputs.started }}
-      completed: ${{ steps.complete.outputs.completed }}
-    steps:
-      - name: Record macOS runner acquired
-        id: acquire
-        shell: bash
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Run scaffolding E2E smoke test
-        uses: ./.github/actions/scaffolding-smoke-test
-        with:
-          os: ${{ needs.changes.outputs.macos_runner }}
-          artifact: crorust-macos-arm64
-          bin: crorust
-
-      - name: Record macOS job completed
-        id: complete
-        shell: bash
-        run: echo "completed=true" >> "$GITHUB_OUTPUT"
-
-  tier3-scaffolding-smoke-test-windows:
-    name: "Tier 3: Scaffolding E2E Smoke Test (windows-2025)"
-    needs: [changes, tier2-build-cli-windows]
+  tier2-smoke-windows:
+    name: "Tier 2: Scaffolding E2E Smoke Test (windows-2025)"
+    needs: [changes, tier1-windows]
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -590,12 +610,10 @@ jobs:
           artifact: crorust-windows-x64
           bin: crorust.exe
 
-  # ============================================================================
-  # TIER 4: Multi-Host Cross-Platform Matrix Dogfooding
-  # ============================================================================
-  tier4-dogfood-linux:
-    name: "Tier 4: Build (${{ matrix.host-os }} -> ${{ matrix.target-platform }}-${{ matrix.target-arch }})"
-    needs: [tier2-build-cli-linux]
+  tier2-dogfood-linux:
+    name: "Tier 2: Build (${{ matrix.host-os }} -> ${{ matrix.target-platform }}-${{ matrix.target-arch }})"
+    needs: [changes, tier1-linux]
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -656,92 +674,10 @@ jobs:
           cache_dir: ${{ github.workspace }}/.cache/crorust-tools
           tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/toolchain/**', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
 
-  tier4-dogfood-macos:
-    name: "Tier 4: Build (${{ needs.changes.outputs.macos_runner }} -> ${{ matrix.target-platform }}-${{ matrix.target-arch }})"
-    needs: [changes, tier2-build-cli-macos]
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.macos_runner != 'disabled' && needs.tier2-build-cli-macos.outputs.completed == 'true'
-    continue-on-error: true
-    outputs:
-      macos_started: ${{ steps.acquire.outputs.macos_started }}
-      macos_completed: ${{ steps.complete.outputs.macos_completed }}
-      ios_started: ${{ steps.acquire.outputs.ios_started }}
-      ios_completed: ${{ steps.complete.outputs.ios_completed }}
-      android_started: ${{ steps.acquire.outputs.android_started }}
-      android_completed: ${{ steps.complete.outputs.android_completed }}
-      web_started: ${{ steps.acquire.outputs.web_started }}
-      web_completed: ${{ steps.complete.outputs.web_completed }}
-      linux_started: ${{ steps.acquire.outputs.linux_started }}
-      linux_completed: ${{ steps.complete.outputs.linux_completed }}
-      windows_started: ${{ steps.acquire.outputs.windows_started }}
-      windows_completed: ${{ steps.complete.outputs.windows_completed }}
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        include:
-          - host-slug: macos-arm64
-            cli-artifact: crorust-macos-arm64
-            target-platform: macos
-            target-arch: arm64
-            rust-target: aarch64-apple-darwin
-          - host-slug: macos-arm64
-            cli-artifact: crorust-macos-arm64
-            target-platform: ios
-            target-arch: arm64
-            rust-target: aarch64-apple-ios
-          - host-slug: macos-arm64
-            cli-artifact: crorust-macos-arm64
-            target-platform: android
-            target-arch: arm64
-            rust-target: aarch64-linux-android
-          - host-slug: macos-arm64
-            cli-artifact: crorust-macos-arm64
-            target-platform: web
-            target-arch: x64
-            rust-target: wasm32-unknown-unknown
-          - host-slug: macos-arm64
-            cli-artifact: crorust-macos-arm64
-            target-platform: linux
-            target-arch: x64
-            rust-target: x86_64-unknown-linux-gnu
-          - host-slug: macos-arm64
-            cli-artifact: crorust-macos-arm64
-            target-platform: windows
-            target-arch: x64
-            rust-target: x86_64-pc-windows-msvc
-    runs-on: ${{ needs.changes.outputs.macos_runner_os }}
-    timeout-minutes: 40
-    steps:
-      - name: Record macOS runner acquired
-        id: acquire
-        shell: bash
-        run: echo "${{ matrix.target-platform }}_started=true" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Dogfood build, verify & upload
-        uses: ./.github/actions/dogfood-build
-        with:
-          platform: ${{ matrix.target-platform }}
-          arch: ${{ matrix.target-arch }}
-          rust_target: ${{ matrix.rust-target }}
-          cli_artifact: ${{ matrix.cli-artifact }}
-          host_slug: ${{ matrix.host-slug }}
-          nightly: ${{ env.RUST_NIGHTLY }}
-          cache_dir: ${{ github.workspace }}/.cache/crorust-tools
-          tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/toolchain/**', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
-
-      - name: Record macOS matrix leg completed
-        id: complete
-        shell: bash
-        run: echo "${{ matrix.target-platform }}_completed=true" >> "$GITHUB_OUTPUT"
-
-  tier4-dogfood-windows:
-    name: "Tier 4: Build (${{ matrix.host-os }} -> ${{ matrix.target-platform }}-${{ matrix.target-arch }})"
-    needs: [tier2-build-cli-windows]
+  tier2-dogfood-windows:
+    name: "Tier 2: Build (${{ matrix.host-os }} -> ${{ matrix.target-platform }}-${{ matrix.target-arch }})"
+    needs: [changes, tier1-windows]
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -803,13 +739,12 @@ jobs:
           tool_cache_key: crorust-tools-v2-${{ runner.os }}-${{ matrix.target-platform }}-${{ hashFiles('crates/crorust/src/toolchain/**', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
 
   # ============================================================================
-  # TIER 4.5: Native Container Verification (Decoupled per Tier 4 host OS)
-  # Each host's staged artifacts are verified immediately once that host's
-  # Tier 4 matrix completes so Linux, Windows, and macOS never block each other.
+  # TIER 3: Decoupled Native Container Verification (Ubuntu + Windows)
+  # Note: Native Apple verification for all 3 builder hosts runs inside macos-ci.
   # ============================================================================
-  tier4_5-verify-linux-and-android-via-linux:
-    name: "Tier 4.5: Native Verification (Linux AppImage + Android APK/AAB, via linux-x64)"
-    needs: [tier2-build-cli-linux, tier4-dogfood-linux]
+  tier3-verify-ubuntu-via-linux:
+    name: "Tier 3: Native Verify (Linux + Android + Web + Signing, via linux-x64)"
+    needs: [tier1-linux, tier2-dogfood-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -818,15 +753,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify Linux AppImage, Android APK/AAB & signing extras
-        uses: ./.github/actions/verify-linux-and-android
+      - name: Verify Linux AppImage, Android APK/AAB, Web WASM & signing extras
+        uses: ./.github/actions/verify-ubuntu-host
         with:
           host_slug: linux-x64
           run_signing_extras: "true"
 
-  tier4_5-verify-linux-and-android-via-windows:
-    name: "Tier 4.5: Native Verification (Linux AppImage + Android APK/AAB, via windows-x64)"
-    needs: [tier4-dogfood-windows]
+  tier3-verify-ubuntu-via-windows:
+    name: "Tier 3: Native Verify (Linux + Android + Web, via windows-x64)"
+    needs: [tier2-dogfood-windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -835,15 +770,23 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify Linux AppImage & Android APK/AAB
-        uses: ./.github/actions/verify-linux-and-android
+      - name: Verify Linux AppImage, Android APK/AAB & Web WASM
+        uses: ./.github/actions/verify-ubuntu-host
         with:
           host_slug: windows-x64
 
-  tier4_5-verify-linux-and-android-via-macos:
-    name: "Tier 4.5: Native Verification (Linux AppImage + Android APK/AAB, via macos-arm64)"
-    needs: [tier4-dogfood-macos]
-    if: needs.tier4-dogfood-macos.outputs.linux_completed == 'true' && needs.tier4-dogfood-macos.outputs.android_completed == 'true'
+  tier3-verify-ubuntu-via-macos:
+    name: "Tier 3: Native Verify (Linux + Android + Web, via macos-arm64)"
+    needs: [macos-ci, macos-ci-fallback]
+    if: >-
+      always() && (
+        needs.macos-ci.outputs.dogfood_linux_ok == 'true' ||
+        needs.macos-ci.outputs.dogfood_android_ok == 'true' ||
+        needs.macos-ci.outputs.dogfood_web_ok == 'true' ||
+        needs.macos-ci-fallback.outputs.dogfood_linux_ok == 'true' ||
+        needs.macos-ci-fallback.outputs.dogfood_android_ok == 'true' ||
+        needs.macos-ci-fallback.outputs.dogfood_web_ok == 'true'
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -852,63 +795,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify Linux AppImage & Android APK/AAB
-        uses: ./.github/actions/verify-linux-and-android
+      - name: Verify Linux AppImage, Android APK/AAB & Web WASM
+        uses: ./.github/actions/verify-ubuntu-host
         with:
           host_slug: macos-arm64
+          verify_linux: ${{ needs.macos-ci.outputs.dogfood_linux_ok == 'true' || needs.macos-ci-fallback.outputs.dogfood_linux_ok == 'true' }}
+          verify_android: ${{ needs.macos-ci.outputs.dogfood_android_ok == 'true' || needs.macos-ci-fallback.outputs.dogfood_android_ok == 'true' }}
+          verify_web: ${{ needs.macos-ci.outputs.dogfood_web_ok == 'true' || needs.macos-ci-fallback.outputs.dogfood_web_ok == 'true' }}
 
-  tier4_5-verify-web-via-linux:
-    name: "Tier 4.5: Native Verification (Web WASM + Chromium, via linux-x64)"
-    needs: [tier4-dogfood-linux]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Verify Web bundle
-        uses: ./.github/actions/verify-web
-        with:
-          host_slug: linux-x64
-
-  tier4_5-verify-web-via-windows:
-    name: "Tier 4.5: Native Verification (Web WASM + Chromium, via windows-x64)"
-    needs: [tier4-dogfood-windows]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Verify Web bundle
-        uses: ./.github/actions/verify-web
-        with:
-          host_slug: windows-x64
-
-  tier4_5-verify-web-via-macos:
-    name: "Tier 4.5: Native Verification (Web WASM + Chromium, via macos-arm64)"
-    needs: [tier4-dogfood-macos]
-    if: needs.tier4-dogfood-macos.outputs.web_completed == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Verify Web bundle
-        uses: ./.github/actions/verify-web
-        with:
-          host_slug: macos-arm64
-
-  tier4_5-verify-windows-via-windows:
-    name: "Tier 4.5: Native Verification (Windows MSIX + RFC 3161, via windows-x64)"
-    needs: [tier2-build-cli-windows, tier4-dogfood-windows]
+  tier3-verify-windows-via-windows:
+    name: "Tier 3: Native Verify (Windows MSIX + RFC 3161, via windows-x64)"
+    needs: [tier1-windows, tier2-dogfood-windows]
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -923,9 +820,9 @@ jobs:
           host_slug: windows-x64
           run_timestamp_check: "true"
 
-  tier4_5-verify-windows-via-linux:
-    name: "Tier 4.5: Native Verification (Windows MSIX, via linux-x64)"
-    needs: [tier4-dogfood-linux]
+  tier3-verify-windows-via-linux:
+    name: "Tier 3: Native Verify (Windows MSIX, via linux-x64)"
+    needs: [tier2-dogfood-linux]
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -939,10 +836,14 @@ jobs:
         with:
           host_slug: linux-x64
 
-  tier4_5-verify-windows-via-macos:
-    name: "Tier 4.5: Native Verification (Windows MSIX, via macos-arm64)"
-    needs: [tier4-dogfood-macos]
-    if: needs.tier4-dogfood-macos.outputs.windows_completed == 'true'
+  tier3-verify-windows-via-macos:
+    name: "Tier 3: Native Verify (Windows MSIX, via macos-arm64)"
+    needs: [macos-ci, macos-ci-fallback]
+    if: >-
+      always() && (
+        needs.macos-ci.outputs.dogfood_windows_ok == 'true' ||
+        needs.macos-ci-fallback.outputs.dogfood_windows_ok == 'true'
+      )
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -956,136 +857,38 @@ jobs:
         with:
           host_slug: macos-arm64
 
-  tier4_5-verify-apple-via-linux:
-    name: "Tier 4.5: Native Verification (macOS/iOS Bundles, via linux-x64)"
-    needs: [changes, tier1-tests-macos, tier4-dogfood-linux]
-    if: needs.changes.outputs.macos_runner != 'disabled' && needs.tier1-tests-macos.outputs.completed == 'true' && needs.tier4-dogfood-linux.result == 'success'
-    runs-on: ${{ needs.changes.outputs.macos_runner_os }}
-    continue-on-error: true
-    timeout-minutes: 35
-    outputs:
-      started: ${{ steps.acquire.outputs.started }}
-      completed: ${{ steps.complete.outputs.completed }}
-    steps:
-      - name: Record macOS runner acquired
-        id: acquire
-        shell: bash
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Verify macOS & iOS bundles
-        uses: ./.github/actions/verify-apple
-        with:
-          host_slug: linux-x64
-
-      - name: Record macOS job completed
-        id: complete
-        shell: bash
-        run: echo "completed=true" >> "$GITHUB_OUTPUT"
-
-  tier4_5-verify-apple-via-windows:
-    name: "Tier 4.5: Native Verification (macOS/iOS Bundles, via windows-x64)"
-    needs: [changes, tier1-tests-macos, tier4-dogfood-windows]
-    if: needs.changes.outputs.macos_runner != 'disabled' && needs.tier1-tests-macos.outputs.completed == 'true' && needs.tier4-dogfood-windows.result == 'success'
-    runs-on: ${{ needs.changes.outputs.macos_runner_os }}
-    continue-on-error: true
-    timeout-minutes: 35
-    outputs:
-      started: ${{ steps.acquire.outputs.started }}
-      completed: ${{ steps.complete.outputs.completed }}
-    steps:
-      - name: Record macOS runner acquired
-        id: acquire
-        shell: bash
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Verify macOS & iOS bundles
-        uses: ./.github/actions/verify-apple
-        with:
-          host_slug: windows-x64
-
-      - name: Record macOS job completed
-        id: complete
-        shell: bash
-        run: echo "completed=true" >> "$GITHUB_OUTPUT"
-
-  tier4_5-verify-apple-via-macos:
-    name: "Tier 4.5: Native Verification (macOS/iOS Bundles, via macos-arm64)"
-    needs: [changes, tier4-dogfood-macos]
-    if: needs.changes.outputs.macos_runner != 'disabled' && needs.tier4-dogfood-macos.outputs.macos_completed == 'true' && needs.tier4-dogfood-macos.outputs.ios_completed == 'true'
-    runs-on: ${{ needs.changes.outputs.macos_runner_os }}
-    continue-on-error: true
-    timeout-minutes: 35
-    outputs:
-      started: ${{ steps.acquire.outputs.started }}
-      completed: ${{ steps.complete.outputs.completed }}
-    steps:
-      - name: Record macOS runner acquired
-        id: acquire
-        shell: bash
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Verify macOS & iOS bundles
-        uses: ./.github/actions/verify-apple
-        with:
-          host_slug: macos-arm64
-
-      - name: Record macOS job completed
-        id: complete
-        shell: bash
-        run: echo "completed=true" >> "$GITHUB_OUTPUT"
-
   # ============================================================================
-  # TIER 5: Unified CI Gate & Diagnostics Summary
-  # Configure GitHub Branch Protection to require ONLY `Tier 5: CI Run Summary`.
+  # UNIFIED CI GATE & DIAGNOSTICS SUMMARY
+  # Configure GitHub Branch Protection to require ONLY `CI Run Summary`.
   # ============================================================================
-  tier5-diagnostics-summary:
-    name: "Tier 5: CI Run Summary"
+  ci-summary:
+    name: "CI Run Summary"
     needs:
       - changes
-      - tier1-lint-and-unit-tests-linux
-      - msrv-check
-      - tier1-nix-flake-check
-      - tier1-tests-macos
-      - tier1-tests-windows
-      - tier2-build-cli-linux
-      - tier2-build-cli-macos
-      - tier2-build-cli-windows
-      - tier3-scaffolding-smoke-test-linux
-      - tier3-scaffolding-smoke-test-macos
-      - tier3-scaffolding-smoke-test-windows
-      - tier4-dogfood-linux
-      - tier4-dogfood-macos
-      - tier4-dogfood-windows
-      - tier4_5-verify-linux-and-android-via-linux
-      - tier4_5-verify-linux-and-android-via-windows
-      - tier4_5-verify-linux-and-android-via-macos
-      - tier4_5-verify-web-via-linux
-      - tier4_5-verify-web-via-windows
-      - tier4_5-verify-web-via-macos
-      - tier4_5-verify-windows-via-windows
-      - tier4_5-verify-windows-via-linux
-      - tier4_5-verify-windows-via-macos
-      - tier4_5-verify-apple-via-linux
-      - tier4_5-verify-apple-via-windows
-      - tier4_5-verify-apple-via-macos
+      - tier1-linux
+      - tier1-msrv
+      - tier1-nix
+      - tier1-windows
+      - macos-ci
+      - macos-ci-fallback
+      - tier2-smoke-linux
+      - tier2-smoke-windows
+      - tier2-dogfood-linux
+      - tier2-dogfood-windows
+      - tier3-verify-ubuntu-via-linux
+      - tier3-verify-ubuntu-via-windows
+      - tier3-verify-ubuntu-via-macos
+      - tier3-verify-windows-via-windows
+      - tier3-verify-windows-via-linux
+      - tier3-verify-windows-via-macos
     runs-on: ubuntu-24.04
     if: always()
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
       - name: Render CI Status Report & Evaluate Gate
         shell: bash
         env:
@@ -1095,6 +898,7 @@ jobs:
           NEEDS_JSON: ${{ toJson(needs) }}
           CODE_CHANGED: ${{ needs.changes.outputs.code }}
           MACOS_RUNNER: ${{ needs.changes.outputs.macos_runner }}
+          MACOS_FALLBACK_RUNNER: ${{ needs.changes.outputs.macos_fallback_runner }}
         run: |
           set -euo pipefail
           JOBS_JSON="$(gh api --paginate \
@@ -1104,245 +908,4 @@ jobs:
             "repos/${REPO}/actions/runs/${RUN_ID}/artifacts?per_page=100" \
             --jq '.artifacts[]' 2>/dev/null | jq -s '.' 2>/dev/null || echo '[]')"
           export JOBS_JSON ARTIFACTS_JSON
-
-          python3 - <<'PY'
-          import datetime, json, os, sys
-
-          needs = json.loads(os.environ["NEEDS_JSON"])
-          jobs_api = json.loads(os.environ.get("JOBS_JSON") or "[]")
-          artifacts_api = json.loads(os.environ.get("ARTIFACTS_JSON") or "[]")
-          code_changed = os.environ.get("CODE_CHANGED", "true")
-          docs_only = code_changed == "false"
-          macos_runner = os.environ.get("MACOS_RUNNER", "macos-15")
-          macos_disabled = macos_runner == "disabled"
-          run_id = os.environ.get("RUN_ID", "")
-
-          SINGLE_MACOS_JOBS = {
-              "tier1-tests-macos",
-              "tier2-build-cli-macos",
-              "tier3-scaffolding-smoke-test-macos",
-              "tier4_5-verify-apple-via-linux",
-              "tier4_5-verify-apple-via-windows",
-              "tier4_5-verify-apple-via-macos",
-          }
-          DOGFOOD_PLATFORMS = ("macos", "ios", "android", "web", "linux", "windows")
-          VIA_MACOS_VERIFIERS = {
-              "tier4_5-verify-linux-and-android-via-macos": ("linux", "android"),
-              "tier4_5-verify-web-via-macos": ("web",),
-              "tier4_5-verify-windows-via-macos": ("windows",),
-          }
-
-          # Cross-check API jobs for any user step failure inside a job
-          api_step_failures = {}
-          for j in jobs_api:
-              jname = j.get("name", "")
-              bad_steps = [
-                  s.get("name") for s in (j.get("steps") or [])
-                  if s.get("conclusion") in ("failure", "cancelled")
-                  and s.get("name") not in ("Set up job", "Complete job")
-              ]
-              if bad_steps:
-                  api_step_failures[jname] = bad_steps[0]
-
-          def classify_job(job_id):
-              info = needs.get(job_id, {})
-              raw_res = info.get("result", "unknown")
-              outputs = info.get("outputs") or {}
-
-              if job_id in SINGLE_MACOS_JOBS:
-                  started = outputs.get("started") == "true"
-                  completed = outputs.get("completed") == "true"
-                  if completed:
-                      return ("success", "✅", "success", False)
-                  if started:
-                      return ("failure", "❌", "failure (step failed on macOS runner)", True)
-                  if raw_res == "skipped":
-                      if docs_only:
-                          return ("skipped", "⏭️", "skipped (docs-only)", False)
-                      if macos_disabled:
-                          return ("skipped", "⏭️", "skipped (MACOS_RUNNER=disabled)", False)
-                      return ("skipped", "⏭️", "skipped (upstream macOS runner unavailable)", False)
-                  return ("runner-unavailable", "⚠️", "runner-unavailable (macOS queue timeout)", False)
-
-              if job_id == "tier4-dogfood-macos":
-                  if raw_res == "skipped":
-                      if docs_only:
-                          return ("skipped", "⏭️", "skipped (docs-only)", False)
-                      if macos_disabled:
-                          return ("skipped", "⏭️", "skipped (MACOS_RUNNER=disabled)", False)
-                      return ("skipped", "⏭️", "skipped (upstream macOS runner unavailable)", False)
-                  failed_legs = []
-                  starved_legs = []
-                  completed_legs = []
-                  for p in DOGFOOD_PLATFORMS:
-                      p_started = outputs.get(f"{p}_started") == "true"
-                      p_completed = outputs.get(f"{p}_completed") == "true"
-                      if p_completed:
-                          completed_legs.append(p)
-                      elif p_started:
-                          failed_legs.append(p)
-                      else:
-                          starved_legs.append(p)
-                  if failed_legs:
-                      return ("failure", "❌", f"failure (legs failed: {', '.join(failed_legs)})", True)
-                  if len(completed_legs) == len(DOGFOOD_PLATFORMS):
-                      return ("success", "✅", "success", False)
-                  if completed_legs:
-                      return (
-                          "runner-unavailable",
-                          "⚠️",
-                          f"partial ({len(completed_legs)}/6 ok; runner-unavailable: {', '.join(starved_legs)})",
-                          False,
-                      )
-                  return ("runner-unavailable", "⚠️", "runner-unavailable (macOS queue timeout)", False)
-
-              if job_id in VIA_MACOS_VERIFIERS:
-                  if raw_res == "success":
-                      return ("success", "✅", "success", False)
-                  if raw_res == "skipped":
-                      req_platforms = VIA_MACOS_VERIFIERS[job_id]
-                      t4m_out = (needs.get("tier4-dogfood-macos") or {}).get("outputs") or {}
-                      all_upstream_ok = all(t4m_out.get(f"{p}_completed") == "true" for p in req_platforms)
-                      if docs_only or macos_disabled or not all_upstream_ok:
-                          return ("skipped", "⏭️", "skipped (upstream macOS artifact unavailable)", False)
-                  return (raw_res, "❌" if raw_res == "failure" else "⏹️", raw_res, True)
-
-              always_required = {"changes", "tier1-lint-and-unit-tests-linux"}
-              if raw_res == "success":
-                  return ("success", "✅", "success", False)
-              if raw_res == "skipped" and docs_only and job_id not in always_required:
-                  return ("skipped", "⏭️", "skipped (docs-only)", False)
-              icon = "❌" if raw_res == "failure" else ("⏹️" if raw_res == "cancelled" else "❔")
-              return (raw_res, icon, raw_res, True)
-
-          STAGES = [
-              ("tier1-lint-and-unit-tests-linux", "Tier 1: Lint, Docs Sync & Workspace Tests (Ubuntu)"),
-              ("msrv-check", "Tier 1: MSRV Check (Rust 1.90)"),
-              ("tier1-nix-flake-check", "Tier 1: Nix Flake & Shell Check (Ubuntu)"),
-              ("tier1-tests-macos", "Tier 1: Workspace Tests (macOS)"),
-              ("tier1-tests-windows", "Tier 1: Workspace Tests (Windows)"),
-              ("tier2-build-cli-linux", "Tier 2: CLI Binary Compilation (Linux)"),
-              ("tier2-build-cli-macos", "Tier 2: CLI Binary Compilation (macOS)"),
-              ("tier2-build-cli-windows", "Tier 2: CLI Binary Compilation (Windows)"),
-              ("tier3-scaffolding-smoke-test-linux", "Tier 3: Scaffolding E2E Smoke Test (Linux)"),
-              ("tier3-scaffolding-smoke-test-macos", "Tier 3: Scaffolding E2E Smoke Test (macOS)"),
-              ("tier3-scaffolding-smoke-test-windows", "Tier 3: Scaffolding E2E Smoke Test (Windows)"),
-              ("tier4-dogfood-linux", "Tier 4: Cross-Platform Matrix Dogfooding (Linux Host)"),
-              ("tier4-dogfood-macos", "Tier 4: Cross-Platform Matrix Dogfooding (macOS Host)"),
-              ("tier4-dogfood-windows", "Tier 4: Cross-Platform Matrix Dogfooding (Windows Host)"),
-              ("tier4_5-verify-linux-and-android-via-linux", "Tier 4.5: Verify AppImage + APK/AAB (via Linux)"),
-              ("tier4_5-verify-linux-and-android-via-windows", "Tier 4.5: Verify AppImage + APK/AAB (via Windows)"),
-              ("tier4_5-verify-linux-and-android-via-macos", "Tier 4.5: Verify AppImage + APK/AAB (via macOS)"),
-              ("tier4_5-verify-web-via-linux", "Tier 4.5: Verify Web WASM + Chromium (via Linux)"),
-              ("tier4_5-verify-web-via-windows", "Tier 4.5: Verify Web WASM + Chromium (via Windows)"),
-              ("tier4_5-verify-web-via-macos", "Tier 4.5: Verify Web WASM + Chromium (via macOS)"),
-              ("tier4_5-verify-windows-via-windows", "Tier 4.5: Verify Windows MSIX + RFC 3161 (via Windows)"),
-              ("tier4_5-verify-windows-via-linux", "Tier 4.5: Verify Windows MSIX (via Linux)"),
-              ("tier4_5-verify-windows-via-macos", "Tier 4.5: Verify Windows MSIX (via macOS)"),
-              ("tier4_5-verify-apple-via-linux", "Tier 4.5: Verify macOS/iOS Bundles (via Linux)"),
-              ("tier4_5-verify-apple-via-windows", "Tier 4.5: Verify macOS/iOS Bundles (via Windows)"),
-              ("tier4_5-verify-apple-via-macos", "Tier 4.5: Verify macOS/iOS Bundles (via macOS)"),
-          ]
-
-          blocking_failures = []
-          starved_macos = []
-          lines = [
-              "# CI Multi-Host & Multi-Platform Matrix Summary",
-              "",
-              f"**Code changed:** `{code_changed}` | **macOS runner:** `{macos_runner}`",
-              "",
-              "| Stage | Result |",
-              "| :--- | :--- |",
-          ]
-
-          chg_status, _, chg_label, chg_fail = classify_job("changes")
-          if chg_fail:
-              blocking_failures.append(f"changes ({chg_label})")
-
-          for job_id, title in STAGES:
-              status, icon, label, is_blocking = classify_job(job_id)
-              lines.append(f"| {title} | {icon} `{label}` |")
-              if is_blocking:
-                  blocking_failures.append(f"{job_id} ({label})")
-              elif status == "runner-unavailable":
-                  starved_macos.append(job_id)
-
-          lines.append("")
-          if starved_macos:
-              lines.extend([
-                  "> [!WARNING]",
-                  f"> **macOS Runner Shortage Degraded Mode:** `{len(starved_macos)}` macOS-hosted stage(s) (`{', '.join(starved_macos)}`) could not acquire a GitHub-hosted `{macos_runner}` runner (`runner-unavailable`). All Linux, Windows, and cross-compiled deliverables passed verification.",
-                  "",
-              ])
-          elif macos_disabled and not docs_only:
-              lines.extend([
-                  "> [!NOTE]",
-                  "> **macOS Host Runners Disabled (`MACOS_RUNNER=disabled`):** macOS-hosted jobs were skipped by configuration. Cross-compiled macOS `.app`/`.dmg` and iOS `.app`/`.ipa` bundles were still built and verified on Linux and Windows hosts.",
-                  "",
-              ])
-
-          lines.extend([
-              "## Jobs",
-              "",
-              "| Job | Result | Duration | Failed step |",
-              "| :--- | :--- | ---: | :--- |",
-          ])
-
-          for j in jobs_api:
-              jname = j.get("name", "")
-              if jname.startswith("Tier 5"):
-                  continue
-              started_at = j.get("started_at")
-              completed_at = j.get("completed_at")
-              dur = "-"
-              if started_at and completed_at:
-                  try:
-                      t0 = datetime.datetime.fromisoformat(started_at.replace("Z", "+00:00"))
-                      t1 = datetime.datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
-                      secs = max(0, int((t1 - t0).total_seconds()))
-                      dur = f"{secs // 60}m {secs % 60}s"
-                  except Exception:
-                      dur = "-"
-              steps = j.get("steps") or []
-              failed_step = next(
-                  (s.get("name") for s in steps if s.get("conclusion") in ("failure", "cancelled")),
-                  "-",
-              )
-              concl = j.get("conclusion") or j.get("status") or "-"
-              lines.append(f"| {jname} | {concl} | {dur} | {failed_step} |")
-
-          lines.extend([
-              "",
-              "## Staged Deliverables & Artifacts",
-              "",
-              "| Artifact Name | Size | Expired |",
-              "| :--- | ---: | :--- |",
-          ])
-          for a in artifacts_api:
-              aname = a.get("name", "")
-              mb = int((a.get("size_in_bytes", 0) / 1048576) * 100) / 100.0
-              exp = a.get("expired", False)
-              lines.append(f"| `{aname}` | {mb} MB | {exp} |")
-
-          lines.extend([
-              "",
-              f"**{len(blocking_failures)} blocking job(s) failed; {len(starved_macos)} macOS job(s) soft-skipped due to runner unavailability.**",
-              "",
-              f"Reproduce the analysis locally with: `scripts/fetch-ci-logs.sh {run_id}`",
-              "",
-          ])
-
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as fh:
-                  fh.write("\n".join(lines) + "\n")
-
-          if blocking_failures:
-              print("CI Gate FAILED — required upstream jobs did not succeed:", file=sys.stderr)
-              for item in blocking_failures:
-                  print(f"  - {item}", file=sys.stderr)
-              sys.exit(1)
-
-          mode = "docs-only" if docs_only else ("degraded-no-macos-runner" if (starved_macos or macos_disabled) else "full")
-          print(f"CI Gate PASSED ({mode} mode) — all required checks succeeded.")
-          PY
+          python3 scripts/ci_summary_gate.py --workflow ci

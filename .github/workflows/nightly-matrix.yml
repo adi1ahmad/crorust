@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       macos_runner:
-        description: "macOS runner override ('auto' uses vars.MACOS_RUNNER or defaults to macos-15; 'disabled' skips macOS host jobs)"
+        description: "macOS runner override ('auto' uses vars.MACOS_RUNNER or defaults to macos-15 with macos-26 failover; 'disabled' skips macOS host jobs)"
         type: choice
         default: auto
         options:
@@ -17,6 +17,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -32,19 +33,25 @@ jobs:
     outputs:
       macos_runner: ${{ steps.macos_runner.outputs.runner }}
       macos_runner_os: ${{ steps.macos_runner.outputs.runner_os }}
+      macos_fallback_runner: ${{ steps.macos_runner.outputs.fallback_runner }}
+      macos_fallback_os: ${{ steps.macos_runner.outputs.fallback_os }}
     steps:
-      - name: Resolve macOS runner
+      - name: Resolve macOS runner & automatic fallback
         id: macos_runner
         shell: bash
         env:
           INPUT_RUNNER: ${{ inputs.macos_runner }}
           VAR_RUNNER: ${{ vars.MACOS_RUNNER }}
+          VAR_FALLBACK: ${{ vars.MACOS_FALLBACK_RUNNER }}
         run: |
           set -euo pipefail
+          EXPLICIT_PIN=false
           if [[ -n "${INPUT_RUNNER}" && "${INPUT_RUNNER}" != "auto" ]]; then
             RUNNER="${INPUT_RUNNER}"
-          elif [[ -n "${VAR_RUNNER}" ]]; then
+            EXPLICIT_PIN=true
+          elif [[ -n "${VAR_RUNNER}" && "${VAR_RUNNER}" != "auto" ]]; then
             RUNNER="${VAR_RUNNER}"
+            EXPLICIT_PIN=true
           else
             RUNNER="macos-15"
           fi
@@ -57,13 +64,39 @@ jobs:
               RUNNER_OS="ubuntu-24.04"
               ;;
             *)
-              echo "FAIL: Unsupported macOS runner '${RUNNER}'. Allowed: macos-15, macos-26, disabled." >&2
+              echo "FAIL: Unsupported macOS runner '${RUNNER}'. Allowed: auto, macos-15, macos-26, disabled." >&2
               exit 1
               ;;
           esac
-          echo "Resolved macOS runner: ${RUNNER} (runner_os=${RUNNER_OS})"
+          if [[ "${RUNNER}" == "disabled" ]]; then
+            FALLBACK="disabled"; FALLBACK_OS="ubuntu-24.04"
+          elif [[ -n "${VAR_FALLBACK}" ]]; then
+            case "${VAR_FALLBACK}" in
+              macos-15|macos-26)
+                if [[ "${VAR_FALLBACK}" == "${RUNNER}" ]]; then
+                  FALLBACK="disabled"; FALLBACK_OS="ubuntu-24.04"
+                else
+                  FALLBACK="${VAR_FALLBACK}"; FALLBACK_OS="${VAR_FALLBACK}"
+                fi
+                ;;
+              disabled|none|off|false)
+                FALLBACK="disabled"; FALLBACK_OS="ubuntu-24.04"
+                ;;
+              *)
+                echo "FAIL: Unsupported vars.MACOS_FALLBACK_RUNNER '${VAR_FALLBACK}'." >&2
+                exit 1
+                ;;
+            esac
+          elif [[ "${EXPLICIT_PIN}" == "false" && "${RUNNER}" == "macos-15" ]]; then
+            FALLBACK="macos-26"; FALLBACK_OS="macos-26"
+          else
+            FALLBACK="disabled"; FALLBACK_OS="ubuntu-24.04"
+          fi
+          echo "Resolved macOS runner: ${RUNNER} (fallback: ${FALLBACK})"
           echo "runner=${RUNNER}" >> "$GITHUB_OUTPUT"
           echo "runner_os=${RUNNER_OS}" >> "$GITHUB_OUTPUT"
+          echo "fallback_runner=${FALLBACK}" >> "$GITHUB_OUTPUT"
+          echo "fallback_os=${FALLBACK_OS}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -115,60 +148,6 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
-  build-cli-macos:
-    name: "Build CLI (${{ needs.build-cli.outputs.macos_runner }})"
-    needs: [build-cli]
-    if: needs.build-cli.outputs.macos_runner != 'disabled'
-    runs-on: ${{ needs.build-cli.outputs.macos_runner_os }}
-    continue-on-error: true
-    timeout-minutes: 20
-    outputs:
-      started: ${{ steps.acquire.outputs.started }}
-      completed: ${{ steps.complete.outputs.completed }}
-    steps:
-      - name: Record macOS runner acquired
-        id: acquire
-        shell: bash
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-
-      - name: Configure Cargo Cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: ". -> .cache/target"
-          shared-key: "crorust-nightly-cli-${{ needs.build-cli.outputs.macos_runner }}"
-          cache-on-failure: false
-
-      - name: Build crorust CLI in release mode
-        run: cargo build --release --locked -p crorust
-
-      - name: Stage CLI binary
-        run: |
-          mkdir -p bin
-          cp .cache/target/release/crorust bin/crorust
-
-      - name: Upload CLI artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: crorust-nightly-macos-arm64
-          path: bin/crorust
-          retention-days: 3
-          if-no-files-found: error
-
-      - name: Record macOS job completed
-        id: complete
-        shell: bash
-        run: echo "completed=true" >> "$GITHUB_OUTPUT"
-
   secondary-matrix:
     name: "Secondary Target (${{ matrix.platform }}-${{ matrix.arch }})"
     needs: [build-cli]
@@ -201,13 +180,13 @@ jobs:
           cache_dir: ${{ github.workspace }}/.cache/crorust
           tool_cache_key: nightly-tools-${{ matrix.runs_on }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('crates/crorust/src/toolchain/**', 'templates/crorust.ruxt/manifest.toml') }}
 
-  secondary-matrix-macos:
-    name: "Secondary Target (ios-sim)"
-    needs: [build-cli, build-cli-macos]
-    if: needs.build-cli.outputs.macos_runner != 'disabled' && needs.build-cli-macos.outputs.completed == 'true'
+  macos-nightly:
+    name: "Nightly macOS All-in-One (${{ needs.build-cli.outputs.macos_runner }})"
+    needs: [build-cli]
+    if: needs.build-cli.outputs.macos_runner != 'disabled'
     runs-on: ${{ needs.build-cli.outputs.macos_runner_os }}
     continue-on-error: true
-    timeout-minutes: 45
+    timeout-minutes: 60
     outputs:
       started: ${{ steps.acquire.outputs.started }}
       completed: ${{ steps.complete.outputs.completed }}
@@ -222,17 +201,49 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Dogfood build, verify & upload
-        uses: ./.github/actions/dogfood-build
+      - name: Run nightly macOS build & native Apple verification
+        uses: ./.github/actions/macos-nightly-all-in-one
         with:
-          platform: ios
-          arch: sim
-          rust_target: aarch64-apple-ios-sim
-          cli_artifact: crorust-nightly-macos-arm64
-          host_slug: nightly-macos-arm64
+          runner_label: ${{ needs.build-cli.outputs.macos_runner }}
           nightly: ${{ env.RUST_NIGHTLY }}
-          cache_dir: ${{ github.workspace }}/.cache/crorust
-          tool_cache_key: nightly-tools-${{ needs.build-cli.outputs.macos_runner }}-ios-sim-${{ hashFiles('crates/crorust/src/toolchain/**', 'templates/crorust.ruxt/manifest.toml') }}
+          gh_token: ${{ github.token }}
+
+      - name: Record macOS job completed
+        id: complete
+        shell: bash
+        run: echo "completed=true" >> "$GITHUB_OUTPUT"
+
+  macos-nightly-fallback:
+    name: "Nightly macOS All-in-One Fallback (${{ needs.build-cli.outputs.macos_fallback_runner }})"
+    needs: [build-cli, macos-nightly]
+    if: >-
+      always() &&
+      needs.build-cli.outputs.macos_runner != 'disabled' &&
+      needs.build-cli.outputs.macos_fallback_runner != 'disabled' &&
+      needs.macos-nightly.outputs.started != 'true'
+    runs-on: ${{ needs.build-cli.outputs.macos_fallback_os }}
+    continue-on-error: true
+    timeout-minutes: 60
+    outputs:
+      started: ${{ steps.acquire.outputs.started }}
+      completed: ${{ steps.complete.outputs.completed }}
+    steps:
+      - name: Record macOS runner acquired
+        id: acquire
+        shell: bash
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Run nightly macOS build & native Apple verification
+        uses: ./.github/actions/macos-nightly-all-in-one
+        with:
+          runner_label: ${{ needs.build-cli.outputs.macos_fallback_runner }}
+          nightly: ${{ env.RUST_NIGHTLY }}
+          gh_token: ${{ github.token }}
 
       - name: Record macOS job completed
         id: complete
@@ -240,10 +251,10 @@ jobs:
         run: echo "completed=true" >> "$GITHUB_OUTPUT"
 
   # ============================================================================
-  # TIER 4.5: Native Container Verification for Secondary Targets
+  # TIER 3: Native Container Verification for Secondary Targets
   # ============================================================================
-  tier4_5-verify-linux-x64-musl-and-android:
-    name: "Tier 4.5: Verify Secondary Targets (Linux x64-musl AppImage + Android x64 APK/AAB)"
+  tier3-verify-linux-x64-musl-and-android:
+    name: "Tier 3: Verify Secondary Targets (Linux x64-musl AppImage + Android x64 APK/AAB)"
     needs: [secondary-matrix]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -297,8 +308,8 @@ jobs:
           test -n "$AAB"
           bash scripts/verify-containers/verify_android.sh "$APK" "$AAB" "$PWD/bundletool.jar"
 
-  tier4_5-verify-linux-arm64:
-    name: "Tier 4.5: Verify Secondary Target (Linux arm64 AppImage)"
+  tier3-verify-linux-arm64:
+    name: "Tier 3: Verify Secondary Target (Linux arm64 AppImage)"
     needs: [secondary-matrix]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
@@ -328,8 +339,8 @@ jobs:
           test -n "$APPIMAGE"
           bash scripts/verify-containers/verify_appimage.sh "$APPIMAGE"
 
-  tier4_5-verify-windows:
-    name: "Tier 4.5: Verify Secondary Target (Windows arm64 MSIX)"
+  tier3-verify-windows:
+    name: "Tier 3: Verify Secondary Target (Windows arm64 MSIX)"
     needs: [secondary-matrix]
     runs-on: windows-2025
     timeout-minutes: 20
@@ -354,118 +365,36 @@ jobs:
           }
           & .\scripts\verify-containers\verify_msix.ps1 -MsixPath $msixFiles[0].FullName
 
-  tier4_5-verify-apple:
-    name: "Tier 4.5: Verify Secondary Targets (macOS x64 APP/DMG + iOS Simulator APP)"
-    needs: [build-cli, build-cli-macos, secondary-matrix, secondary-matrix-macos]
-    if: needs.build-cli.outputs.macos_runner != 'disabled' && needs.build-cli-macos.outputs.completed == 'true' && needs.secondary-matrix.result == 'success'
-    runs-on: ${{ needs.build-cli.outputs.macos_runner_os }}
-    continue-on-error: true
-    timeout-minutes: 20
-    outputs:
-      started: ${{ steps.acquire.outputs.started }}
-      completed: ${{ steps.complete.outputs.completed }}
+  nightly-gate:
+    name: "Nightly Matrix Gate"
+    needs:
+      - build-cli
+      - secondary-matrix
+      - macos-nightly
+      - macos-nightly-fallback
+      - tier3-verify-linux-x64-musl-and-android
+      - tier3-verify-linux-arm64
+      - tier3-verify-windows
+    runs-on: ubuntu-24.04
+    if: always()
     steps:
-      - name: Record macOS runner acquired
-        id: acquire
-        shell: bash
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
-
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
-      - name: Download macOS x64 artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: ruxt-macos-x64-via-nightly-linux-x64
-          path: downloaded_artifacts/macos-x64
-
-      - name: Download iOS simulator artifact
-        if: needs.secondary-matrix-macos.outputs.completed == 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: ruxt-ios-sim-via-nightly-macos-arm64
-          path: downloaded_artifacts/ios-sim
-
-      - name: Verify macOS x64 bundle & DMG
-        run: |
-          set -euo pipefail
-          dir="downloaded_artifacts/macos-x64"
-          for tar_file in "$dir"/*.app.tar; do
-            test -f "$tar_file"
-            tar -xf "$tar_file" -C "$dir"
-          done
-          bash scripts/verify-containers/verify_apple.sh macos "$dir"
-
-      - name: Verify iOS simulator .app bundle (plist, codesign, Mach-O)
-        if: needs.secondary-matrix-macos.outputs.completed == 'true'
-        run: |
-          set -euo pipefail
-          dir="downloaded_artifacts/ios-sim"
-          for tar_file in "$dir"/*.app.tar; do
-            test -f "$tar_file"
-            tar -xf "$tar_file" -C "$dir"
-          done
-          # Simulator builds intentionally omit .ipa; verify Info.plist, codesign, and Mach-O directly.
-          APP="$(find "$dir" -maxdepth 2 -type d -name '*.app' -print | awk 'NR==1{print}')"
-          test -n "$APP"
-          plutil -lint "$APP/Info.plist"
-          /usr/bin/codesign --verify --deep --strict --verbose=4 "$APP"
-          EXE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
-          file "$APP/$EXE_NAME" | grep -E "Mach-O 64-bit"
-          echo "PASS: iOS simulator .app verified ($APP)"
-
-      - name: Record macOS job completed
-        id: complete
-        shell: bash
-        run: echo "completed=true" >> "$GITHUB_OUTPUT"
-
-  nightly-gate:
-    name: "Nightly Matrix Gate"
-    needs:
-      - build-cli
-      - build-cli-macos
-      - secondary-matrix
-      - secondary-matrix-macos
-      - tier4_5-verify-linux-x64-musl-and-android
-      - tier4_5-verify-linux-arm64
-      - tier4_5-verify-windows
-      - tier4_5-verify-apple
-    runs-on: ubuntu-24.04
-    if: always()
-    steps:
       - name: Evaluate Nightly Gate
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
           NEEDS_JSON: ${{ toJson(needs) }}
           MACOS_RUNNER: ${{ needs.build-cli.outputs.macos_runner }}
         run: |
-          python3 - <<'PY'
-          import json, os, sys
-          needs = json.loads(os.environ["NEEDS_JSON"])
-          macos_jobs = {"build-cli-macos", "secondary-matrix-macos", "tier4_5-verify-apple"}
-          failed = []
-          starved = []
-          for jid, info in needs.items():
-              res = info.get("result")
-              out = info.get("outputs") or {}
-              if jid in macos_jobs:
-                  if out.get("completed") == "true":
-                      continue
-                  if out.get("started") == "true":
-                      failed.append(f"{jid} (step failed on macOS runner)")
-                  elif res != "skipped":
-                      starved.append(jid)
-              else:
-                  if res != "success":
-                      failed.append(f"{jid} ({res})")
-          if starved:
-              print(f"WARNING: macOS runner unavailable ({os.environ.get('MACOS_RUNNER')}): {', '.join(starved)}")
-          if failed:
-              print("Nightly Gate FAILED:", file=sys.stderr)
-              for f in failed:
-                  print(f"  - {f}", file=sys.stderr)
-              sys.exit(1)
-          print("Nightly Gate PASSED.")
-          PY
+          set -euo pipefail
+          JOBS_JSON="$(gh api --paginate \
+            "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
+            --jq '.jobs[]' 2>/dev/null | jq -s '.' 2>/dev/null || echo '[]')"
+          export JOBS_JSON
+          python3 scripts/ci_summary_gate.py --workflow nightly

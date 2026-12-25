@@ -1,0 +1,150 @@
+name: "Nightly macOS All-in-One (CLI + iOS Sim + Native Apple Verification)"
+description: >-
+  Builds the macOS CLI, compiles and verifies the iOS Simulator secondary target,
+  and polls/verifies Linux-built macOS x64 bundles inside a single macOS VM.
+
+inputs:
+  runner_label:
+    description: "Resolved macOS runner label for cache isolation (macos-15 or macos-26)"
+    required: true
+  nightly:
+    description: "Pinned Rust nightly for templates/crorust.ruxt"
+    required: true
+  gh_token:
+    description: "GITHUB_TOKEN with actions:read for querying Linux macos-x64 job"
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install stable Rust toolchain
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: stable
+
+    - name: Restore nightly macOS CLI Cargo cache
+      id: cli_cache
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          .cache/target/release/deps
+        key: crorust-nightly-cli-v2-${{ inputs.runner_label }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          crorust-nightly-cli-v2-${{ inputs.runner_label }}-
+
+    - name: Build & stage macOS CLI in release mode
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo build --release --locked -p crorust
+        mkdir -p bin
+        cp .cache/target/release/crorust bin/crorust
+        strip bin/crorust
+
+    - name: Save nightly macOS CLI Cargo cache
+      if: steps.cli_cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          .cache/target/release/deps
+        key: ${{ steps.cli_cache.outputs.cache-primary-key }}
+
+    - name: Reclaim workspace target disk space before iOS Simulator build
+      shell: bash
+      run: rm -rf .cache/target
+
+    - name: Build, stage & upload iOS Simulator secondary target
+      uses: ./.github/actions/dogfood-build
+      with:
+        platform: ios
+        arch: sim
+        rust_target: aarch64-apple-ios-sim
+        cli_path: ./bin/crorust
+        host_slug: nightly-macos-arm64
+        nightly: ${{ inputs.nightly }}
+        cache_dir: ${{ github.workspace }}/.cache/crorust
+        tool_cache_key: nightly-tools-${{ inputs.runner_label }}-ios-sim-${{ hashFiles('crates/crorust/src/toolchain/**', 'templates/crorust.ruxt/manifest.toml') }}
+        prune_target_triple: "true"
+        staged_dir: staged_artifacts/ios-sim
+
+    - name: Verify iOS simulator .app bundle (plist, codesign, Mach-O)
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir="staged_artifacts/ios-sim"
+        for tar_file in "$dir"/*.app.tar; do
+          test -f "$tar_file"
+          tar -xf "$tar_file" -C "$dir"
+        done
+        # Simulator builds intentionally omit .ipa; verify Info.plist, codesign, and Mach-O directly.
+        APP="$(find "$dir" -maxdepth 2 -type d -name '*.app' -print | awk 'NR==1{print}')"
+        test -n "$APP"
+        plutil -lint "$APP/Info.plist"
+        /usr/bin/codesign --verify --deep --strict --verbose=4 "$APP"
+        EXE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+        file "$APP/$EXE_NAME" | grep -E "Mach-O 64-bit"
+        echo "PASS: iOS simulator .app verified ($APP)"
+        rm -rf "$dir"
+
+    - name: Wait for Linux macos-x64 secondary target & verify natively
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.gh_token }}
+        REPO: ${{ github.repository }}
+        RUN_ID: ${{ github.run_id }}
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import json, os, shutil, subprocess, sys, time
+
+        repo = os.environ["REPO"]
+        run_id = os.environ["RUN_ID"]
+        LINUX_CLI = "Build CLI (ubuntu-24.04)"
+        MACOS_X64_LEG = "Secondary Target (macos-x64)"
+
+        def fetch_jobs():
+            raw = subprocess.check_output(
+                ["gh", "api", "--paginate", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", "--jq", ".jobs[]"],
+                text=True,
+            )
+            return {j["name"]: j for j in (json.loads(l) for l in raw.splitlines() if l.strip())}
+
+        deadline = time.monotonic() + 25 * 60
+        while True:
+            jobs = fetch_jobs()
+            cli = jobs.get(LINUX_CLI)
+            leg = jobs.get(MACOS_X64_LEG)
+            if cli and cli.get("status") == "completed" and cli.get("conclusion") != "success":
+                print("==> Skipping macos-x64 verify: Linux build-cli failed.", flush=True)
+                sys.exit(0)
+            if leg and leg.get("status") == "completed":
+                if leg.get("conclusion") != "success":
+                    print("==> Skipping macos-x64 verify: Linux macos-x64 leg did not succeed.", flush=True)
+                    sys.exit(0)
+                break
+            if time.monotonic() >= deadline:
+                print("::error::Timed out waiting for Linux macos-x64 artifact.", file=sys.stderr)
+                sys.exit(1)
+            print("==> Waiting 15s for Secondary Target (macos-x64)...", flush=True)
+            time.sleep(15)
+
+        dest = "downloaded_artifacts/macos-x64"
+        shutil.rmtree(dest, ignore_errors=True)
+        os.makedirs(dest, exist_ok=True)
+        subprocess.check_call([
+            "gh", "run", "download", run_id, "--repo", repo,
+            "--name", "ruxt-macos-x64-via-nightly-linux-x64", "--dir", dest,
+        ])
+        tars = [os.path.join(r, f) for r, _, fs in os.walk(dest) for f in fs if f.endswith(".app.tar")]
+        if len(tars) != 1:
+            raise SystemExit(f"Expected 1 macOS x64 .app.tar, found {len(tars)}")
+        tar_dir = os.path.dirname(tars[0])
+        subprocess.check_call(["tar", "-xf", tars[0], "-C", tar_dir])
+        subprocess.check_call(["bash", "scripts/verify-containers/verify_apple.sh", "macos", tar_dir])
+        PY

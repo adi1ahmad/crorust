@@ -90,6 +90,24 @@ class AnalyzerTests(unittest.TestCase):
         jobs = parse([line("Tier 1: A", "Test", 1, "test foo::bar ... FAILED")])
         self.assertEqual(analyze.build(jobs, 5)[0]["failed_tests"], ["foo::bar"])
 
+    def test_unified_macos_ci_phase_failure_names_exact_step_not_starvation(self):
+        jobs = parse([
+            line("Tier 1-3: Unified macOS CI (macos-15)", "Phase 4.3 — Dogfood (macos -> android-arm64)", 10, "error: linker failed"),
+            line("Tier 1-3: Unified macOS CI (macos-15)", "Phase 4.3 — Dogfood (macos -> android-arm64)", 11, "##[error]Process completed with exit code 1."),
+        ])
+        e = analyze.build(jobs, 5)[0]
+        self.assertEqual(e["status"], "failure")
+        self.assertEqual(e["failing_step"], "Phase 4.3 — Dogfood (macos -> android-arm64)")
+        self.assertNotEqual(e["category"], "Runner unavailable (capacity shortage)")
+
+    def test_disk_full_enospc_is_diagnosed(self):
+        jobs = parse([
+            line("Tier 1-3: Unified macOS CI (macos-15)", "Phase 4.5 — Dogfood (macos -> linux-x64)", 10, "failed to write: No space left on device (os error 28)"),
+            line("Tier 1-3: Unified macOS CI (macos-15)", "Phase 4.5 — Dogfood (macos -> linux-x64)", 11, "##[error]Process completed with exit code 101."),
+        ])
+        e = analyze.build(jobs, 5)[0]
+        self.assertEqual(e["category"], "Disk full (ENOSPC)")
+
 
 if __name__ == "__main__":
     unittest.main()

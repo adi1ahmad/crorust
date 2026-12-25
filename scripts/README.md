@@ -7,7 +7,9 @@ Internal utilities for local CI simulation, diagnostics retrieval, log analysis,
 | `local_ci_dogfood_test.sh` | Runs the full multi-tier CI pipeline locally (Tier 1 lint/unit tests, Tier 2 binary staging, Tier 3 packaging, and Tier 4 cross-target builds). Supports `--doctor` to inspect required host tools. |
 | `fetch-ci-logs.sh` | Retrieves workflow run logs, failed step logs, and platform build artifacts from GitHub Actions via `gh` or `GITHUB_TOKEN`. |
 | `analyze-ci-log.py` | Parses raw GitHub Actions logs (`gh run view --log`) to extract failing steps, rule-based diagnoses, and test summaries into Markdown or JSON. |
-| `tests/test_analyze_ci_log.py` | Unit tests for `analyze-ci-log.py` covering log parsing, failure classification, and JSON/Markdown output. |
+| `ci_summary_gate.py` | Evaluates GitHub Actions CI and Nightly gates by combining job `outputs` with the Jobs REST API step ledger, distinguishing 0-step macOS queue starvation from real step failures or timeouts. |
+| `tests/test_analyze_ci_log.py` | Unit tests for `analyze-ci-log.py` covering log parsing, failure classification, disk-full diagnosis, and JSON/Markdown output. |
+| `tests/test_ci_summary_gate.py` | Unit tests for `ci_summary_gate.py` covering full/degraded/failover modes and timeout-with-dropped-outputs regressions. |
 | `check-release-assets.sh` | Periodically tests that all external toolchain download URLs in `toolchain/catalog.rs` are reachable and resolve with HTTP 200. |
 | `build-appimage-runtimes.sh` | Cross-compiles the static-PIE musl `crorust-runtime-stub` binaries (`runtime-x86_64`, `runtime-aarch64`) and embeds them into `crates/crorust-linux/assets/`. |
 | `verify-appimage-runtimes.sh` | Verifies the committed `crorust-linux` AppImage runtime stubs (ELF64 static-PIE headers, `AI\x02` magic bytes, 16 KiB `.sha256_sig`/`.sig_key` sections, and zero dynamic dependencies). |
@@ -17,11 +19,11 @@ Internal utilities for local CI simulation, diagnostics retrieval, log analysis,
 | `verify-template-archive.sh` | Verifies the embedded `minimal` starter template archive (`crates/crorust/assets/template.tar.zst`) matches `templates/minimal/` cleanly and verifies all 7 `crates/crorust/assets/template_manifests/*.toml` manifests against `templates/*/template.toml`. |
 | `build_manual_diagrams.sh` | Renders Mermaid diagrams from the documentation into SVG assets for the interactive showcase manual. |
 | `sanitize_svg.py` | Normalizes and sanitizes rendered SVG diagrams for deterministic embedding in web and egui views. |
-| `verify-containers/verify_android.sh` | Tier 4.5 native Android verification: validates APK/AAB structure, 16KB `.so` alignment, AXML/ARSC tables, and APK Signature Scheme v2/v3/v3.1 via `apksigner` / `aapt2`. |
-| `verify-containers/verify_appimage.sh` | Tier 4.5 Linux AppImage verification: executes the Type-2 AppImage runtime stub, checks FUSE-free Gzip SquashFS extraction, and validates OpenPGP v4 `.sha256_sig`/`.sig_key` signatures. |
-| `verify-containers/verify_apple.sh` | Tier 4.5 macOS/iOS verification: audits `.app`, `.dmg`, and `.ipa` bundles with native macOS `codesign --verify` and `hdiutil`. |
-| `verify-containers/verify_msix.ps1` | Tier 4.5 Windows MSIX verification: inspects OPC package structure, 64KB block map, `resources.pri`, and Authenticode PKCS#7 / RFC 3161 signatures via `Get-AuthenticodeSignature`. |
-| `verify-containers/verify_web.sh` | Tier 4.5 WebAssembly verification: validates the compiled `dist/` bundle (`index.html`, `.wasm`, JS glue) and runs a headless HTTP smoke check. |
+| `verify-containers/verify_android.sh` | Tier 3 native Android verification: validates APK/AAB structure, 16KB `.so` alignment, AXML/ARSC tables, and APK Signature Scheme v2/v3/v3.1 via `apksigner` / `aapt2`. |
+| `verify-containers/verify_appimage.sh` | Tier 3 Linux AppImage verification: executes the Type-2 AppImage runtime stub, checks FUSE-free Gzip SquashFS extraction, and validates OpenPGP v4 `.sha256_sig`/`.sig_key` signatures. |
+| `verify-containers/verify_apple.sh` | Tier 3 / inline macOS/iOS verification: audits `.app`, `.dmg`, and `.ipa` bundles with native macOS `codesign --verify` and `hdiutil`. |
+| `verify-containers/verify_msix.ps1` | Tier 3 Windows MSIX verification: inspects OPC package structure, 64KB block map, `resources.pri`, and Authenticode PKCS#7 / RFC 3161 signatures via `Get-AuthenticodeSignature`. |
+| `verify-containers/verify_web.sh` | Tier 3 WebAssembly verification: validates the compiled `dist/` bundle (`index.html`, `.wasm`, JS glue) and runs a headless HTTP smoke check. |
 
 ### Running the Local CI Runner
 

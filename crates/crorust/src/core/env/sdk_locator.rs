@@ -301,20 +301,46 @@ impl SessionExecutionContext {
 
         let resolved = resolve_four_tier(
             tier1,
-            &[
-                "CRORUST_ANDROID_NDK",
-                "ANDROID_NDK_ROOT",
-                "ANDROID_NDK_HOME",
-                "NDK_HOME",
-            ],
+            &["CRORUST_ANDROID_NDK"],
             tier3,
             || {
+                let env_ndk = || {
+                    for var in ["ANDROID_NDK_ROOT", "ANDROID_NDK_HOME", "NDK_HOME"] {
+                        if let Ok(val) = std::env::var(var) {
+                            let trimmed = val.trim();
+                            if !trimmed.is_empty() {
+                                let candidate = PathBuf::from(trimmed);
+                                if candidate.exists()
+                                    && crate::toolchain::catalog::is_ndk_version_compatible(
+                                        &candidate,
+                                        expected_version,
+                                    )
+                                {
+                                    return Some(resolve_ndk_sysroot(&candidate));
+                                }
+                            }
+                        }
+                    }
+                    None
+                };
+
                 if let Some(ndk_version) = expected_version {
                     let local_sdk_ndk = self.locate_android_sdk().join("ndk").join(ndk_version);
-                    if local_sdk_ndk.exists() {
+                    if local_sdk_ndk.exists()
+                        && crate::toolchain::catalog::is_ndk_version_compatible(
+                            &local_sdk_ndk,
+                            expected_version,
+                        )
+                    {
                         return Some(resolve_ndk_sysroot(&local_sdk_ndk));
                     }
+                    if let Some(ndk) = env_ndk() {
+                        return Some(ndk);
+                    }
                 } else {
+                    if let Some(ndk) = env_ndk() {
+                        return Some(ndk);
+                    }
                     let ndk_parent = self.locate_android_sdk().join("ndk");
                     if let Ok(entries) = std::fs::read_dir(&ndk_parent) {
                         let mut dirs: Vec<PathBuf> = entries

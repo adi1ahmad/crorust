@@ -472,3 +472,85 @@ fn test_four_tier_windows_macos_and_ios_simulator_sdk_precedence() {
         "Tier 1 manifest.ios.sdk must beat Tier 2 CRORUST_IOS_SIMULATOR_SDK"
     );
 }
+
+#[test]
+fn test_ambient_android_ndk_env_is_tier4_and_version_checked() {
+    let _lock = SDK_TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env_guard = EnvVarGuard::new(&[
+        "CRORUST_DISABLE_HOST_SDK_DISCOVERY",
+        "CRORUST_ANDROID_NDK",
+        "ANDROID_NDK_ROOT",
+        "ANDROID_NDK_HOME",
+        "NDK_HOME",
+    ]);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let cache = root.join("cache");
+
+    // Simulate a GitHub Actions runner exporting preinstalled NDK 27.2 in ANDROID_NDK_ROOT.
+    let ambient_ndk = root.join("runner_ndk_27");
+    std::fs::create_dir_all(ambient_ndk.join("usr/lib")).unwrap();
+    std::fs::write(
+        ambient_ndk.join("source.properties"),
+        "Pkg.Desc = Android NDK\nPkg.Revision = 27.2.12479018\n",
+    )
+    .unwrap();
+    env_guard.set("ANDROID_NDK_ROOT", &ambient_ndk);
+
+    // Prepare a pinned older NDK 26.3 inside the manifest-configured SDK.
+    let custom_sdk = root.join("custom_sdk");
+    let pinned_ndk = custom_sdk.join("ndk").join("26.3.11579264");
+    std::fs::create_dir_all(pinned_ndk.join("usr/lib")).unwrap();
+    std::fs::write(
+        pinned_ndk.join("source.properties"),
+        "Pkg.Desc = Android NDK\nPkg.Revision = 26.3.11579264\n",
+    )
+    .unwrap();
+
+    write_test_project(
+        root,
+        &format!(
+            "[toolchain]\ncache_dir = \"{}\"\n\n[android]\nsdk = \"{}\"\nndk_version = \"26.3.11579264\"\n",
+            cache.display().to_string().replace('\\', "/"),
+            custom_sdk.display().to_string().replace('\\', "/"),
+        ),
+    );
+    let args = crorust::ProjectBuildArguments::parse_from([
+        "crorust",
+        "--platform",
+        "android",
+        "--manifest-path",
+        root.join("Cargo.toml").to_str().unwrap(),
+    ]);
+    let ctx = crorust::SessionExecutionContext::new(args).unwrap();
+
+    // 1. Pinned ndk_version must reject mismatched ambient ANDROID_NDK_ROOT and select sdk/ndk/26.3.
+    assert_eq!(
+        ctx.resolve_android_ndk(),
+        dunce::simplified(&pinned_ndk).to_path_buf(),
+        "Ambient ANDROID_NDK_ROOT (27.2) must not override pinned ndk_version 26.3"
+    );
+
+    // 2. With host discovery disabled, ambient ANDROID_NDK_ROOT must be ignored completely.
+    env_guard.set_str("CRORUST_DISABLE_HOST_SDK_DISCOVERY", "1");
+    assert!(
+        ctx.resolve_android_ndk().starts_with(&cache),
+        "Host discovery disabled must ignore ambient ANDROID_NDK_ROOT and fall back to cache path"
+    );
+    env_guard.set_str("CRORUST_DISABLE_HOST_SDK_DISCOVERY", "");
+
+    // 3. Tier 3 hermetic cache must beat ambient ANDROID_NDK_ROOT even when versions match.
+    let cached_ndk = cache
+        .join("tools")
+        .join(ctx.host_triple())
+        .join("ndk")
+        .join("26.3.11579264");
+    std::fs::create_dir_all(cached_ndk.join("usr/lib")).unwrap();
+    std::fs::write(cached_ndk.join(".complete"), b"").unwrap();
+    assert_eq!(
+        ctx.resolve_android_ndk(),
+        dunce::simplified(&cached_ndk).to_path_buf(),
+        "Tier 3 hermetic NDK cache must beat Tier 4 host SDK and ambient ANDROID_NDK_ROOT"
+    );
+}

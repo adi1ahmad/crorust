@@ -4,6 +4,8 @@
 #
 # Faithfully mimics GitHub Actions CI (.github/workflows/ci.yml and
 # .github/actions/dogfood-build) on the local workstation host.
+# Note: Local --tier 1..4 CLI flags remain backward compatible (1=lint/tests,
+# 2=release CLI staging -> CI Tier 1; 3=template smoke, 4=dogfood -> CI Tier 2).
 # ==============================================================================
 set -euo pipefail
 

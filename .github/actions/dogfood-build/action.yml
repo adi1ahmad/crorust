@@ -1,7 +1,7 @@
 name: "Dogfood build (one host -> target leg)"
 description: >-
-  Builds, verifies, stages and caches one crorust dogfood leg. Shared by the three
-  tier4-dogfood-* jobs so the 18-leg matrix has a single implementation.
+  Builds, verifies, stages and caches one crorust dogfood leg. Shared by the
+  Linux/Windows Tier 2 matrix jobs and the unified macOS CI action.
 
 inputs:
   platform:
@@ -14,8 +14,13 @@ inputs:
     description: "Exact Rust target triple to install for this leg"
     required: true
   cli_artifact:
-    description: "Name of the Tier 2 CLI artifact to download"
-    required: true
+    description: "Name of the Tier 1 CLI artifact to download when cli_path is empty"
+    required: false
+    default: ""
+  cli_path:
+    description: "Optional local path to crorust CLI binary (skips artifact download)"
+    required: false
+    default: ""
   host_slug:
     description: "Host slug used in the uploaded artifact name (e.g. linux-x64)"
     required: true
@@ -27,23 +32,42 @@ inputs:
     required: true
   tool_cache_key:
     description: "Primary cache key for the toolchain cache"
-    required: true
+    required: false
+    default: ""
+  manage_caches:
+    description: "Restore/save toolchain and Cargo caches per leg ('true' for standalone matrix jobs, 'false' when managed by parent job)"
+    required: false
+    default: "true"
+  install_toolchain:
+    description: "Install the pinned Rust nightly + target via dtolnay/rust-toolchain ('true' or 'false')"
+    required: false
+    default: "true"
+  prune_target_triple:
+    description: "Remove templates/crorust.ruxt/.cache/target/<rust_target> after artifact upload to bound disk usage"
+    required: false
+    default: "false"
+  staged_dir:
+    description: "Workspace-relative staging directory for this leg's outputs"
+    required: false
+    default: "staged_artifacts"
 
 runs:
   using: composite
   steps:
     - name: Download crorust CLI artifact
+      if: inputs.cli_path == ''
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         name: ${{ inputs.cli_artifact }}
         path: bin
 
     - name: Ensure CLI executable permission (Unix)
-      if: runner.os != 'Windows'
+      if: inputs.cli_path == '' && runner.os != 'Windows'
       shell: bash
       run: chmod +x bin/crorust
 
     - name: Install pinned Rust nightly (template toolchain)
+      if: inputs.install_toolchain == 'true'
       uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
       with:
         toolchain: ${{ inputs.nightly }}
@@ -132,6 +156,7 @@ runs:
         }
 
     - name: Restore crorust toolchain cache
+      if: inputs.manage_caches == 'true'
       id: crorust-tools
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
@@ -142,6 +167,7 @@ runs:
           crorust-tools-v2-${{ runner.os }}-
 
     - name: Configure Cargo Cache for Template
+      if: inputs.manage_caches == 'true'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         workspaces: "templates/crorust.ruxt -> .cache/target"
@@ -158,7 +184,13 @@ runs:
       env:
         CRORUST_CACHE_DIR: ${{ inputs.cache_dir }}
       run: |
-        if [ "${{ runner.os }}" = "Windows" ]; then CRORUST="./bin/crorust.exe"; else CRORUST="./bin/crorust"; fi
+        if [ -n "${{ inputs.cli_path }}" ]; then
+          CRORUST="${{ inputs.cli_path }}"
+        elif [ "${{ runner.os }}" = "Windows" ]; then
+          CRORUST="./bin/crorust.exe"
+        else
+          CRORUST="./bin/crorust"
+        fi
         {
           echo "### Toolchain before build: ${{ runner.os }} -> ${{ inputs.platform }}"
           echo '```text'
@@ -173,7 +205,16 @@ runs:
         RUSTUP_TOOLCHAIN: ${{ inputs.nightly }}
       run: |
         set -euo pipefail
-        if [ "${{ runner.os }}" = "Windows" ]; then CRORUST="./bin/crorust.exe"; else CRORUST="./bin/crorust"; fi
+        STAGED_DIR="${{ github.workspace }}/${{ inputs.staged_dir }}"
+        rm -rf "$STAGED_DIR"
+        mkdir -p "$STAGED_DIR"
+        if [ -n "${{ inputs.cli_path }}" ]; then
+          CRORUST="${{ inputs.cli_path }}"
+        elif [ "${{ runner.os }}" = "Windows" ]; then
+          CRORUST="./bin/crorust.exe"
+        else
+          CRORUST="./bin/crorust"
+        fi
         EXTRA_FLAGS=()
         ARCH_ARG="${{ inputs.arch }}"
         if [ "${{ inputs.platform }}" = "linux" ] && [ "$ARCH_ARG" = "x64-musl" ]; then
@@ -205,9 +246,8 @@ runs:
             PEM_ARG="$(cygpath -w "$PEM_ARG")"
           fi
           EXTRA_FLAGS+=(--pem "$PEM_ARG")
-          # Stage only the public cert alongside the DMG so tier4_5-verify-apple can trust it in a temp keychain.
-          mkdir -p "${{ github.workspace }}/staged_artifacts"
-          cp "$CI_CERT_DIR/cert.crt" "${{ github.workspace }}/staged_artifacts/ci-test-signer.crt"
+          # Stage only the public cert alongside the DMG so verify_apple.sh can trust it in a temp keychain.
+          cp "$CI_CERT_DIR/cert.crt" "$STAGED_DIR/ci-test-signer.crt"
         fi
         "$CRORUST" build \
           --project templates/crorust.ruxt \
@@ -226,7 +266,13 @@ runs:
         RUSTUP_TOOLCHAIN: ${{ inputs.nightly }}
       run: |
         set -euo pipefail
-        if [ "${{ runner.os }}" = "Windows" ]; then CRORUST="./bin/crorust.exe"; else CRORUST="./bin/crorust"; fi
+        if [ -n "${{ inputs.cli_path }}" ]; then
+          CRORUST="${{ inputs.cli_path }}"
+        elif [ "${{ runner.os }}" = "Windows" ]; then
+          CRORUST="./bin/crorust.exe"
+        else
+          CRORUST="./bin/crorust"
+        fi
         if [ "${{ inputs.platform }}" = "windows" ]; then
           EXTRA_FORMAT="msix"
         else
@@ -244,13 +290,13 @@ runs:
           --verbose
 
     - name: Prune raw archives before caching
-      if: success()
+      if: inputs.manage_caches == 'true' && success()
       shell: bash
       run: |
         rm -rf "${{ inputs.cache_dir }}/download/"* "${{ inputs.cache_dir }}/downloads/"* 2>/dev/null || true
 
     - name: Save crorust toolchain cache
-      if: success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.crorust-tools.outputs.cache-hit != 'true'
+      if: inputs.manage_caches == 'true' && success() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.crorust-tools.outputs.cache-hit != 'true'
       uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: ${{ inputs.cache_dir }}
@@ -400,7 +446,8 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        mkdir -p "${{ github.workspace }}/staged_artifacts"
+        STAGED_DIR="${{ github.workspace }}/${{ inputs.staged_dir }}"
+        mkdir -p "$STAGED_DIR"
         PLATFORM="${{ inputs.platform }}"
         ARCH="${{ inputs.arch }}"
 
@@ -409,29 +456,29 @@ runs:
             APK=$(find templates/crorust.ruxt -type f -name "*.apk" -print | awk 'NR==1{print}')
             AAB=$(find templates/crorust.ruxt -type f -name "*.aab" -print | awk 'NR==1{print}')
             test -n "$APK"
-            cp "$APK" "${{ github.workspace }}/staged_artifacts/ruxt-android-${ARCH}.apk"
+            cp "$APK" "$STAGED_DIR/ruxt-android-${ARCH}.apk"
             test -n "$AAB"
-            cp "$AAB" "${{ github.workspace }}/staged_artifacts/ruxt-android-${ARCH}.aab"
+            cp "$AAB" "$STAGED_DIR/ruxt-android-${ARCH}.aab"
             ;;
           web)
             WEB_DIST="templates/crorust.ruxt/.cache/web-static/dist"
             test -d "$WEB_DIST"
-            cp -r "$WEB_DIST" "${{ github.workspace }}/staged_artifacts/ruxt-web-${ARCH}"
+            cp -r "$WEB_DIST" "$STAGED_DIR/ruxt-web-${ARCH}"
             ;;
           windows)
             EXE=$(find templates/crorust.ruxt -type f -path "*/windows/*" -name "*.exe" -print | awk 'NR==1{print}')
             MSIX=$(find templates/crorust.ruxt -type f -path "*/windows/*" -name "*.msix" -print | awk 'NR==1{print}')
             test -n "$EXE"
-            cp "$EXE" "${{ github.workspace }}/staged_artifacts/ruxt-windows-${ARCH}.exe"
+            cp "$EXE" "$STAGED_DIR/ruxt-windows-${ARCH}.exe"
             test -n "$MSIX"
-            cp "$MSIX" "${{ github.workspace }}/staged_artifacts/ruxt-windows-${ARCH}.msix"
+            cp "$MSIX" "$STAGED_DIR/ruxt-windows-${ARCH}.msix"
             ;;
           macos)
             APP_BUNDLE=$(find templates/crorust.ruxt -type d -path "*/macos/*" -name "*.app" -print | awk 'NR==1{print}')
             DMG=$(find templates/crorust.ruxt -type f -path "*/macos/*" -name "*.dmg" -print | awk 'NR==1{print}')
             test -n "$APP_BUNDLE"
             if [ "${RUNNER_OS:-}" = "Windows" ]; then
-              python - "$APP_BUNDLE" "staged_artifacts/ruxt-macos-${ARCH}.app.tar" <<'PY'
+              python - "$APP_BUNDLE" "$STAGED_DIR/ruxt-macos-${ARCH}.app.tar" <<'PY'
         import os, plistlib, sys, tarfile
         app_dir, out_tar = sys.argv[1], sys.argv[2]
         app_name = os.path.basename(app_dir.rstrip("/\\"))
@@ -451,17 +498,17 @@ runs:
             tf.add(app_dir, arcname=app_name, filter=_fix_mode)
         PY
             else
-              tar -cf "staged_artifacts/ruxt-macos-${ARCH}.app.tar" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
+              tar -cf "$STAGED_DIR/ruxt-macos-${ARCH}.app.tar" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
             fi
             test -n "$DMG"
-            cp "$DMG" "staged_artifacts/ruxt-macos-${ARCH}.dmg"
+            cp "$DMG" "$STAGED_DIR/ruxt-macos-${ARCH}.dmg"
             ;;
           ios)
             APP_BUNDLE=$(find templates/crorust.ruxt -type d -path "*/ios/*" -name "*.app" -print | awk 'NR==1{print}')
             IPA=$(find templates/crorust.ruxt -type f -path "*/ios/*" -name "*.ipa" -print | awk 'NR==1{print}')
             test -n "$APP_BUNDLE"
             if [ "${RUNNER_OS:-}" = "Windows" ]; then
-              python - "$APP_BUNDLE" "staged_artifacts/ruxt-ios-${ARCH}.app.tar" <<'PY'
+              python - "$APP_BUNDLE" "$STAGED_DIR/ruxt-ios-${ARCH}.app.tar" <<'PY'
         import os, plistlib, sys, tarfile
         app_dir, out_tar = sys.argv[1], sys.argv[2]
         app_name = os.path.basename(app_dir.rstrip("/\\"))
@@ -481,10 +528,10 @@ runs:
             tf.add(app_dir, arcname=app_name, filter=_fix_mode)
         PY
             else
-              tar -cf "staged_artifacts/ruxt-ios-${ARCH}.app.tar" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
+              tar -cf "$STAGED_DIR/ruxt-ios-${ARCH}.app.tar" -C "$(dirname "$APP_BUNDLE")" "$(basename "$APP_BUNDLE")"
             fi
             if [ -n "$IPA" ]; then
-              cp "$IPA" "staged_artifacts/ruxt-ios-${ARCH}.ipa"
+              cp "$IPA" "$STAGED_DIR/ruxt-ios-${ARCH}.ipa"
             elif [ "$ARCH" != "sim" ]; then
               echo "::error::iOS IPA missing for non-simulator arch '$ARCH'"
               exit 1
@@ -494,19 +541,26 @@ runs:
             APPDIR=$(find templates/crorust.ruxt -type d -name "*AppDir" -print | awk 'NR==1{print}')
             APPIMAGE=$(find templates/crorust.ruxt -type f -name "*.AppImage" -print | awk 'NR==1{print}')
             test -n "$APPDIR"
-            cp -a "$APPDIR" "${{ github.workspace }}/staged_artifacts/ruxt-linux-${ARCH}.AppDir"
+            cp -a "$APPDIR" "$STAGED_DIR/ruxt-linux-${ARCH}.AppDir"
             test -n "$APPIMAGE"
-            cp "$APPIMAGE" "${{ github.workspace }}/staged_artifacts/ruxt-linux-${ARCH}.AppImage"
+            cp "$APPIMAGE" "$STAGED_DIR/ruxt-linux-${ARCH}.AppImage"
             ;;
         esac
 
         echo "Staged files for upload:"
-        ls -la "${{ github.workspace }}/staged_artifacts"
+        ls -la "$STAGED_DIR"
 
     - name: Upload Staged Application Artifacts
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: ruxt-${{ inputs.platform }}-${{ inputs.arch }}-via-${{ inputs.host_slug }}
-        path: ${{ github.workspace }}/staged_artifacts
+        path: ${{ github.workspace }}/${{ inputs.staged_dir }}
         retention-days: 7
         if-no-files-found: error
+
+    - name: Prune cross-target build directory (keep host proc-macros warm)
+      if: inputs.prune_target_triple == 'true' && always()
+      shell: bash
+      run: |
+        rm -rf "templates/crorust.ruxt/.cache/target/${{ inputs.rust_target }}" 2>/dev/null || true
+        df -h . || true

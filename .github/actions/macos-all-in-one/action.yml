@@ -1,0 +1,500 @@
+name: "Unified macOS CI (Tier 1 + CLI + Smoke + 6-Target Dogfood + All Apple Verify)"
+description: >-
+  Runs every macOS-hosted check in a single VM acquisition: workspace clippy/tests,
+  release CLI build, scaffolding smoke test, all 6 dogfood cross-compilation targets,
+  native Apple verification of macOS-built bundles, and inline native Apple verification
+  of Linux-built and Windows-built macOS/iOS bundles.
+
+inputs:
+  runner_label:
+    description: "Resolved macOS runner label for cache isolation (macos-15 or macos-26)"
+    required: true
+  nightly:
+    description: "Pinned Rust nightly for templates/crorust.ruxt"
+    required: true
+  gh_token:
+    description: "GITHUB_TOKEN with actions:read for querying sibling Linux/Windows Apple jobs"
+    required: true
+
+outputs:
+  smoke_ok:
+    value: ${{ steps.smoke_status.outputs.ok }}
+  dogfood_macos_ok:
+    value: ${{ steps.df_macos_status.outputs.ok }}
+  dogfood_ios_ok:
+    value: ${{ steps.df_ios_status.outputs.ok }}
+  dogfood_android_ok:
+    value: ${{ steps.df_android_status.outputs.ok }}
+  dogfood_web_ok:
+    value: ${{ steps.df_web_status.outputs.ok }}
+  dogfood_linux_ok:
+    value: ${{ steps.df_linux_status.outputs.ok }}
+  dogfood_windows_ok:
+    value: ${{ steps.df_windows_status.outputs.ok }}
+  verify_apple_self_ok:
+    value: ${{ steps.verify_self_status.outputs.ok }}
+  verify_apple_linux_ok:
+    value: ${{ steps.verify_cross.outputs.linux_status }}
+  verify_apple_windows_ok:
+    value: ${{ steps.verify_cross.outputs.windows_status }}
+
+runs:
+  using: composite
+  steps:
+    # ==========================================================================
+    # PHASE 1: Workspace Clippy, Tests & Template Archive Verification (Fail-Fast)
+    # ==========================================================================
+    - name: Install stable Rust toolchain (clippy)
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: stable
+        components: clippy
+
+    - name: Restore workspace Cargo cache
+      id: ws_cache
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          .cache/target
+        key: crorust-ws-v3-${{ inputs.runner_label }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          crorust-ws-v3-${{ inputs.runner_label }}-
+
+    - name: Phase 1 — Workspace Clippy, Tests & Template Archive
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "==> Disk space before Phase 1:" && df -h .
+        cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+        cargo test --workspace --all-features --locked --no-fail-fast
+        bash scripts/verify-template-archive.sh
+
+    # ==========================================================================
+    # PHASE 2: Build & Stage Release CLI (Fail-Fast)
+    # ==========================================================================
+    - name: Phase 2 — Build, Strip & Verify Release CLI
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo build --release --locked -p crorust
+        mkdir -p bin
+        cp .cache/target/release/crorust bin/crorust
+        strip bin/crorust
+        echo "Stripped CLI binary size: $(stat -f%z bin/crorust) bytes"
+        ./bin/crorust --version
+        ./bin/crorust i
+
+    - name: Upload macOS CLI artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: crorust-macos-arm64
+        path: bin/crorust
+        retention-days: 5
+        if-no-files-found: error
+
+    - name: Save workspace Cargo cache (main/master only, before pruning debug target)
+      if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.ws_cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          .cache/target/debug/deps
+          .cache/target/release/deps
+        key: ${{ steps.ws_cache.outputs.cache-primary-key }}
+
+    - name: Reclaim workspace target disk space before Smoke & Dogfood
+      shell: bash
+      run: |
+        rm -rf .cache/target
+        echo "==> Disk space after Phase 2 cleanup:" && df -h .
+
+    # ==========================================================================
+    # PHASE 3: Scaffolding E2E Smoke Test (inline CLI, per-template target prune)
+    # ==========================================================================
+    - name: Phase 3 — Scaffolding E2E Smoke Test
+      id: smoke
+      continue-on-error: true
+      uses: ./.github/actions/scaffolding-smoke-test
+      with:
+        os: ${{ inputs.runner_label }}
+        bin: crorust
+        cli_path: ./bin/crorust
+        use_rust_cache: "false"
+        prune_template_targets: "true"
+
+    - name: Record Phase 3 status
+      id: smoke_status
+      shell: bash
+      run: |
+        if [ "${{ steps.smoke.outcome }}" = "success" ]; then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+        fi
+        df -h . || true
+
+    # ==========================================================================
+    # PHASE 4: Shared Setup & 6-Target Dogfood (fail-fast: false across targets)
+    # ==========================================================================
+    - name: Install pinned Rust nightly + all 6 dogfood targets
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: ${{ inputs.nightly }}
+        targets: aarch64-apple-darwin,aarch64-apple-ios,aarch64-linux-android,wasm32-unknown-unknown,x86_64-unknown-linux-gnu,x86_64-pc-windows-msvc
+        components: clippy,rustfmt
+
+    - name: Restore unified macOS crorust toolchain cache
+      id: macos_tools
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ github.workspace }}/.cache/crorust-tools
+        key: crorust-tools-v3-macOS-all-${{ hashFiles('crates/crorust/src/toolchain/**', 'crates/crorust/src/commands/i/**', 'templates/crorust.ruxt/manifest.toml') }}
+        restore-keys: |
+          crorust-tools-v3-macOS-all-
+
+    - name: Restore showcase template host proc-macro cache
+      id: tpl_cache
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: templates/crorust.ruxt/.cache/target/release
+        key: crorust-ruxt-host-v3-${{ inputs.runner_label }}-${{ hashFiles('templates/crorust.ruxt/Cargo.lock') }}
+        restore-keys: |
+          crorust-ruxt-host-v3-${{ inputs.runner_label }}-
+
+    # --- Leg 1: macOS arm64 ---
+    - name: "Phase 4.1 — Dogfood (macos -> macos-arm64)"
+      id: df_macos
+      continue-on-error: true
+      uses: ./.github/actions/dogfood-build
+      with:
+        platform: macos
+        arch: arm64
+        rust_target: aarch64-apple-darwin
+        cli_path: ./bin/crorust
+        host_slug: macos-arm64
+        nightly: ${{ inputs.nightly }}
+        cache_dir: ${{ github.workspace }}/.cache/crorust-tools
+        manage_caches: "false"
+        install_toolchain: "false"
+        prune_target_triple: "true"
+        staged_dir: staged_artifacts/macos
+
+    - name: Record macos leg status
+      id: df_macos_status
+      shell: bash
+      run: echo "ok=$([ '${{ steps.df_macos.outcome }}' = 'success' ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+    # --- Leg 2: iOS arm64 ---
+    - name: "Phase 4.2 — Dogfood (macos -> ios-arm64)"
+      id: df_ios
+      continue-on-error: true
+      uses: ./.github/actions/dogfood-build
+      with:
+        platform: ios
+        arch: arm64
+        rust_target: aarch64-apple-ios
+        cli_path: ./bin/crorust
+        host_slug: macos-arm64
+        nightly: ${{ inputs.nightly }}
+        cache_dir: ${{ github.workspace }}/.cache/crorust-tools
+        manage_caches: "false"
+        install_toolchain: "false"
+        prune_target_triple: "true"
+        staged_dir: staged_artifacts/ios
+
+    - name: Record ios leg status
+      id: df_ios_status
+      shell: bash
+      run: echo "ok=$([ '${{ steps.df_ios.outcome }}' = 'success' ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+    # --- Native Apple self-verification right on local staged_artifacts/{macos,ios} ---
+    - name: "Phase 4.2b — Native Verify Apple Bundles (via macos-arm64)"
+      id: verify_self
+      if: steps.df_macos_status.outputs.ok == 'true' && steps.df_ios_status.outputs.ok == 'true'
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        tar -xf staged_artifacts/macos/ruxt-macos-arm64.app.tar -C staged_artifacts/macos
+        bash scripts/verify-containers/verify_apple.sh macos staged_artifacts/macos
+        tar -xf staged_artifacts/ios/ruxt-ios-arm64.app.tar -C staged_artifacts/ios
+        bash scripts/verify-containers/verify_apple.sh ios staged_artifacts/ios
+        rm -rf staged_artifacts/macos staged_artifacts/ios
+
+    - name: Record Apple self-verify status
+      id: verify_self_status
+      shell: bash
+      run: |
+        if [ "${{ steps.df_macos_status.outputs.ok }}" != "true" ] || [ "${{ steps.df_ios_status.outputs.ok }}" != "true" ]; then
+          echo "ok=skipped" >> "$GITHUB_OUTPUT"
+        elif [ "${{ steps.verify_self.outcome }}" = "success" ]; then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+        fi
+        rm -rf staged_artifacts/macos staged_artifacts/ios
+
+    # --- Leg 3: Android arm64 ---
+    - name: "Phase 4.3 — Dogfood (macos -> android-arm64)"
+      id: df_android
+      continue-on-error: true
+      uses: ./.github/actions/dogfood-build
+      with:
+        platform: android
+        arch: arm64
+        rust_target: aarch64-linux-android
+        cli_path: ./bin/crorust
+        host_slug: macos-arm64
+        nightly: ${{ inputs.nightly }}
+        cache_dir: ${{ github.workspace }}/.cache/crorust-tools
+        manage_caches: "false"
+        install_toolchain: "false"
+        prune_target_triple: "true"
+        staged_dir: staged_artifacts/android
+
+    - name: Record android leg status
+      id: df_android_status
+      shell: bash
+      run: |
+        echo "ok=$([ '${{ steps.df_android.outcome }}' = 'success' ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        rm -rf staged_artifacts/android
+
+    # --- Leg 4: Web x64 ---
+    - name: "Phase 4.4 — Dogfood (macos -> web-x64)"
+      id: df_web
+      continue-on-error: true
+      uses: ./.github/actions/dogfood-build
+      with:
+        platform: web
+        arch: x64
+        rust_target: wasm32-unknown-unknown
+        cli_path: ./bin/crorust
+        host_slug: macos-arm64
+        nightly: ${{ inputs.nightly }}
+        cache_dir: ${{ github.workspace }}/.cache/crorust-tools
+        manage_caches: "false"
+        install_toolchain: "false"
+        prune_target_triple: "true"
+        staged_dir: staged_artifacts/web
+
+    - name: Record web leg status
+      id: df_web_status
+      shell: bash
+      run: |
+        echo "ok=$([ '${{ steps.df_web.outcome }}' = 'success' ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        rm -rf staged_artifacts/web
+
+    # --- Leg 5: Linux x64 ---
+    - name: "Phase 4.5 — Dogfood (macos -> linux-x64)"
+      id: df_linux
+      continue-on-error: true
+      uses: ./.github/actions/dogfood-build
+      with:
+        platform: linux
+        arch: x64
+        rust_target: x86_64-unknown-linux-gnu
+        cli_path: ./bin/crorust
+        host_slug: macos-arm64
+        nightly: ${{ inputs.nightly }}
+        cache_dir: ${{ github.workspace }}/.cache/crorust-tools
+        manage_caches: "false"
+        install_toolchain: "false"
+        prune_target_triple: "true"
+        staged_dir: staged_artifacts/linux
+
+    - name: Record linux leg status
+      id: df_linux_status
+      shell: bash
+      run: |
+        echo "ok=$([ '${{ steps.df_linux.outcome }}' = 'success' ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        rm -rf staged_artifacts/linux
+
+    # --- Leg 6: Windows x64 ---
+    - name: "Phase 4.6 — Dogfood (macos -> windows-x64)"
+      id: df_windows
+      continue-on-error: true
+      uses: ./.github/actions/dogfood-build
+      with:
+        platform: windows
+        arch: x64
+        rust_target: x86_64-pc-windows-msvc
+        cli_path: ./bin/crorust
+        host_slug: macos-arm64
+        nightly: ${{ inputs.nightly }}
+        cache_dir: ${{ github.workspace }}/.cache/crorust-tools
+        manage_caches: "false"
+        install_toolchain: "false"
+        prune_target_triple: "true"
+        staged_dir: staged_artifacts/windows
+
+    - name: Record windows leg status
+      id: df_windows_status
+      shell: bash
+      run: |
+        echo "ok=$([ '${{ steps.df_windows.outcome }}' = 'success' ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+        rm -rf staged_artifacts/windows
+
+    # --- Save unified macOS caches on main/master ---
+    - name: Prune raw archives before saving unified macOS caches (main/master)
+      if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+      shell: bash
+      run: rm -rf "${{ github.workspace }}/.cache/crorust-tools/download/"* "${{ github.workspace }}/.cache/crorust-tools/downloads/"* 2>/dev/null || true
+
+    - name: Save unified macOS toolchain cache
+      if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.macos_tools.outputs.cache-hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ${{ github.workspace }}/.cache/crorust-tools
+        key: ${{ steps.macos_tools.outputs.cache-primary-key }}
+
+    - name: Save showcase host proc-macro cache
+      if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && steps.tpl_cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: templates/crorust.ruxt/.cache/target/release
+        key: ${{ steps.tpl_cache.outputs.cache-primary-key }}
+
+    # ==========================================================================
+    # PHASE 5: Inline Cross-Host Apple Verification (via linux-x64 & windows-x64)
+    # ==========================================================================
+    - name: "Phase 5 — Wait & Verify Cross-Host Apple Bundles (via linux-x64 & windows-x64)"
+      id: verify_cross
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.gh_token }}
+        REPO: ${{ github.repository }}
+        RUN_ID: ${{ github.run_id }}
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import json, os, shutil, subprocess, sys, time
+
+        repo = os.environ["REPO"]
+        run_id = os.environ["RUN_ID"]
+        out_path = os.environ["GITHUB_OUTPUT"]
+
+        HOSTS = {
+            "linux": {
+                "slug": "linux-x64",
+                "tier1": "Tier 1: Tests, Quality & CLI (ubuntu-24.04)",
+                "legs": [
+                    "Tier 2: Build (ubuntu-24.04 -> macos-arm64)",
+                    "Tier 2: Build (ubuntu-24.04 -> ios-arm64)",
+                ],
+            },
+            "windows": {
+                "slug": "windows-x64",
+                "tier1": "Tier 1: Tests & CLI (windows-2025)",
+                "legs": [
+                    "Tier 2: Build (windows-2025 -> macos-arm64)",
+                    "Tier 2: Build (windows-2025 -> ios-arm64)",
+                ],
+            },
+        }
+
+        def fetch_jobs():
+            raw = subprocess.check_output(
+                ["gh", "api", "--paginate", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", "--jq", ".jobs[]"],
+                text=True,
+            )
+            return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+        def host_state(jobs_by_name, cfg):
+            t1 = jobs_by_name.get(cfg["tier1"])
+            if t1 and t1.get("status") == "completed" and t1.get("conclusion") != "success":
+                return "upstream_failed"
+            legs = [jobs_by_name.get(name) for name in cfg["legs"]]
+            if any(j and j.get("status") == "completed" and j.get("conclusion") != "success" for j in legs):
+                return "upstream_failed"
+            if all(j and j.get("status") == "completed" and j.get("conclusion") == "success" for j in legs):
+                return "ready"
+            return "waiting"
+
+        def verify_host(slug):
+            base = os.path.join("downloaded_artifacts", slug)
+            shutil.rmtree(base, ignore_errors=True)
+            for plat in ("macos", "ios"):
+                dest = os.path.join(base, plat)
+                os.makedirs(dest, exist_ok=True)
+                art_name = f"ruxt-{plat}-arm64-via-{slug}"
+                print(f"==> Downloading {art_name}...", flush=True)
+                subprocess.check_call(["gh", "run", "download", run_id, "--repo", repo, "--name", art_name, "--dir", dest])
+                tars = [os.path.join(r, f) for r, _, fs in os.walk(dest) for f in fs if f.endswith(".app.tar")]
+                if len(tars) != 1:
+                    raise RuntimeError(f"Expected 1 {plat} .app.tar for {slug}, found {len(tars)}")
+                tar_dir = os.path.dirname(tars[0])
+                subprocess.check_call(["tar", "-xf", tars[0], "-C", tar_dir])
+                subprocess.check_call(["bash", "scripts/verify-containers/verify_apple.sh", plat, tar_dir])
+            shutil.rmtree(base, ignore_errors=True)
+
+        results = {k: None for k in HOSTS}
+        deadline = time.monotonic() + 20 * 60
+
+        while any(v is None for v in results.values()):
+            jobs = fetch_jobs()
+            jobs_by_name = {j["name"]: j for j in jobs}
+            pending = []
+            for key, cfg in HOSTS.items():
+                if results[key] is not None:
+                    continue
+                st = host_state(jobs_by_name, cfg)
+                if st == "upstream_failed":
+                    print(f"==> Skipping Apple verify for {cfg['slug']}: upstream job did not succeed.", flush=True)
+                    results[key] = "skipped_upstream_failed"
+                elif st == "ready":
+                    try:
+                        verify_host(cfg["slug"])
+                        results[key] = "true"
+                    except Exception as exc:
+                        print(f"::error::Native Apple verification failed for {cfg['slug']}: {exc}", file=sys.stderr, flush=True)
+                        results[key] = "false"
+                else:
+                    pending.append(key)
+
+            if not pending:
+                break
+            if time.monotonic() >= deadline:
+                for key in pending:
+                    print(f"::error::Timed out waiting for {HOSTS[key]['slug']} Apple artifacts.", file=sys.stderr, flush=True)
+                    results[key] = "timeout"
+                break
+            print(f"==> Waiting 15s for cross-host Apple artifacts: {', '.join(pending)}", flush=True)
+            time.sleep(15)
+
+        with open(out_path, "a", encoding="utf-8") as fh:
+            fh.write(f"linux_status={results['linux']}\n")
+            fh.write(f"windows_status={results['windows']}\n")
+        PY
+
+    # ==========================================================================
+    # PHASE 6: Consolidated macOS Gate (fails job if ANY phase/leg failed)
+    # ==========================================================================
+    - name: Phase 6 — Evaluate macOS-hosted pipeline gate
+      shell: bash
+      run: |
+        set -euo pipefail
+        FAILURES=()
+        [ "${{ steps.smoke_status.outputs.ok }}" = "true" ] || FAILURES+=("scaffolding-smoke-test")
+        [ "${{ steps.df_macos_status.outputs.ok }}" = "true" ] || FAILURES+=("dogfood:macos-arm64")
+        [ "${{ steps.df_ios_status.outputs.ok }}" = "true" ] || FAILURES+=("dogfood:ios-arm64")
+        [ "${{ steps.df_android_status.outputs.ok }}" = "true" ] || FAILURES+=("dogfood:android-arm64")
+        [ "${{ steps.df_web_status.outputs.ok }}" = "true" ] || FAILURES+=("dogfood:web-x64")
+        [ "${{ steps.df_linux_status.outputs.ok }}" = "true" ] || FAILURES+=("dogfood:linux-x64")
+        [ "${{ steps.df_windows_status.outputs.ok }}" = "true" ] || FAILURES+=("dogfood:windows-x64")
+        [ "${{ steps.verify_self_status.outputs.ok }}" = "true" ] || FAILURES+=("verify-apple:macos-arm64")
+        if [ "${{ steps.verify_cross.outputs.linux_status }}" = "false" ] || [ "${{ steps.verify_cross.outputs.linux_status }}" = "timeout" ]; then
+          FAILURES+=("verify-apple:linux-x64(${{ steps.verify_cross.outputs.linux_status }})")
+        fi
+        if [ "${{ steps.verify_cross.outputs.windows_status }}" = "false" ] || [ "${{ steps.verify_cross.outputs.windows_status }}" = "timeout" ]; then
+          FAILURES+=("verify-apple:windows-x64(${{ steps.verify_cross.outputs.windows_status }})")
+        fi
+        if [ "${#FAILURES[@]}" -gt 0 ]; then
+          echo "::error::macOS pipeline failed in: ${FAILURES[*]}"
+          exit 1
+        fi
+        echo "OK: All macOS phases and cross-host Apple verifications passed."

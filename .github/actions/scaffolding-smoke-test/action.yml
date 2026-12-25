@@ -1,4 +1,4 @@
-name: "Tier 3: Scaffolding E2E Smoke Test"
+name: "Tier 2: Scaffolding E2E Smoke Test"
 description: "Verifies crorust template metadata, scaffolding, identifier substitution, cargo check, and template self-check for a single host OS."
 
 inputs:
@@ -6,11 +6,24 @@ inputs:
     description: "Runner OS identifier used in the Cargo cache key (e.g. ubuntu-24.04, macos-15, windows-2025)"
     required: true
   artifact:
-    description: "Tier 2 CLI artifact name to download (e.g. crorust-linux-x64)"
-    required: true
+    description: "Tier 1 CLI artifact name to download when cli_path is empty (e.g. crorust-linux-x64)"
+    required: false
+    default: ""
   bin:
     description: "Compiled executable filename (crorust or crorust.exe)"
     required: true
+  cli_path:
+    description: "Optional path to an already-built CLI binary (skips artifact download when set)"
+    required: false
+    default: ""
+  use_rust_cache:
+    description: "Whether to configure Swatinem/rust-cache for template workspaces ('true' or 'false')"
+    required: false
+    default: "true"
+  prune_template_targets:
+    description: "Prune each template's .cache/target right after checking it to cap peak disk usage ('true' or 'false')"
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -20,15 +33,26 @@ runs:
       uses: ./.github/actions/setup-windows-defender
 
     - name: Download crorust CLI artifact
+      if: inputs.cli_path == ''
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:
         name: ${{ inputs.artifact }}
         path: bin
 
-    - name: Ensure crorust binary is executable
-      if: runner.os != 'Windows'
+    - name: Resolve CLI path and permissions
+      id: cli
       shell: bash
-      run: chmod +x bin/crorust
+      run: |
+        set -euo pipefail
+        if [ -n "${{ inputs.cli_path }}" ]; then
+          BIN_PATH="${{ inputs.cli_path }}"
+        else
+          BIN_PATH="./bin/${{ inputs.bin }}"
+        fi
+        if [ "${{ runner.os }}" != "Windows" ]; then
+          chmod +x "$BIN_PATH"
+        fi
+        echo "path=$BIN_PATH" >> "$GITHUB_OUTPUT"
 
     - name: Install stable Rust toolchain (zero nightly required for minimal template)
       uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -37,6 +61,7 @@ runs:
         targets: wasm32-unknown-unknown
 
     - name: Discover stable template workspaces for Cargo cache
+      if: inputs.use_rust_cache == 'true'
       id: discover_templates
       shell: bash
       run: |
@@ -59,10 +84,11 @@ runs:
         } >> "$GITHUB_OUTPUT"
 
     - name: Configure Cargo Cache for Templates
+      if: inputs.use_rust_cache == 'true'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         workspaces: ${{ steps.discover_templates.outputs.workspaces }}
-        shared-key: "template-all-v1-${{ inputs.os }}"
+        shared-key: "template-all-v2-${{ inputs.os }}"
         cache-on-failure: false
         save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
 
@@ -90,26 +116,31 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        "./bin/${{ inputs.bin }}" template list
-        "./bin/${{ inputs.bin }}" template info
+        CRORUST="${{ steps.cli.outputs.path }}"
+        "$CRORUST" template list
+        "$CRORUST" template info
         for f in templates/*/template.toml; do
           TMPL="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["template"]["id"])' "$f")"
           if [ "$TMPL" != "minimal" ]; then
-            "./bin/${{ inputs.bin }}" template info --template "$TMPL"
+            "$CRORUST" template info --template "$TMPL"
           fi
         done
 
-    - name: Scaffold new application with crorust template init (default minimal)
+    - name: Scaffold & verify minimal template
       shell: bash
       run: |
-        SANDBOX="$RUNNER_TEMP/e2e_sandbox"
-        mkdir -p "$SANDBOX"
-        echo "APP=$SANDBOX/smoke_test_app" >> "$GITHUB_ENV"
-        "./bin/${{ inputs.bin }}" template init "$SANDBOX/smoke_test_app"
+        set -euo pipefail
+        CRORUST="${{ steps.cli.outputs.path }}"
+        if [ "${{ runner.os }}" = "Windows" ]; then
+          export RUSTFLAGS="-C linker=rust-lld.exe"
+        fi
 
-    - name: Verify Substituted Identifiers & Preserved Comments in Scaffolded Minimal Project
-      shell: bash
-      run: |
+        SANDBOX="$RUNNER_TEMP/e2e_sandbox"
+        rm -rf "$SANDBOX"
+        mkdir -p "$SANDBOX"
+        APP="$SANDBOX/smoke_test_app"
+        "$CRORUST" template init "$APP"
+
         echo "Verifying substituted identifiers in $APP..."
         grep -q 'name = "smoke-test-app"' "$APP/Cargo.toml"
         grep -q 'package = "smoke-test-app"' "$APP/manifest.toml"
@@ -120,51 +151,65 @@ runs:
         grep -q '^# name = "com.example.minimal.MainActivity"' "$APP/manifest.toml"
         echo "All minimal template identifiers substituted and comments preserved."
 
-    - name: Verify Scaffolded Minimal App Compilation (cargo check --locked)
-      shell: bash
-      run: |
-        set -euo pipefail
-        if [ "${{ runner.os }}" = "Windows" ]; then
-          export RUSTFLAGS="-C linker=rust-lld.exe"
+        # Share templates/minimal/.cache/target so third-party deps compile once instead of twice.
+        MINIMAL_TARGET="$PWD/templates/minimal/.cache/target"
+        mkdir -p "$MINIMAL_TARGET"
+        if command -v cygpath >/dev/null 2>&1; then
+          MINIMAL_TARGET_NATIVE="$(cygpath -w "$MINIMAL_TARGET")"
+        else
+          MINIMAL_TARGET_NATIVE="$MINIMAL_TARGET"
         fi
-        cd "$APP"
-        cargo check --locked
+        (cd "$APP" && CARGO_TARGET_DIR="$MINIMAL_TARGET_NATIVE" cargo check --locked)
+        "$CRORUST" template check
 
-    - name: Verify Reference Minimal Template Self-Check (crorust template check)
-      shell: bash
-      run: |
-        set -euo pipefail
-        if [ "${{ runner.os }}" = "Windows" ]; then
-          export RUSTFLAGS="-C linker=rust-lld.exe"
+        if [ "${{ runner.os }}" = "Linux" ]; then
+          CARGO_TARGET_DIR="$MINIMAL_TARGET" "$CRORUST" build --project "$APP" --platform linux --arch x64
         fi
-        "./bin/${{ inputs.bin }}" template check
 
-    - name: Smoke-package scaffolded minimal app as Linux AppImage
-      if: runner.os == 'Linux'
-      shell: bash
-      run: |
-        ./bin/crorust build --project "$APP" --platform linux --arch x64
+        rm -rf "$APP"
+        if [ "${{ inputs.prune_template_targets }}" = "true" ]; then
+          rm -rf "$MINIMAL_TARGET"
+        fi
 
     - name: Verify non-minimal templates scaffolding & checks
       shell: bash
       run: |
         set -euo pipefail
+        CRORUST="${{ steps.cli.outputs.path }}"
         if [ "${{ runner.os }}" = "Windows" ]; then
           export RUSTFLAGS="-C linker=rust-lld.exe"
         fi
+        SANDBOX="$RUNNER_TEMP/e2e_sandbox"
+        mkdir -p "$SANDBOX"
+
         for f in templates/*/template.toml; do
+          TMPL_DIR="$(dirname "$f")"
           read -r TMPL TOOLCHAIN < <(python3 -c 'import sys, tomllib; t=tomllib.load(open(sys.argv[1],"rb"))["template"]; print(t["id"], t.get("rust_toolchain","stable"))' "$f")
           TOOLCHAIN="${TOOLCHAIN%$'\r'}"
           if [ "$TMPL" = "minimal" ]; then
             continue
           fi
-          TMPL_APP="$RUNNER_TEMP/e2e_sandbox/${TMPL}_smoke_app"
-          "./bin/${{ inputs.bin }}" template init "$TMPL_APP" --template "$TMPL"
+          TMPL_APP="$SANDBOX/${TMPL}_smoke_app"
+          rm -rf "$TMPL_APP"
+          "$CRORUST" template init "$TMPL_APP" --template "$TMPL"
           test ! -f "$TMPL_APP/template.toml"
           grep -q "name = \"${TMPL}-smoke-app\"" "$TMPL_APP/Cargo.toml"
           grep -q "package = \"${TMPL}-smoke-app\"" "$TMPL_APP/manifest.toml"
+
           if [ "$TOOLCHAIN" = "stable" ]; then
-            (cd "$TMPL_APP" && cargo check --locked)
-            "./bin/${{ inputs.bin }}" template check --template "$TMPL"
+            TMPL_TARGET="$PWD/$TMPL_DIR/.cache/target"
+            mkdir -p "$TMPL_TARGET"
+            if command -v cygpath >/dev/null 2>&1; then
+              TMPL_TARGET_NATIVE="$(cygpath -w "$TMPL_TARGET")"
+            else
+              TMPL_TARGET_NATIVE="$TMPL_TARGET"
+            fi
+            echo "==> Checking scaffolded $TMPL template (shared target: $TMPL_TARGET)"
+            (cd "$TMPL_APP" && CARGO_TARGET_DIR="$TMPL_TARGET_NATIVE" cargo check --locked)
+            "$CRORUST" template check --template "$TMPL"
+            if [ "${{ inputs.prune_template_targets }}" = "true" ]; then
+              rm -rf "$TMPL_TARGET"
+            fi
           fi
+          rm -rf "$TMPL_APP"
         done

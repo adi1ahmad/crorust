@@ -620,6 +620,9 @@ mod tests {
 
     #[test]
     fn android_cargo_compilation_supports_older_pinned_ndk_r26d() {
+        let _guard = crate::core::env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let project_root = temp.path().join("app");
         let cache_root = temp.path().join("cache");

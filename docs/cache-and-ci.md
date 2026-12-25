@@ -84,12 +84,12 @@ flowchart TB
 
 | Host Runner | Target Platform | Architecture | Output Package | CI Verification Step |
 | :--- | :--- | :--- | :--- | :--- |
-| **Linux** (`ubuntu-24.04`) | `linux` | `x64` | `ruxt-linux-x64.AppDir` | AppDir/ELF + native launch + Tier 4.5 verification |
-| | `android` | `arm64` | `ruxt-android-arm64.apk` | APK structure + Tier 4.5 `apksigner`/`aapt2` verify |
-| | `windows` | `x64` | `ruxt-windows-x64.exe` | PE header + Tier 4.5 MSIX Authenticode verify |
-| | `web` | `x64` | `ruxt-web-dist/` | index.html + wasm presence + Tier 4.5 Web smoke |
-| | `macos` | `arm64` | `ruxt-macos-arm64.app` | Mach-O + Info.plist + Tier 4.5 `codesign` verify |
-| | `ios` | `arm64` | `ruxt-ios-arm64.app` | Mach-O + Info.plist + Tier 4.5 `codesign` verify |
+| **Linux** (`ubuntu-24.04`) | `linux` | `x64` | `ruxt-linux-x64.AppDir` | AppDir/ELF + native launch + Tier 3 verification |
+| | `android` | `arm64` | `ruxt-android-arm64.apk` | APK structure + Tier 3 `apksigner`/`aapt2` verify |
+| | `windows` | `x64` | `ruxt-windows-x64.exe` | PE header + Tier 3 MSIX Authenticode verify |
+| | `web` | `x64` | `ruxt-web-dist/` | index.html + wasm presence + Tier 3 Web smoke |
+| | `macos` | `arm64` | `ruxt-macos-arm64.app` | Mach-O + Info.plist + inline macOS `codesign` verify |
+| | `ios` | `arm64` | `ruxt-ios-arm64.app` | Mach-O + Info.plist + inline macOS `codesign` verify |
 | **macOS** (`macos-15`, fallback `macos-26`) | `macos` | `arm64` | `ruxt-macos-arm64.app` | Mach-O + Info.plist + native `codesign --verify` / `hdiutil` |
 | | `ios` | `arm64` | `ruxt-ios-arm64.app` | Mach-O + Info.plist + `codesign --verify` |
 | | `android` | `arm64` | `ruxt-android-arm64.apk` | APK structure + `apksigner` verify |
@@ -103,7 +103,7 @@ flowchart TB
 | | `macos` | `arm64` | `ruxt-macos-arm64.app` | Mach-O + Info.plist |
 | | `ios` | `arm64` | `ruxt-ios-arm64.app` | Mach-O + Info.plist |
 
-> **macOS Runner Fallback (`macos-26` / `disabled`) & Queue-Starvation Resilience:** All workflows (`ci.yml`, `nightly-matrix.yml`, `release.yml`) default to `macos-15` for higher GitHub-hosted runner availability. To fall back to `macos-26` for a single run, trigger `workflow_dispatch` with `macos_runner=macos-26`; to switch all workflows repository-wide without a commit, set the GitHub Actions repository variable `MACOS_RUNNER=macos-26`. During extended GitHub macOS runner shortages, set `MACOS_RUNNER=disabled` to skip macOS-hosted jobs cleanly with zero queue wait (while still cross-compiling and verifying macOS `.app`/`.dmg` and iOS `.app`/`.ipa` bundles from Linux and Windows hosts). Even when `MACOS_RUNNER` is active (`macos-15` or `macos-26`), if a macOS job fails to acquire a hosted runner before any step executes, `Tier 5: CI Run Summary` records `⚠️ runner-unavailable` and passes in degraded mode so runner shortages never turn the repository CI badge red—whereas any real step failure on an acquired macOS runner still fails CI immediately. Cargo caches are keyed by runner image so switching between `macos-15` and `macos-26` never mixes SDK artifacts.
+> **3-Tier Single-VM macOS Consolidation, Automatic `macos-26` Failover & Queue-Starvation Resilience:** To survive extended GitHub macOS runner shortages without dropping any test or verification, `ci.yml` consolidates all macOS-hosted work (workspace clippy/tests, release CLI build, scaffolding smoke tests, all 6 dogfood targets, native Apple self-verification, and cross-host native Apple verification of Linux- and Windows-built `.app`/`.dmg`/`.ipa` bundles) into **one single macOS runner acquisition** (`macos-ci`, down from 12). Similarly, `nightly-matrix.yml` uses 1 macOS VM (`macos-nightly`, down from 3) and `release.yml` builds both `macos-arm64` and `macos-x64` on 1 macOS VM (down from 2). All workflows default to `macos-15`; when `MACOS_RUNNER` is left on `auto`, if `macos-15` fails to acquire a runner (`0` user steps started), `macos-ci-fallback` automatically fails over to `macos-26` (controllable via `vars.MACOS_FALLBACK_RUNNER=disabled`). Set `MACOS_RUNNER=macos-26` to pin `macos-26` directly, or `MACOS_RUNNER=disabled` to skip macOS-hosted jobs with zero queue wait. `CI Run Summary` (`scripts/ci_summary_gate.py`) cross-checks both job `outputs` and the GitHub Jobs REST API step ledger so a 0-step queue timeout records `⚠️ runner-unavailable` (degraded pass while Linux/Windows + cross-compiled Apple builds still pass), whereas any real step failure or mid-run timeout on an acquired macOS runner always fails CI immediately. Cargo caches are keyed by runner image so switching between `macos-15` and `macos-26` never mixes SDK artifacts.
 
 ---
 
@@ -112,7 +112,7 @@ flowchart TB
 GitHub Actions cache storage is capped at **10 GB per repository** (LRU eviction above that).
 The 3x6 dogfood matrix cannot cache every toolchain and target directory, so the design is:
 
-- **One toolchain cache per OS + target platform**, stored in a workspace-local directory via
+- **One toolchain cache per OS + target platform** on Linux/Windows (and one unified `crorust-tools-v3-macOS-all-*` cache inside `macos-ci`), stored in a workspace-local directory via
   `CRORUST_CACHE_DIR`. This avoids the macOS `~/Library/Caches` vs `~/.cache` mismatch entirely.
 - **Restore on every run, save on `main` only** (`save-if` in rust-cache, a guarded
   `actions/cache/save` for the tool cache). Pull requests restore `main`'s caches and never
@@ -150,23 +150,25 @@ digests, a cache hit is guaranteed to be uncorrupted and ready for immediate com
 ### 4.1 Matrix and toolchain policy
 
 - The full 18-combination matrix runs across the three runner operating systems
-  (Ubuntu, macOS, and Windows) in `.github/workflows/ci.yml`.
-- The three host jobs are thin wrappers around `.github/actions/dogfood-build/action.yml`;
-  the build, cache, verification, staging and upload logic lives in that one composite action.
+  (Ubuntu, macOS, and Windows) in `.github/workflows/ci.yml` using a 3-tier pipeline:
+  - **Tier 1**: Fast gates (`tier1-linux`, `tier1-msrv`, `tier1-nix`, `tier1-windows`) plus inline release CLI staging on Linux/Windows, alongside the single-VM `macos-ci` (and conditional `macos-ci-fallback`).
+  - **Tier 2**: Parallel scaffolding E2E smoke tests (`tier2-smoke-{linux,windows}`, sharing each template's cached `.cache/target` via `CARGO_TARGET_DIR`) and 6-way parallel dogfood matrices (`tier2-dogfood-{linux,windows}`).
+  - **Tier 3**: Decoupled native OS-loader verification (`tier3-verify-ubuntu-via-{linux,windows,macos}` combining AppImage + APK/AAB + Web + OpenPGP/v3.1 signing extras, and `tier3-verify-windows-via-{windows,linux,macos}` for MSIX + RFC 3161 TSA). Native Apple verification (`codesign --verify`/`hdiutil`/`fsck_hfs`) for all three builder hosts runs inside `macos-ci`.
+- The Linux/Windows matrix legs and the macOS dogfood phases all reuse `.github/actions/dogfood-build/action.yml` as a single build/verify/staging implementation.
 - The `crorust` workspace is built with stable Rust; the reference template is built with the
   **pinned** nightly from `templates/crorust.ruxt/rust-toolchain.toml` (`RUST_NIGHTLY` in
   `ci.yml` must match it). This is why CI can use the template's `-Z*` and wasm cfg flags.
 - Dogfood builds use `--release`. In addition to structural checks (ELF/PE/Mach-O headers,
-  `Info.plist`, APK entries, WASM output, AppDir layout), **Tier 4.5 native OS-loader verification**
+  `Info.plist`, APK entries, WASM output, AppDir layout), **Tier 3 native OS-loader verification**
   audits cryptographic signatures and container integrity using native platform validators
   (`apksigner`/`aapt2` on Android, `codesign --verify`/`hdiutil` on macOS, `Get-AuthenticodeSignature`
   on Windows, runtime extraction + OpenPGP v4 verification on Linux, and headless Web smoke checks),
   complemented by the nightly secondary-target matrix in `.github/workflows/nightly-matrix.yml` and
   weekly upstream URL / `xwin` health checks in `.github/workflows/scheduled-health.yml`.
-- In `nightly-matrix.yml`, `ios-sim` (`aarch64-apple-ios-sim`) is built on the resolved macOS runner
-  (`build-cli-macos` -> `macos-15` / `macos-26`) rather than `ubuntu-24.04` because `iPhoneSimulator.sdk`
-  is proprietary and cannot be redistributed publicly; running on macOS lets `AppleSdkDiscovery` stage
-  it directly from Xcode.
+- In `nightly-matrix.yml`, `ios-sim` (`aarch64-apple-ios-sim`) is built and verified on the single
+  macOS runner (`macos-nightly`, alongside native verification of Linux-built `macos-x64`) rather
+  than `ubuntu-24.04` because `iPhoneSimulator.sdk` is proprietary and cannot be redistributed
+  publicly; running on macOS lets `AppleSdkDiscovery` stage it directly from Xcode.
 
 ### 4.2 CI Artifact Taxonomy & Staging Convention
 
@@ -174,8 +176,8 @@ CI distinguishes between the host toolchain executables and the cross-compiled a
 
 | Tier | Artifact Classification | Naming Pattern | Example |
 | :--- | :--- | :--- | :--- |
-| **Tier 2** | Host CLI Executables | `crorust-${host_slug}` | `crorust-linux-x64` |
-| **Tier 4** | Target Application Packages | `ruxt-${target_platform}-${target_arch}-via-${host_slug}` | `ruxt-ios-arm64-via-linux-x64` |
+| **Tier 1** | Host CLI Executables | `crorust-${host_slug}` | `crorust-linux-x64` |
+| **Tier 2** | Target Application Packages | `ruxt-${target_platform}-${target_arch}-via-${host_slug}` | `ruxt-ios-arm64-via-linux-x64` |
 
 - **`ruxt`**: Identifies the reference application package produced from `templates/crorust.ruxt`.
 - **`-via-${host_slug}`**: Captures the builder host that performed the cross-compilation, preventing artifact name collisions across concurrent matrix runners while ensuring full provenance.

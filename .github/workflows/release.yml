@@ -103,8 +103,6 @@ jobs:
         include:
           - { slug: linux-x64,     os: ubuntu-24.04,     target: x86_64-unknown-linux-gnu,  ext: tar.gz }
           - { slug: linux-arm64,   os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: tar.gz }
-          - { slug: macos-arm64,   os: "${{ needs.verify-release-gate.outputs.macos_runner }}", target: aarch64-apple-darwin,      ext: tar.gz }
-          - { slug: macos-x64,     os: "${{ needs.verify-release-gate.outputs.macos_runner }}", target: x86_64-apple-darwin,       ext: tar.gz }
           - { slug: windows-x64,   os: windows-2025,     target: x86_64-pc-windows-msvc,    ext: zip }
           - { slug: windows-arm64, os: windows-11-arm,   target: aarch64-pc-windows-msvc,   ext: zip }
     runs-on: ${{ matrix.os }}
@@ -180,6 +178,62 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-cli-macos:
+    name: "Build CLI (macos-arm64 + macos-x64)"
+    needs: [verify-release-gate]
+    runs-on: ${{ needs.verify-release-gate.outputs.macos_runner }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain (arm64 + x64 Apple targets)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ". -> .cache/target"
+          key: release-macos-both-${{ needs.verify-release-gate.outputs.macos_runner }}
+
+      - name: Build & package macos-arm64 and macos-x64 release binaries
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          mkdir -p dist/macos-arm64 dist/macos-x64
+          for pair in "macos-arm64:aarch64-apple-darwin" "macos-x64:x86_64-apple-darwin"; do
+            SLUG="${pair%%:*}"
+            TARGET="${pair##*:}"
+            cargo build --release --locked --target "$TARGET" -p crorust
+            BIN_DIR=".cache/target/${TARGET}/release"
+            otool -l "$BIN_DIR/crorust" | grep -A3 "LC_BUILD_VERSION"
+            otool -l "$BIN_DIR/crorust" | grep -A3 "LC_BUILD_VERSION" | grep -q "minos 13.0"
+            strip "$BIN_DIR/crorust" || true
+            tar -czf "dist/${SLUG}/crorust-${TAG_NAME}-${SLUG}.tar.gz" -C "$BIN_DIR" crorust
+          done
+
+      - name: Upload macos-arm64 release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-macos-arm64
+          path: dist/macos-arm64/*
+          if-no-files-found: error
+
+      - name: Upload macos-x64 release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-macos-x64
+          path: dist/macos-x64/*
+          if-no-files-found: error
+
   pack-templates:
     name: "Pack ${{ matrix.id }} Template Archive"
     needs: [verify-release-gate]
@@ -220,7 +274,7 @@ jobs:
 
   publish-release:
     name: "Create GitHub Release & SHA256SUMS.txt"
-    needs: [build-cli, pack-templates]
+    needs: [build-cli, build-cli-macos, pack-templates]
     permissions:
       contents: write
       id-token: write

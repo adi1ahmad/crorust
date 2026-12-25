@@ -655,7 +655,7 @@ impl<'a> SdkToolchainFetcher<'a> {
                      does not match the built-in catalog NDK version (`{}`).\n\
                      Configure `[toolchain.android.ndk]` in `manifest.toml` with a download URL \
                      for NDK `{requested_ver}`, or install NDK `{requested_ver}` locally and set \
-                     `[android] ndk = \"/path/to/ndk\"` or `ANDROID_NDK_HOME`.",
+                     `[android] ndk = \"/path/to/ndk\"`, `CRORUST_ANDROID_NDK`, or `ANDROID_NDK_HOME`.",
                     artifact.version
                 );
             }
@@ -1236,6 +1236,9 @@ url = "https://mirror.example.invalid/iPhoneOS16.5.sdk.tar.xz"
 
     #[test]
     fn fetch_android_ndk_rejects_mismatched_ndk_version_without_override() -> Result<()> {
+        let _guard = crate::core::env::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir()?;
         let env = make_offline_test_env(
             tmp.path(),

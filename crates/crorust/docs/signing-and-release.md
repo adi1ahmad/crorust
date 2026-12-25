@@ -446,7 +446,7 @@ $sig.TimeStamperCertificate.Subject   # populated only when an RFC 3161 timestam
 # Structured verification (status, signer, and timestamp certificate presence)
 signtool verify /pa /v MyApp.msix
 
-# Repository helper used by Tier 4.5 CI
+# Repository helper used by Tier 3 CI
 .\scripts\verify-containers\verify_msix.ps1 -MsixPath .\MyApp.msix -RequireTimestamp
 ```
 
