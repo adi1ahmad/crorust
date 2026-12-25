@@ -221,7 +221,27 @@ runs:
       run: |
         set -euo pipefail
         run_bounded() {
-          perl -e 'my $t = shift; $SIG{ALRM} = sub { exit 124 }; alarm $t; exec @ARGV or exit 127;' "$@"
+          local secs="$1"
+          shift
+          python3 - "$secs" "$@" <<'PY'
+        import os, signal, subprocess, sys
+        secs = float(sys.argv[1])
+        proc = subprocess.Popen(sys.argv[2:], start_new_session=True)
+        try:
+            sys.exit(proc.wait(timeout=secs))
+        except subprocess.TimeoutExpired:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(proc.pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            sys.exit(124)
+        PY
         }
         tar -xf staged_artifacts/macos/ruxt-macos-arm64.app.tar -C staged_artifacts/macos
         run_bounded 180 bash scripts/verify-containers/verify_apple.sh macos staged_artifacts/macos

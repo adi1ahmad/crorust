@@ -52,10 +52,31 @@ class TestCiWorkflowHygiene(unittest.TestCase):
 
     def test_verify_apple_uses_non_interactive_bounded_trust_commands(self):
         script = (REPO_ROOT / "scripts/verify-containers/verify_apple.sh").read_text(encoding="utf-8")
+        macos_action = (REPO_ROOT / ".github/actions/macos-all-in-one/action.yml").read_text(encoding="utf-8")
         self.assertIn("com.apple.trust-settings.admin allow", script)
         self.assertIn("run_with_timeout", script)
-        self.assertIn("sudo -n security remove-trusted-cert", script)
-        self.assertNotIn("sudo security remove-trusted-cert", script)
+        self.assertIn("start_new_session=True", script)
+        self.assertIn(
+            'sudo -n security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CI_CERT"',
+            script,
+        )
+        self.assertIn(
+            'sudo -n security delete-certificate -Z "$CERT_SHA1" /Library/Keychains/System.keychain',
+            script,
+        )
+        non_comment_script = "\n".join(
+            line for line in script.splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertNotIn("remove-trusted-cert", non_comment_script)
+        self.assertNotIn("alarm $t; exec @ARGV", non_comment_script)
+        self.assertNotIn("alarm $t; exec @ARGV", macos_action)
+
+    def test_dogfood_build_prunes_crorust_cargo_target_dir(self):
+        action = (REPO_ROOT / ".github/actions/dogfood-build/action.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            'templates/crorust.ruxt/.cache/target/crorust/cargo/${{ inputs.rust_target }}',
+            action,
+        )
 
     def test_windows_linux_appdir_staging_avoids_cp_a_symlink_failure(self):
         action = (REPO_ROOT / ".github/actions/dogfood-build/action.yml").read_text(encoding="utf-8")

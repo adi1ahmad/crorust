@@ -262,14 +262,29 @@ runs:
           # Stage only the public cert alongside the DMG so verify_apple.sh can trust it in a temp keychain.
           cp "$CI_CERT_DIR/cert.crt" "$STAGED_DIR/ci-test-signer.crt"
         fi
-        "$CRORUST" build \
+        if ! "$CRORUST" build \
           --project templates/crorust.ruxt \
           --platform ${{ inputs.platform }} \
           --arch "$ARCH_ARG" \
           ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
           --cache-dir "${{ inputs.cache_dir }}" \
           --release \
-          --verbose
+          --verbose; then
+          if [ "${{ inputs.platform }}" = "android" ]; then
+            echo "==> Android build failed; dumping ring build-script artifacts for diagnosis:" >&2
+            RING_BUILD_ROOT="templates/crorust.ruxt/.cache/target/crorust/cargo/${{ inputs.rust_target }}/release/build"
+            if [ -d "$RING_BUILD_ROOT" ]; then
+              for d in "$RING_BUILD_ROOT"/ring-*; do
+                [ -d "$d" ] || continue
+                echo "--- $d ---" >&2
+                ls -la "$d" "$d/out" 2>&1 | head -n 40 >&2 || true
+                [ -f "$d/output" ] && { echo "--- $d/output ---" >&2; tail -n 60 "$d/output" >&2; }
+                [ -f "$d/stderr" ] && { echo "--- $d/stderr ---" >&2; tail -n 60 "$d/stderr" >&2; }
+              done
+            fi
+          fi
+          exit 1
+        fi
 
     - name: Package secondary distribution format (MSIX / AAB)
       if: inputs.platform == 'windows' || inputs.platform == 'android'
@@ -580,5 +595,6 @@ runs:
       if: inputs.prune_target_triple == 'true' && always()
       shell: bash
       run: |
-        rm -rf "templates/crorust.ruxt/.cache/target/${{ inputs.rust_target }}" 2>/dev/null || true
+        rm -rf "templates/crorust.ruxt/.cache/target/crorust/cargo/${{ inputs.rust_target }}" \
+               "templates/crorust.ruxt/.cache/target/${{ inputs.rust_target }}" 2>/dev/null || true
         df -h . || true

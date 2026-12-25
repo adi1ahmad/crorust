@@ -11,16 +11,36 @@ PLATFORM="$1"
 DIR="$2"
 
 DISK_DEV=""
-TMP_KC_DIR=""
-TMP_KEYCHAIN=""
-CI_CERT=""
-ORIG_KEYCHAINS=()
+CERT_SHA1=""
 
-# Portable timeout helper (stock macOS has no GNU timeout, but always ships perl).
+# Portable process-group timeout helper (stock macOS has no GNU timeout, but always ships python3).
 run_with_timeout() {
   local secs="$1"
   shift
-  perl -e 'my $t = shift; $SIG{ALRM} = sub { exit 124 }; alarm $t; exec @ARGV or exit 127;' "$secs" "$@"
+  python3 - "$secs" "$@" <<'PY'
+import os, signal, subprocess, sys
+
+secs = float(sys.argv[1])
+cmd = sys.argv[2:]
+proc = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(proc.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.terminate() if sig == signal.SIGTERM else proc.kill()
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            proc.wait(timeout=5)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    sys.exit(124)
+PY
 }
 
 cleanup() {
@@ -28,41 +48,23 @@ cleanup() {
     run_with_timeout 20 hdiutil detach "$DISK_DEV" -force >/dev/null 2>&1 || true
     DISK_DEV=""
   fi
-  if [ -n "$CI_CERT" ]; then
-    run_with_timeout 20 sudo -n security remove-trusted-cert -d "$CI_CERT" >/dev/null 2>&1 || true
-    CI_CERT=""
-  fi
-  if [ -n "$TMP_KEYCHAIN" ]; then
-    if [ "${#ORIG_KEYCHAINS[@]}" -gt 0 ]; then
-      run_with_timeout 15 security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
-    fi
-    run_with_timeout 15 security delete-keychain "$TMP_KEYCHAIN" >/dev/null 2>&1 || true
-    TMP_KEYCHAIN=""
-  fi
-  if [ -n "$TMP_KC_DIR" ]; then
-    rm -rf "$TMP_KC_DIR" >/dev/null 2>&1 || true
-    TMP_KC_DIR=""
+  if [ -n "$CERT_SHA1" ]; then
+    # Delete by SHA-1 directly from System.keychain instead of `security remove-trusted-cert -d`,
+    # which blocks headlessly in SecTrustSettingsRemoveTrustSettings on macOS 15 Sequoia and
+    # wedges subsequent trust-settings calls on the same VM.
+    run_with_timeout 20 sudo -n security delete-certificate -Z "$CERT_SHA1" /Library/Keychains/System.keychain >/dev/null 2>&1 || true
+    CERT_SHA1=""
   fi
 }
 trap cleanup EXIT
 
 if [ "$PLATFORM" = "macos" ] && [ -f "$DIR/ci-test-signer.crt" ]; then
   CI_CERT="$DIR/ci-test-signer.crt"
-  echo "==> Importing ephemeral CI signer cert into temporary keychain: $CI_CERT"
+  echo "==> Importing ephemeral CI signer cert into System keychain: $CI_CERT"
   # Pre-authorize admin trust-settings edits so headless macOS runners never block on a GUI SecurityAgent prompt.
   run_with_timeout 15 sudo -n security authorizationdb write com.apple.trust-settings.admin allow >/dev/null 2>&1 || true
-  # macOS BSD mktemp only expands trailing X characters, so allocate a directory.
-  TMP_KC_DIR="$(mktemp -d /tmp/crorust-ci-verify.XXXXXX)"
-  TMP_KEYCHAIN="$TMP_KC_DIR/verify.keychain-db"
-  security create-keychain -p "ci-temp-pass" "$TMP_KEYCHAIN"
-  security unlock-keychain -p "ci-temp-pass" "$TMP_KEYCHAIN"
-  while IFS= read -r kc; do
-    kc="${kc#\"}"
-    kc="${kc%\"}"
-    [ -n "$kc" ] && ORIG_KEYCHAINS+=("$kc")
-  done < <(security list-keychains -d user | sed 's/^[[:space:]]*//')
-  security list-keychains -d user -s "$TMP_KEYCHAIN" ${ORIG_KEYCHAINS[@]+"${ORIG_KEYCHAINS[@]}"}
-  run_with_timeout 20 sudo -n security add-trusted-cert -d -r trustRoot -k "$TMP_KEYCHAIN" "$CI_CERT"
+  CERT_SHA1="$(openssl x509 -in "$CI_CERT" -noout -fingerprint -sha1 | sed -E 's/^.*=//; s/://g')"
+  run_with_timeout 20 sudo -n security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$CI_CERT"
 fi
 
 APP=$(find "$DIR" -maxdepth 2 -type d -name "*.app" -print | awk 'NR==1{print}')

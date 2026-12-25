@@ -146,5 +146,5 @@ runs:
             raise SystemExit(f"Expected 1 macOS x64 .app.tar, found {len(tars)}")
         tar_dir = os.path.dirname(tars[0])
         subprocess.check_call(["tar", "-xf", tars[0], "-C", tar_dir])
-        subprocess.check_call(["bash", "scripts/verify-containers/verify_apple.sh", "macos", tar_dir])
+        subprocess.check_call(["bash", "scripts/verify-containers/verify_apple.sh", "macos", tar_dir], timeout=180)
         PY
