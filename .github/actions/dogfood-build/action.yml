@@ -272,16 +272,56 @@ runs:
           --verbose; then
           if [ "${{ inputs.platform }}" = "android" ]; then
             echo "==> Android build failed; dumping ring build-script artifacts for diagnosis:" >&2
-            RING_BUILD_ROOT="templates/crorust.ruxt/.cache/target/crorust/cargo/${{ inputs.rust_target }}/release/build"
+            echo "--- toolchain versions ---" >&2
+            rustc -Vv >&2 || true
+            cargo -Vv >&2 || true
+            echo "--- relevant ambient env ---" >&2
+            env | grep -E '^(AR|CC|CXX|CFLAGS|CXXFLAGS|SDKROOT|ANDROID|CARGO_|RUST)' | sort >&2 || true
+            CARGO_ROOT="templates/crorust.ruxt/.cache/target/crorust/cargo"
+            RING_BUILD_ROOT="$CARGO_ROOT/${{ inputs.rust_target }}/release/build"
+            echo "--- find ring paths under $CARGO_ROOT ---" >&2
+            if [ -d "$CARGO_ROOT" ]; then
+              find "$CARGO_ROOT" -maxdepth 5 -iname '*ring*' 2>/dev/null | sort | head -n 80 >&2 || true
+            else
+              echo "(missing $CARGO_ROOT)" >&2
+            fi
             if [ -d "$RING_BUILD_ROOT" ]; then
-              for d in "$RING_BUILD_ROOT"/ring-*; do
+              for d in "$RING_BUILD_ROOT"/ring/* "$RING_BUILD_ROOT"/ring-*; do
                 [ -d "$d" ] || continue
                 echo "--- $d ---" >&2
-                ls -la "$d" "$d/out" 2>&1 | head -n 40 >&2 || true
-                [ -f "$d/output" ] && { echo "--- $d/output ---" >&2; tail -n 60 "$d/output" >&2; }
-                [ -f "$d/stderr" ] && { echo "--- $d/stderr ---" >&2; tail -n 60 "$d/stderr" >&2; }
+                ls -la "$d" 2>&1 | head -n 30 >&2 || true
+                if [ -d "$d/out" ]; then
+                  echo "--- $d/out ---" >&2
+                  ls -la "$d/out" 2>&1 | head -n 60 >&2 || true
+                  find "$d/out" -maxdepth 2 -name '*.a' -exec ls -la {} + 2>&1 >&2 || true
+                  if command -v file >/dev/null 2>&1; then
+                    find "$d/out" -maxdepth 2 -name '*.a' -exec file {} + 2>&1 >&2 || true
+                  fi
+                fi
+                for log_file in "$d/run/output" "$d/output"; do
+                  if [ -f "$log_file" ]; then
+                    echo "--- $log_file (cargo directives) ---" >&2
+                    grep -E '^cargo:' "$log_file" 2>/dev/null | head -n 40 >&2 || true
+                    echo "--- $log_file (tail) ---" >&2
+                    tail -n 60 "$log_file" >&2 || true
+                  fi
+                done
+                for err_file in "$d/run/stderr" "$d/stderr"; do
+                  if [ -f "$err_file" ]; then
+                    echo "--- $err_file (tail) ---" >&2
+                    tail -n 60 "$err_file" >&2 || true
+                  fi
+                done
               done
+            else
+              echo "(missing $RING_BUILD_ROOT)" >&2
             fi
+            for ar_bin in "${ANDROID_HOME:-}/ndk"/*/toolchains/llvm/prebuilt/*/bin/llvm-ar; do
+              [ -x "$ar_bin" ] || continue
+              echo "--- NDK llvm-ar: $ar_bin ---" >&2
+              (command -v file >/dev/null 2>&1 && file "$ar_bin" || true) >&2
+              "$ar_bin" --version 2>&1 | head -n 5 >&2 || true
+            done
           fi
           exit 1
         fi

@@ -1759,6 +1759,14 @@ mod tests {
     }
 
     fn build_synthetic_appimage(path: &Path, signer: Option<&IdentityKeypair>) -> Result<()> {
+        build_synthetic_appimage_with_timestamp(path, signer, None)
+    }
+
+    fn build_synthetic_appimage_with_timestamp(
+        path: &Path,
+        signer: Option<&IdentityKeypair>,
+        creation_time: Option<u32>,
+    ) -> Result<()> {
         let mut bytes = crate::appimage::RUNTIME_X86_64.to_vec();
         let mut superblock = [0u8; 96];
         superblock[0..4].copy_from_slice(b"hsqs");
@@ -1768,7 +1776,7 @@ mod tests {
         bytes.extend_from_slice(&superblock);
         std::fs::write(path, &bytes)?;
         if let Some(kp) = signer {
-            sign_appimage_in_place(path, kp)?;
+            sign_appimage_with_timestamp(path, kp, creation_time)?;
         }
         Ok(())
     }
@@ -2376,22 +2384,26 @@ mod tests {
     fn test_verify_appimage_authenticity_expired_and_revoked_return_ok_untrusted() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let signer = IdentityKeypair::test_ecdsa_p256_identity();
-
-        // 1. Revoked embedded .sig_key: mathematical integrity passes, TrustStatus::Untrusted.
-        let revoked_app = tmp.path().join("revoked.AppImage");
-        build_synthetic_appimage(&revoked_app, Some(&signer))?;
-        let (sig_key_span, orig_packets) = read_sig_key_packets(&revoked_app)?;
-        let (_, pk_body, _) = decode_packet(&orig_packets)?;
         let now_u32 = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs() as u32;
-        let fp = compute_v4_fingerprint(pk_body);
-        let mut fp_sub = vec![0x04];
-        fp_sub.extend_from_slice(&fp);
+        // Use distinct creation timestamps for the two synthetic AppImages so their RFC 4880 v4
+        // fingerprints always differ, eliminating any hidden 1-second wall-clock race.
+        let revoked_ts = now_u32.saturating_sub(120);
+        let expired_ts = now_u32.saturating_sub(60);
+
+        // 1. Revoked embedded .sig_key: mathematical integrity passes, TrustStatus::Untrusted.
+        let revoked_app = tmp.path().join("revoked.AppImage");
+        build_synthetic_appimage_with_timestamp(&revoked_app, Some(&signer), Some(revoked_ts))?;
+        let (sig_key_span, orig_packets) = read_sig_key_packets(&revoked_app)?;
+        let (_, pk_body, _) = decode_packet(&orig_packets)?;
+        let rev_fp = compute_v4_fingerprint(pk_body);
+        let mut rev_fp_sub = vec![0x04];
+        rev_fp_sub.extend_from_slice(&rev_fp);
         let mut rev_hashed = Vec::new();
         rev_hashed.extend_from_slice(&encode_subpacket(2, &now_u32.to_be_bytes()));
-        rev_hashed.extend_from_slice(&encode_subpacket(33, &fp_sub));
+        rev_hashed.extend_from_slice(&encode_subpacket(33, &rev_fp_sub));
 
         let mut rev_hdr = vec![4, 0x20, PGP_ALG_ECDSA, PGP_HASH_SHA256];
         rev_hdr.extend_from_slice(&(rev_hashed.len() as u16).to_be_bytes());
@@ -2439,7 +2451,17 @@ mod tests {
 
         // 2. Cryptographically valid but expired detached signature: TrustStatus::Untrusted.
         let expired_app = tmp.path().join("expired.AppImage");
-        build_synthetic_appimage(&expired_app, Some(&signer))?;
+        build_synthetic_appimage_with_timestamp(&expired_app, Some(&signer), Some(expired_ts))?;
+        let (_, exp_key_packets) = read_sig_key_packets(&expired_app)?;
+        let (_, exp_pk_body, _) = decode_packet(&exp_key_packets)?;
+        let exp_fp = compute_v4_fingerprint(exp_pk_body);
+        assert_ne!(
+            exp_fp, rev_fp,
+            "distinct key creation timestamps must yield distinct v4 fingerprints"
+        );
+        let mut exp_fp_sub = vec![0x04];
+        exp_fp_sub.extend_from_slice(&exp_fp);
+
         let mut f = OpenOptions::new()
             .read(true)
             .write(true)
@@ -2449,40 +2471,54 @@ mod tests {
         let (sha256_hex, _) =
             crorust_common::hash_file_streaming_zeroing_ranges(&expired_app, &zero_ranges)?;
 
-        let mut exp_hashed = Vec::new();
-        exp_hashed.extend_from_slice(&encode_subpacket(2, &1000u32.to_be_bytes()));
-        exp_hashed.extend_from_slice(&encode_subpacket(3, &10u32.to_be_bytes()));
-        exp_hashed.extend_from_slice(&encode_subpacket(33, &fp_sub));
+        let write_expired_sig = |f: &mut File, fp_sub: &[u8]| -> Result<()> {
+            let mut exp_hashed = Vec::new();
+            exp_hashed.extend_from_slice(&encode_subpacket(2, &1000u32.to_be_bytes()));
+            exp_hashed.extend_from_slice(&encode_subpacket(3, &10u32.to_be_bytes()));
+            exp_hashed.extend_from_slice(&encode_subpacket(33, fp_sub));
 
-        let mut exp_hdr = vec![4u8, 0x00, PGP_ALG_ECDSA, PGP_HASH_SHA256];
-        exp_hdr.extend_from_slice(&(exp_hashed.len() as u16).to_be_bytes());
-        exp_hdr.extend_from_slice(&exp_hashed);
+            let mut exp_hdr = vec![4u8, 0x00, PGP_ALG_ECDSA, PGP_HASH_SHA256];
+            exp_hdr.extend_from_slice(&(exp_hashed.len() as u16).to_be_bytes());
+            exp_hdr.extend_from_slice(&exp_hashed);
 
-        let mut exp_hash_input = Vec::with_capacity(64 + exp_hdr.len() + 6);
-        exp_hash_input.extend_from_slice(sha256_hex.as_bytes());
-        exp_hash_input.extend_from_slice(&exp_hdr);
-        exp_hash_input.extend_from_slice(&[0x04, 0xFF]);
-        exp_hash_input.extend_from_slice(&(exp_hdr.len() as u32).to_be_bytes());
+            let mut exp_hash_input = Vec::with_capacity(64 + exp_hdr.len() + 6);
+            exp_hash_input.extend_from_slice(sha256_hex.as_bytes());
+            exp_hash_input.extend_from_slice(&exp_hdr);
+            exp_hash_input.extend_from_slice(&[0x04, 0xFF]);
+            exp_hash_input.extend_from_slice(&(exp_hdr.len() as u32).to_be_bytes());
 
-        let exp_left16 = compute_left16(PGP_HASH_SHA256, &exp_hash_input)?;
-        let exp_mpis = sign_openpgp_payload(
-            &signer,
-            PGP_ALG_ECDSA,
-            SigningKeyAlgorithm::EcdsaP256Sha256,
-            &exp_hash_input,
-        )?;
-        let mut exp_body = exp_hdr;
-        exp_body.extend_from_slice(&0u16.to_be_bytes());
-        exp_body.extend_from_slice(&exp_left16);
-        exp_body.extend_from_slice(&exp_mpis);
+            let exp_left16 = compute_left16(PGP_HASH_SHA256, &exp_hash_input)?;
+            let exp_mpis = sign_openpgp_payload(
+                &signer,
+                PGP_ALG_ECDSA,
+                SigningKeyAlgorithm::EcdsaP256Sha256,
+                &exp_hash_input,
+            )?;
+            let mut exp_body = exp_hdr;
+            exp_body.extend_from_slice(&0u16.to_be_bytes());
+            exp_body.extend_from_slice(&exp_left16);
+            exp_body.extend_from_slice(&exp_mpis);
 
-        let exp_armored = ascii_armor("PGP SIGNATURE", &encode_packet(2, &exp_body));
-        let mut sig_patch = vec![0u8; secs.sha256_sig.size as usize];
-        sig_patch[..exp_armored.len()].copy_from_slice(exp_armored.as_bytes());
-        f.seek(SeekFrom::Start(secs.sha256_sig.offset))?;
-        f.write_all(&sig_patch)?;
-        f.flush()?;
+            let exp_armored = ascii_armor("PGP SIGNATURE", &encode_packet(2, &exp_body));
+            let mut sig_patch = vec![0u8; secs.sha256_sig.size as usize];
+            sig_patch[..exp_armored.len()].copy_from_slice(exp_armored.as_bytes());
+            f.seek(SeekFrom::Start(secs.sha256_sig.offset))?;
+            f.write_all(&sig_patch)?;
+            f.flush()?;
+            Ok(())
+        };
 
+        // Regression check: a signature bearing another timestamp's fingerprint must be rejected.
+        write_expired_sig(&mut f, &rev_fp_sub)?;
+        let mismatch_err = verify_appimage_authenticity(&expired_app, &TrustPolicy::IntegrityOnly)
+            .expect_err("signature with mismatched timestamp fingerprint must fail integrity");
+        assert!(
+            mismatch_err.to_string().contains("Issuer Fingerprint"),
+            "unexpected error: {mismatch_err:#}"
+        );
+
+        // Now write the expired signature with `expired_app`'s own fingerprint.
+        write_expired_sig(&mut f, &exp_fp_sub)?;
         let exp_report = verify_appimage_authenticity(&expired_app, &TrustPolicy::IntegrityOnly)?;
         assert!(exp_report.verified_integrity);
         assert_eq!(exp_report.trust_status, TrustStatus::Untrusted);

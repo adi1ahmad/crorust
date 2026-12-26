@@ -86,6 +86,12 @@ class TestCiWorkflowHygiene(unittest.TestCase):
         ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
         self.assertNotIn("3dc140bfc76c49fbd4dd958429132e7d3746bcb086", ci)
 
+    def test_dogfood_android_ring_dump_supports_new_and_legacy_cargo_build_layouts(self):
+        action = (REPO_ROOT / ".github/actions/dogfood-build/action.yml").read_text(encoding="utf-8")
+        self.assertIn('for d in "$RING_BUILD_ROOT"/ring/* "$RING_BUILD_ROOT"/ring-*; do', action)
+        self.assertIn('"$d/run/output" "$d/output"', action)
+        self.assertIn('"$d/run/stderr" "$d/stderr"', action)
+
 
 if __name__ == "__main__":
     unittest.main()

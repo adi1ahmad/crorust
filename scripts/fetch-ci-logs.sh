@@ -202,10 +202,33 @@ echo "========================================================================"
 # Step 1: Download full console workflow log
 if [[ "${LIST_ONLY}" = false ]]; then
     if [[ "${HAS_GH}" = true ]]; then
+        RAW_LOG_OUT="${RUN_DIR}/raw-logs/full_workflow.log"
         echo "Downloading full console workflow log via gh..."
         if ! timeout "${TIMEOUT_SECS}" gh run view "${TARGET_RUN_ID}" ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} --log \
-                > "${RUN_DIR}/raw-logs/full_workflow.log"; then
-            echo "Warning: workflow log download failed or timed out after ${TIMEOUT_SECS}s." >&2
+                > "${RAW_LOG_OUT}" || [[ ! -s "${RAW_LOG_OUT}" ]]; then
+            echo "Warning: combined workflow log download failed (e.g. an abandoned job has no log); falling back to per-job log retrieval..." >&2
+            : > "${RAW_LOG_OUT}"
+            job_count=0
+            fetched_jobs=0
+            while IFS=$'\t' read -r job_id job_name job_conclusion job_started; do
+                [[ -z "${job_id}" ]] && continue
+                job_count=$(( job_count + 1 ))
+                if [[ -z "${job_started}" || "${job_started}" == "null" || "${job_conclusion}" == "skipped" ]]; then
+                    echo "  [Skip] Job ${job_id} (${job_name}): no runner log (${job_conclusion:-unstarted})" >&2
+                    continue
+                fi
+                job_tmp="${RUN_DIR}/raw-logs/.job-${job_id}.log"
+                if timeout "${TIMEOUT_SECS}" gh run view "${TARGET_RUN_ID}" ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} \
+                        --job="${job_id}" --log > "${job_tmp}" 2>/dev/null && [[ -s "${job_tmp}" ]]; then
+                    cat "${job_tmp}" >> "${RAW_LOG_OUT}"
+                    fetched_jobs=$(( fetched_jobs + 1 ))
+                else
+                    echo "  [Skip] Job ${job_id} (${job_name}): log unavailable on GitHub" >&2
+                fi
+                rm -f "${job_tmp}"
+            done < <(gh run view "${TARGET_RUN_ID}" ${GH_REPO_ARGS[@]+"${GH_REPO_ARGS[@]}"} --json jobs \
+                --jq '.jobs[] | "\(.databaseId)\t\(.name)\t\(.conclusion // "")\t\(.startedAt // "")"' 2>/dev/null || true)
+            echo "Per-job fallback retrieved logs for ${fetched_jobs}/${job_count} job(s)." >&2
         fi
     elif [[ -n "${GITHUB_TOKEN:-}" ]]; then
         echo "Note: Console workflow log download is not supported via basic REST fallback. Skipping console log."
