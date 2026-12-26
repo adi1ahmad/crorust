@@ -12,6 +12,37 @@ pub use notary::NOTARIZE_TIMEOUT;
 
 use anyhow::{Context, Result};
 use std::path::Path;
+use std::time::{Duration, Instant};
+
+pub(crate) const MAX_NOTARY_API_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+pub(crate) const MAX_SINGLE_API_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const MAX_S3_PART_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub(crate) fn remaining_timeout(deadline: Instant, cap: Duration, phase: &str) -> Result<Duration> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    anyhow::ensure!(
+        !rem.is_zero(),
+        "Apple notarization timed out before {phase}"
+    );
+    Ok(rem.min(cap))
+}
+
+pub(crate) fn read_response_text_limited(
+    resp: reqwest::blocking::Response,
+    max_bytes: usize,
+    context: &str,
+) -> Result<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    resp.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("Failed reading HTTP response body for {context}"))?;
+    anyhow::ensure!(
+        buf.len() <= max_bytes,
+        "HTTP response body for {context} exceeded {max_bytes} byte limit"
+    );
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
 
 /// Submits `outer_artifact` (`.dmg` or `.app`) to Apple Notary v2 once, then fetches
 /// and staples the CloudKit notarization ticket onto `outer_artifact` and (when
@@ -28,9 +59,10 @@ pub fn notarize_and_staple_macos_artifacts(
     );
 
     let api_key = AppleApiKeyConfig::from_json_path(api_key_path)?;
-    // Use hardened client (no short total-request cap) so large S3 uploads do not time out.
-    let client = crate::download::http::create_hardened_http_client()?;
+    // Use shared hardened client (no short total-request cap) so large S3 uploads do not time out.
+    let client = crate::core::services::BuildServices::shared_http_client()?;
 
+    let overall_deadline = Instant::now() + NOTARIZE_TIMEOUT;
     let submission_id =
         notary::submit_and_wait(&client, &api_key, outer_artifact, NOTARIZE_TIMEOUT)?;
     tracing::info!(
@@ -39,9 +71,9 @@ pub fn notarize_and_staple_macos_artifacts(
         "Apple notarization accepted; fetching CloudKit tickets for stapling"
     );
 
-    staple_artifact_from_cloudkit(&client, outer_artifact)?;
+    staple_artifact_from_cloudkit(&client, outer_artifact, overall_deadline)?;
     if let Some(app_dir) = nested_app {
-        staple_artifact_from_cloudkit(&client, app_dir)?;
+        staple_artifact_from_cloudkit(&client, app_dir, overall_deadline)?;
     }
 
     Ok(())
@@ -50,6 +82,7 @@ pub fn notarize_and_staple_macos_artifacts(
 fn staple_artifact_from_cloudkit(
     client: &reqwest::blocking::Client,
     artifact: &Path,
+    deadline: Instant,
 ) -> Result<()> {
     let ext = artifact
         .extension()
@@ -70,7 +103,7 @@ fn staple_artifact_from_cloudkit(
             artifact.display()
         )
     })?;
-    let ticket = cloudkit::fetch_cloudkit_ticket(client, &cdhash)?;
+    let ticket = cloudkit::fetch_cloudkit_ticket_until(client, &cdhash, deadline)?;
 
     if artifact.is_dir() {
         crorust_apple::staple_ticket_to_app(artifact, &ticket)?;

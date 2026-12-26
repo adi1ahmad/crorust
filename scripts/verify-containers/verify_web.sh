@@ -18,10 +18,49 @@ cleanup() {
   if [[ -n "$SRV_PID" ]]; then
     kill "$SRV_PID" 2>/dev/null || true
     wait "$SRV_PID" 2>/dev/null || true
+    SRV_PID=""
   fi
-  rm -rf "$WORK_DIR"
+  if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
+    rm -rf "$WORK_DIR"
+    WORK_DIR=""
+  fi
 }
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 trap cleanup EXIT
+
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout --kill-after=10s "${secs}s" "$@"
+    return $?
+  fi
+  python3 - "$secs" "$@" <<'PY'
+import os, signal, subprocess, sys
+
+secs = float(sys.argv[1])
+cmd = sys.argv[2:]
+proc = subprocess.Popen(cmd, start_new_session=True)
+try:
+    sys.exit(proc.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError):
+            try:
+                proc.terminate() if sig == signal.SIGTERM else proc.kill()
+            except (ProcessLookupError, PermissionError):
+                pass
+        try:
+            proc.wait(timeout=10)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+    sys.exit(124)
+PY
+}
 
 PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$DIST_DIR" >"$WORK_DIR/web_srv.log" 2>&1 &
@@ -53,7 +92,7 @@ if [[ -z "$CHROME" ]]; then
   echo "FAIL: headless Chromium/Chrome binary not found in PATH" >&2
   exit 1
 fi
-"$CHROME" --headless=new --no-sandbox --disable-dev-shm-usage \
+run_with_timeout 60 "$CHROME" --headless=new --no-sandbox --disable-dev-shm-usage \
   --enable-logging=stderr --v=1 \
   --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader --ignore-gpu-blocklist \
   --virtual-time-budget=8000 --dump-dom "http://127.0.0.1:${PORT}/index.html" >"$WORK_DIR/web_dom.html" 2>"$WORK_DIR/web_err.log"

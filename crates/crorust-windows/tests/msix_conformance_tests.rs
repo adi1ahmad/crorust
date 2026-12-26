@@ -555,6 +555,11 @@ fn test_authenticode_uses_rsa_encryption_oid_and_rejects_parent_pkcs1_arc() -> R
     let info: rasn_cms::ContentInfo = rasn::der::decode(&p7x[4..]).unwrap();
     let mut signed_data: rasn_cms::pkcs7_compat::SignedData =
         rasn::der::decode(info.content.as_bytes()).unwrap();
+    assert_eq!(
+        signed_data.version,
+        rasn::types::Integer::from(1),
+        "AppxSignature.p7x PKCS#7 SignedData.version must be 1 for Windows AppxSip.dll / MakeAppx"
+    );
     let mut signer = signed_data
         .signer_infos
         .to_vec()
@@ -1055,7 +1060,7 @@ fn test_embed_file_streams_multiblock_and_zero_byte_files() -> Result<()> {
 #[test]
 fn test_manifest_skips_empty_xml_sections() -> Result<()> {
     let manifest = WindowsPackageManifestDocument::default();
-    let xml = quick_xml::se::to_string(&manifest)?;
+    let xml = manifest.to_xml_string()?;
     assert!(
         !xml.contains("<Properties"),
         "empty Properties must be omitted: {xml}"
@@ -1389,5 +1394,329 @@ fn test_msix_zip64_eocd_tamper_detection_and_repackage_invariants() -> Result<()
         assert!(repack_loc.is_zip64);
     }
 
+    Ok(())
+}
+
+#[test]
+fn test_msix_non_empty_assets_dir_still_synthesizes_default_logos() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let assets_dir = dir.path().join("assets");
+    std::fs::create_dir_all(&assets_dir)?;
+    std::fs::write(assets_dir.join("config.json"), br#"{"mode":"test"}"#)?;
+
+    let exe_path = dir.path().join("app.exe");
+    std::fs::write(&exe_path, b"MZ\x90\x00")?;
+
+    let mut manifest = WindowsPackageManifestDocument::default();
+    manifest.identity.name = Some("Contoso.AssetsLogoTest".into());
+    manifest.identity.version = Some("1.0.0.0".into());
+    manifest.properties.display_name = Some("AssetsLogoTest".into());
+    manifest.properties.publisher_display_name = Some("Contoso".into());
+    manifest.properties.logo = Some("Assets\\StoreLogo.png".into());
+    manifest
+        .applications
+        .application
+        .push(crorust_windows::ManifestApplicationEntry {
+            id: Some("App".into()),
+            executable: Some("app.exe".into()),
+            entry_point: Some("Windows.FullTrustApplication".into()),
+            visual_elements: Some(crorust_windows::ManifestVisualElements {
+                display_name: Some("AssetsLogoTest".into()),
+                square_150x150_logo: Some("Assets\\Square150x150Logo.png".into()),
+                square_44x44_logo: Some("Assets\\Square44x44Logo.png".into()),
+                ..Default::default()
+            }),
+        });
+
+    let out_msix = dir.path().join("assets_non_empty.msix");
+    let spec = crorust_windows::UnifiedWindowsPackageSpec {
+        manifest: &manifest,
+        payload_files: &[],
+        streaming_files: &[(&exe_path, "app.exe".to_string())],
+        assets_dirs: &[assets_dir.as_path()],
+        icon_path: None,
+        icon_cache_dir: None,
+        resource_index: None,
+        target_arch: Some("x86_64"),
+        default_executable: Some("app.exe"),
+        release_mode: true,
+        signing_identity: None,
+        output_path: &out_msix,
+    };
+    let report = crorust_windows::assemble_windows_package_unified(&spec, None)?;
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.code == "WINDOWS_DEBUG_KEY_FALLBACK"),
+        "expected WINDOWS_DEBUG_KEY_FALLBACK warning"
+    );
+
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&out_msix)?)?;
+    assert!(zip.by_name("assets/config.json").is_ok());
+    assert!(zip.by_name("Assets/StoreLogo.png").is_ok());
+    assert!(zip.by_name("Assets/Square150x150Logo.png").is_ok());
+    assert!(zip.by_name("Assets/Square44x44Logo.png").is_ok());
+    Ok(())
+}
+
+#[test]
+fn test_repackage_updating_code_integrity_cat_preserves_axci() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir()?;
+    let msix_path = dir.path().join("ci_update.msix");
+
+    let mut manifest = WindowsPackageManifestDocument::default();
+    manifest.identity.name = Some("Contoso.CiUpdate".into());
+    manifest.identity.version = Some("1.0.0.0".into());
+
+    let signer = IdentityKeypair::debug_identity();
+    let spec = WindowsPackageSpec {
+        manifest: &manifest,
+        payload_files: &[crorust_windows::WindowsPayloadEntry {
+            relative_path: "app.exe".into(),
+            data: b"MZ\x90\x00".to_vec(),
+        }],
+        resource_index: None,
+        signing_identity: signer,
+        output_path: &msix_path,
+    };
+    assemble_windows_package(&spec)?;
+
+    let new_ci_cat = dir.path().join("CodeIntegrity.cat");
+    let new_ci_bytes = b"MOCK-CODE-INTEGRITY-CATALOG-V2";
+    std::fs::write(&new_ci_cat, new_ci_bytes)?;
+
+    let repack_spec = crorust_windows::WindowsRepackageSpec {
+        msix_path: &msix_path,
+        updated_binaries: &[(&new_ci_cat, "AppxMetadata/CodeIntegrity.cat".to_string())],
+        signing_identity: Some(signer),
+        compress: true,
+    };
+    let desc = crorust_windows::repackage_windows_binaries(&repack_spec, None)?;
+    assert!(!desc.sha256.is_empty());
+    assert!(desc.file_size_bytes > 0);
+
+    let digests = crorust_windows::verify_msix_integrity(&msix_path)?;
+    assert_eq!(
+        digests.axci.as_deref(),
+        Some(Sha256::digest(new_ci_bytes).as_slice())
+    );
+
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(&msix_path)?)?;
+    let mut bm_xml = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("AppxBlockMap.xml")?, &mut bm_xml)?;
+    assert!(
+        !bm_xml.to_ascii_lowercase().contains("codeintegrity.cat"),
+        "CodeIntegrity.cat must NOT appear in AppxBlockMap.xml: {bm_xml}"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_msix_directory_and_assets_walk_handles_dag_symlinks_and_rejects_escape() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+
+    // Valid tree with internal file symlink + DAG directory symlinks (two aliases to `shared`).
+    let valid_root = dir.path().join("valid_tree");
+    std::fs::create_dir_all(valid_root.join("shared"))?;
+    std::fs::write(valid_root.join("shared/data.txt"), b"shared-payload")?;
+    std::fs::write(valid_root.join("real.txt"), b"real-payload")?;
+    std::os::unix::fs::symlink(
+        std::path::Path::new("real.txt"),
+        valid_root.join("link_real.txt"),
+    )?;
+    std::os::unix::fs::symlink(std::path::Path::new("shared"), valid_root.join("alias_1"))?;
+    std::os::unix::fs::symlink(std::path::Path::new("shared"), valid_root.join("alias_2"))?;
+
+    // 1. embed_directory accepts internal file + DAG directory symlinks.
+    let embed_msix = dir.path().join("embed_ok.msix");
+    let mut pkg = WindowsPackageContainer::new(
+        embed_msix.clone(),
+        WindowsPackageManifestDocument::default(),
+        true,
+    )?;
+    pkg.embed_directory(
+        &valid_root,
+        std::path::Path::new("Data"),
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    pkg.finalize_package(None)?;
+    crorust_windows::verify_msix_integrity(&embed_msix)?;
+
+    let mut zip = ZipArchive::new(std::fs::File::open(&embed_msix)?)?;
+    for expected in [
+        "Data/alias_1/data.txt",
+        "Data/alias_2/data.txt",
+        "Data/link_real.txt",
+        "Data/real.txt",
+        "Data/shared/data.txt",
+    ] {
+        assert!(
+            zip.by_name(expected).is_ok(),
+            "expected entry `{expected}` in embed_directory MSIX"
+        );
+    }
+
+    // 2. add_assets_dir accepts internal file + DAG directory symlinks.
+    let assets_msix = dir.path().join("assets_ok.msix");
+    let mut pkg2 = WindowsPackageContainer::new(
+        assets_msix.clone(),
+        WindowsPackageManifestDocument::default(),
+        true,
+    )?;
+    pkg2.add_assets_dir(&valid_root, std::path::Path::new("Assets"))?;
+    pkg2.finalize_package(None)?;
+    crorust_windows::verify_msix_integrity(&assets_msix)?;
+
+    let mut zip2 = ZipArchive::new(std::fs::File::open(&assets_msix)?)?;
+    for expected in [
+        "Assets/alias_1/data.txt",
+        "Assets/alias_2/data.txt",
+        "Assets/link_real.txt",
+        "Assets/real.txt",
+        "Assets/shared/data.txt",
+    ] {
+        assert!(
+            zip2.by_name(expected).is_ok(),
+            "expected entry `{expected}` in add_assets_dir MSIX"
+        );
+    }
+
+    // 3. Escaping `..` symlink outside root must fail closed in both embed_directory & add_assets_dir.
+    let outside_secret = dir.path().join("secret.txt");
+    std::fs::write(&outside_secret, b"top-secret")?;
+    let esc_root = dir.path().join("esc_tree");
+    std::fs::create_dir_all(&esc_root)?;
+    std::os::unix::fs::symlink(
+        std::path::Path::new("../secret.txt"),
+        esc_root.join("escape.txt"),
+    )?;
+
+    let mut esc_pkg1 = WindowsPackageContainer::new(
+        dir.path().join("esc_embed.msix"),
+        WindowsPackageManifestDocument::default(),
+        true,
+    )?;
+    let err1 = esc_pkg1
+        .embed_directory(
+            &esc_root,
+            std::path::Path::new("Data"),
+            crorust_common::ArchiveEntryOptions::Compressed,
+        )
+        .expect_err("embed_directory must reject escaping symlink");
+    assert!(
+        format!("{err1:#}").contains("outside root"),
+        "expected 'outside root' error, got: {err1:#}"
+    );
+
+    let mut esc_pkg2 = WindowsPackageContainer::new(
+        dir.path().join("esc_assets.msix"),
+        WindowsPackageManifestDocument::default(),
+        true,
+    )?;
+    let err2 = esc_pkg2
+        .add_assets_dir(&esc_root, std::path::Path::new("Assets"))
+        .expect_err("add_assets_dir must reject escaping symlink");
+    assert!(
+        format!("{err2:#}").contains("outside root"),
+        "expected 'outside root' error, got: {err2:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_windows_dn_serialnumber_and_build_time_rdn_matching() -> Result<()> {
+    use rasn::prelude::*;
+    use rasn_pkix::{AttributeTypeAndValue, Name, RelativeDistinguishedName};
+
+    // 1. format_windows_x500_dn maps OID 2.5.4.5 -> SERIALNUMBER.
+    let make_rdn = |oid: &[u32], val: &str| -> RelativeDistinguishedName {
+        let oid_obj = ObjectIdentifier::from(Oid::new(oid).expect("valid OID"));
+        let val_der = rasn::der::encode(&rasn::types::Utf8String::from(val)).expect("encode utf8");
+        let atv = AttributeTypeAndValue {
+            r#type: oid_obj,
+            value: Any::new(val_der),
+        };
+        let mut set = rasn::types::SetOf::new();
+        set.insert(atv);
+        RelativeDistinguishedName::from(set)
+    };
+    let name = Name::RdnSequence(vec![
+        make_rdn(&[2, 5, 4, 6], "US"),
+        make_rdn(&[2, 5, 4, 5], "12345678"),
+        make_rdn(&[2, 5, 4, 3], "Contoso EV"),
+    ]);
+    assert_eq!(
+        crorust_windows::format_windows_x500_dn(&name),
+        "CN=Contoso EV, SERIALNUMBER=12345678, C=US"
+    );
+
+    // 2. Build-time publisher validation accepts semantically equivalent formatting (e.g. tight commas)
+    //    and rejects reversed RDN order.
+    let dir = tempfile::tempdir()?;
+    let mut ok_manifest = WindowsPackageManifestDocument::default();
+    ok_manifest.identity.name = Some("Contoso.RdnOk".into());
+    ok_manifest.identity.version = Some("1.0.0.0".into());
+    ok_manifest.identity.publisher =
+        Some("CN=CroRust Debug Certificate,O=CroRust Development,C=US".into());
+    let ok_path = dir.path().join("rdn_ok.msix");
+    let mut ok_pkg = WindowsPackageContainer::new(ok_path.clone(), ok_manifest, true)?;
+    ok_pkg.add_data(
+        std::path::Path::new("app.exe"),
+        b"MZ",
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    ok_pkg.finalize_package(None)?;
+    crorust_windows::verify_msix_integrity(&ok_path)?;
+
+    let mut rev_manifest = WindowsPackageManifestDocument::default();
+    rev_manifest.identity.name = Some("Contoso.RdnRev".into());
+    rev_manifest.identity.version = Some("1.0.0.0".into());
+    rev_manifest.identity.publisher =
+        Some("C=US, O=CroRust Development, CN=CroRust Debug Certificate".into());
+    let mut rev_pkg =
+        WindowsPackageContainer::new(dir.path().join("rdn_rev.msix"), rev_manifest, true)?;
+    rev_pkg.add_data(
+        std::path::Path::new("app.exe"),
+        b"MZ",
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    let err = rev_pkg
+        .finalize_package(None)
+        .expect_err("reversed RDN publisher must be rejected at build time");
+    assert!(err.to_string().contains("0x80073CF0"), "got: {err}");
+    Ok(())
+}
+
+#[test]
+fn test_manifest_arch_aliases_and_opc_extensionless_override_preservation() -> Result<()> {
+    // 1. normalize_for_target normalizes x86_64 -> x64 and aarch64 -> arm64 even when already Some.
+    let mut doc = WindowsPackageManifestDocument::default();
+    doc.identity.processor_architecture = Some("x86_64".into());
+    doc.normalize_for_target("x64", "app.exe")?;
+    assert_eq!(doc.identity.processor_architecture.as_deref(), Some("x64"));
+
+    doc.identity.processor_architecture = Some("aarch64".into());
+    doc.normalize_for_target("arm64", "app.exe")?;
+    assert_eq!(
+        doc.identity.processor_architecture.as_deref(),
+        Some("arm64")
+    );
+
+    // 2. Custom <Override> MIME type on an extensionless file survives register_path and repackage_binaries.
+    let mut builder = crorust_windows::OpcContentTypesBuilder::new();
+    builder.register_override("/Assets/LICENSE", "text/plain");
+    builder.register_path(std::path::Path::new("Assets/LICENSE"));
+    let ct_manifest = builder.finish();
+    assert!(
+        ct_manifest
+            .overrides
+            .iter()
+            .any(|o| o.part_name == "/Assets/LICENSE" && o.content_type == "text/plain"),
+        "register_path must preserve existing custom <Override> on extensionless files: {:?}",
+        ct_manifest.overrides
+    );
     Ok(())
 }

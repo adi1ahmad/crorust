@@ -7,7 +7,7 @@ To compile C/C++ or Rust code targeting another operating system, the compiler r
 1. **Host-Executable Tools**: Compilers, linkers, and code generators that run on *your current workstation* (e.g., LLVM `clang`, Android `kotlinc`, Adoptium JDK 17, `d8`).
 2. **Target Platform Sysroots**: Header files (`.h`) and binary link libraries (`.so`, `.dylib`, `.lib`, `.a`) that define the Application Binary Interface (ABI) of the *target machine* (e.g., Android Bionic libc, Windows SDK UCRT headers, Apple Frameworks).
 
-Traditional workflows require installing massive host suites (Xcode on macOS, Visual Studio on Windows, Android Studio on Linux) just to obtain these header files and libraries. `crorust` decouples these assets, downloading and staging minimal release archives directly into a project-local or global cache.
+Traditional workflows require installing massive host suites (Xcode on macOS, Visual Studio on Windows, Android Studio on Linux) just to obtain these header files and libraries. `crorust` decouples these assets, downloading and staging minimal release archives directly into the global (default) or project-local cache.
 
 ---
 
@@ -104,7 +104,7 @@ mirror_url = "https://artifactory.internal.corp/crorust-mirrors"
 offline = true
 ```
 
-When `offline = true` is enabled, `crorust` will never initiate an HTTP request. If any required SDK is missing from `.cache/crorust/`, it halts with an explicit error detailing the missing files and explaining how to pre-stage them.
+When `offline = true` is enabled, `crorust` will never initiate an HTTP request. If any required SDK is missing from the active cache directory, it halts with an explicit error detailing the missing files and explaining how to pre-stage them.
 
 ---
 
@@ -112,6 +112,19 @@ When `offline = true` is enabled, `crorust` will never initiate an HTTP request.
 
 On standard Linux distributions (Ubuntu, Fedora, Arch), dynamic executables expect the ELF interpreter at `/lib64/ld-linux-x86-64.so.2`. On NixOS, no `/lib64` directory exists; all libraries and interpreters reside in hash-indexed paths under `/nix/store/`.
 
-When `crorust` runs hermetic binaries (like Adoptium JDK 17 or Android NDK Clang) on NixOS, standard execution would immediately fail with `No such file or directory`. `crorust` automatically detects `/nix/store` environments and:
-1. Locates the active Nix dynamic linker.
-2. Uses `patchelf` or wraps execution with the system loader to ensure hermetic tools execute transparently without system containerization.
+When `crorust` runs hermetic dynamically-linked binaries (like Adoptium JDK 17 or Android NDK Clang) on NixOS, standard execution would fail with `No such file or directory` unless a dynamic linker stub is configured. `crorust` detects `/nix/store`, `NIX_LD`, and `IN_NIX_SHELL` environments and surfaces actionable NixOS guidance (`programs.nix-ld.enable = true;` or `flake.nix` `nix-ld` configuration) when dynamic execution fails.
+
+---
+
+## 6. Cross-Compilation Driver & Flag Routing
+
+### Windows MSVC Cross-Compilation (`clang-cl` vs GNU `clang` & `bindgen`)
+When cross-compiling for `windows-msvc` targets (such as `aarch64-pc-windows-msvc` or `x86_64-pc-windows-msvc`) from Linux or macOS, `crorust` configures `clang-cl` as `CC_<triple>`/`CXX_<triple>`. However, some C/assembly build scripts (such as `ring`) invoke GNU-driver `clang` directly while inheriting `CFLAGS_<triple>`, and `bindgen` invokes `libclang` (also GNU-driver) with `BINDGEN_EXTRA_CLANG_ARGS_<triple>`.
+
+To prevent GNU-driver `clang` from failing on MSVC-only flags:
+- **`CL` environment variable**: Receives `clang-cl`-only flags (`-imsvc<dir>` and `-vfsoverlay <yaml>`). `clang-cl` reads `CL` natively, while GNU `clang` ignores it.
+- **`CFLAGS_<triple>` / `CXXFLAGS_<triple>`**: Carries only driver-neutral flags (such as `-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH=1`).
+- **`BINDGEN_EXTRA_CLANG_ARGS_<triple>`**: Receives GNU-driver `-isystem <dir>` and `-ivfsoverlay <yaml>`.
+
+### Linux Musl (`x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`)
+`attach_linux_musl_toolchain` drives LLVM directly for Musl targets (`CC=clang`, `CXX=clang++`, `AR=llvm-ar`, `LINKER=clang` with `-fuse-ld=lld`, and `--target=<triple>`) rather than expecting a host `<arch>-linux-musl-gcc` cross-compiler. When no explicit musl sysroot is provided on Linux hosts, it automatically attaches `/usr/include/<arch>-linux-musl` (provided by `musl-tools`) via `-isystem`.

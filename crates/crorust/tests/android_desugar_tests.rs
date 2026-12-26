@@ -54,9 +54,69 @@ fn test_r8_catalog_contains_modern_compiler() {
 }
 
 #[test]
-fn test_desugar_configuration_contains_conversion_classes() {
-    let config = ToolCatalog::get_desugar_jdk_libs_config("2.1.4")
+fn test_desugar_configuration_contains_conversion_classes() -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::borrow::Cow;
+    use std::io::Write;
+
+    let tmp = tempfile::tempdir()?;
+    let downloads_dir = tmp.path().join("download");
+    std::fs::create_dir_all(&downloads_dir)?;
+
+    let mut config = ToolCatalog::get_desugar_jdk_libs_config("2.1.4")
         .expect("desugar_jdk_libs_configuration 2.1.4 must exist");
-    assert_eq!(config.version, "2.1.4");
-    assert_eq!(config.name, "desugar_jdk_libs_configuration");
+    let jar_path = downloads_dir.join(config.archive_filename());
+
+    {
+        let file = std::fs::File::create(&jar_path)?;
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default();
+
+        zip.start_file("META-INF/desugar/d8/desugar.json", opts)?;
+        zip.write_all(br#"{"configuration_format_version":100}"#)?;
+
+        zip.start_file("j$/time/TimeConversions.class", opts)?;
+        zip.write_all(b"\xCA\xFE\xBA\xBE\x00\x00\x00\x3D")?;
+
+        zip.finish()?;
+    }
+
+    let jar_bytes = std::fs::read(&jar_path)?;
+    let sha_hex = hex::encode(Sha256::digest(&jar_bytes));
+    config.sha256 = Cow::Owned(sha_hex);
+
+    let mgr = crorust::toolchain::ToolManager::with_cache_dir(
+        tmp.path().to_path_buf(),
+        "x86_64-unknown-linux-gnu",
+        None,
+        true,
+    )?;
+    let extracted_dir = mgr.ensure_tool(&config)?;
+
+    let desugar_json_path = extracted_dir
+        .join("META-INF")
+        .join("desugar")
+        .join("d8")
+        .join("desugar.json");
+    assert!(
+        desugar_json_path.is_file(),
+        "desugar.json must be extracted"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&desugar_json_path)?,
+        r#"{"configuration_format_version":100}"#
+    );
+
+    let conv_class_path = extracted_dir
+        .join("j$")
+        .join("time")
+        .join("TimeConversions.class");
+    assert!(
+        conv_class_path.is_file(),
+        "j$/time/TimeConversions.class must be extracted"
+    );
+    let class_bytes = std::fs::read(&conv_class_path)?;
+    assert!(class_bytes.starts_with(b"\xCA\xFE\xBA\xBE"));
+
+    Ok(())
 }

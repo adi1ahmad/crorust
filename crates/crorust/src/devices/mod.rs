@@ -10,6 +10,7 @@ pub mod adb;
 pub mod apple;
 pub mod host;
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use adb::{AdbDeviceEntry, AndroidDebugBridgeController};
 pub use apple::AppleSimulator;
 
@@ -87,6 +88,10 @@ impl std::fmt::Display for TargetDevice {
 }
 
 impl TargetDevice {
+    pub(crate) fn backend(&self) -> &DeviceBackend {
+        &self.backend
+    }
+
     fn default_cache_roots() -> Vec<PathBuf> {
         let project_root = crate::commands::cache::detect_project_root(None);
         ordered_cache_roots(None, project_root.as_deref(), None)
@@ -413,22 +418,26 @@ impl TargetDevice {
                 }
 
                 let all_targets = Self::discover_with_report_in(cache_roots)?.devices;
-                if let Some(found) = all_targets.into_iter().find(|d| d.id == trimmed) {
+                if let Some(found) = all_targets.iter().find(|d| d.id == trimmed).cloned() {
                     return Ok(found);
                 }
 
-                if let Ok(adb) = AndroidDebugBridgeController::locate_or_provision_in(
-                    cache_roots,
-                    provision_root,
-                    offline,
-                ) {
-                    return Ok(Self {
-                        id: trimmed.to_string(),
-                        backend: DeviceBackend::Android(adb),
-                    });
+                if all_targets.is_empty() {
+                    bail!(
+                        "Could not resolve device target '{trimmed}'. No devices discovered. \
+                         Pass an explicit protocol prefix (e.g. `android:{trimmed}`) to target a specific serial."
+                    );
+                } else {
+                    let available = all_targets
+                        .iter()
+                        .map(|d| d.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    bail!(
+                        "Could not resolve device target '{trimmed}'. Discovered devices: [{available}]. \
+                         Pass an explicit protocol prefix (e.g. `android:{trimmed}`) to target a specific serial."
+                    );
                 }
-
-                bail!("Could not resolve device target '{trimmed}'")
             }
         }
     }
@@ -550,16 +559,21 @@ impl TargetDevice {
         match &self.backend {
             DeviceBackend::Android(adb) => {
                 if let Some(server) = lldb_server {
-                    adb.lldb(&self.id, executable, server)
+                    let output = env.output_path();
+                    let apk_path = output
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("apk"))
+                        .then_some(output.as_path())
+                        .filter(|p| p.is_file());
+                    adb.lldb_with_apk(&self.id, executable, server, apk_path)
                 } else {
                     bail!("lldb-server binary path required for remote Android debugging");
                 }
             }
             DeviceBackend::Host(h) => h.lldb(executable),
             DeviceBackend::Apple(apple) => apple.lldb(env, &self.id, executable),
-            DeviceBackend::Simulator(_) => {
-                bail!("LLDB debugging on iOS simulator is not currently supported")
-            }
+            DeviceBackend::Simulator(sim) => sim.lldb(executable),
         }
     }
 

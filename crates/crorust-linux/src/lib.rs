@@ -1,5 +1,7 @@
 //! # crorust-linux: Pure-Rust Linux AppDir & Type 2 AppImage Bundler
 //!
+//! Part of [crorust](https://crorust.com) · [crates.io](https://crates.io/crates/crorust-linux) · [GitHub](https://github.com/adi1ahmad/crorust)
+//!
 //! Assembles Linux AppDir structures, creates SquashFS v4 filesystems using `backhand`,
 //! and builds self-executing Type 2 AppImages without requiring Linux host tools or root.
 //!
@@ -25,10 +27,12 @@
 //!
 //! ## Core Modules
 //! - [`appimage`]: Pure-Rust AppDir assembly, SquashFS packaging, and runtime stub integration.
-//! - [`portable`]: Portable Linux binary packaging.
 //! - [`manual`]: In-depth architectural guide for pure-Rust Linux AppImage packaging.
 //!
 //! Official Website: [crorust.com](https://crorust.com)
+
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 pub mod appimage;
 pub mod manual {
@@ -37,12 +41,14 @@ pub mod manual {
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 mod readme_doctests {}
-pub mod portable;
 
 pub use appimage::{
-    assemble_linux_package, verify_appimage_signature, AppImageContainerBuilder, AppImageOptions,
-    LinuxPackageSpec, PackageOutputDescriptor, SquashfsBackend, SquashfsCompression,
-    RUNTIME_AARCH64, RUNTIME_X86_64,
+    appimage_has_embedded_signature, assemble_linux_package, assemble_linux_package_with_options,
+    verify_appimage_authenticity, verify_appimage_authenticity_reader, verify_appimage_integrity,
+    verify_appimage_integrity_reader, verify_appimage_signature, AppImageContainerBuilder,
+    AppImageOptions, LinuxPackageOptions, LinuxPackageSpec, PackageOutputDescriptor,
+    SquashfsBackend, SquashfsCompression, VerifiedAppImageSignature, RUNTIME_AARCH64,
+    RUNTIME_X86_64,
 };
 
 #[cfg(test)]
@@ -80,6 +86,7 @@ mod tests {
         let options = AppImageOptions {
             backend: SquashfsBackend::from_str("pure-rust")?,
             compression: SquashfsCompression::from_str("gzip")?,
+            ..Default::default()
         };
 
         app.build_with_options(&out, None, &options)?;
@@ -141,6 +148,7 @@ mod tests {
             &AppImageOptions {
                 backend: SquashfsBackend::PureRust,
                 compression: SquashfsCompression::Gzip,
+                ..Default::default()
             },
         )?;
         let arm_bytes = std::fs::read(&arm_out)?;
@@ -163,6 +171,7 @@ mod tests {
                 &AppImageOptions {
                     backend: SquashfsBackend::PureRust,
                     compression: SquashfsCompression::Xz,
+                    ..Default::default()
                 },
             )
             .expect_err("Pure-Rust backend must reject Xz with helpful guidance")
@@ -212,6 +221,35 @@ mod tests {
     }
 
     #[test]
+    fn test_embedded_runtimes_match_crate_version_and_strip_local_paths() {
+        let expected = concat!(
+            "CroRust Clean-Room AppImage Runtime v",
+            env!("CARGO_PKG_VERSION")
+        )
+        .as_bytes();
+        for (name, stub) in [
+            ("runtime-x86_64", RUNTIME_X86_64),
+            ("runtime-aarch64", RUNTIME_AARCH64),
+        ] {
+            assert!(
+                stub.windows(expected.len()).any(|w| w == expected),
+                "{name} does not contain expected version banner `{}` — rerun scripts/build-appimage-runtimes.sh",
+                String::from_utf8_lossy(expected)
+            );
+            assert!(
+                !stub.windows(b"/home/".len()).any(|w| w == b"/home/"),
+                "{name} embeds a machine-local /home/ path"
+            );
+            assert!(
+                !stub
+                    .windows(b"/.cargo/registry/".len())
+                    .any(|w| w == b"/.cargo/registry/"),
+                "{name} embeds a machine-local /.cargo/registry/ path"
+            );
+        }
+    }
+
+    #[test]
     fn test_mksquashfs_xz_rejected_for_gzip_stub() -> Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let app = AppImageContainerBuilder::new(
@@ -229,6 +267,7 @@ mod tests {
             &AppImageOptions {
                 backend: SquashfsBackend::System,
                 compression: SquashfsCompression::Xz,
+                ..Default::default()
             },
         );
         assert!(
@@ -267,6 +306,7 @@ mod tests {
             options: Some(AppImageOptions {
                 backend: SquashfsBackend::PureRust,
                 compression: SquashfsCompression::Gzip,
+                ..Default::default()
             }),
             signing_identity: None,
         };
@@ -349,6 +389,7 @@ mod tests {
             &AppImageOptions {
                 backend: SquashfsBackend::PureRust,
                 compression: SquashfsCompression::Gzip,
+                ..Default::default()
             },
         )?;
 

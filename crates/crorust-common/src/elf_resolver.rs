@@ -227,6 +227,10 @@ fn parse_elf_stream<R: Read + Seek>(
     let phentsize = usize::from(decode_u16(&ph_counts[0..2], le));
     let phnum = usize::from(decode_u16(&ph_counts[2..4], le));
 
+    if phnum == 0 {
+        return Ok(HashSet::new());
+    }
+
     anyhow::ensure!(
         phentsize >= class.min_phentsize(),
         "Invalid ELF program header entry size {} (minimum {})",
@@ -290,7 +294,9 @@ fn parse_elf_stream<R: Read + Seek>(
         }
     }
 
-    let (dyn_offset, dyn_filesz) = dynamic_segment.context("No PT_DYNAMIC segment found in ELF")?;
+    let Some((dyn_offset, dyn_filesz)) = dynamic_segment else {
+        return Ok(HashSet::new());
+    };
     let dyn_end = dyn_offset
         .checked_add(dyn_filesz)
         .context("PT_DYNAMIC offset + filesz overflow")?;
@@ -303,6 +309,7 @@ fn parse_elf_stream<R: Read + Seek>(
     let mut strtab_vaddr: Option<u64> = None;
     let mut strtab_size: Option<u64> = None;
     let mut needed_offsets: Vec<u64> = Vec::new();
+    let mut seen_offsets: HashSet<u64> = HashSet::new();
     let max_entries = (dyn_filesz / class.dyn_entry_size()).min(MAX_DYN_ENTRIES);
 
     for _ in 0..max_entries {
@@ -324,11 +331,19 @@ fn parse_elf_stream<R: Read + Seek>(
 
         match d_tag {
             0 => break, // DT_NULL
-            1 => needed_offsets.push(d_val),
+            1 => {
+                if seen_offsets.insert(d_val) {
+                    needed_offsets.push(d_val);
+                }
+            }
             5 => strtab_vaddr = Some(d_val),
             10 => strtab_size = Some(d_val),
             _ => {}
         }
+    }
+
+    if needed_offsets.is_empty() {
+        return Ok(HashSet::new());
     }
 
     let strtab_address = strtab_vaddr.context("Missing DT_STRTAB in ELF dynamic section")?;
@@ -391,26 +406,22 @@ fn parse_elf_stream<R: Read + Seek>(
             .unwrap_or(usize::MAX)
             .min(MAX_SONAME_BYTES + 1);
 
-        let mut name_buf = Vec::new();
-        let mut found_nul = false;
-        let mut byte = [0u8; 1];
-        for _ in 0..read_cap {
-            reader.read_exact(&mut byte)?;
-            if byte[0] == 0 {
-                found_nul = true;
-                break;
-            }
-            if name_buf.len() >= MAX_SONAME_BYTES {
-                bail!("ELF DT_NEEDED library name exceeded {MAX_SONAME_BYTES} bytes without NUL terminator");
-            }
-            name_buf.push(byte[0]);
-        }
+        let mut buf = [0u8; MAX_SONAME_BYTES + 1];
+        reader.read_exact(&mut buf[..read_cap])?;
+        let nul_pos = buf[..read_cap]
+            .iter()
+            .position(|&b| b == 0)
+            .with_context(|| {
+                format!(
+                    "ELF DT_NEEDED library name at offset {string_off} exceeded {MAX_SONAME_BYTES} bytes or missed NUL terminator"
+                )
+            })?;
         anyhow::ensure!(
-            found_nul,
-            "ELF DT_NEEDED library name at offset {string_off} is missing NUL terminator within DT_STRTAB bounds"
+            nul_pos <= MAX_SONAME_BYTES,
+            "ELF DT_NEEDED library name exceeded {MAX_SONAME_BYTES} bytes"
         );
-        let soname_str =
-            String::from_utf8(name_buf).context("ELF DT_NEEDED library name is not valid UTF-8")?;
+        let soname_str = String::from_utf8(buf[..nul_pos].to_vec())
+            .context("ELF DT_NEEDED library name is not valid UTF-8")?;
         sonames.insert(soname_str);
     }
 
@@ -419,7 +430,8 @@ fn parse_elf_stream<R: Read + Seek>(
 
 pub fn scan_directory_for_libraries(directory: &Path) -> Result<HashSet<OsString>> {
     let mut library_names = HashSet::new();
-    let dir_reader = std::fs::read_dir(directory)?;
+    let dir_reader = std::fs::read_dir(directory)
+        .with_context(|| format!("Failed reading library directory `{}`", directory.display()))?;
 
     for entry in dir_reader {
         let item = entry?;
@@ -536,5 +548,17 @@ mod tests {
         elf[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
         elf[54..56].copy_from_slice(&56u16.to_le_bytes());
         assert!(read_elf_dt_needed_stream(Cursor::new(&elf)).is_err());
+    }
+
+    #[test]
+    fn static_et_exec_elf_with_zero_phnum_returns_empty_needed() {
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // 64-bit
+        elf[5] = 1; // little-endian
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+                                                          // e_phentsize = 0, e_phnum = 0
+        let needed = read_elf_dt_needed_direct(&elf).expect("static ELF with phnum=0 must succeed");
+        assert!(needed.is_empty());
     }
 }

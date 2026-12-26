@@ -1,6 +1,6 @@
 [package]
 name = "crorust-common"
-description = "Core shared primitives for CroRust: page-aligned ZIP streaming, fast streaming SHA-256 digests, and parallel raster resizers."
+description = "Shared packaging primitives for crorust: page-aligned ZIP streaming, streaming SHA-256, CMS/X.509/TSA verification, and parallel image resizing."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,39 +17,53 @@ categories = ["development-tools::build-utils"]
 all-features = true
 rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 
+[lints]
+workspace = true
+
 [features]
 default = ["archive", "crypto", "imaging", "elf", "lock"]
-archive = ["dep:zip", "dep:walkdir", "lock"]
+archive = ["dep:zip", "dep:walkdir"]
 tar = ["archive", "dep:tar"]
 lock = ["dep:fd-lock"]
-crypto = ["dep:ring", "dep:p384", "dep:pem", "dep:rasn", "dep:rasn-pkix", "dep:rasn-cms", "dep:zeroize"]
+crypto = ["dep:ring", "dep:p384", "dep:pem-rfc7468", "dep:rasn", "dep:rasn-pkix", "dep:rasn-cms", "dep:zeroize", "dep:serde"]
 imaging = ["dep:image", "dep:rayon"]
 elf = []
 
 [dependencies]
 anyhow.workspace = true
+crorust-path-policy.workspace = true
 dunce.workspace = true
+getrandom.workspace = true
 hex.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 tracing.workspace = true
 
 # Feature-gated optional dependencies
 fd-lock = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 p384 = { workspace = true, optional = true }
-pem = { workspace = true, optional = true }
+pem-rfc7468 = { workspace = true, optional = true }
 rasn = { workspace = true, optional = true }
 rasn-cms = { workspace = true, optional = true }
 rasn-pkix = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
 walkdir = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 zip = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
-tempfile.workspace = true
+proptest.workspace = true
+
+[[test]]
+name = "path_policy_proptests"
+required-features = ["archive"]
 
 [[test]]
 name = "boundary_alignment_tests"

@@ -25,6 +25,7 @@ pub const CSSLOT_CODEDIRECTORY: u32 = 0x0000_0000;
 pub const CSSLOT_INFOSLOT: u32 = 0x0000_0001;
 pub const CSSLOT_REQUIREMENTS: u32 = 0x0000_0002;
 pub const CSSLOT_RESOURCEDIR: u32 = 0x0000_0003;
+pub const CSSLOT_APPLICATION: u32 = 0x0000_0004;
 pub const CSSLOT_ENTITLEMENTS: u32 = 0x0000_0005;
 pub const CSSLOT_REPSPECIFIC: u32 = 0x0000_0006;
 pub const CSSLOT_DER_ENTITLEMENTS: u32 = 0x0000_0007;
@@ -98,6 +99,15 @@ pub fn encode_superblob(mut entries: Vec<(u32, Vec<u8>)>) -> Result<Vec<u8>> {
 
 /// Parses a `CS_SuperBlob` (`0xfade0cc0`) into `(slot, sub_blob_bytes)` pairs.
 pub fn parse_superblob(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
+    parse_superblob_inner(bytes, false)
+}
+
+/// Parses a `CS_SuperBlob` (`0xfade0cc0`) and rejects any trailing bytes after `total_len`.
+pub fn parse_superblob_exact(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
+    parse_superblob_inner(bytes, true)
+}
+
+fn parse_superblob_inner(bytes: &[u8], require_exact_len: bool) -> Result<Vec<(u32, Vec<u8>)>> {
     anyhow::ensure!(bytes.len() >= 12, "CS_SuperBlob is shorter than 12 bytes");
     let magic = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
     anyhow::ensure!(
@@ -110,6 +120,13 @@ pub fn parse_superblob(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
         "CS_SuperBlob length {total_len} out of bounds (buffer len {})",
         bytes.len()
     );
+    if require_exact_len {
+        anyhow::ensure!(
+            total_len == bytes.len(),
+            "CS_SuperBlob length {total_len} does not match container size {} (trailing unauthenticated bytes)",
+            bytes.len()
+        );
+    }
     let count = u32::from_be_bytes(bytes[8..12].try_into().unwrap()) as usize;
     let index_end = 12usize
         .checked_add(
@@ -123,22 +140,56 @@ pub fn parse_superblob(bytes: &[u8]) -> Result<Vec<(u32, Vec<u8>)>> {
         "CS_SuperBlob index ({index_end} bytes) exceeds total length {total_len}"
     );
 
-    let mut entries = Vec::with_capacity(count);
+    let mut raw_entries = Vec::with_capacity(count);
+    let mut spans = Vec::with_capacity(count);
+    let mut seen_slots = std::collections::HashSet::with_capacity(count);
     for i in 0..count {
         let pos = 12 + i * 8;
         let slot = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        anyhow::ensure!(
+            seen_slots.insert(slot),
+            "CS_SuperBlob contains duplicate slot 0x{slot:08x}"
+        );
         let off = u32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
         anyhow::ensure!(
-            off + 8 <= total_len,
+            off >= index_end,
+            "CS_SuperBlob entry {i} offset {off} overlaps index table (end {index_end})"
+        );
+        let hdr_end = off
+            .checked_add(8)
+            .context("CS_SuperBlob entry header offset overflow")?;
+        anyhow::ensure!(
+            hdr_end <= total_len,
             "CS_SuperBlob entry {i} header at offset {off} out of bounds"
         );
         let blob_len = u32::from_be_bytes(bytes[off + 4..off + 8].try_into().unwrap()) as usize;
+        let blob_end = off
+            .checked_add(blob_len)
+            .context("CS_SuperBlob entry length overflow")?;
         anyhow::ensure!(
-            blob_len >= 8 && off + blob_len <= total_len,
+            blob_len >= 8 && blob_end <= total_len,
             "CS_SuperBlob entry {i} length {blob_len} at offset {off} out of bounds"
         );
-        entries.push((slot, bytes[off..off + blob_len].to_vec()));
+        spans.push((off, blob_end));
+        raw_entries.push((slot, off, blob_end));
     }
+
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    for pair in spans.windows(2) {
+        anyhow::ensure!(
+            pair[0].1 <= pair[1].0,
+            "CS_SuperBlob contains overlapping sub-blob ranges ({}..{} overlaps {}..{})",
+            pair[0].0,
+            pair[0].1,
+            pair[1].0,
+            pair[1].1
+        );
+    }
+
+    let entries = raw_entries
+        .into_iter()
+        .map(|(slot, off, blob_end)| (slot, bytes[off..blob_end].to_vec()))
+        .collect();
     Ok(entries)
 }
 
@@ -436,8 +487,8 @@ pub fn hash_code_pages_sha256_with_shift(
         return Ok(vec![arr]);
     }
     anyhow::ensure!(
-        page_size_shift <= 24,
-        "Unsupported CodeDirectory pageSize shift {page_size_shift} (max 24)"
+        (10..=24).contains(&page_size_shift),
+        "Unsupported CodeDirectory pageSize shift {page_size_shift} (must be 0 or 10..=24)"
     );
     let page_size = 1usize << page_size_shift;
     Ok(code_bytes
@@ -645,7 +696,16 @@ pub fn parse_code_directory(blob: &[u8]) -> Result<ParsedCodeDirectory> {
     let hash_type = data[37];
     let page_size_shift = data[39];
 
-    anyhow::ensure!(hash_size > 0, "CS_CodeDirectory hashSize must be non-zero");
+    anyhow::ensure!(
+        matches!(
+            (hash_type, hash_size),
+            (CS_HASHTYPE_SHA1, 20)
+                | (CS_HASHTYPE_SHA256, 32)
+                | (CS_HASHTYPE_SHA256_TRUNCATED, 20)
+                | (CS_HASHTYPE_SHA384, 48)
+        ),
+        "Unsupported or mismatched CS_CodeDirectory (hashType={hash_type}, hashSize={hash_size})"
+    );
 
     let team_offset = if version >= CS_SUPPORTS_TEAMID && data.len() >= 52 {
         u32::from_be_bytes(data[48..52].try_into().unwrap()) as usize
@@ -696,9 +756,14 @@ pub fn parse_code_directory(blob: &[u8]) -> Result<ParsedCodeDirectory> {
     let special_bytes = (n_special_slots as usize)
         .checked_mul(hs)
         .context("CS_CodeDirectory special slots overflow")?;
+    let special_start = hash_offset.checked_sub(special_bytes).with_context(|| {
+        format!(
+            "CS_CodeDirectory hashOffset {hash_offset} precedes special slots ({special_bytes} bytes)"
+        )
+    })?;
     anyhow::ensure!(
-        hash_offset >= special_bytes,
-        "CS_CodeDirectory hashOffset {hash_offset} precedes special slots ({special_bytes} bytes)"
+        special_start >= 44,
+        "CS_CodeDirectory special slots start at {special_start}, overlapping 44-byte fixed header"
     );
     let code_end = hash_offset
         .checked_add(
@@ -795,28 +860,43 @@ pub fn ensure_sha256_deployment_floor(
     min_ios_version: Option<&str>,
 ) -> Result<()> {
     if let Some(ver) = min_macos_version {
-        if let Some((major, minor)) = parse_major_minor(ver) {
-            anyhow::ensure!(
-                (major, minor) >= (10, 15),
-                "macOS deployment target {ver} is below the minimum supported 10.15 for SHA-256-only code signatures"
-            );
-        }
+        let (major, minor) = parse_major_minor(ver).with_context(|| {
+            format!("Invalid macOS deployment target version '{ver}': expected numeric MAJOR or MAJOR.MINOR")
+        })?;
+        anyhow::ensure!(
+            (major, minor) >= (10, 15),
+            "macOS deployment target {ver} is below the minimum supported 10.15 for SHA-256-only code signatures"
+        );
     }
     if let Some(ver) = min_ios_version {
-        if let Some((major, minor)) = parse_major_minor(ver) {
-            anyhow::ensure!(
-                (major, minor) >= (11, 0),
-                "iOS deployment target {ver} is below the minimum supported 11.0 for SHA-256-only code signatures"
-            );
-        }
+        let (major, minor) = parse_major_minor(ver).with_context(|| {
+            format!("Invalid iOS deployment target version '{ver}': expected numeric MAJOR or MAJOR.MINOR")
+        })?;
+        anyhow::ensure!(
+            (major, minor) >= (11, 0),
+            "iOS deployment target {ver} is below the minimum supported 11.0 for SHA-256-only code signatures"
+        );
     }
     Ok(())
 }
 
 fn parse_major_minor(ver: &str) -> Option<(u32, u32)> {
-    let mut parts = ver.trim().split('.');
+    let trimmed = ver.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('.');
     let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor: u32 = match parts.next() {
+        Some(s) => s.parse().ok()?,
+        None => 0,
+    };
+    if let Some(patch) = parts.next() {
+        let _: u32 = patch.parse().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
     Some((major, minor))
 }
 
@@ -942,5 +1022,9 @@ mod tests {
         assert!(ensure_sha256_deployment_floor(Some("10.14"), None).is_err());
         assert!(ensure_sha256_deployment_floor(None, Some("11.0")).is_ok());
         assert!(ensure_sha256_deployment_floor(None, Some("10.3")).is_err());
+        assert!(ensure_sha256_deployment_floor(Some("10.foo"), None).is_err());
+        assert!(ensure_sha256_deployment_floor(Some("abc"), None).is_err());
+        assert!(ensure_sha256_deployment_floor(Some(""), None).is_err());
+        assert!(ensure_sha256_deployment_floor(None, Some("11.bar")).is_err());
     }
 }

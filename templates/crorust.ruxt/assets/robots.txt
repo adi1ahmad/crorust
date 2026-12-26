@@ -1,3 +1,18 @@
 User-agent: *
 Allow: /
+
+# Major AI and answer-engine crawlers explicitly welcomed
+User-agent: OAI-SearchBot
+Allow: /
+
+User-agent: ClaudeBot
+Allow: /
+
+User-agent: PerplexityBot
+Allow: /
+
+User-agent: Google-Extended
+Allow: /
+
+Sitemap: https://crorust.com/sitemap.xml
 Sitemap: https://crorust.com/assets/sitemap.xml

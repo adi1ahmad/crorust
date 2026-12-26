@@ -1,0 +1,31 @@
+[template]
+id = "minimal"
+display_name = "Minimal (egui)"
+category = "gui"
+tier = "full-6"
+summary = "Bare-minimum immediate-mode GUI starter built with egui/eframe and wgpu"
+rust_toolchain = "stable"
+edition = "2021"
+platforms = ["linux", "macos", "windows", "android", "ios", "web"]
+embedded = true
+
+[template.entry_points]
+desktop = "bin"
+android = "cdylib"
+ios = "bin"
+web = "bin"
+
+[tokens]
+pkg_kebab = "crorust-minimal"
+pkg_snake = "crorust_minimal"
+bin_name = "crorust-minimal-app"
+app_type = "MinimalApp"
+package_id = "com.example.minimal"
+jni_path = "com/example/minimal"
+jni_prefix = "Java_com_example_minimal_"
+publisher_cn = "CN=Example"
+label = "Minimal"
+
+[scaffold]
+exclude = ["template.toml", "**/.gitkeep"]
+post_init_hints = []

@@ -1,12 +1,14 @@
 use anyhow::{Context, Result};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::dmg::hfsplus::build_hfsx_volume_to_tempfile;
+use crate::dmg::DmgOptions;
 
 /// Apple_HFS partition type GUID `48465300-0000-11AA-AA11-00306543ECAC` in UEFI mixed-endian order.
 pub(crate) const APPLE_HFS_GUID_MIXED: [u8; 16] = [
@@ -20,7 +22,6 @@ pub(crate) const BLKX_TERM: u32 = 0xFFFF_FFFF;
 
 const SECTOR_SIZE: usize = 512;
 const CHUNK_SECTORS: usize = 2048; // 1 MiB per UDZO chunk
-const CHUNK_BYTES: usize = CHUNK_SECTORS * SECTOR_SIZE;
 
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -260,8 +261,9 @@ struct BlkxPartitionDescriptor {
     partition_crc32: u32,
 }
 
-/// Streams a partition from `reader` in 1 MiB (`2048`-sector) chunks into `out`, compressing
-/// non-zero chunks via `flate2::write::ZlibEncoder` and emitting `BLKX_ZERO` for all-zero runs.
+/// Streams a partition from `reader` in bounded parallel batches of 1 MiB (`2048`-sector)
+/// chunks into `out`, compressing non-zero chunks via `flate2::write::ZlibEncoder` and emitting
+/// `BLKX_ZERO` for all-zero runs while preserving deterministic chunk order.
 #[allow(clippy::too_many_arguments)]
 fn stream_partition_udzo<R: Read, W: Write>(
     reader: &mut R,
@@ -272,60 +274,114 @@ fn stream_partition_udzo<R: Read, W: Write>(
     name: String,
     start_lba: u64,
     sector_count: u64,
-    scratch: &mut Vec<u8>,
 ) -> Result<BlkxPartitionDescriptor> {
+    struct CompressedUdzoChunk {
+        entry_type: u32,
+        rel_sector: u64,
+        sectors: u64,
+        raw_len: usize,
+        compressed: Option<Vec<u8>>,
+    }
+
     let partition_data_offset = *data_fork_offset;
     let mut part_crc = Crc32Hasher::new();
     let mut chunks: Vec<BlkxChunkEntry> = Vec::new();
     let mut rel_sector = 0u64;
     let mut rel_comp_offset = 0u64;
 
+    let max_batch = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let total_chunks = sector_count.div_ceil(CHUNK_SECTORS as u64) as usize;
+    let batch_count = max_batch.min(total_chunks.max(1));
+    let mut batch_bufs: Vec<Vec<u8>> = (0..batch_count).map(|_| Vec::new()).collect();
+    let mut batch_meta: Vec<(u64, u64, usize)> = Vec::with_capacity(batch_count);
+
     while rel_sector < sector_count {
-        let this_sectors = (sector_count - rel_sector).min(CHUNK_SECTORS as u64);
-        let this_bytes = (this_sectors as usize) * SECTOR_SIZE;
-        scratch.resize(this_bytes, 0);
-        reader
-            .read_exact(&mut scratch[..this_bytes])
-            .with_context(|| {
+        batch_meta.clear();
+        for buf in &mut batch_bufs {
+            if rel_sector >= sector_count {
+                break;
+            }
+            let this_sectors = (sector_count - rel_sector).min(CHUNK_SECTORS as u64);
+            let this_bytes = (this_sectors as usize) * SECTOR_SIZE;
+            buf.resize(this_bytes, 0);
+            reader.read_exact(&mut buf[..this_bytes]).with_context(|| {
                 format!("Unexpected EOF reading partition `{name}` at sector {rel_sector}")
             })?;
-        part_crc.update(&scratch[..this_bytes]);
-
-        if scratch[..this_bytes].iter().all(|&b| b == 0) {
-            chunks.push(BlkxChunkEntry {
-                entry_type: BLKX_ZERO,
-                sector_number: rel_sector,
-                sector_count: this_sectors,
-                compressed_offset: rel_comp_offset,
-                compressed_length: 0,
-            });
-        } else {
-            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-            encoder.write_all(&scratch[..this_bytes])?;
-            let compressed = encoder.finish()?;
-
-            let (entry_type, payload): (u32, &[u8]) = if compressed.len() < this_bytes {
-                (BLKX_ZLIB, &compressed)
-            } else {
-                (BLKX_RAW, &scratch[..this_bytes])
-            };
-
-            out.write_all(payload)?;
-            data_fork_crc.update(payload);
-
-            let comp_len = payload.len() as u64;
-            chunks.push(BlkxChunkEntry {
-                entry_type,
-                sector_number: rel_sector,
-                sector_count: this_sectors,
-                compressed_offset: rel_comp_offset,
-                compressed_length: comp_len,
-            });
-            rel_comp_offset += comp_len;
-            *data_fork_offset += comp_len;
+            part_crc.update(&buf[..this_bytes]);
+            batch_meta.push((rel_sector, this_sectors, this_bytes));
+            rel_sector += this_sectors;
         }
 
-        rel_sector += this_sectors;
+        let active_count = batch_meta.len();
+        let compressed_batch: Vec<CompressedUdzoChunk> = (&batch_bufs[..active_count], &batch_meta)
+            .into_par_iter()
+            .map(
+                |(raw, &(chunk_rel_sector, this_sectors, this_bytes))| -> Result<CompressedUdzoChunk> {
+                    if raw[..this_bytes].iter().all(|&b| b == 0) {
+                        return Ok(CompressedUdzoChunk {
+                            entry_type: BLKX_ZERO,
+                            rel_sector: chunk_rel_sector,
+                            sectors: this_sectors,
+                            raw_len: this_bytes,
+                            compressed: None,
+                        });
+                    }
+                    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+                    encoder.write_all(&raw[..this_bytes])?;
+                    let compressed = encoder.finish()?;
+                    if compressed.len() < this_bytes {
+                        Ok(CompressedUdzoChunk {
+                            entry_type: BLKX_ZLIB,
+                            rel_sector: chunk_rel_sector,
+                            sectors: this_sectors,
+                            raw_len: this_bytes,
+                            compressed: Some(compressed),
+                        })
+                    } else {
+                        Ok(CompressedUdzoChunk {
+                            entry_type: BLKX_RAW,
+                            rel_sector: chunk_rel_sector,
+                            sectors: this_sectors,
+                            raw_len: this_bytes,
+                            compressed: None,
+                        })
+                    }
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
+
+        for (idx, chunk) in compressed_batch.into_iter().enumerate() {
+            if chunk.entry_type == BLKX_ZERO {
+                chunks.push(BlkxChunkEntry {
+                    entry_type: BLKX_ZERO,
+                    sector_number: chunk.rel_sector,
+                    sector_count: chunk.sectors,
+                    compressed_offset: rel_comp_offset,
+                    compressed_length: 0,
+                });
+            } else {
+                let payload: &[u8] = match &chunk.compressed {
+                    Some(c) => c.as_slice(),
+                    None => &batch_bufs[idx][..chunk.raw_len],
+                };
+                out.write_all(payload)?;
+                data_fork_crc.update(payload);
+
+                let comp_len = payload.len() as u64;
+                chunks.push(BlkxChunkEntry {
+                    entry_type: chunk.entry_type,
+                    sector_number: chunk.rel_sector,
+                    sector_count: chunk.sectors,
+                    compressed_offset: rel_comp_offset,
+                    compressed_length: comp_len,
+                });
+                rel_comp_offset += comp_len;
+                *data_fork_offset += comp_len;
+            }
+        }
     }
 
     // Terminate every `mish` chunk table with `BLKX_TERM` (0xFFFFFFFF).
@@ -412,8 +468,24 @@ fn build_udif_resource_fork_plist(partitions: &[BlkxPartitionDescriptor]) -> Res
 ///
 /// Memory usage stays bounded (~2 MiB) regardless of bundle size because both HFSX staging and
 /// zlib `blkx` compression stream in bounded chunks.
+#[cfg(test)]
 pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str) -> Result<()> {
-    let mut hfs = build_hfsx_volume_to_tempfile(app_dir, volume_name, true)?;
+    create_udzo_hfsx_dmg_with_options(app_dir, output_dmg, volume_name, &DmgOptions::default())
+}
+
+/// Builds a compressed macOS UDIF (`UDZO`) disk image with explicit [`DmgOptions`].
+pub fn create_udzo_hfsx_dmg_with_options(
+    app_dir: &Path,
+    output_dmg: &Path,
+    volume_name: &str,
+    options: &DmgOptions,
+) -> Result<()> {
+    let mut hfs = build_hfsx_volume_to_tempfile(
+        app_dir,
+        volume_name,
+        options.include_applications_symlink,
+        options.hfs_timestamp,
+    )?;
     let hfs_sectors = hfs.total_bytes / (SECTOR_SIZE as u64);
     tracing::debug!(
         volume = %volume_name,
@@ -454,20 +526,25 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         part_array_crc,
     );
 
-    if let Some(parent) = output_dmg.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("Failed creating output directory {}", parent.display())
-            })?;
-        }
+    let parent = output_dmg.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed creating output directory {}", parent.display()))?;
     }
 
-    let out_file = File::create(output_dmg)
-        .with_context(|| format!("Failed creating output DMG at {}", output_dmg.display()))?;
+    let tmp_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let tmp = crorust_common::unique_temp_path(tmp_dir, ".dmg.tmp");
+    let mut guard = crorust_common::TempPathGuard::new(tmp.clone());
+
+    let out_file = File::create(&tmp)
+        .with_context(|| format!("Failed creating temporary DMG at {}", tmp.display()))?;
     let mut out = BufWriter::with_capacity(128 * 1024, out_file);
     let mut data_fork_offset = 0u64;
     let mut data_fork_crc = Crc32Hasher::new();
-    let mut scratch = Vec::with_capacity(CHUNK_BYTES);
 
     let mut partitions = Vec::with_capacity(6);
 
@@ -480,7 +557,6 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         "Protective Master Boot Record (MBR : 0)".to_string(),
         0,
         1,
-        &mut scratch,
     )?);
 
     partitions.push(stream_partition_udzo(
@@ -492,7 +568,6 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         "GPT Header (Primary GPT Header : 1)".to_string(),
         1,
         1,
-        &mut scratch,
     )?);
 
     partitions.push(stream_partition_udzo(
@@ -504,7 +579,6 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         "GPT Partition Data (Primary GPT Table : 2)".to_string(),
         2,
         32,
-        &mut scratch,
     )?);
 
     partitions.push(stream_partition_udzo(
@@ -516,7 +590,6 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         format!("{volume_name} (Apple_HFS : 3)"),
         hfs_first_lba,
         hfs_sectors,
-        &mut scratch,
     )?);
 
     partitions.push(stream_partition_udzo(
@@ -528,7 +601,6 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         "GPT Partition Data (Backup GPT Table : 4)".to_string(),
         backup_table_lba,
         32,
-        &mut scratch,
     )?);
 
     partitions.push(stream_partition_udzo(
@@ -540,7 +612,6 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         "GPT Header (Backup GPT Header : 5)".to_string(),
         backup_hdr_lba,
         1,
-        &mut scratch,
     )?);
 
     let data_fork_len = data_fork_offset;
@@ -575,6 +646,9 @@ pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str
         .into_inner()
         .map_err(|e| anyhow::anyhow!("Failed flushing DMG file: {}", e.error()))?;
     out_file.sync_all()?;
+    drop(out_file);
+    crorust_common::atomic_replace_file(&tmp, output_dmg)?;
+    guard.disarm();
 
     Ok(())
 }

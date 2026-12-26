@@ -1,0 +1,43 @@
+# crorust
+
+> Cross-platform build, cross-compilation, packaging, and signing CLI for Rust apps targeting Android, iOS, macOS, Windows, Linux, and Web from any host OS — without Xcode, Android Studio, Gradle, or Visual Studio.
+
+Install with `cargo install crorust`. Pure-Rust packagers, SHA-256-verified hermetic caches, `#![forbid(unsafe_code)]` on the CLI and path-policy crates, and machine-readable JSON inspection (`--dry-run --json`, `devices --json`, `verify --json`).
+
+## Pick Your Path (3 User Journeys)
+
+- **New app (undecided framework):** `crorust template init my_app` (defaults to stable `egui`/`wgpu` `minimal` starter; switch frameworks later using the same `manifest.toml`). See [Templates Hub](https://crorust.com/templates/).
+- **New app (chosen framework):** `crorust template init my_app --template <bevy|slint|gpui|iced|dioxus|showcase>` — then `crorust i --fix --platform <target>` and `crorust run`.
+- **Existing Rust project (zero lock-in):** Add a `manifest.toml` (or `[package.metadata.crorust]` in `Cargo.toml`), preview safely with `crorust build -p android --dry-run --json`, run/debug via `crorust run` / `crorust debug`, and verify release packages with `crorust verify <artifact> --json`. See [Existing Project Guide](https://crorust.com/existing-project.html).
+
+## Official Links
+
+- [Website](https://crorust.com/): Interactive egui + wgpu showcase and 7-layer engineering manual
+- [Existing Project Guide](https://crorust.com/existing-project.html): Add crorust to an existing Cargo crate/workspace without rewriting app code
+- [Platform & Signing Matrix](https://crorust.com/platforms.html): Host-to-target compatibility and pure-Rust packaging specs
+- [Full LLM Reference](https://crorust.com/llms-full.txt): Complete CLI commands, template matrix, architecture, and verification details
+- [crates.io](https://crates.io/crates/crorust): Official published crate (`cargo install crorust`)
+- [docs.rs](https://docs.rs/crorust/latest/crorust/): Rustdoc API reference and embedded architectural guides
+- [GitHub Repository](https://github.com/adi1ahmad/crorust): Source code, issue tracker, CI matrix, and 11 ADRs
+- [AI Agent Skills](https://github.com/adi1ahmad/crorust/blob/main/docs/agent-skills.md): Installable `agentskills.io` skills (`npx skills add adi1ahmad/crorust`)
+
+## Starter Templates (All 6 Platforms)
+
+- [Templates Hub](https://crorust.com/templates/): 30-second framework chooser and side-by-side comparison of all 7 starters
+- [Minimal (egui 0.36.2)](https://crorust.com/templates/minimal.html): Default embedded stable-Rust starter with canonical `manifest.toml`
+- [Bevy 0.20](https://crorust.com/templates/bevy.html): 2D/3D ECS starter with `wgpu` and Android `GameActivity` (stable)
+- [Slint 1.19](https://crorust.com/templates/slint.html): Declarative UI starter with `FemtoVG` and live-reload (stable)
+- [GPUI 0.3.0](https://crorust.com/templates/gpui.html): Zed's GPU-accelerated UI starter with `gpui_renderer_wgpu` (nightly)
+- [Iced 0.14](https://crorust.com/templates/iced.html): Elm-architecture GUI starter with `iced_wgpu` (stable)
+- [Dioxus 0.7.10](https://crorust.com/templates/dioxus.html): Reactive UI starter using `wry` / WebView (stable)
+- [Showcase (crorust.ruxt)](https://crorust.com/templates/showcase.html): Full `egui` + `wgpu` demo and 7-chapter manual (nightly, MIT OR Apache-2.0)
+
+## Pure-Rust Packaging Crates
+
+- [crorust-android](https://docs.rs/crorust-android): AXML/ProtoXML/ARSC compiler, 16KB mmap alignment, APK v2/v3/v3.1 & AAB signing
+- [crorust-apple](https://docs.rs/crorust-apple): Mach-O `CS_SuperBlob` (`v0x20500`), HFSX UDIF `.dmg`, CloudKit stapling, IPA
+- [crorust-windows](https://docs.rs/crorust-windows): MSIX OPC containers, 64 KiB `Z_FULL_FLUSH` block maps, PKCS#7 Authenticode & RFC 3161 TSA
+- [crorust-linux](https://docs.rs/crorust-linux): AppDir, Gzip SquashFS Type-2 AppImages, OpenPGP v4 ELF signing
+- [crorust-mvn](https://docs.rs/crorust-mvn): PubGrub Maven dependency solver and AAR/JAR unpacker (no Gradle/JVM daemon)
+- [crorust-common](https://docs.rs/crorust-common): Aligned ZIP sinks, streaming SHA-256, CMS/X.509/TSA verifiers, parallel image resizer
+- [crorust-path-policy](https://docs.rs/crorust-path-policy): Zero-dependency Zip Slip and symlink-hop containment

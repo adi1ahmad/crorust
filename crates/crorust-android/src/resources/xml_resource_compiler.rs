@@ -1,7 +1,7 @@
 use crate::aab::proto::{encode_xml_resource_proto, ProtoWriter};
 use crate::manifest::axml_encoder::{
     compile_xml_with_options, is_app_res_namespace, XmlAttribute, XmlChild, XmlElement,
-    XmlNamespace, ANDROID_RES_NAMESPACE, AUTO_RES_NAMESPACE,
+    XmlNamespace, ANDROID_RES_NAMESPACE, AUTO_RES_NAMESPACE, MAX_XML_ELEMENT_DEPTH,
 };
 use crate::manifest::typed_values::Strictness;
 use crate::protocol::chunk_stream::ResourceValueType;
@@ -53,7 +53,8 @@ pub fn split_aapt_inline_attrs(
         base_name,
         &mut active_ns,
         &mut siblings,
-    );
+        0,
+    )?;
 
     if siblings.is_empty() {
         return Ok(SplitXmlResources {
@@ -75,7 +76,12 @@ fn rewrite_aapt_attrs(
     base_name: &str,
     ns_stack: &mut Vec<XmlNamespace>,
     siblings: &mut Vec<(String, String)>,
-) {
+    depth: usize,
+) -> Result<()> {
+    anyhow::ensure!(
+        depth < MAX_XML_ELEMENT_DEPTH,
+        "XML `<aapt:attr>` nesting depth exceeded limit ({MAX_XML_ELEMENT_DEPTH})"
+    );
     let prev_len = ns_stack.len();
     ns_stack.extend(elem.namespaces.iter().cloned());
 
@@ -86,6 +92,9 @@ fn rewrite_aapt_attrs(
                 if child_el.tag_name.name == "attr"
                     && child_el.tag_name.namespace.as_deref() == Some(AAPT_RES_NAMESPACE) =>
             {
+                let child_ns_len = ns_stack.len();
+                ns_stack.extend(child_el.namespaces.iter().cloned());
+
                 let attr_name_raw = child_el
                     .attributes
                     .iter()
@@ -100,7 +109,14 @@ fn rewrite_aapt_attrs(
 
                 if let (Some(raw_attr_name), Some(mut inline_el)) = (attr_name_raw, inline_elem) {
                     // Recursively split nested `<aapt:attr>` inside the extracted sibling first
-                    rewrite_aapt_attrs(&mut inline_el, res_type, base_name, ns_stack, siblings);
+                    rewrite_aapt_attrs(
+                        &mut inline_el,
+                        res_type,
+                        base_name,
+                        ns_stack,
+                        siblings,
+                        depth + 1,
+                    )?;
 
                     let idx = siblings.len();
                     let synthetic_name = format!("${base_name}__{idx}");
@@ -149,9 +165,18 @@ fn rewrite_aapt_attrs(
                         namespace: attr_ns,
                     });
                 }
+
+                ns_stack.truncate(child_ns_len);
             }
             XmlChild::Element(mut other_el) => {
-                rewrite_aapt_attrs(&mut other_el, res_type, base_name, ns_stack, siblings);
+                rewrite_aapt_attrs(
+                    &mut other_el,
+                    res_type,
+                    base_name,
+                    ns_stack,
+                    siblings,
+                    depth + 1,
+                )?;
                 new_children.push(XmlChild::Element(other_el));
             }
             XmlChild::Text(t) => new_children.push(XmlChild::Text(t)),
@@ -160,6 +185,7 @@ fn rewrite_aapt_attrs(
 
     elem.children = new_children;
     ns_stack.truncate(prev_len);
+    Ok(())
 }
 
 fn serialize_xml_element(elem: &XmlElement) -> String {
@@ -348,6 +374,10 @@ pub fn axml_chunk_to_proto_xml(chunk: &AndroidChunk) -> Result<Vec<u8>> {
                 pending_ns.push((prefix, uri));
             }
             AndroidChunk::XmlStartElement(_, el, attrs) => {
+                anyhow::ensure!(
+                    stack.len() < MAX_XML_ELEMENT_DEPTH,
+                    "Binary AXML element nesting depth exceeded limit ({MAX_XML_ELEMENT_DEPTH})"
+                );
                 let ns_uri = get_str(el.namespace_uri_index).unwrap_or("").to_string();
                 let name = get_str(el.element_name_index).unwrap_or("").to_string();
                 let ns_decls = std::mem::take(&mut pending_ns);

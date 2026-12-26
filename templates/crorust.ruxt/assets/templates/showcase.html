@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Showcase (crorust.ruxt) egui + wgpu Template — crorust</title>
+  <link rel="canonical" href="https://crorust.com/templates/showcase.html" />
+  <meta name="description" content="Scaffold the full crorust.ruxt showcase app behind crorust.com: egui 0.36.2, wgpu, egui_kittest headless UI tests, and a 7-chapter manual. Dual-licensed MIT OR Apache-2.0." />
+  <meta name="robots" content="index, follow" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://crorust.com/templates/showcase.html" />
+  <meta property="og:title" content="Showcase (crorust.ruxt) egui + wgpu Template — crorust" />
+  <meta property="og:description" content="The full egui 0.36.2 + wgpu reference app behind crorust.com, dual-licensed MIT OR Apache-2.0." />
+  <meta property="og:image" content="https://crorust.com/assets/og-card.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://crorust.com/assets/og-card.png" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "crorust showcase (crorust.ruxt) template",
+    "programmingLanguage": "Rust",
+    "license": "https://opensource.org/licenses/MIT",
+    "codeRepository": "https://github.com/adi1ahmad/crorust/tree/main/templates/crorust.ruxt",
+    "url": "https://crorust.com/templates/showcase.html",
+    "isPartOf": { "@id": "https://crorust.com/#website" }
+  }
+  </script>
+  <style>
+    body { max-width: 820px; margin: 0 auto; padding: 32px 20px; background: #121214; color: #e6edf3; font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    a { color: #58a6ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, pre { background: #1c1e24; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; }
+    code { padding: 2px 6px; }
+    pre { padding: 14px; overflow-x: auto; border: 1px solid #30363d; }
+    nav { font-size: 14px; margin-bottom: 24px; color: #8b949e; }
+    footer { margin-top: 36px; padding-top: 16px; border-top: 1px solid #30363d; font-size: 14px; color: #8b949e; }
+  </style>
+</head>
+<body>
+  <nav><a href="/">crorust.com</a> · <a href="/templates/">All Templates</a> · <a href="/existing-project.html">Existing Projects</a> · <a href="/platforms.html">Platforms</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust">GitHub</a></nav>
+  <main>
+    <h1>Showcase (crorust.ruxt) Reference Template</h1>
+    <p>The full interactive reference app powering <a href="/">crorust.com</a>, targeting Android, iOS, macOS, Windows, Linux, and Web. Dual-licensed <strong>MIT OR Apache-2.0</strong>.</p>
+    <p><strong>Toolchain note:</strong> Pins a Rust <strong>nightly</strong> channel in <code>rust-toolchain.toml</code> (edition 2024). If you want stable Rust and a minimal starting point, use <a href="/templates/minimal.html"><code>minimal</code></a>.</p>
+
+    <h2>Quickstart</h2>
+    <pre><code>cargo install crorust
+crorust template init my_app --template showcase
+cd my_app
+crorust run</code></pre>
+
+    <h2>What's Included</h2>
+    <ul>
+      <li><code>eframe</code> / <code>egui 0.36.2</code>, <code>egui_extras 0.36.2</code>, and <code>wgpu</code></li>
+      <li><code>winit 0.30</code> with <code>android-game-activity</code></li>
+      <li>Headless UI test suite powered by <code>egui_kittest 0.36.2</code></li>
+      <li>Cross-platform file picker (<code>rfd</code> on desktop, Android SAF, browser <code>FileReader</code>), dark/light themes, and the 7-chapter engineering manual</li>
+    </ul>
+
+    <h2>Source &amp; Docs</h2>
+    <p><a href="https://github.com/adi1ahmad/crorust/tree/main/templates/crorust.ruxt">Browse templates/crorust.ruxt on GitHub</a> · <a href="/">Launch interactive showcase</a> · <a href="/templates/">Compare all 7 templates</a></p>
+  </main>
+  <footer>
+    Already have a Rust project? <a href="/existing-project.html">Add crorust without a template</a> · <a href="/platforms.html">View platform &amp; signing matrix</a>
+  </footer>
+</body>
+</html>

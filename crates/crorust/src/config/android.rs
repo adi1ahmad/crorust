@@ -67,6 +67,7 @@ pub struct GradleConfig {
     pub enabled: Option<bool>,
     pub version: Option<String>,
     pub distribution_url: Option<String>,
+    pub distribution_sha256: Option<String>,
     pub jvm_args: Option<String>,
 }
 
@@ -171,6 +172,24 @@ impl AndroidPlatformConfig {
             return ga.is_enabled();
         }
         false
+    }
+
+    pub fn is_wry_activity(&self) -> bool {
+        self.activity
+            .as_ref()
+            .and_then(|a| a.activity_type.as_deref())
+            .is_some_and(|t| t.eq_ignore_ascii_case("wry"))
+    }
+
+    pub fn is_tauri_activity(&self) -> bool {
+        self.activity
+            .as_ref()
+            .and_then(|a| a.activity_type.as_deref())
+            .is_some_and(|t| t.eq_ignore_ascii_case("tauri"))
+    }
+
+    pub fn is_webview_activity(&self) -> bool {
+        self.is_wry_activity() || self.is_tauri_activity()
     }
 
     pub fn explicit_game_activity_version(&self) -> Option<&str> {

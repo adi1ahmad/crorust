@@ -23,7 +23,7 @@ impl ProgressIndicator {
             total_steps,
             completed_steps: 0,
             active_phase: ActivePhase::None,
-            terminal: Term::stdout(),
+            terminal: Term::stderr(),
             verbose,
         }
     }
@@ -43,7 +43,7 @@ impl ProgressIndicator {
             self.complete_phase_internal(true, true);
         }
         let name = descr.into();
-        println!("{} {}", self.step_prefix(), name);
+        eprintln!("{} {}", self.step_prefix(), name);
         self.active_phase = ActivePhase::Running {
             name,
             started: Instant::now(),
@@ -63,7 +63,7 @@ impl ProgressIndicator {
                     .dim()
                     .to_string()
             };
-            println!("{} {} {}", self.step_prefix(), name, status);
+            eprintln!("{} {} {}", self.step_prefix(), name, status);
             self.completed_steps += 1;
             self.active_phase = ActivePhase::None;
         }

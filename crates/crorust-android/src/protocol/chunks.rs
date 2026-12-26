@@ -486,28 +486,61 @@ impl AndroidChunk {
             Self::TableType(header, offsets, entries) => {
                 let header_size = u16::try_from(20usize + header.config_payload.len())
                     .context("TableType header_size exceeded u16::MAX")?;
-                let mut entries_bytes = Vec::new();
-                for e in entries.iter().flatten() {
-                    e.write(&mut entries_bytes)?;
-                }
                 let is_sparse = (header.configuration_flags & 0x01) != 0;
                 let is_offset16 = (header.configuration_flags & 0x02) != 0;
 
+                let mut entries_bytes = Vec::new();
+                let mut recomputed_offsets = Vec::with_capacity(offsets.len());
+                for (slot_idx, opt_entry) in entries.iter().enumerate() {
+                    if let Some(e) = opt_entry {
+                        let rel_off = entries_bytes.len();
+                        e.write(&mut entries_bytes)?;
+                        if is_sparse {
+                            let idx_part = u32::from(
+                                u16::try_from(slot_idx)
+                                    .context("FLAG_SPARSE entry index exceeds u16")?,
+                            );
+                            let word_off =
+                                u32::from(u16::try_from(rel_off / 4).context(
+                                    "TableType FLAG_SPARSE entry exceeded u16::MAX words",
+                                )?);
+                            recomputed_offsets.push((word_off << 16) | idx_part);
+                        } else if is_offset16 {
+                            let word_off = u32::from(u16::try_from(rel_off / 4).context(
+                                "TableType FLAG_OFFSET16 entry exceeded u16::MAX words",
+                            )?);
+                            recomputed_offsets.push(word_off);
+                        } else {
+                            recomputed_offsets.push(u32::try_from(rel_off)?);
+                        }
+                    } else if !is_sparse {
+                        recomputed_offsets.push(if is_offset16 { 0xFFFF } else { 0xFFFF_FFFF });
+                    }
+                }
+                let active_offsets = if is_sparse || recomputed_offsets.len() == offsets.len() {
+                    &recomputed_offsets[..]
+                } else {
+                    &offsets[..]
+                };
+
                 let (offsets_byte_len, pad_len) = if is_offset16 && !is_sparse {
-                    let raw_len = offsets
+                    let raw_len = active_offsets
                         .len()
                         .checked_mul(2)
                         .context("TableType offsets overflow")?;
                     let pad = (4 - (raw_len % 4)) % 4;
                     (raw_len, pad)
                 } else {
-                    let raw_len = offsets
+                    let raw_len = active_offsets
                         .len()
                         .checked_mul(4)
                         .context("TableType offsets overflow")?;
                     (raw_len, 0)
                 };
 
+                let entries_byte_offset =
+                    u32::try_from(usize::from(header_size) + offsets_byte_len + pad_len)
+                        .context("TableType entries_byte_offset exceeded u32::MAX")?;
                 let chunk_size = u32::try_from(
                     usize::from(header_size) + offsets_byte_len + pad_len + entries_bytes.len(),
                 )
@@ -520,11 +553,11 @@ impl AndroidChunk {
                 write_u8(w, header.configuration_flags)?;
                 write_u16_le(w, header.reserved_word)?;
                 write_u32_le(w, header.total_entry_count)?;
-                write_u32_le(w, header.entries_byte_offset)?;
+                write_u32_le(w, entries_byte_offset)?;
                 w.write_all(&header.config_payload)?;
 
                 if is_offset16 && !is_sparse {
-                    for &offset in offsets {
+                    for &offset in active_offsets {
                         let off16 = u16::try_from(offset)
                             .context("TableType FLAG_OFFSET16 entry exceeded u16::MAX")?;
                         write_u16_le(w, off16)?;
@@ -533,7 +566,7 @@ impl AndroidChunk {
                         write_u8(w, 0)?;
                     }
                 } else {
-                    for &offset in offsets {
+                    for &offset in active_offsets {
                         write_u32_le(w, offset)?;
                     }
                 }
@@ -572,18 +605,53 @@ impl AndroidChunk {
         let start_pos = reader.stream_position()?;
         let stream_len = reader.seek(SeekFrom::End(0))?;
         reader.seek(SeekFrom::Start(start_pos))?;
-        Self::parse_bounded(reader, stream_len, 0)
+        Self::parse_bounded(reader, stream_len)
     }
 
-    fn parse_bounded(
+    /// Minimum cumulative parse memory budget (64 KiB) for small valid AXML/ARSC chunks.
+    const MIN_PARSE_BUDGET_BYTES: usize = 64 * 1024;
+    /// Maximum cumulative parse memory budget (256 MiB) for large framework
+    /// `resources.arsc` tables (e.g. Android API 35/36 `android.jar`, where
+    /// hundreds of `FLAG_SPARSE` `TableType` chunks expand 4-byte on-disk
+    /// sparse pairs into dense `Vec<Option<ResourceTableEntry>>` slots).
+    const MAX_PARSE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+    /// Computes the cumulative `ParseBudget` byte limit for an AXML/ARSC stream
+    /// of `total_len` bytes. Small inputs stay tightly bounded linearly
+    /// (`16 * total_len`, floor 64 KiB) while large framework tables (e.g.
+    /// Android API 35/36 `android.jar` `resources.arsc`, ~16.4 MiB expanding to
+    /// ~137 MiB of dense `Option<ResourceTableEntry>` slots) scale up to 256 MiB.
+    pub fn parse_budget_bytes_for_len(total_len: u64) -> usize {
+        usize::try_from(total_len)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(16)
+            .clamp(Self::MIN_PARSE_BUDGET_BYTES, Self::MAX_PARSE_BUDGET_BYTES)
+    }
+
+    pub fn parse_bounded(reader: &mut (impl Read + Seek), parent_end: u64) -> Result<Self> {
+        let start_pos = reader.stream_position()?;
+        let total_len = parent_end.saturating_sub(start_pos);
+        let max_bytes = Self::parse_budget_bytes_for_len(total_len);
+        let mut budget = crorust_common::ParseBudget::new(max_bytes, MAX_CHUNK_DEPTH);
+        Self::parse_bounded_with_depth(reader, parent_end, &mut budget)
+    }
+
+    pub(crate) fn parse_bounded_with_depth(
         reader: &mut (impl Read + Seek),
         parent_end: u64,
-        depth: usize,
+        budget: &mut crorust_common::ParseBudget,
     ) -> Result<Self> {
-        anyhow::ensure!(
-            depth <= MAX_CHUNK_DEPTH,
-            "ARSC/AXML chunk nesting exceeded max depth {MAX_CHUNK_DEPTH}"
-        );
+        budget.enter_depth("ARSC/AXML chunk")?;
+        let res = Self::parse_bounded_inner(reader, parent_end, budget);
+        budget.exit_depth();
+        res
+    }
+
+    fn parse_bounded_inner(
+        reader: &mut (impl Read + Seek),
+        parent_end: u64,
+        budget: &mut crorust_common::ParseBudget,
+    ) -> Result<Self> {
         let chunk_base = reader.stream_position()?;
         anyhow::ensure!(
             chunk_base.checked_add(8).is_some_and(|e| e <= parent_end),
@@ -613,7 +681,9 @@ impl AndroidChunk {
 
         let result = match chunk_type {
             0x0001 => {
-                let pool = super::string_pool::StringPoolBuilder::parse_bounded(reader, chunk_end)?;
+                let pool = super::string_pool::StringPoolBuilder::parse_bounded_with_budget(
+                    reader, chunk_end, budget,
+                )?;
                 let meta = pool.encode_chunk_meta();
                 Ok(Self::StringPool(pool.strings().to_vec(), meta))
             }
@@ -627,7 +697,7 @@ impl AndroidChunk {
                 reader.seek(SeekFrom::Start(header_end))?;
                 let mut packages = Vec::new();
                 while reader.stream_position()? < chunk_end {
-                    packages.push(Self::parse_bounded(reader, chunk_end, depth + 1)?);
+                    packages.push(Self::parse_bounded_with_depth(reader, chunk_end, budget)?);
                 }
                 Ok(Self::Table(pkg_count, packages))
             }
@@ -657,7 +727,7 @@ impl AndroidChunk {
                 reader.seek(SeekFrom::Start(header_end))?;
                 let mut children = Vec::new();
                 while reader.stream_position()? < chunk_end {
-                    children.push(Self::parse_bounded(reader, chunk_end, depth + 1)?);
+                    children.push(Self::parse_bounded_with_depth(reader, chunk_end, budget)?);
                 }
 
                 Ok(Self::TablePackage(
@@ -708,6 +778,23 @@ impl AndroidChunk {
                         }
                     }
 
+                    if entry_count > 0 {
+                        let required_slots = max_idx.saturating_add(1);
+                        let max_allowed_slots =
+                            (entry_count as usize).saturating_mul(1024).max(4096);
+                        if required_slots > max_allowed_slots {
+                            anyhow::bail!(
+                                "FLAG_SPARSE chunk amplification limit exceeded: max_idx + 1 ({required_slots}) > limit ({max_allowed_slots}) for {entry_count} entries"
+                            );
+                        }
+                        budget.charge(
+                            required_slots
+                                .saturating_mul(std::mem::size_of::<Option<ResourceTableEntry>>()),
+                            0,
+                            "ARSC TableType sparse slot table",
+                        )?;
+                    }
+
                     let mut entries = vec![None; if entry_count > 0 { max_idx + 1 } else { 0 }];
                     for (idx, byte_offset) in sparse_items {
                         if let Some(abs_pos) = chunk_base
@@ -716,8 +803,13 @@ impl AndroidChunk {
                         {
                             if abs_pos < chunk_end {
                                 reader.seek(SeekFrom::Start(abs_pos))?;
-                                entries[idx] =
-                                    Some(ResourceTableEntry::read_bounded(reader, chunk_end)?);
+                                let entry = ResourceTableEntry::read_bounded(reader, chunk_end)?;
+                                budget.charge(
+                                    entry.encoded_byte_len(),
+                                    24,
+                                    "ARSC TableType sparse entry",
+                                )?;
+                                entries[idx] = Some(entry);
                             }
                         }
                     }
@@ -742,9 +834,14 @@ impl AndroidChunk {
                             {
                                 if abs_pos < chunk_end {
                                     reader.seek(SeekFrom::Start(abs_pos))?;
-                                    entries.push(Some(ResourceTableEntry::read_bounded(
-                                        reader, chunk_end,
-                                    )?));
+                                    let entry =
+                                        ResourceTableEntry::read_bounded(reader, chunk_end)?;
+                                    budget.charge(
+                                        entry.encoded_byte_len(),
+                                        24,
+                                        "ARSC TableType offset16 entry",
+                                    )?;
+                                    entries.push(Some(entry));
                                 } else {
                                     entries.push(None);
                                 }
@@ -773,9 +870,13 @@ impl AndroidChunk {
                         {
                             if abs_pos < chunk_end {
                                 reader.seek(SeekFrom::Start(abs_pos))?;
-                                entries.push(Some(ResourceTableEntry::read_bounded(
-                                    reader, chunk_end,
-                                )?));
+                                let entry = ResourceTableEntry::read_bounded(reader, chunk_end)?;
+                                budget.charge(
+                                    entry.encoded_byte_len(),
+                                    24,
+                                    "ARSC TableType entry",
+                                )?;
+                                entries.push(Some(entry));
                             } else {
                                 entries.push(None);
                             }
@@ -785,6 +886,8 @@ impl AndroidChunk {
                     }
                     (raw_offsets, entries)
                 };
+
+                reader.seek(SeekFrom::Start(chunk_end))?;
 
                 Ok(Self::TableType(
                     ResourceTypeHeader {
@@ -830,7 +933,7 @@ impl AndroidChunk {
                 reader.seek(SeekFrom::Start(header_end))?;
                 let mut children = Vec::new();
                 while reader.stream_position()? < chunk_end {
-                    children.push(Self::parse_bounded(reader, chunk_end, depth + 1)?);
+                    children.push(Self::parse_bounded_with_depth(reader, chunk_end, budget)?);
                 }
                 Ok(Self::Xml(children))
             }
@@ -997,8 +1100,14 @@ impl AndroidChunk {
                 Ok(Self::XmlResourceMap(ids))
             }
             _ => {
+                const MAX_UNKNOWN_CHUNK_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
                 let payload_len = usize::try_from(chunk_end.saturating_sub(header_end))
                     .context("Unknown chunk payload length overflow")?;
+                if payload_len > MAX_UNKNOWN_CHUNK_PAYLOAD_BYTES {
+                    anyhow::bail!(
+                        "Unknown chunk (0x{chunk_type:04x}) payload length {payload_len} exceeds 16 MiB limit"
+                    );
+                }
                 let mut data = vec![0u8; payload_len];
                 reader.seek(SeekFrom::Start(header_end))?;
                 reader.read_exact(&mut data)?;
@@ -1030,6 +1139,7 @@ impl ResourceTableEntry {
             "ResourceTableEntry truncated: need at least 8 bytes, have {avail}"
         );
 
+        let entry_start = r.stream_position()?;
         let first_word = read_u16_le(r)?;
         let entry_flags = read_u16_le(r)?;
 
@@ -1107,6 +1217,12 @@ impl ResourceTableEntry {
             let entry_value = TypedResourceValue::read(r)?;
             ResourceTableValue::Simple(entry_value)
         };
+        if entry_byte_size >= 8 {
+            let expected_end = entry_start.saturating_add(u64::from(entry_byte_size));
+            if expected_end <= chunk_end && r.stream_position()? != expected_end {
+                r.seek(SeekFrom::Start(expected_end))?;
+            }
+        }
         Ok(Self {
             entry_byte_size,
             entry_flags,
@@ -1271,6 +1387,85 @@ mod encoded_len_tests {
             entry.write(&mut buf)?;
             assert_eq!(entry.encoded_byte_len(), buf.len());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_flag_sparse_amplification_rejected() {
+        // Craft a TableType chunk (0x0201) with FLAG_SPARSE (0x01), entry_count = 1, idx = 0xFFFF.
+        // Without the amplification cap, this would allocate 65,536 Option slots from 1 entry.
+        let header_size: u16 = 20;
+        let chunk_size: u32 = u32::from(header_size) + 4;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0x0201u16.to_le_bytes()); // TableType
+        buf.extend_from_slice(&header_size.to_le_bytes());
+        buf.extend_from_slice(&chunk_size.to_le_bytes());
+        buf.push(1); // type_id
+        buf.push(0x01); // flags = FLAG_SPARSE
+        buf.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        buf.extend_from_slice(&1u32.to_le_bytes()); // entry_count = 1
+        buf.extend_from_slice(&chunk_size.to_le_bytes()); // entries_start
+                                                          // Sparse entry: idx = 0xFFFF, offset_word = 0xFFFF
+        buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
+
+        let mut cursor = std::io::Cursor::new(&buf);
+        let err = AndroidChunk::parse(&mut cursor)
+            .expect_err("crafted FLAG_SPARSE chunk with idx=0xFFFF must be rejected");
+        assert!(
+            err.to_string().contains("FLAG_SPARSE"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_flag_sparse_serializer_uses_slot_idx_directly() -> Result<()> {
+        let entry_3 = ResourceTableEntry {
+            entry_byte_size: 8,
+            entry_flags: 0,
+            key_string_index: 1,
+            table_value: ResourceTableValue::Simple(TypedResourceValue::new(
+                ResourceValueType::IntDec,
+                33,
+            )),
+        };
+        let entry_9 = ResourceTableEntry {
+            entry_byte_size: 8,
+            entry_flags: 0,
+            key_string_index: 2,
+            table_value: ResourceTableValue::Simple(TypedResourceValue::new(
+                ResourceValueType::IntDec,
+                99,
+            )),
+        };
+        let mut entries = vec![None; 10];
+        entries[3] = Some(entry_3.clone());
+        entries[9] = Some(entry_9.clone());
+
+        // Deliberately pass stale/wrong offsets `[0, 1]` to ensure `write()` uses `slot_idx`.
+        let chunk = AndroidChunk::TableType(
+            ResourceTypeHeader {
+                type_id_number: 1,
+                configuration_flags: 0x01,
+                reserved_word: 0,
+                total_entry_count: 2,
+                entries_byte_offset: 0,
+                config_payload: vec![0u8; 48],
+            },
+            vec![0, 1],
+            entries,
+        );
+        let mut buf = Vec::new();
+        chunk.write(&mut buf)?;
+        let parsed = AndroidChunk::parse(&mut std::io::Cursor::new(&buf))?;
+        let AndroidChunk::TableType(_, _, parsed_entries) = parsed else {
+            anyhow::bail!("expected TableType");
+        };
+        assert_eq!(parsed_entries.len(), 10);
+        assert_eq!(parsed_entries[3], Some(entry_3));
+        assert_eq!(parsed_entries[9], Some(entry_9));
+        assert!(parsed_entries[0].is_none());
+        assert!(parsed_entries[1].is_none());
         Ok(())
     }
 }

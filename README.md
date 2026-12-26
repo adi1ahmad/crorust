@@ -1,13 +1,14 @@
 <div align="center">
   <img src="crorust.png" alt="CroRust Logo" width="160" />
   <h1>crorust</h1>
-  <p><strong>Build, cross-compile, sign and ship Rust apps to Android, iOS, macOS, Windows and Linux, from any of them.</strong></p>
+  <p><strong>Build, cross-compile, sign and ship Rust apps to Android, iOS, macOS, Windows, Linux and Web from any host.</strong></p>
+  <p>Ships with 6-platform starters for <strong>egui</strong>, <strong>Bevy</strong>, <strong>Slint</strong>, <strong>GPUI</strong>, <strong>Iced</strong>, and <strong>Dioxus</strong> — or drop one <code>manifest.toml</code> into an existing Rust project.</p>
   <p>
     <a href="https://crates.io/crates/crorust"><img src="https://img.shields.io/crates/v/crorust.svg?style=flat-square&color=orange" alt="crates.io" /></a>
     <a href="https://docs.rs/crorust/latest/crorust/"><img src="https://img.shields.io/docsrs/crorust/latest?style=flat-square&label=docs.rs" alt="docs.rs" /></a>
     <a href="https://crorust.com"><img src="https://img.shields.io/badge/website-crorust.com-blue?style=flat-square" alt="Website" /></a>
     <a href="https://github.com/adi1ahmad/crorust/actions"><img src="https://img.shields.io/github/actions/workflow/status/adi1ahmad/crorust/ci.yml?branch=main&label=CI&style=flat-square" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/Platforms-Android%20%7C%20iOS%20%7C%20Linux%20%7C%20macOS%20%7C%20Windows-blue?style=flat-square" alt="Platforms" />
+    <img src="https://img.shields.io/badge/Platforms-Android%20%7C%20iOS%20%7C%20Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Web-blue?style=flat-square" alt="Platforms" />
     <img src="https://img.shields.io/badge/License-AGPL--3.0--only-blue?style=flat-square" alt="License" />
   </p>
   <p>
@@ -16,6 +17,8 @@
     <a href="https://docs.rs/crorust/latest/crorust/">API Docs (docs.rs)</a> ·
     <a href="#installation">Install</a> ·
     <a href="#quickstart">Quickstart</a> ·
+    <a href="#starter-templates">Templates</a> ·
+    <a href="#existing-rust-projects">Existing Projects</a> ·
     <a href="#what-can-build-what">Compatibility</a> ·
     <a href="#command-line-reference">CLI</a> ·
     <a href="#configuration-reference-manifesttoml">Config</a> ·
@@ -32,7 +35,15 @@
 - **Multi-host development.** Linux, macOS and Windows engineers use the same codebase and the same commands, with no host-specific wrapper scripts and no IDE lock-in.
 - **Cross-target deployment.** Any host can compile, package and sign production artifacts (`.apk`, `.app`, `.msix`, `.AppImage`) for every supported platform.
 
-**Website:** [crorust.com](https://crorust.com) · **Crates.io:** [crates.io/crates/crorust](https://crates.io/crates/crorust) · **Docs.rs:** [docs.rs/crorust/latest/crorust](https://docs.rs/crorust/latest/crorust/) · **Repository:** [github.com/adi1ahmad/crorust](https://github.com/adi1ahmad/crorust) · **Author:** Adil Ahmad &lt;adilahmad@tuta.io&gt;
+**Website:** [crorust.com](https://crorust.com) · **Templates:** [crorust.com/templates/](https://crorust.com/templates/) · **Crates.io:** [crates.io/crates/crorust](https://crates.io/crates/crorust) · **Docs.rs:** [docs.rs/crorust/latest/crorust](https://docs.rs/crorust/latest/crorust/) · **LLM Index:** [crorust.com/llms.txt](https://crorust.com/llms.txt) · **Author:** Adil Ahmad &lt;adilahmad@tuta.io&gt;
+
+### Start Here
+
+| Where you are | Fastest next step | Jump to |
+| :--- | :--- | :--- |
+| **Starting fresh (undecided on a framework)** | `crorust template init my_app` (stable `egui`/`wgpu`; switch frameworks later with the same `manifest.toml`) | [Starter Templates](#starter-templates) |
+| **Already picked Bevy, Slint, GPUI, Iced, Dioxus, or egui** | `crorust template init my_app --template <name>` | [Starter Templates](#starter-templates) |
+| **Already have a Rust project** | Drop in `manifest.toml` and preview safely with `crorust build -p android --dry-run --json` | [Existing Rust Projects](#existing-rust-projects) |
 
 ---
 
@@ -118,10 +129,16 @@ flowchart LR
     A["template init"] --> B["i --fix"] --> C["run"]
 ```
 
-**1. Scaffold an app** from the embedded `minimal` stable-Rust template (`templates/minimal`, works out of the box on stable Rust with the canonical `manifest.toml`), or pass `--template showcase` for the full `egui`/`wgpu`/`GameActivity` reference app (`templates/crorust.ruxt`), then let `crorust` install whatever toolchains are missing:
+**1. Scaffold an app** from the embedded `minimal` stable-Rust template (`templates/minimal`), or pick `--template bevy`, `--template slint`, `--template gpui`, `--template iced`, `--template dioxus`, or `--template showcase`, then let `crorust` install whatever toolchains are missing:
 ```sh
-crorust template init my_app
-# Or scaffold the full egui + wgpu showcase:
+crorust template list                             # View all available templates
+crorust template init my_app                      # Embedded minimal egui starter
+# Or choose another 6-platform starter:
+# crorust template init my_game --template bevy
+# crorust template init my_ui --template slint
+# crorust template init my_gpui --template gpui
+# crorust template init my_iced --template iced
+# crorust template init my_dioxus --template dioxus
 # crorust template init my_app --template showcase
 cd my_app
 crorust i --fix --platform android   # Fast (~1 min): Android only (or `crorust i --fix` for all targets)
@@ -159,6 +176,59 @@ sim:D9A01B2E-3184-4C2E-8A55-9B04D12FE3A1          iPhone 15 Pro       ios arm64 
 
 > [!NOTE]
 > `crorust build` does not look for devices. Without `-p` it builds for the host. Use `crorust build -p android` to package for a platform.
+
+---
+
+## Starter Templates
+
+Every template targets Linux, macOS, Windows, Android, iOS, and Web from one `manifest.toml`.
+
+| Template | Framework | Renderer / Backend | Toolchain | Good fit for | Command |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`minimal`** *(default)* | `egui` / `eframe` `0.36.2` | `wgpu` | stable | Starting fresh with the canonical `manifest.toml` | `crorust template init my_app` |
+| **`bevy`** | Bevy `0.20` | `wgpu` (`GameActivity`) | stable | 2D/3D games and ECS apps | `crorust template init my_game --template bevy` |
+| **`slint`** | Slint `1.19` | `FemtoVG` | stable | Declarative native-feel UIs with `ui/` live-reload | `crorust template init my_ui --template slint` |
+| **`gpui`** | Zed GPUI `0.3.0` | `gpui_renderer_wgpu` | nightly | Code-first GPU-accelerated desktop & mobile UIs | `crorust template init my_gpui --template gpui` |
+| **`iced`** | Iced `0.14` | `iced_wgpu` + `winit` | stable | Elm-architecture GUIs | `crorust template init my_iced --template iced` |
+| **`dioxus`** | Dioxus `0.7.10` | `wry` / WebView | stable | Reactive HTML/CSS-style cross-platform apps | `crorust template init my_dioxus --template dioxus` |
+| **`showcase`** | `egui` `0.36.2` (`crorust.ruxt`) | `wgpu` + `egui_kittest` | nightly | Reference app behind [crorust.com](https://crorust.com) (MIT OR Apache-2.0) | `crorust template init my_app --template showcase` |
+
+Live pages and framework notes: [crorust.com/templates/](https://crorust.com/templates/) · [Template guide](docs/template-guide.md)
+
+> **Linux desktop note for `dioxus`:** `dioxus-desktop` links against system GTK, WebKitGTK, and `xdotool`. Run `crorust i --fix --system` or see [`templates/dioxus/README.md`](templates/dioxus/README.md).
+
+---
+
+## Existing Rust Projects
+
+You do not need a starter template or a specific UI framework. Keep your existing `Cargo.toml` and workspace layout untouched:
+
+1. **Add a `manifest.toml`** at your project root (or place the same keys under `[package.metadata.crorust]` in `Cargo.toml`).
+2. **Inspect without touching disk:** `crorust build -p android --dry-run --json` prints the resolved `BuildPlan` and expected deliverables.
+3. **Run, debug, and verify:**
+   ```sh
+   crorust i --fix --platform android
+   crorust devices
+   crorust run -p android
+   crorust debug -p android
+   crorust build -p android --release --pem release.pem
+   crorust verify target/crorust/android/arm64/my_app.apk --json
+   ```
+
+Step-by-step adoption walkthrough: [crorust.com/existing-project.html](https://crorust.com/existing-project.html) · [Configuration manual](docs/configuration-guide.md)
+
+---
+
+## Reliability & Safety
+
+`crorust` is pre-1.0 (`v0.0.4`), and we prefer letting verifiable engineering checks speak for it:
+
+- **`#![forbid(unsafe_code)]`** in the CLI orchestrator (`crorust`) and path-containment crate (`crorust-path-policy`). Pure-Rust format crates never read `std::env` or call vendor IDEs.
+- **Child-process-only environment synthesis** (`ADR-0007`): `RUSTFLAGS`, `CFLAGS`, and Cargo `[env]` are passed only to child processes — host `std::env` is never mutated.
+- **Verified hermetic caches:** Streaming SHA-256 checks on downloads, `fd-lock` advisory locking, atomic staging with `.complete` markers, and `--offline` fail-closed mode.
+- **Built-in artifact verification:** `crorust verify <artifact>` checks cryptographic signatures and trust policies across APK/AAB, Apple `.app`/`.dmg`/`.ipa`, MSIX, and AppImage packages.
+- **Continuous testing & fuzzing:** 3-host CI matrix (Linux, macOS, Windows), native container verifiers, 11 in-memory `cargo-fuzz` targets (`fuzz/`), and 11 accepted Architecture Decision Records (`docs/adr/`).
+- **Plain about limits:** iOS Simulator still requires macOS, desktop binaries run only on their matching OS, `gpui` and `showcase` pin nightly, and Windows MRM `.pri` is opt-in (`experimental-mrm`).
 
 ---
 
@@ -214,19 +284,23 @@ Apple devices expose a multiplexed USB protocol (`usbmuxd`). With `libimobiledev
 ## Command-Line Reference
 
 ```sh
+crorust template list          # list all 7 available starter & framework templates
 crorust template init <name>   # scaffold a new cross-platform app
-crorust template info|check|run|deploy|build   # work with the embedded reference template
-crorust i                      # audit compilers, SDKs, linkers
+crorust template info|check|run|deploy|build   # work with starter templates
+crorust i                      # audit compilers, SDKs, linkers (alias: `crorust doctor`)
 crorust i --fix                # install missing toolchains and SDKs
 crorust devices                # list Android, iOS, simulator and host targets
-crorust build [flags]          # compile and package
+crorust build [flags]          # compile and package (supports --dry-run, --json)
 crorust run [flags]            # build, install, launch, stream logs (debug)
 crorust deploy [flags]         # build, package, launch (release)
 crorust debug [flags]          # attach an interactive LLDB session
+crorust verify <artifact>      # verify cryptographic integrity & trust policy of packaged artifacts
 crorust cert inspect <file>    # certificate metadata and SHA-256
-crorust cert export-debug      # export the built-in Android or Windows debug cert
+crorust cert export-debug --out debug.cer  # export the built-in Android or Windows debug cert
+crorust cert apple-api-key --issuer-id <uuid> --key-id <id> --private-key <AuthKey.p8> --api-key <key.json>  # build an App Store Connect API key JSON
+crorust cert apple-cert --api-key <key.json> --type developer-id-application --pem <dev-id.pem>  # fetch Apple signing cert + PEM identity
 crorust cache info             # disk usage, active scope
-crorust cache prune            # remove incomplete downloads and stale locks
+crorust cache prune            # remove stale .staging-*/.part-*/>1h tmp entries (preserves active .lock inodes)
 crorust cache clean            # purge project cache and packaging output (--all, --cargo, --web)
 crorust cache import-xcode <Xcode.xip>   # import Apple SDKs from an Xcode archive
 crorust completions <shell>    # bash, zsh, fish, powershell
@@ -260,6 +334,8 @@ crorust completions <shell>    # bash, zsh, fish, powershell
 --offline                 strict hermetic offline mode
 --gradle                  use the legacy Gradle backend for Android
 --squashfs-backend <b>    auto, system, pure-rust (AppImage)
+--dry-run                 resolve BuildPlan and print planned deliverables without disk/network side effects
+--json                    emit machine-readable JSON output to stdout
 --verbose, -v
 
 # Cache
@@ -270,6 +346,7 @@ crorust completions <shell>    # bash, zsh, fish, powershell
 
 # Signing
 --pem <path>              PEM private key and X.509 certificate
+--allow-debug-signing     explicitly allow built-in debug key for --release builds
 --provisioning-profile <p>  Apple .mobileprovision
 --api-key <path>          Apple Notarization / App Store Connect API key (JSON)
 --store <store>           target app store
@@ -316,7 +393,7 @@ kotlin_version = "2.1.0"
                                      # - unspecified glue          -> androidx.games:games-activity:4.4.2
 # game_activity = "4.4.2"            # or explicitly pin a GameActivity release
 # [android.activity]
-# type = "game"                      # "game" | "native" | "custom"
+# type = "game"                      # "game" | "native" | "wry" | "tauri" | "custom"
 # version = "4.4.2"
 dependencies = ["androidx.core:core-ktx:1.10.1"]
 repositories = [{ standard = "google" }, { standard = "mavenCentral" }]
@@ -355,7 +432,8 @@ address = "127.0.0.1"
 | `CRORUST_PROVISIONING_PROFILE` | Base64-encoded contents of an Apple `.mobileprovision` file (whitespace ignored) | none |
 | `CRORUST_BOOTSTRAP` | `1` during bootstrap builds when templates are not yet available | none |
 | `ANDROID_HOME` | Android SDK root (skips download) | none |
-| `ANDROID_NDK_ROOT` | Android NDK root (skips download) | none |
+| `ANDROID_NDK_ROOT` / `CRORUST_ANDROID_NDK` | Android NDK root override (skips download) | none |
+| `CRORUST_ANDROID_SDK` / `CRORUST_WINDOWS_SDK` / `CRORUST_MACOS_SDK` / `CRORUST_IOS_SDK` | Explicit per-platform SDK root overrides | none |
 | `JAVA_HOME` | JDK directory (skips download) | none |
 
 ---
@@ -395,6 +473,7 @@ The Cargo workspace is split into focused crates, so each packager can be used a
 | `crorust-linux` | AppDir, desktop entries, FUSE-free Type 2 AppImage via Gzip SquashFS (`backhand` / `mksquashfs -comp gzip`) and 16 KiB ELF OpenPGP v4 signing |
 | `crorust-mvn` | Maven resolution (PubGrub) for `.aar` / `.jar` without Maven or Gradle |
 | `crorust-common` | Aligned ZIP sinks, secure archive extraction, ELF parsing, streaming hashes, image scaling |
+| `crorust-path-policy` | Zero-dependency type-safe path containment (`ContainedRoot`), Zip Slip & symlink-hop guards shared with `crorust-runtime-stub` |
 | `crorust-runtime-stub` | In-tree AppImage Type 2 runtime launcher stub |
 
 ---
@@ -493,7 +572,7 @@ Every row works on Linux, macOS and Windows hosts unless noted.
 
 | Component | Kind | For | Cached at |
 | :--- | :--- | :--- | :--- |
-| Rustup targets (14 triples) | rustup | all | `rustup target add` |
+| Rustup targets (16 triples) | rustup | all | `rustup target add` |
 | `llvm-tools-preview` | rustup component | all | provides `rust-lld`, `llvm-ar`, `llvm-readobj` |
 | Adoptium OpenJDK 17 | tool | Android | `tools/<host>/jdk/` |
 | Kotlin compiler 2.1.0 | tool | Android | `tools/<host>/kotlinc/` |
@@ -501,7 +580,7 @@ Every row works on Linux, macOS and Windows hosts unless noted.
 | Android platform-tools 35.0.0 (`adb`) | tool | Android | `tools/<host>/platform-tools/` |
 | Desugar JDK Libs 2.1.4 | tool | Android | `tools/<host>/` |
 | Gradle 8.7 / 8.8 | tool, **opt-in** (`use_gradle = true`) | Android legacy | `tools/<host>/gradle/` |
-| Android NDK r26d | sysroot | Android | `tools/<host>/ndk/` |
+| Android NDK r30 | sysroot | Android | `tools/<host>/ndk/` |
 | Windows SDK 10.0.22621 | sysroot | Windows | `sysroots/Windows.sdk/` |
 | `MacOSX.sdk` 14.0 | sysroot | macOS | `sysroots/MacOSX.sdk/` |
 | `iPhoneOS.sdk` 16.5 | sysroot | iOS device | `sysroots/iPhoneOS.sdk/` |
@@ -522,14 +601,16 @@ Host packages, installed by your own package manager with `crorust i --fix --sys
 | | [Packaging internals](docs/packaging-internals.md) | APK, AppImage, MSIX, `.app` without vendor IDEs |
 | **Guides** | [Devices and debugging](docs/devices-and-debugging.md) | ADB, usbmuxd, simctl, LLDB |
 | | [Configuration manual](docs/configuration-guide.md) | Every `manifest.toml` table and field |
-| | [Reference template](docs/template-guide.md) | `templates/crorust.ruxt` (egui, wgpu, Android JNI) |
-| | [Caching and CI](docs/cache-and-ci.md) | Cache scopes, pruning, the 18-job host-to-target CI matrix |
+| | [Production signing and release](docs/signing-and-release.md) | Release keys, APK v3.1 rotation, Apple Notary v2, MSIX TSA, AppImage PGP, `crorust verify` |
+| | [Reference template](docs/template-guide.md) | All 7 starter templates (`minimal`, `bevy`, `slint`, `gpui`, `iced`, `dioxus`, `showcase`) |
+| | [Caching and CI](docs/cache-and-ci.md) | Cache scopes, pruning, and the host-to-target CI matrix |
+| | [AI Agent Skills](docs/agent-skills.md) | Cross-harness `agentskills.io` skills for Antigravity, Claude Code, Hermes, Cursor & Codex (`npx skills add adi1ahmad/crorust`) |
 | **Crates** | [crorust](docs/crates/crorust.md) · [cargo and toolchains](docs/crates/cargo-and-toolchains.md) | CLI, Cargo env synthesis, tool resolution |
 | | [crorust-android](docs/crates/android.md) · [crorust-apple](docs/crates/apple.md) | AXML/ARSC/APK v2 · `.app`, codesign, notarization |
 | | [crorust-windows](docs/crates/windows.md) · [crorust-linux](docs/crates/linux.md) | MSIX and block maps · AppDir and AppImage |
 | | [crorust-mvn](docs/crates/mvn.md) · [crorust-common](docs/crates/crorust-common.md) | Maven resolution · ZIP sinks, ELF parsing |
-| **Ecosystem** | [crorust.com](https://crorust.com) | Interactive guide, wgpu/egui showcase, and 7-layer engineering manual |
-| | [docs.rs/crorust/latest/crorust/](https://docs.rs/crorust/latest/crorust/) | Official published rustdoc API reference |
+| **Ecosystem** | [crorust.com](https://crorust.com) | Interactive showcase, [templates](https://crorust.com/templates/), [existing-project guide](https://crorust.com/existing-project.html), and [llms.txt](https://crorust.com/llms.txt) |
+| | [docs.rs/crorust/latest/crorust/](https://docs.rs/crorust/latest/crorust/) | Rustdoc API reference and embedded architectural guides |
 | | [crates.io/crates/crorust](https://crates.io/crates/crorust) | Package metadata, release tarballs, and dependencies |
 
 ---

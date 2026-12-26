@@ -1,7 +1,10 @@
 //! # crorust-apple: Pure-Rust macOS & iOS Packaging and Codesigning Engine
 //!
+//! Part of [crorust](https://crorust.com) · [crates.io](https://crates.io/crates/crorust-apple) · [GitHub](https://github.com/adi1ahmad/crorust)
+//!
 //! Assembles application bundles (`.app`), converts ICNS icons, signs Mach-O binaries,
-//! submits packages for Apple Notarization, and builds DMGs/IPAs without Xcode.
+//! performs offline CloudKit ticket stapling (network Notary v2 submission lives in `crorust`),
+//! and builds DMGs/IPAs without Xcode.
 //!
 //! ```mermaid
 //! flowchart LR
@@ -34,6 +37,9 @@
 //!
 //! Official Website: [crorust.com](https://crorust.com)
 
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 pub mod bundle;
 pub mod codesign;
 pub mod dmg;
@@ -47,15 +53,20 @@ mod readme_doctests {}
 pub mod plist;
 
 pub use bundle::{
-    assemble_darwin_package, AppBundleDirector, AppleBundleContainer, DarwinPackageSpec,
-    DarwinPlatform, PackageOutputDescriptor, IOS_ICON_SIZES, MACOS_ICON_SIZES,
+    assemble_darwin_package, assemble_darwin_package_with_options, AppBundleDirector,
+    AppleBundleContainer, DarwinPackageOptions, DarwinPackageSpec, DarwinPlatform,
+    PackageOutputDescriptor, IOS_ICON_SIZES, MACOS_ICON_SIZES,
 };
 pub use codesign::{
     extract_bundle_identifier_from_package, extract_cdhash_20_hex, staple_ticket_to_app,
-    staple_ticket_to_dmg, validate_cloudkit_cms_ticket,
+    staple_ticket_to_dmg, validate_cloudkit_cms_ticket, validate_cloudkit_cms_ticket_for_cdhash,
+    verify_bundle, verify_macho_authenticity,
 };
-pub use dmg::{create_disk_image, sign_disk_image, sign_disk_image_with_tsa};
-pub use ipa::create_ipa;
+pub use dmg::{
+    create_disk_image, create_disk_image_with_options, sign_disk_image, sign_disk_image_with_tsa,
+    verify_dmg_archive, verify_dmg_authenticity, verify_dmg_authenticity_reader, DmgOptions,
+};
+pub use ipa::{create_ipa, verify_ipa_authenticity};
 pub use plist::DarwinPropertyList;
 
 #[cfg(test)]
@@ -65,27 +76,8 @@ mod tests {
     use image::{ImageBuffer, Rgba};
     use std::path::Path;
 
-    fn extract_file_name_str(path: &Path) -> Result<&str> {
-        let name = path.file_name().ok_or_else(|| {
-            anyhow::anyhow!("Path has no valid filename component: '{}'", path.display())
-        })?;
-        name.to_str()
-            .ok_or_else(|| anyhow::anyhow!("Filename is not valid UTF-8: '{}'", path.display()))
-    }
-
     #[test]
-    fn test_extract_file_name_and_executable_validation() {
-        assert_eq!(
-            extract_file_name_str(Path::new("target/debug/my_app")).unwrap(),
-            "my_app"
-        );
-
-        for invalid in ["", "/", ".", "path/to/.."] {
-            let p = Path::new(invalid);
-            let is_err = p.file_name().is_none() || p.file_name().unwrap().is_empty();
-            assert!(is_err, "Expected invalid path for `{invalid}`");
-        }
-
+    fn test_stage_empty_executable_path_rejected() {
         let temp = tempfile::tempdir().unwrap();
         let info = DarwinPropertyList {
             bundle_name: Some("TestApp".to_string()),
@@ -95,14 +87,45 @@ mod tests {
         assert!(bundle.stage_executable_binary(Path::new("")).is_err());
     }
 
+    fn minimal_macho64(filetype: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 4096];
+        buf[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes()); // MH_MAGIC_64
+        buf[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes()); // CPU_TYPE_X86_64
+        buf[8..12].copy_from_slice(&3u32.to_le_bytes()); // CPU_SUBTYPE_X86_64_ALL
+        buf[12..16].copy_from_slice(&filetype.to_le_bytes());
+        buf[16..20].copy_from_slice(&2u32.to_le_bytes()); // ncmds
+        buf[20..24].copy_from_slice(&144u32.to_le_bytes()); // sizeofcmds
+                                                            // LC_SEGMENT_64 __TEXT
+        buf[32..36].copy_from_slice(&0x19u32.to_le_bytes());
+        buf[36..40].copy_from_slice(&72u32.to_le_bytes());
+        buf[40..46].copy_from_slice(b"__TEXT");
+        buf[56..64].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+        buf[64..72].copy_from_slice(&4096u64.to_le_bytes());
+        buf[72..80].copy_from_slice(&0u64.to_le_bytes());
+        buf[80..88].copy_from_slice(&4096u64.to_le_bytes());
+        buf[88..92].copy_from_slice(&5u32.to_le_bytes());
+        buf[92..96].copy_from_slice(&5u32.to_le_bytes());
+        // LC_SEGMENT_64 __LINKEDIT
+        buf[104..108].copy_from_slice(&0x19u32.to_le_bytes());
+        buf[108..112].copy_from_slice(&72u32.to_le_bytes());
+        buf[112..122].copy_from_slice(b"__LINKEDIT");
+        buf[128..136].copy_from_slice(&0x1_0000_1000u64.to_le_bytes());
+        buf[136..144].copy_from_slice(&4096u64.to_le_bytes());
+        buf[144..152].copy_from_slice(&4096u64.to_le_bytes());
+        buf[152..160].copy_from_slice(&0u64.to_le_bytes());
+        buf[160..164].copy_from_slice(&1u32.to_le_bytes());
+        buf[164..168].copy_from_slice(&1u32.to_le_bytes());
+        buf
+    }
+
     #[test]
     fn test_macos_and_ios_appbundle_icons_plist_roundtrip_and_bundle_id() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dummy_exe = temp.path().join("my_app");
-        std::fs::write(&dummy_exe, b"Mach-O 64-bit executable")?;
+        std::fs::write(&dummy_exe, minimal_macho64(2))?;
 
         let dummy_dylib = temp.path().join("libhelper.dylib");
-        std::fs::write(&dummy_dylib, b"Mach-O dylib")?;
+        std::fs::write(&dummy_dylib, minimal_macho64(6))?;
 
         let icon_path = temp.path().join("icon.png");
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
@@ -151,6 +174,11 @@ mod tests {
             extract_bundle_identifier_from_package(mac_appdir)?,
             "com.example.myapp"
         );
+        let report = verify_bundle(
+            mac_appdir,
+            &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+        )?;
+        assert!(report.verified_integrity);
 
         let ios_info = DarwinPropertyList {
             bundle_name: Some("MyIosApp".to_string()),

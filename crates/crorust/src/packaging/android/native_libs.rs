@@ -117,28 +117,56 @@ pub(crate) fn collect_native_libraries(
 pub(crate) fn collect_cached_aar_native_libs(
     unpacked_aars_dir: &Path,
     target_abis: &HashSet<AndroidAbi>,
-) -> Vec<(AndroidAbi, PathBuf)> {
+) -> Result<Vec<(AndroidAbi, PathBuf)>> {
     let mut libs = Vec::new();
-    let Ok(aar_entries) = std::fs::read_dir(unpacked_aars_dir) else {
-        return libs;
+    let aar_entries = match std::fs::read_dir(unpacked_aars_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(libs),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "Failed reading unpacked AAR directory `{}`",
+                    unpacked_aars_dir.display()
+                )
+            });
+        }
     };
-    let mut aar_dirs: Vec<PathBuf> = aar_entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_dir())
-        .collect();
+    let mut aar_dirs = Vec::new();
+    for entry in aar_entries {
+        let entry = entry.with_context(|| {
+            format!(
+                "Failed iterating unpacked AAR directory `{}`",
+                unpacked_aars_dir.display()
+            )
+        })?;
+        let path = entry.path();
+        if path.is_dir() {
+            aar_dirs.push(path);
+        }
+    }
     aar_dirs.sort();
 
     for aar_dir in aar_dirs {
         let jni_dir = aar_dir.join("jni");
-        let Ok(abi_entries) = std::fs::read_dir(&jni_dir) else {
-            continue;
+        let abi_entries = match std::fs::read_dir(&jni_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed reading AAR JNI directory `{}`", jni_dir.display())
+                });
+            }
         };
-        let mut abi_dirs: Vec<PathBuf> = abi_entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
+        let mut abi_dirs = Vec::new();
+        for entry in abi_entries {
+            let entry = entry.with_context(|| {
+                format!("Failed iterating AAR JNI directory `{}`", jni_dir.display())
+            })?;
+            let path = entry.path();
+            if path.is_dir() {
+                abi_dirs.push(path);
+            }
+        }
         abi_dirs.sort();
 
         for abi_dir in abi_dirs {
@@ -155,21 +183,25 @@ pub(crate) fn collect_cached_aar_native_libs(
             if !target_abis.contains(&abi) {
                 continue;
             }
-            let Ok(so_entries) = std::fs::read_dir(&abi_dir) else {
-                continue;
-            };
-            let mut so_paths: Vec<PathBuf> = so_entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "so"))
-                .collect();
+            let mut so_paths = Vec::new();
+            for entry in std::fs::read_dir(&abi_dir).with_context(|| {
+                format!("Failed reading AAR ABI directory `{}`", abi_dir.display())
+            })? {
+                let entry = entry.with_context(|| {
+                    format!("Failed iterating AAR ABI directory `{}`", abi_dir.display())
+                })?;
+                let path = entry.path();
+                if path.is_file() && path.extension().is_some_and(|ext| ext == "so") {
+                    so_paths.push(path);
+                }
+            }
             so_paths.sort();
             for so in so_paths {
                 libs.push((abi, so));
             }
         }
     }
-    libs
+    Ok(libs)
 }
 
 #[cfg(test)]
@@ -189,7 +221,7 @@ mod tests {
 
         let mut abis = HashSet::new();
         abis.insert(AndroidAbi::Arm64V8a);
-        let found = collect_cached_aar_native_libs(tmp.path(), &abis);
+        let found = collect_cached_aar_native_libs(tmp.path(), &abis).unwrap();
         assert_eq!(found, vec![(AndroidAbi::Arm64V8a, arm64_so)]);
     }
 }

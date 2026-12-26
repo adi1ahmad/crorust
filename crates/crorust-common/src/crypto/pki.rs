@@ -52,11 +52,11 @@ pub fn sha384_bytes(data: &[u8]) -> [u8; 48] {
 pub fn parse_x509_certificate_summaries(pem_or_der: &[u8]) -> Result<Vec<CertificateSummary>> {
     let der_certs: Vec<Vec<u8>> = if let Ok(text) = std::str::from_utf8(pem_or_der) {
         if text.contains("-----BEGIN CERTIFICATE-----") {
-            pem::parse_many(text)
+            super::decode_pem_blocks(text)
                 .context("Failed to parse PEM certificates")?
                 .into_iter()
-                .filter(|b| b.tag() == "CERTIFICATE")
-                .map(|b| b.contents().to_vec())
+                .filter(|(tag, _)| tag == "CERTIFICATE")
+                .map(|(_, contents)| contents)
                 .collect()
         } else {
             vec![pem_or_der.to_vec()]
@@ -183,9 +183,10 @@ fn encode_certification_request_info(subject_der: &[u8], spki_der: &[u8]) -> Vec
 /// Signs `message` with an ECDSA P-256 PKCS#8 PEM key using fixed-width IEEE P1363 `r || s`
 /// format (64 bytes), as required for App Store Connect ES256 JWTs.
 pub fn sign_es256_fixed(pkcs8_pem: &str, message: &[u8]) -> Result<Vec<u8>> {
-    let parsed = pem::parse(pkcs8_pem).context("Failed parsing ES256 PKCS#8 PEM private key")?;
+    let (_, parsed_der) = super::decode_pem_block(pkcs8_pem)
+        .context("Failed parsing ES256 PKCS#8 PEM private key")?;
     let rng = SystemRandom::new();
-    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, parsed.contents(), &rng)
+    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &parsed_der, &rng)
         .map_err(|err| anyhow::anyhow!("Invalid ECDSA P-256 PKCS#8 private key: {err}"))?;
     let sig = kp
         .sign(&rng, message)
@@ -195,9 +196,10 @@ pub fn sign_es256_fixed(pkcs8_pem: &str, message: &[u8]) -> Result<Vec<u8>> {
 
 /// Validates that `pkcs8_pem` contains a loadable ECDSA P-256 PKCS#8 private key.
 pub fn validate_p256_pkcs8_pem(pkcs8_pem: &str) -> Result<()> {
-    let parsed = pem::parse(pkcs8_pem).context("Failed parsing P-256 PKCS#8 PEM")?;
+    let (_, parsed_der) =
+        super::decode_pem_block(pkcs8_pem).context("Failed parsing P-256 PKCS#8 PEM")?;
     let rng = SystemRandom::new();
-    let _ = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, parsed.contents(), &rng)
+    let _ = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &parsed_der, &rng)
         .map_err(|err| anyhow::anyhow!("Invalid ECDSA P-256 PKCS#8 private key: {err}"))?;
     let _ = OID_SECP384R1; // keep constant referenced
     Ok(())
@@ -230,10 +232,7 @@ mod tests {
         let ec_csr_der = build_pkcs10_csr_der(p256.private_key_pkcs8_der(), "CroRust EC")?;
         assert_eq!(ec_csr_der[0], 0x30);
 
-        let p256_pem = pem::encode(&pem::Pem::new(
-            "PRIVATE KEY",
-            p256.private_key_pkcs8_der().to_vec(),
-        ));
+        let p256_pem = super::super::encode_pem_block("PRIVATE KEY", p256.private_key_pkcs8_der());
         validate_p256_pkcs8_pem(&p256_pem)?;
         let es256_sig = sign_es256_fixed(&p256_pem, b"eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJ0ZXN0In0")?;
         assert_eq!(

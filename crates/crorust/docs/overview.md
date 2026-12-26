@@ -1,6 +1,6 @@
 # croRust High-Level Architecture Overview
 
-> **Ecosystem Links:** [Official Website (crorust.com)](https://crorust.com) | [Crates.io Package](https://crates.io/crates/crorust) | [Docs.rs API Reference (v0.0.3)](https://docs.rs/crorust/latest/crorust/) | [GitHub Repository](https://github.com/adi1ahmad/crorust)
+> **Ecosystem Links:** [Official Website (crorust.com)](https://crorust.com) | [Starter Templates](https://crorust.com/templates/) | [Existing Projects](https://crorust.com/existing-project.html) | [llms.txt](https://crorust.com/llms.txt) | [Crates.io Package](https://crates.io/crates/crorust) | [Docs.rs API Reference (v0.0.4)](https://docs.rs/crorust/latest/crorust/) | [GitHub Repository](https://github.com/adi1ahmad/crorust)
 
 ## 1. The Core Problem: The Cross-Compilation Wall
 
@@ -33,7 +33,7 @@ flowchart TB
     end
 
     subgraph T2["Tier 2 · The crorust Orchestration & Packaging Engine"]
-        CLI["⚙️ crorust CLI<br/><i>build · run · deploy · debug · i · devices</i>"]
+        CLI["⚙️ crorust CLI<br/><i>build · run · deploy · debug · verify · cert · i · devices · template · cache · completions</i>"]
         Mgr[("📦 Hermetic Tool Manager<br/><i>Tools in tools/<host>/ · Sysroots in sysroots/</i>")]
         Synth["🔧 Cargo & LLVM Driver<br/><i>Synthesizes RUSTFLAGS, CFLAGS, linkers</i>"]
         Pack["📦 Pure-Rust Format Bundlers<br/><i>crorust-android · apple · windows · linux</i>"]
@@ -83,7 +83,9 @@ The engine is composed of four cooperating systems:
 4. **Pure-Rust Bundlers**: Receives the raw compiled binary from Cargo and packages it into the platform's native container format without calling proprietary external tools.
 
 ### Tier 3: Cross-Platform Deployment Targets
-The output deliverables. These are not intermediate files; they are final, production-ready, cryptographically signed binaries ready to be sideloaded onto a physical device or uploaded to the Google Play Store, Apple App Store, or Microsoft Store.
+The output deliverables. These are not intermediate files; they are final, cryptographically signed binaries ready to be sideloaded onto a physical device or uploaded to the Google Play Store, Apple App Store, or Microsoft Store.
+
+Whether you start from one of the 7 built-in starter templates (`minimal`, `bevy`, `slint`, `gpui`, `iced`, `dioxus`, `showcase` — see [Template Guide](https://github.com/adi1ahmad/crorust/blob/main/docs/template-guide.md) and [crorust.com/templates/](https://crorust.com/templates/)) or drop a `manifest.toml` into an existing Rust crate ([crorust.com/existing-project.html](https://crorust.com/existing-project.html)), the same Tier 2 pipeline drives all 6 targets.
 
 ---
 
@@ -154,8 +156,11 @@ crorust/
 │   ├── packaging-internals.md          # Pure-Rust packaging internals
 │   ├── devices-and-debugging.md        # ADB, usbmuxd, and LLDB debugging
 │   ├── configuration-guide.md          # manifest.toml reference
-│   ├── template-guide.md               # Starter templates (minimal & showcase) guide
+│   ├── signing-and-release.md          # Production signing, key rotation, notarization & verify
+│   ├── template-guide.md               # Starter & framework templates guide
 │   ├── cache-and-ci.md                 # Caching and CI matrix manual
+│   ├── agent-skills.md                 # Cross-harness AI Agent Skills guide
+│   ├── adr/                            # Architecture Decision Records (ADR-0001..0011)
 │   └── crates/                         # Crate-specific architectural manuals
 ├── crates/
 │   ├── crorust/                        # Orchestrator CLI & LLVM driver
@@ -165,8 +170,14 @@ crorust/
 │   ├── crorust-linux/                  # AppDir, Gzip SquashFS, Type 2 AppImage + OpenPGP v4
 │   ├── crorust-mvn/                    # PubGrub Maven dependency resolution
 │   ├── crorust-common/                 # Alignment sinks, CMS/TSA crypto, ELF parser, Clang VFS
+│   ├── crorust-path-policy/            # Zero-dependency ContainedRoot & Zip Slip/symlink guards
 │   └── crorust-runtime-stub/           # Minimal FUSE-free ELF AppImage runtime launcher
 └── templates/
     ├── minimal/                        # Embedded stable-Rust default starter + canonical manifest.toml
-    └── crorust.ruxt/                   # Full egui/wgpu/GameActivity showcase (--template showcase)
+    ├── crorust.ruxt/                   # Full egui/wgpu/GameActivity showcase (--template showcase)
+    ├── bevy/                           # Bevy 6-platform starter (--template bevy)
+    ├── dioxus/                         # Dioxus 6-platform starter (--template dioxus)
+    ├── gpui/                           # GPUI 6-platform starter (--template gpui)
+    ├── iced/                           # Iced 6-platform starter (--template iced)
+    └── slint/                          # Slint 6-platform starter (--template slint)
 ```

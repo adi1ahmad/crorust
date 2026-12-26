@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       macos_runner: ${{ steps.macos_runner.outputs.runner }}
+      template_matrix: ${{ steps.discover_templates.outputs.matrix }}
     steps:
       - name: Resolve macOS runner
         id: macos_runner
@@ -30,8 +31,12 @@ jobs:
           RUNNER="${VAR_RUNNER:-macos-15}"
           case "${RUNNER}" in
             macos-15|macos-26) ;;
+            disabled|none|off|false)
+              echo "Notice: vars.MACOS_RUNNER is '${RUNNER}', but release builds require a macOS runner; falling back to 'macos-15'."
+              RUNNER="macos-15"
+              ;;
             *)
-              echo "FAIL: Unsupported macOS runner '${RUNNER}'. Allowed: macos-15, macos-26." >&2
+              echo "FAIL: Unsupported macOS runner '${RUNNER}'. Allowed: macos-15, macos-26, disabled." >&2
               exit 1
               ;;
           esac
@@ -67,6 +72,28 @@ jobs:
           bash scripts/verify-appimage-runtimes.sh
           bash scripts/verify-docs-sync.sh
 
+      - name: Discover non-minimal templates for release packaging
+        id: discover_templates
+        shell: bash
+        run: |
+          set -euo pipefail
+          MATRIX_JSON="$(python3 - <<'PY'
+          import glob, json, os, tomllib
+          entries = []
+          for path in sorted(glob.glob("templates/*/template.toml")):
+              with open(path, "rb") as f:
+                  data = tomllib.load(f)
+              tid = data["template"]["id"]
+              if tid == "minimal":
+                  continue
+              entries.append({"id": tid, "dir": os.path.dirname(path)})
+          entries.sort(key=lambda e: e["id"])
+          print(json.dumps({"include": entries}, separators=(",", ":")))
+          PY
+          )"
+          echo "Discovered template matrix: ${MATRIX_JSON}"
+          echo "matrix=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
+
   build-cli:
     name: "Build CLI (${{ matrix.slug }})"
     needs: [verify-release-gate]
@@ -76,8 +103,6 @@ jobs:
         include:
           - { slug: linux-x64,     os: ubuntu-24.04,     target: x86_64-unknown-linux-gnu,  ext: tar.gz }
           - { slug: linux-arm64,   os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, ext: tar.gz }
-          - { slug: macos-arm64,   os: "${{ needs.verify-release-gate.outputs.macos_runner }}", target: aarch64-apple-darwin,      ext: tar.gz }
-          - { slug: macos-x64,     os: "${{ needs.verify-release-gate.outputs.macos_runner }}", target: x86_64-apple-darwin,       ext: tar.gz }
           - { slug: windows-x64,   os: windows-2025,     target: x86_64-pc-windows-msvc,    ext: zip }
           - { slug: windows-arm64, os: windows-11-arm,   target: aarch64-pc-windows-msvc,   ext: zip }
     runs-on: ${{ matrix.os }}
@@ -153,11 +178,70 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  pack-showcase:
-    name: "Pack Showcase Template Archive"
+  build-cli-macos:
+    name: "Build CLI (macos-arm64 + macos-x64)"
+    needs: [verify-release-gate]
+    runs-on: ${{ needs.verify-release-gate.outputs.macos_runner }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install stable Rust toolchain (arm64 + x64 Apple targets)
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ". -> .cache/target"
+          key: release-macos-both-${{ needs.verify-release-gate.outputs.macos_runner }}
+
+      - name: Build & package macos-arm64 and macos-x64 release binaries
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          mkdir -p dist/macos-arm64 dist/macos-x64
+          for pair in "macos-arm64:aarch64-apple-darwin" "macos-x64:x86_64-apple-darwin"; do
+            SLUG="${pair%%:*}"
+            TARGET="${pair##*:}"
+            cargo build --release --locked --target "$TARGET" -p crorust
+            BIN_DIR=".cache/target/${TARGET}/release"
+            otool -l "$BIN_DIR/crorust" | grep -A3 "LC_BUILD_VERSION"
+            otool -l "$BIN_DIR/crorust" | grep -A3 "LC_BUILD_VERSION" | grep -q "minos 13.0"
+            strip "$BIN_DIR/crorust" || true
+            tar -czf "dist/${SLUG}/crorust-${TAG_NAME}-${SLUG}.tar.gz" -C "$BIN_DIR" crorust
+          done
+
+      - name: Upload macos-arm64 release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-macos-arm64
+          path: dist/macos-arm64/*
+          if-no-files-found: error
+
+      - name: Upload macos-x64 release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-macos-x64
+          path: dist/macos-x64/*
+          if-no-files-found: error
+
+  pack-templates:
+    name: "Pack ${{ matrix.id }} Template Archive"
     needs: [verify-release-gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.verify-release-gate.outputs.template_matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -167,28 +251,34 @@ jobs:
       - name: Install zstd
         run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends zstd
 
-      - name: Deterministically pack template-showcase.tar.zst
+      - name: Deterministically pack template-${{ matrix.id }}.tar.zst
         run: |
           set -euo pipefail
+          if find "${{ matrix.dir }}" -type l | grep -q .; then
+            echo "ERROR: symlinks are forbidden inside template directory '${{ matrix.dir }}'" >&2
+            exit 1
+          fi
           mkdir -p dist
           tar --sort=name --mtime='UTC 2020-01-01' --owner=0 --group=0 --numeric-owner \
             --exclude=.cache --exclude=.direnv --exclude=.git --exclude=target \
             --exclude='result*' --exclude=flake.lock --exclude='*.part' \
             --exclude='*.log' \
-            -C templates/crorust.ruxt -cf - . | zstd -19 -o dist/template-showcase.tar.zst
+            -C "${{ matrix.dir }}" -cf - . | zstd -19 -o "dist/template-${{ matrix.id }}.tar.zst"
 
-      - name: Upload showcase archive
+      - name: Upload template archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: release-showcase
-          path: dist/template-showcase.tar.zst
+          name: release-template-${{ matrix.id }}
+          path: dist/template-${{ matrix.id }}.tar.zst
           if-no-files-found: error
 
   publish-release:
     name: "Create GitHub Release & SHA256SUMS.txt"
-    needs: [build-cli, pack-showcase]
+    needs: [build-cli, build-cli-macos, pack-templates]
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -198,7 +288,19 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt and publish GitHub Release
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt .
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: release-assets/*
+
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -206,8 +308,6 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          sha256sum -- * > ../SHA256SUMS.txt
-          mv ../SHA256SUMS.txt .
           gh release create "${TAG_NAME}" * --generate-notes
 
   publish-crates:

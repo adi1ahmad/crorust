@@ -92,7 +92,7 @@ fn test_sysroot_catalog_entries() {
     assert_eq!(ndk.strip_components, 1);
     assert!(ndk
         .url
-        .starts_with("https://dl.google.com/android/repository/android-ndk-r26d-"));
+        .starts_with("https://dl.google.com/android/repository/android-ndk-r30-"));
 }
 
 /// Catches entries that can never download (blank url / sha256). The iOS

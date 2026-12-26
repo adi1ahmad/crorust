@@ -1,6 +1,6 @@
 [package]
 name = "crorust"
-description = "Cross-platform build, packaging and signing tool for Rust desktop & mobile apps without external toolchains."
+description = "Build, package, and sign cross-platform Rust apps (Android, iOS, macOS, Windows, Linux, Web) from any OS. Starters for egui, Bevy, Slint, GPUI, Iced, Dioxus."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,12 +10,18 @@ homepage.workspace = true
 documentation.workspace = true
 license.workspace = true
 readme = "README.md"
-keywords = ["cross-platform", "android", "ios", "windows", "cargo"]
+keywords = ["cross-platform", "android", "ios", "packaging", "cargo"]
 categories = ["development-tools::cargo-plugins", "development-tools::build-utils", "command-line-utilities"]
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
+
+[lints]
+workspace = true
+
+[features]
+unstable-internals = []
 
 [dependencies]
 anyhow.workspace = true
@@ -29,6 +35,7 @@ crorust-apple.workspace = true
 crorust-common = { workspace = true, default-features = true, features = ["tar"] }
 crorust-linux.workspace = true
 crorust-mvn.workspace = true
+crorust-path-policy.workspace = true
 crorust-windows.workspace = true
 dirs.workspace = true
 dunce.workspace = true
@@ -37,7 +44,6 @@ flate2.workspace = true
 glob.workspace = true
 hex.workspace = true
 indicatif.workspace = true
-log.workspace = true
 log-panics.workspace = true
 plist.workspace = true
 quick-xml.workspace = true
@@ -50,6 +56,7 @@ sha1.workspace = true
 sha2.workspace = true
 shlex.workspace = true
 tar.workspace = true
+tempfile.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-log.workspace = true
@@ -62,9 +69,14 @@ zip.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 cargo_metadata.workspace = true
-backhand.workspace = true
+criterion.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "pipeline_perf"
+harness = false
+required-features = ["unstable-internals"]
 
 [build-dependencies]
 anyhow.workspace = true
@@ -74,3 +86,103 @@ zstd.workspace = true
 [[bin]]
 name = "crorust"
 path = "src/main.rs"
+
+[[test]]
+name = "android_activity_pairing_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "android_compiler_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "android_desugar_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "apple_catalog_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "apple_pkg_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "cache_verification_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "config_doc_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "config_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "cross_platform_sdk_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "doc_cli_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "download_integrity_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "env_synthesis_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "gradle_gen_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "init_scaffold_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "memory_bounds"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "nixos_integration_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "offline_i_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "platform_resolution_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "reproducible_build_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "target_matrix_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "template_archive_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "template_dogfood_test"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "tool_catalog_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "toolchain_wiring_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
+name = "workspace_and_bin_tests"
+required-features = ["unstable-internals"]

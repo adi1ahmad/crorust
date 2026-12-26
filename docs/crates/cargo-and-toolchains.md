@@ -29,9 +29,9 @@ flowchart LR
     end
 
     subgraph Runner["Cargo Execution"]
-        Envs --> Cargo["cargo build --target <triple> --message-format=json"]
-        Cargo --> JSON["Streaming JSON Parser"]
-        JSON --> Bin["CompilationArtifact<br/><i>Extracts .so / .exe / binary path</i>"]
+        Envs --> Cargo["cargo build --target <triple>"]
+        Cargo --> Resolve["CompilationArtifact::target_file_name"]
+        Resolve --> Bin["Target Directory Artifact<br/><i>Resolves .so / .exe / binary path</i>"]
     end
 
     %% Subgraph Styling
@@ -42,7 +42,7 @@ flowchart LR
     %% Class Assignments
     class SDK,Target,Rules synth
     class RFlags,Linker,CFlags env
-    class Cargo,JSON,Bin runner
+    class Cargo,Resolve,Bin runner
 ```
 
 ---
@@ -66,10 +66,9 @@ flowchart LR
 
 ---
 
-## 3. Streaming Artifact Parsing (`--message-format=json`)
+## 3. Target Artifact Resolution
 
-Rather than guessing where Cargo placed the output binary (which varies depending on release mode, workspace structure, and examples), `crorust` executes Cargo with `--message-format=json`:
-1. Cargo streams JSON lines to stdout describing compiler tasks.
-2. `CargoWorkspaceSession` filters for message type `"compiler-artifact"`.
-3. It identifies the primary executable (`CompilationCrateKind::Bin`) or shared library (`CompilationCrateKind::CDylib`).
-4. It extracts the exact absolute filesystem path, immediately handing it over to the packaging bundlers.
+Rather than guessing ad-hoc build paths, `CargoWorkspaceSession` derives the exact output path deterministically from `Cargo.toml` metadata, target triple, and optimization profile:
+1. Executes `cargo build` (or `cargo rustc`) with the synthesized `CargoCompilationEnvironment`.
+2. Uses `CompilationArtifact::target_file_name` (`CompilationCrateKind::Bin` or `CompilationCrateKind::Cdylib`) and `relative_output_subdir` to locate the compiled binary or shared library inside `<target_dir>/<triple>/<profile>/`.
+3. Verifies the artifact exists and hands its absolute path directly to the platform packaging bundlers.

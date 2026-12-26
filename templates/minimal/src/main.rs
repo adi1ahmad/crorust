@@ -1,10 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(target_os = "android"),
-    not(target_os = "ios")
-))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 fn main() {
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
@@ -74,7 +70,7 @@ fn main() {
     });
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(target_os = "android")]
 fn main() {
-    // Mobile entry points are driven via library bindings / event loops.
+    // Android entry points are driven via `android_main` in the cdylib crate.
 }

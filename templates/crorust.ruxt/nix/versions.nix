@@ -18,7 +18,7 @@ in
 
   # Android SDK levels matching manifest.toml
   android = {
-    minSdk = "21";
+    minSdk = "23";
     targetSdk = "34";
     compileSdk = "35";
     buildTools = "34.0.0";

@@ -1,4 +1,5 @@
-use base64::prelude::*;
+mod common;
+
 use crorust_apple::codesign::blobs::{
     find_sha256_codedirectory, parse_code_directory, parse_superblob, CSSLOT_DER_ENTITLEMENTS,
     CSSLOT_ENTITLEMENTS, CSSLOT_REQUIREMENTS, CSSLOT_SIGNATURESLOT, CSSLOT_TICKETSLOT, CS_ADHOC,
@@ -19,27 +20,10 @@ use crorust_common::crypto::cms::{
 };
 use crorust_common::{IdentityKeypair, SigningKeyAlgorithm};
 use sha2::{Digest, Sha256};
-use std::io::Read;
 use tempfile::TempDir;
 
 fn get_minimal_macho_executable() -> Vec<u8> {
-    const GZIPPED_MACHO_B64: &str =
-        "H4sICEk302oAA3Rlc3RfbWFjaG9feDg2AO2Zz0sCQRTH3+yuJv1cqENRhy1C6qRCB+lU5JKSVESCBDFZriiogSlZ\
-        Jy8F3Tp2tP6SoKBj/0KXjuGpS0Q1szO26w+kWxTvA4+ZNzvzfe/N7mVnHt9ePvoAiAoACrNBZk+scwYGcCaYRZlR\
-        urm8au6YWxvQAekc6oDrhAnX2TaT213WG20LpO+RpsphSstWtexMa9czVKE34vI1t64GNbdLaaV4nCumaa6YOeyi\
-        F5R6Yd3xlR51UmplaaaUKljd88uOCr0ll6+61g8A7Ln1nP2Px9bXzEisqWUInSo4Prh8Aq3vZQagFuyR9zdMh8/j\
-        NY4zCxuinzRECJYfbLYtUaD3nvRiWIS0v7tA5agUyOf2A+mTfFo+n5R5xOMRLZEIRa5v6veLC43XWTZmvxKt37Y5\
-        Vh+fZ6it+n45L8iC+Fg7L31e109IRC+eH8x33g3d7t7ZezoFYm+bEryV+6Xx+GEQFpC58L5q10hA/1lYBEEQBEEQ\
-        BEEQBEH+IGOyJadbQKo60Qf7fJcEgJ9j8POEq8anTfPcCpaH9XNlZcj7K9kiCIIgCIIgCPIvIRQ8oBRSuSJM00KW\
-        WlXroFK2aNZKpa0S+FWoe123u3X5Q8JHRohz3+6zfXG7Ke5Gqa1Ju2hyvgCRA/R0eCAAAA==";
-
-    let clean_b64 = GZIPPED_MACHO_B64.replace([' ', '\n'], "");
-    let gzipped = BASE64_STANDARD.decode(clean_b64).expect("Valid base64");
-    let mut gz = flate2::read::GzDecoder::new(&gzipped[..]);
-    let mut decompressed = Vec::new();
-    gz.read_to_end(&mut decompressed)
-        .expect("Decompression succeeds");
-    decompressed
+    common::build_minimal_macho64_binary(2)
 }
 
 /// Builds a synthetic Universal/Fat Mach-O (32-bit or 64-bit header) wrapping two slices
@@ -419,6 +403,13 @@ fn test_udif_dmg_cleanroom_koly_signing_and_stapling_roundtrip() -> anyhow::Resu
     verify_cms_signed_data(&wrapper[8..], Some(cd_blob))?;
 
     let cdhash_before_staple = extract_cdhash_20_hex(&dmg_path)?;
+    let cdhash_bytes = hex::decode(&cdhash_before_staple)?;
+    let mut s8ch_payload = Vec::with_capacity(16 + 20);
+    s8ch_payload.extend_from_slice(b"s8ch");
+    s8ch_payload.extend_from_slice(&1u32.to_le_bytes());
+    s8ch_payload.extend_from_slice(&0u32.to_le_bytes());
+    s8ch_payload.extend_from_slice(&1u32.to_le_bytes());
+    s8ch_payload.extend_from_slice(&cdhash_bytes);
 
     // Staple a mock CloudKit CMS ticket and verify CDHash is preserved & ticket slot is present.
     let mock_ticket = CmsSignedDataBuilder {
@@ -426,7 +417,7 @@ fn test_udif_dmg_cleanroom_koly_signing_and_stapling_roundtrip() -> anyhow::Resu
         algorithm: SigningKeyAlgorithm::RsaPkcs1v15Sha256,
         content_type_oid: &[1, 2, 840, 113549, 1, 7, 1],
         content_mode: CmsContentMode::AttachedRfc5652OctetString {
-            data: b"s8ch-dmg-notarization-ticket",
+            data: &s8ch_payload,
         },
         rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
         extra_signed_attrs: Vec::new(),
@@ -525,6 +516,299 @@ fn test_ios_shallow_bundle_code_resources_uses_no_resources_rules() -> anyhow::R
     assert!(!files2.contains_key("Info.plist"));
     assert!(!files2.contains_key("PkgInfo"));
     assert!(!files2.contains_key("en.lproj/locversion.plist"));
+
+    Ok(())
+}
+
+#[test]
+fn test_verify_bundle_and_authenticity_rejects_tamper_unsealed_escape_and_nested_swap(
+) -> anyhow::Result<()> {
+    use crorust_apple::codesign::{
+        verify_bundle, verify_macho_authenticity, BundleSignOptions, MachoSignOptions,
+    };
+    use crorust_common::crypto::trust::{TrustPolicy, TrustStatus};
+    use sha2::{Digest, Sha256};
+
+    let temp = TempDir::new()?;
+    let exe_bytes = get_minimal_macho_executable();
+    let dylib_bytes = exe_bytes.clone();
+
+    let app_dir = temp.path().join("VerifySuite.app");
+    let contents = app_dir.join("Contents");
+    std::fs::create_dir_all(contents.join("MacOS"))?;
+    std::fs::create_dir_all(contents.join("Frameworks"))?;
+    std::fs::create_dir_all(contents.join("Resources"))?;
+
+    let info = DarwinPropertyList::new_macos_app(
+        "com.example.verifysuite",
+        "VerifySuite",
+        "verify_suite",
+        "1.0.0",
+    );
+    info.write_to_file(&contents.join("Info.plist"))?;
+    std::fs::write(contents.join("MacOS/verify_suite"), &exe_bytes)?;
+    std::fs::write(contents.join("Frameworks/libhelper.dylib"), &dylib_bytes)?;
+    std::fs::write(contents.join("Resources/hello.txt"), b"hello world")?;
+
+    let signer = IdentityKeypair::debug_identity().clone();
+    let opts = BundleSignOptions {
+        signer: Some(&signer),
+        entitlements: None,
+        hardened_runtime: true,
+    };
+    crorust_apple::codesign::sign_bundle(&app_dir, &opts, None)?;
+
+    // 1. Positive check under IntegrityOnly and PinnedFingerprints.
+    let report = verify_bundle(&app_dir, &TrustPolicy::IntegrityOnly)?;
+    assert!(report.verified_integrity);
+    assert_eq!(report.trust_status, TrustStatus::DebugKey);
+
+    let fp = hex::encode(Sha256::digest(signer.leaf_certificate_der()));
+    let pinned_report = verify_bundle(&app_dir, &TrustPolicy::PinnedFingerprints(vec![fp]))?;
+    assert!(pinned_report.verified_integrity);
+    assert_eq!(pinned_report.trust_status, TrustStatus::Trusted);
+
+    // 2. Tamper resource file -> fails.
+    std::fs::write(contents.join("Resources/hello.txt"), b"tampered!!")?;
+    assert!(
+        verify_bundle(&app_dir, &TrustPolicy::IntegrityOnly).is_err(),
+        "tampered resource file must fail verify_bundle"
+    );
+    std::fs::write(contents.join("Resources/hello.txt"), b"hello world")?;
+    let restored_report = verify_bundle(&app_dir, &TrustPolicy::IntegrityOnly)?;
+    assert!(restored_report.verified_integrity);
+
+    // 3. Drop unsealed extra file -> fails.
+    std::fs::write(contents.join("Resources/extra.bin"), b"unsealed")?;
+    let err_extra = verify_bundle(&app_dir, &TrustPolicy::IntegrityOnly)
+        .expect_err("unsealed extra file must fail verify_bundle");
+    assert!(err_extra.to_string().contains("Unsealed extra file"));
+    std::fs::remove_file(contents.join("Resources/extra.bin"))?;
+
+    // 4. Swap nested .dylib with a different signed binary -> CDHash mismatch fails.
+    let other_dylib_path = temp.path().join("libother.dylib");
+    std::fs::write(&other_dylib_path, &dylib_bytes)?;
+    crorust_apple::codesign::sign_macho_file(
+        &other_dylib_path,
+        &MachoSignOptions {
+            identifier: "com.example.other",
+            signer: Some(&signer),
+            hardened_runtime: true,
+            info_plist_bytes: None,
+            code_resources_bytes: None,
+            entitlements: None,
+        },
+        None,
+    )?;
+    std::fs::copy(
+        &other_dylib_path,
+        contents.join("Frameworks/libhelper.dylib"),
+    )?;
+    let err_swap = verify_bundle(&app_dir, &TrustPolicy::IntegrityOnly)
+        .expect_err("swapped nested dylib must fail CDHash check");
+    assert!(
+        err_swap.to_string().contains("CDHash mismatch"),
+        "unexpected swap error: {err_swap:#}"
+    );
+
+    // Restore valid bundle signature before testing CodeResources key traversal.
+    std::fs::write(contents.join("Frameworks/libhelper.dylib"), &dylib_bytes)?;
+    crorust_apple::codesign::sign_bundle(&app_dir, &opts, None)?;
+
+    // 5. Plant symlink-escape key in CodeResources (re-signing main exe so slot -3 matches).
+    let cr_path = contents.join("_CodeSignature/CodeResources");
+    let cr_bytes = std::fs::read(&cr_path)?;
+    let mut cr_val: plist::Value = plist::from_bytes(&cr_bytes)?;
+    let files2 = cr_val
+        .as_dictionary_mut()
+        .unwrap()
+        .get_mut("files2")
+        .unwrap()
+        .as_dictionary_mut()
+        .unwrap();
+    let mut evil_dict = plist::Dictionary::new();
+    evil_dict.insert("hash2".to_string(), plist::Value::Data(vec![0u8; 32]));
+    files2.insert(
+        "../escape.txt".to_string(),
+        plist::Value::Dictionary(evil_dict),
+    );
+    let mut evil_cr = Vec::new();
+    plist::to_writer_xml(&mut evil_cr, &cr_val)?;
+    std::fs::write(&cr_path, &evil_cr)?;
+    let info_bytes = std::fs::read(contents.join("Info.plist"))?;
+    crorust_apple::codesign::sign_macho_file(
+        &contents.join("MacOS/verify_suite"),
+        &MachoSignOptions {
+            identifier: "com.example.verifysuite",
+            signer: Some(&signer),
+            hardened_runtime: true,
+            info_plist_bytes: Some(&info_bytes),
+            code_resources_bytes: Some(&evil_cr),
+            entitlements: None,
+        },
+        None,
+    )?;
+    let err_escape = verify_bundle(&app_dir, &TrustPolicy::IntegrityOnly)
+        .expect_err("path-traversal key in CodeResources must fail");
+    assert!(
+        err_escape.to_string().contains("path-traversal"),
+        "unexpected escape error: {err_escape:#}"
+    );
+
+    // 6. Non-Mach-O main executable must fail.
+    let bad_app = temp.path().join("NonMacho.app");
+    std::fs::create_dir_all(bad_app.join("Contents/MacOS"))?;
+    info.write_to_file(&bad_app.join("Contents/Info.plist"))?;
+    std::fs::write(bad_app.join("Contents/MacOS/verify_suite"), b"#!/bin/sh\n")?;
+    assert!(
+        verify_bundle(&bad_app, &TrustPolicy::IntegrityOnly).is_err(),
+        "non-Mach-O main executable must be rejected"
+    );
+
+    // 7. Ad-hoc Mach-O under X509TrustStore reports TrustStatus::AdHoc (not Trusted).
+    let adhoc_path = temp.path().join("adhoc_bin");
+    std::fs::write(&adhoc_path, &exe_bytes)?;
+    crorust_apple::codesign::sign_macho_file(
+        &adhoc_path,
+        &MachoSignOptions {
+            identifier: "com.example.adhoc",
+            signer: None,
+            hardened_runtime: false,
+            info_plist_bytes: None,
+            code_resources_bytes: None,
+            entitlements: None,
+        },
+        None,
+    )?;
+    let x509_policy = TrustPolicy::X509TrustStore {
+        roots_pem: vec![],
+        check_time: None,
+        clock_skew: std::time::Duration::from_secs(60),
+        require_publisher_match: false,
+    };
+    let adhoc_report = verify_macho_authenticity(&adhoc_path, &x509_policy)?;
+    assert_eq!(adhoc_report.trust_status, TrustStatus::AdHoc);
+    assert_ne!(adhoc_report.trust_status, TrustStatus::Trusted);
+
+    Ok(())
+}
+
+#[test]
+fn test_verify_dmg_rejects_unsigned_under_policy_and_stripped_slot_6() -> anyhow::Result<()> {
+    use crorust_apple::codesign::blobs::{
+        encode_code_directory, encode_superblob, find_sha256_codedirectory, parse_code_directory,
+        parse_superblob, CodeDirectoryParams, SpecialSlotDigests, CSSLOT_CODEDIRECTORY,
+        CSSLOT_REQUIREMENTS, CSSLOT_SIGNATURESLOT, CS_HASHTYPE_SHA256, CS_RUNTIME,
+        CS_SUPPORTS_CODELIMIT64, CS_SUPPORTS_RUNTIME, CS_SUPPORTS_TEAMID,
+    };
+    use crorust_apple::codesign::cms::sign_code_directory_cms;
+    use crorust_apple::codesign::staple::{KOLY_SIG_OFFSET_POS, KOLY_SIG_SIZE_POS, KOLY_SIZE};
+    use crorust_apple::dmg::{verify_dmg_archive, verify_dmg_authenticity};
+    use crorust_common::crypto::trust::TrustPolicy;
+    use sha2::{Digest, Sha256};
+
+    let temp = TempDir::new()?;
+    let payload_dir = temp.path().join("Payload");
+    std::fs::create_dir_all(payload_dir.join("Contents/MacOS"))?;
+    std::fs::write(payload_dir.join("Contents/MacOS/App"), b"demo")?;
+
+    let dmg_path = temp.path().join("Demo.dmg");
+    create_disk_image(&payload_dir, &dmg_path, "Demo")?;
+
+    // Unsigned DMG passes IntegrityOnly but is rejected under PinnedFingerprints.
+    verify_dmg_archive(&dmg_path)?;
+    assert!(
+        verify_dmg_authenticity(
+            &dmg_path,
+            &TrustPolicy::PinnedFingerprints(vec!["00".repeat(32)]),
+        )
+        .is_err(),
+        "unsigned DMG must be rejected under non-IntegrityOnly policy"
+    );
+
+    // Sign the DMG, then strip special slot -6 from its CodeDirectory and re-sign the CMS
+    // to prove the verifier explicitly requires special slot -6.
+    let signer = IdentityKeypair::debug_identity().clone();
+    sign_disk_image_with_tsa(&dmg_path, &signer, "com.example.demo", false, None)?;
+    verify_dmg_archive(&dmg_path)?;
+
+    let mut dmg_bytes = std::fs::read(&dmg_path)?;
+    let koly_start = dmg_bytes.len() - KOLY_SIZE;
+    let sig_offset = u64::from_be_bytes(
+        dmg_bytes[koly_start + KOLY_SIG_OFFSET_POS..koly_start + KOLY_SIG_OFFSET_POS + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let sig_size = u64::from_be_bytes(
+        dmg_bytes[koly_start + KOLY_SIG_SIZE_POS..koly_start + KOLY_SIG_SIZE_POS + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let sb_slice = &dmg_bytes[sig_offset as usize..(sig_offset + sig_size) as usize];
+    let entries = parse_superblob(sb_slice)?;
+    let cd_blob = find_sha256_codedirectory(&entries).unwrap();
+    let cd = parse_code_directory(cd_blob)?;
+    let req_blob = entries
+        .iter()
+        .find(|(s, _)| *s == CSSLOT_REQUIREMENTS)
+        .unwrap()
+        .1
+        .to_vec();
+    let req_hash: [u8; 32] = Sha256::digest(&req_blob).into();
+
+    let slots_32: Vec<[u8; 32]> = cd
+        .code_slot_hashes
+        .iter()
+        .map(|s| s.as_slice().try_into().unwrap())
+        .collect();
+    let new_cd = encode_code_directory(
+        &CodeDirectoryParams {
+            identifier: &cd.identifier,
+            team_id: cd.team_id.as_deref(),
+            flags: CS_RUNTIME,
+            version: 0x0002_0500,
+            page_size_shift: cd.page_size_shift,
+            code_limit: cd.code_limit,
+            special_slots: SpecialSlotDigests {
+                requirements: Some(req_hash),
+                ..Default::default() // slot -6 omitted!
+            },
+            exec_seg_base: 0,
+            exec_seg_limit: 0,
+            exec_seg_flags: 0,
+            runtime_version: 0,
+        },
+        &slots_32,
+    )?;
+    let _ = (
+        CS_HASHTYPE_SHA256,
+        CS_SUPPORTS_CODELIMIT64,
+        CS_SUPPORTS_RUNTIME,
+        CS_SUPPORTS_TEAMID,
+    );
+    let cms = sign_code_directory_cms(&new_cd, &signer, None)?;
+    let wrapper = crorust_apple::codesign::blobs::encode_blob_wrapper(&cms)?;
+    let new_sb = encode_superblob(vec![
+        (CSSLOT_CODEDIRECTORY, new_cd),
+        (CSSLOT_REQUIREMENTS, req_blob),
+        (CSSLOT_SIGNATURESLOT, wrapper),
+    ])?;
+
+    let mut koly = [0u8; KOLY_SIZE];
+    koly.copy_from_slice(&dmg_bytes[koly_start..]);
+    koly[KOLY_SIG_SIZE_POS..KOLY_SIG_SIZE_POS + 8]
+        .copy_from_slice(&(new_sb.len() as u64).to_be_bytes());
+    dmg_bytes.truncate(sig_offset as usize);
+    dmg_bytes.extend_from_slice(&new_sb);
+    dmg_bytes.extend_from_slice(&koly);
+    std::fs::write(&dmg_path, &dmg_bytes)?;
+
+    let err_slot6 =
+        verify_dmg_archive(&dmg_path).expect_err("DMG missing special slot -6 must be rejected");
+    assert!(
+        err_slot6.to_string().contains("special slot -6"),
+        "unexpected error: {err_slot6:#}"
+    );
 
     Ok(())
 }

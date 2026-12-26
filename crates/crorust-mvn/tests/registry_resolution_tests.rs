@@ -254,3 +254,116 @@ fn test_resolve_detailed_offline_rejects_missing_artifact_without_calling_fetche
     );
     Ok(())
 }
+
+#[test]
+fn test_batch_failure_without_checksum_does_not_poison_cache() -> Result<()> {
+    use crorust_mvn::registry::client::DownloadBatchItem;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FaultyBatchDownloader {
+        batch_calls: AtomicUsize,
+    }
+
+    impl Download for FaultyBatchDownloader {
+        fn download(&self, url: &str, dest: &Path) -> Result<()> {
+            if url.ends_with(".jar") {
+                std::fs::write(dest, b"VALID_JAR_BYTES")?;
+                return Ok(());
+            }
+            anyhow::bail!("unexpected download url: {url}")
+        }
+
+        fn download_batch(&self, items: &[DownloadBatchItem]) -> Result<()> {
+            self.batch_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(first) = items.first() {
+                if let Some(parent) = first.dest.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&first.dest, b"CORRUPT")?;
+            }
+            anyhow::bail!("HTTP 503 on second item")
+        }
+    }
+
+    let cache_dir = tempdir()?;
+    let mut client = RepositoryClient::new(
+        cache_dir.path().to_path_buf(),
+        FaultyBatchDownloader {
+            batch_calls: AtomicUsize::new(0),
+        },
+    )?;
+    client.add_repository("https://repo.example.test");
+
+    let sha256_valid = {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"VALID_JAR_BYTES");
+        hex::encode(h.finalize())
+    };
+
+    let lockfile = crorust_mvn::MavenLockfile {
+        version: crorust_mvn::MAVEN_LOCKFILE_VERSION,
+        root_fingerprint: "fp".to_string(),
+        artifacts: vec![crorust_mvn::LockedMavenArtifact {
+            group: "com.example".to_string(),
+            name: "lib".to_string(),
+            version: "1.0.0".to_string(),
+            packaging: "jar".to_string(),
+            classifier: None,
+            scope: "compile".to_string(),
+            sha256: sha256_valid,
+            url: Some("https://repo.example.test/com/example/lib/1.0.0/lib-1.0.0.jar".to_string()),
+            topo_order: Some(0),
+        }],
+    };
+
+    let resolved = client.materialize_locked(&lockfile)?;
+    assert_eq!(resolved.len(), 1);
+    let bytes = std::fs::read(&resolved[0].path)?;
+    assert_eq!(bytes, b"VALID_JAR_BYTES");
+    Ok(())
+}
+
+#[test]
+fn test_materialize_locked_rejects_empty_sha256_on_cache_hit() -> Result<()> {
+    let cache_dir = tempdir()?;
+    let client = RepositoryClient::new(cache_dir.path().to_path_buf(), InMemoryMockDownloader)?;
+    let cached_jar = cache_dir.path().join("com.example-lib-1.0.0.jar");
+    std::fs::write(&cached_jar, b"POISONED_JAR")?;
+
+    let lockfile = crorust_mvn::MavenLockfile {
+        version: crorust_mvn::MAVEN_LOCKFILE_VERSION,
+        root_fingerprint: "fp".to_string(),
+        artifacts: vec![crorust_mvn::LockedMavenArtifact {
+            group: "com.example".to_string(),
+            name: "lib".to_string(),
+            version: "1.0.0".to_string(),
+            packaging: "jar".to_string(),
+            classifier: None,
+            scope: "compile".to_string(),
+            sha256: String::new(),
+            url: Some("https://repo.example.test/com/example/lib/1.0.0/lib-1.0.0.jar".to_string()),
+            topo_order: Some(0),
+        }],
+    };
+
+    let err = client
+        .materialize_locked(&lockfile)
+        .expect_err("empty sha256 must be rejected even on cache hit");
+    assert!(
+        err.to_string().contains("empty sha256"),
+        "unexpected error: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_gradle_module_rejects_excludes_exact_version_only() -> Result<()> {
+    use crorust_mvn::model::gradle_module::GradleVersionConstraint;
+
+    let constraint: GradleVersionConstraint =
+        serde_json::from_str(r#"{"requires":"1.0.0","rejects":["1.0.5"]}"#)?;
+    assert_eq!(constraint.to_maven_version().as_deref(), Some("1.0.0"));
+    assert_eq!(constraint.rejects, vec!["1.0.5"]);
+    Ok(())
+}

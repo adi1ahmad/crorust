@@ -144,6 +144,8 @@ pub(super) struct ProvisionPlan {
     pub ios_simulator_sdk: bool,
     pub linux_sysroot_x64: bool,
     pub linux_sysroot_arm64: bool,
+    pub linux_musl_sysroot_x64: bool,
+    pub linux_musl_sysroot_arm64: bool,
     pub install_trunk: bool,
 }
 
@@ -173,10 +175,17 @@ pub(super) fn plan_provisioning_steps(
     // iOS Simulator only runs on macOS; never attempt to provision it on Windows/Linux.
     let ios_simulator_sdk = active.ios && host_platform == TargetPlatform::Macos;
 
-    let linux_sysroot_x64 =
-        active.linux && !(host_platform == TargetPlatform::Linux && host_arch == TargetArch::X64);
-    let linux_sysroot_arm64 =
-        active.linux && !(host_platform == TargetPlatform::Linux && host_arch == TargetArch::Arm64);
+    let manifest_uses_musl = manifest.is_some_and(|m| {
+        m.linux_platform_config().libc == Some(crate::core::target::LinuxLibcVariant::Musl)
+    });
+    let linux_sysroot_x64 = active.linux
+        && !manifest_uses_musl
+        && !(host_platform == TargetPlatform::Linux && host_arch == TargetArch::X64);
+    let linux_sysroot_arm64 = active.linux
+        && !manifest_uses_musl
+        && !(host_platform == TargetPlatform::Linux && host_arch == TargetArch::Arm64);
+    let linux_musl_sysroot_x64 = active.linux && manifest_uses_musl;
+    let linux_musl_sysroot_arm64 = active.linux && manifest_uses_musl;
 
     ProvisionPlan {
         android_toolchain: active.android,
@@ -188,13 +197,15 @@ pub(super) fn plan_provisioning_steps(
         ios_simulator_sdk,
         linux_sysroot_x64,
         linux_sysroot_arm64,
+        linux_musl_sysroot_x64,
+        linux_musl_sysroot_arm64,
         install_trunk: active.explicit_web,
     }
 }
 
 pub(super) fn ensure_rustup_targets(triples: &[&str]) -> Result<Vec<String>> {
     if which::which("rustup").is_err() {
-        println!("  [i --fix] `rustup` not found on PATH; skipping Rust target installation.");
+        eprintln!("  [i --fix] `rustup` not found on PATH; skipping Rust target installation.");
         return Ok(vec![]);
     }
 
@@ -211,15 +222,16 @@ pub(super) fn ensure_rustup_targets(triples: &[&str]) -> Result<Vec<String>> {
     let mut newly_added = Vec::new();
     for &triple in triples {
         if !installed.contains(triple) {
-            println!("  [i --fix] Installing missing Rust target `{triple}`...");
+            eprintln!("  [i --fix] Installing missing Rust target `{triple}`...");
             let status = Command::new("rustup")
                 .args(["target", "add", triple])
+                .stdout(std::process::Stdio::from(std::io::stderr()))
                 .status()
                 .with_context(|| format!("Failed to invoke `rustup target add {triple}`"))?;
             if status.success() {
                 newly_added.push(triple.to_string());
             } else {
-                println!(
+                eprintln!(
                     "  [i --fix] Warning: `rustup target add {triple}` exited with non-zero status."
                 );
             }
@@ -231,7 +243,7 @@ pub(super) fn ensure_rustup_targets(triples: &[&str]) -> Result<Vec<String>> {
 
 pub(super) fn ensure_rustup_components(components: &[&str]) -> Result<Vec<String>> {
     if which::which("rustup").is_err() {
-        println!("  [i --fix] `rustup` not found on PATH; skipping Rustup component installation.");
+        eprintln!("  [i --fix] `rustup` not found on PATH; skipping Rustup component installation.");
         return Ok(vec![]);
     }
 
@@ -248,15 +260,16 @@ pub(super) fn ensure_rustup_components(components: &[&str]) -> Result<Vec<String
     let mut newly_added = Vec::new();
     for &comp in components {
         if !installed.iter().any(|c| c.starts_with(comp)) {
-            println!("  [i --fix] Installing missing Rustup component `{comp}`...");
+            eprintln!("  [i --fix] Installing missing Rustup component `{comp}`...");
             let status = Command::new("rustup")
                 .args(["component", "add", comp])
+                .stdout(std::process::Stdio::from(std::io::stderr()))
                 .status()
                 .with_context(|| format!("Failed to invoke `rustup component add {comp}`"))?;
             if status.success() {
                 newly_added.push(comp.to_string());
             } else {
-                println!(
+                eprintln!(
                     "  [i --fix] Warning: `rustup component add {comp}` exited with non-zero status."
                 );
             }
@@ -326,16 +339,16 @@ pub(super) fn provision_artifact_with_verification(
     display_title: &str,
     report: &mut ProvisioningReport,
 ) {
-    print!(
+    eprint!(
         "  [i --fix] Provisioning {} (v{})... ",
         display_title, artifact.version
     );
-    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
 
     if artifact.url.is_empty() {
         let why =
             "no download source; provided by the host (Xcode) or set an SDK path in the manifest";
-        println!("\x1b[33m- skipped ({why})\x1b[0m");
+        eprintln!("\x1b[33m- skipped ({why})\x1b[0m");
         report
             .skipped
             .push((display_title.to_string(), why.to_string()));
@@ -344,11 +357,11 @@ pub(super) fn provision_artifact_with_verification(
 
     match mgr.ensure_tool(artifact) {
         Ok(dir) => {
-            println!("\x1b[32m✓ ready at {}\x1b[0m", dir.display());
+            eprintln!("\x1b[32m✓ ready at {}\x1b[0m", dir.display());
             report.succeeded.push((display_title.to_string(), dir));
         }
         Err(err) => {
-            println!("\x1b[31m✗ failed ({err:#})\x1b[0m");
+            eprintln!("\x1b[31m✗ failed ({err:#})\x1b[0m");
             report
                 .failed
                 .push((display_title.to_string(), format!("{err:#}")));
@@ -396,7 +409,7 @@ pub(super) fn provision_managed_tools(
         host_ios_sdk.is_some(),
     );
 
-    println!(
+    eprintln!(
         "\n  [i --fix] Provisioning hermetic compilers & tools into {}...",
         cache_root.display()
     );
@@ -453,15 +466,15 @@ pub(super) fn provision_managed_tools(
                 .join("platforms")
                 .join(format!("android-{}", plan.android_compile_sdk));
             let title = format!("Android Platform API {}", plan.android_compile_sdk);
-            print!("  [i --fix] Provisioning {title} (android.jar)... ");
-            let _ = std::io::stdout().flush();
+            eprint!("  [i --fix] Provisioning {title} (android.jar)... ");
+            let _ = std::io::stderr().flush();
             match mgr.ensure_tool_to_dir(&platform_art, &dest_dir) {
                 Ok(dir) => {
-                    println!("\x1b[32m✓ ready at {}\x1b[0m", dir.display());
+                    eprintln!("\x1b[32m✓ ready at {}\x1b[0m", dir.display());
                     report.succeeded.push((title, dir));
                 }
                 Err(err) => {
-                    println!("\x1b[31m✗ failed ({err:#})\x1b[0m");
+                    eprintln!("\x1b[31m✗ failed ({err:#})\x1b[0m");
                     report.failed.push((title, format!("{err:#}")));
                 }
             }
@@ -472,7 +485,7 @@ pub(super) fn provision_managed_tools(
     let active = ActivePlatforms::from_scopes(scopes);
     let any_sysroot_stage = active.windows || active.macos || active.ios || active.linux;
     if any_sysroot_stage {
-        println!("\n  [i --fix] Provisioning cross-compilation target sysroots...");
+        eprintln!("\n  [i --fix] Provisioning cross-compilation target sysroots...");
     }
 
     if active.windows {
@@ -482,24 +495,25 @@ pub(super) fn provision_managed_tools(
                     "host Visual Studio MSVC / Windows Kits {} already installed (pass --force-xwin to also cache cross-sysroot)",
                     host_win.sdk_version
                 );
-                println!("  [i --fix] Windows SDK... \x1b[32m✓ ready ({why})\x1b[0m");
+                eprintln!("  [i --fix] Windows SDK... \x1b[32m✓ ready ({why})\x1b[0m");
                 report.skipped.push(("Windows SDK".to_string(), why));
             }
         } else {
-            let xwin_mgr = crate::toolchain::xwin::XWinManager::with_cache_dir(
+            let xwin_mgr = crate::toolchain::xwin::XWinManager::with_cache_dir_and_arch(
                 cache_root,
                 windows_sdk_version,
+                crate::toolchain::xwin::default_host_xwin_arch(),
                 false,
             );
-            print!("  [i --fix] Provisioning Windows SDK (v{windows_sdk_version})... ");
-            let _ = std::io::stdout().flush();
+            eprint!("  [i --fix] Provisioning Windows SDK (v{windows_sdk_version})... ");
+            let _ = std::io::stderr().flush();
             match xwin_mgr.ensure_sysroot() {
                 Ok(sdk_dir) => {
-                    println!("\x1b[32m✓ ready at {}\x1b[0m", sdk_dir.display());
+                    eprintln!("\x1b[32m✓ ready at {}\x1b[0m", sdk_dir.display());
                     report.succeeded.push(("Windows SDK".to_string(), sdk_dir));
                 }
                 Err(e) => {
-                    println!("\x1b[31m✗ failed ({})\x1b[0m", e);
+                    eprintln!("\x1b[31m✗ failed ({})\x1b[0m", e);
                     report
                         .failed
                         .push(("Windows SDK".to_string(), e.to_string()));
@@ -512,29 +526,29 @@ pub(super) fn provision_managed_tools(
         if !plan.macos_sdk {
             if let Some(sdk) = &host_mac_sdk {
                 let why = format!("host Apple SDK already installed at {}", sdk.display());
-                println!("  [i --fix] macOS SDK... \x1b[32m✓ ready ({why})\x1b[0m");
+                eprintln!("  [i --fix] macOS SDK... \x1b[32m✓ ready ({why})\x1b[0m");
                 report.skipped.push(("macOS SDK".to_string(), why));
             }
         } else {
             let dest_dir = cache_root.join("sysroots").join("MacOSX.sdk").join("14.0");
             if dest_dir.join(".complete").exists() {
-                println!(
+                eprintln!(
                     "  [i --fix] Provisioning macOS SDK (v14.0)... \x1b[32m✓ ready at {}\x1b[0m",
                     dest_dir.display()
                 );
                 report.succeeded.push(("macOS SDK".to_string(), dest_dir));
             } else {
-                print!("  [i --fix] Provisioning macOS SDK (v14.0)... ");
-                let _ = std::io::stdout().flush();
+                eprint!("  [i --fix] Provisioning macOS SDK (v14.0)... ");
+                let _ = std::io::stderr().flush();
                 match crate::toolchain::SdkToolchainFetcher::provision_macos_sdk_to_cache(
                     cache_root, &dest_dir,
                 ) {
                     Ok(()) => {
-                        println!("\x1b[32m✓ ready at {}\x1b[0m", dest_dir.display());
+                        eprintln!("\x1b[32m✓ ready at {}\x1b[0m", dest_dir.display());
                         report.succeeded.push(("macOS SDK".to_string(), dest_dir));
                     }
                     Err(e) => {
-                        println!("\x1b[31m✗ failed ({})\x1b[0m", e);
+                        eprintln!("\x1b[31m✗ failed ({})\x1b[0m", e);
                         report.failed.push(("macOS SDK".to_string(), e.to_string()));
                     }
                 }
@@ -549,7 +563,7 @@ pub(super) fn provision_managed_tools(
                     "host Xcode iPhoneOS SDK already installed at {}",
                     sdk.display()
                 );
-                println!("  [i --fix] iOS Device SDK... \x1b[32m✓ ready ({why})\x1b[0m");
+                eprintln!("  [i --fix] iOS Device SDK... \x1b[32m✓ ready ({why})\x1b[0m");
                 report.skipped.push(("iOS Device SDK".to_string(), why));
             }
         } else if let Some(sysroot) = ToolCatalog::get_sysroot("iPhoneOS.sdk") {
@@ -562,7 +576,7 @@ pub(super) fn provision_managed_tools(
                     "host Xcode iOS Simulator SDK already installed at {}",
                     sim_sdk.display()
                 );
-                println!("  [i --fix] iOS Simulator SDK... \x1b[32m✓ ready ({why})\x1b[0m");
+                eprintln!("  [i --fix] iOS Simulator SDK... \x1b[32m✓ ready ({why})\x1b[0m");
                 report.skipped.push(("iOS Simulator SDK".to_string(), why));
             } else if let Some(sysroot) = ToolCatalog::get_sysroot("iPhoneSimulator.sdk") {
                 provision_artifact_with_verification(
@@ -579,7 +593,16 @@ pub(super) fn provision_managed_tools(
     }
 
     if active.linux {
-        if plan.linux_sysroot_x64 {
+        if plan.linux_musl_sysroot_x64 {
+            if let Some(sysroot) = ToolCatalog::get_sysroot("Linux.musl-sysroot-x86_64") {
+                provision_artifact_with_verification(
+                    &mgr,
+                    &sysroot,
+                    "Linux musl Sysroot x86_64",
+                    &mut report,
+                );
+            }
+        } else if plan.linux_sysroot_x64 {
             if let Some(sysroot) = ToolCatalog::get_sysroot("Linux.sysroot-x86_64") {
                 provision_artifact_with_verification(
                     &mgr,
@@ -595,7 +618,16 @@ pub(super) fn provision_managed_tools(
             ));
         }
 
-        if plan.linux_sysroot_arm64 {
+        if plan.linux_musl_sysroot_arm64 {
+            if let Some(sysroot) = ToolCatalog::get_sysroot("Linux.musl-sysroot-aarch64") {
+                provision_artifact_with_verification(
+                    &mgr,
+                    &sysroot,
+                    "Linux musl Sysroot aarch64",
+                    &mut report,
+                );
+            }
+        } else if plan.linux_sysroot_arm64 {
             if let Some(sysroot) = ToolCatalog::get_sysroot("Linux.sysroot-aarch64") {
                 provision_artifact_with_verification(
                     &mgr,
@@ -615,7 +647,7 @@ pub(super) fn provision_managed_tools(
     // 3. Web (WASM / trunk)
     if active.web {
         if let Some(trunk) = locate_trunk() {
-            println!(
+            eprintln!(
                 "  [i --fix] Web bundler (trunk)... \x1b[32m✓ ready at {}\x1b[0m",
                 trunk.path.display()
             );
@@ -623,8 +655,8 @@ pub(super) fn provision_managed_tools(
                 .succeeded
                 .push(("Web Bundler (trunk)".to_string(), trunk.path));
         } else if plan.install_trunk {
-            print!("  [i --fix] Installing `trunk` via `cargo install trunk --locked`... ");
-            let _ = std::io::stdout().flush();
+            eprint!("  [i --fix] Installing `trunk` via `cargo install trunk --locked`... ");
+            let _ = std::io::stderr().flush();
             let dl_dir = cache_root.join("download");
             let _ = std::fs::create_dir_all(&dl_dir);
             let status = Command::new("cargo")
@@ -632,24 +664,25 @@ pub(super) fn provision_managed_tools(
                 .env_remove("RUSTUP_TOOLCHAIN")
                 .env_remove("CARGO_TARGET_DIR")
                 .args(["install", "trunk", "--locked"])
+                .stdout(std::process::Stdio::from(std::io::stderr()))
                 .status();
             match status {
                 Ok(s) if s.success() => {
                     let path = locate_trunk()
                         .map(|t| t.path)
                         .unwrap_or_else(|| PathBuf::from("trunk"));
-                    println!("\x1b[32m✓ ready at {}\x1b[0m", path.display());
+                    eprintln!("\x1b[32m✓ ready at {}\x1b[0m", path.display());
                     report
                         .succeeded
                         .push(("Web Bundler (trunk)".to_string(), path));
                 }
                 Ok(s) => {
                     let msg = format!("cargo install trunk exited with status {s}");
-                    println!("\x1b[31m✗ failed ({msg})\x1b[0m");
+                    eprintln!("\x1b[31m✗ failed ({msg})\x1b[0m");
                     report.failed.push(("Web Bundler (trunk)".to_string(), msg));
                 }
                 Err(err) => {
-                    println!("\x1b[31m✗ failed ({err})\x1b[0m");
+                    eprintln!("\x1b[31m✗ failed ({err})\x1b[0m");
                     report
                         .failed
                         .push(("Web Bundler (trunk)".to_string(), err.to_string()));
@@ -664,22 +697,22 @@ pub(super) fn provision_managed_tools(
     }
 
     // Print Provisioning Summary
-    println!("\n  [i --fix] Provisioning Summary:");
-    println!(
+    eprintln!("\n  [i --fix] Provisioning Summary:");
+    eprintln!(
         "    ✓ Successfully provisioned & verified: {} tools",
         report.succeeded.len()
     );
     if !report.skipped.is_empty() {
-        println!(
+        eprintln!(
             "    - Skipped / host-provided: {} tools",
             report.skipped.len()
         );
         for (name, why) in &report.skipped {
-            println!("       - {}: {}", name, why);
+            eprintln!("       - {}: {}", name, why);
         }
     }
     if !report.failed.is_empty() {
-        println!(
+        eprintln!(
             "    ⚠️  Failed / deferred to runtime: {} tools",
             report.failed.len()
         );
@@ -689,7 +722,7 @@ pub(super) fn provision_managed_tools(
             } else {
                 ""
             };
-            println!("       - {}{}: {}", name, tag, err);
+            eprintln!("       - {}{}: {}", name, tag, err);
         }
     }
 

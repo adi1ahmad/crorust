@@ -1,7 +1,6 @@
 use crate::{TargetArch, TargetPlatform};
 use anyhow::{bail, Context, Result};
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalWorkstationHost;
@@ -51,7 +50,7 @@ impl LocalWorkstationHost {
     }
 
     pub fn run(&self, binary: &Path, launch_args: &[String]) -> Result<()> {
-        let status = Command::new(binary)
+        let status = crorust_common::create_platform_command(binary)
             .args(launch_args)
             .status()
             .with_context(|| format!("Failed to spawn executable: {}", binary.display()))?;
@@ -66,7 +65,7 @@ impl LocalWorkstationHost {
             crate::cargo::tool_resolver::locate_readonly(&crate::cargo::tool_resolver::LLDB, &[])
                 .map(|t| t.path)
                 .unwrap_or_else(|| std::path::PathBuf::from("lldb"));
-        let status = Command::new(&lldb_bin)
+        let status = crorust_common::create_platform_command(&lldb_bin)
             .arg(executable)
             .status()
             .with_context(|| format!("Failed to spawn LLDB debugger (`{}`)", lldb_bin.display()))?;

@@ -221,7 +221,7 @@ pub fn generate_signing_certificate(
     let csr_pem = encode_pem_block("CERTIFICATE REQUEST", &csr_der);
 
     let jwt = mint_es256_jwt(&api_key)?;
-    let client = crate::download::http::create_http_client_with_timeout(Duration::from_secs(60))?;
+    let client = crate::core::services::BuildServices::shared_http_client()?;
     let payload = serde_json::json!({
         "data": {
             "type": "certificates",
@@ -234,13 +234,21 @@ pub fn generate_signing_certificate(
 
     let resp = client
         .post(APP_STORE_CONNECT_CERTS_URL)
+        .timeout(Duration::from_secs(60))
         .bearer_auth(jwt.token.as_str())
         .header("content-type", "application/json")
         .body(serde_json::to_vec(&payload)?)
         .send()
         .context("Failed sending certificate signing request to App Store Connect")?;
     let status = resp.status();
-    let body = resp.text().unwrap_or_default();
+    let mut body_bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(resp, 1024 * 1024 + 1), &mut body_bytes)
+        .context("Failed reading App Store Connect response body")?;
+    anyhow::ensure!(
+        body_bytes.len() <= 1024 * 1024,
+        "App Store Connect POST /v1/certificates response exceeded 1 MiB limit"
+    );
+    let body = String::from_utf8_lossy(&body_bytes);
     anyhow::ensure!(
         status.is_success(),
         "App Store Connect POST /v1/certificates failed with HTTP {status}:\n{body}"
@@ -301,27 +309,30 @@ fn encode_pem_block(label: &str, der: &[u8]) -> String {
     out
 }
 
-fn decode_first_pem_block(pem_text: &str, required_label_substring: &str) -> Result<Vec<u8>> {
+fn decode_first_pem_block(
+    pem_text: &str,
+    required_label: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
     let mut in_block = false;
-    let mut b64 = String::new();
+    let mut b64 = Zeroizing::new(String::new());
+    let expected_begin = format!("-----BEGIN {required_label}-----");
+    let expected_end = format!("-----END {required_label}-----");
     for line in pem_text.lines() {
         let trimmed = line.trim();
         if !in_block {
-            if trimmed.starts_with("-----BEGIN ")
-                && trimmed.ends_with("-----")
-                && trimmed.contains(required_label_substring)
-            {
+            if trimmed == expected_begin {
                 in_block = true;
             }
-        } else if trimmed.starts_with("-----END ") {
-            return STANDARD
+        } else if trimmed == expected_end {
+            let decoded = STANDARD
                 .decode(b64.as_bytes())
-                .context("Invalid base64 inside PEM block");
+                .context("Invalid base64 inside PEM block")?;
+            return Ok(Zeroizing::new(decoded));
         } else {
             b64.push_str(trimmed);
         }
     }
-    bail!("No PEM block matching '{required_label_substring}' found")
+    bail!("No PEM block matching '{required_label}' found")
 }
 
 fn format_unix_utc_iso8601(unix_secs: i64) -> String {
@@ -368,6 +379,7 @@ pub fn parse_certificate_summaries(bytes: &[u8]) -> Result<Vec<CertificateSummar
         .collect())
 }
 
+#[cfg(test)]
 pub fn parse_certificate_summary(bytes: &[u8]) -> Result<CertificateSummary> {
     parse_certificate_summaries(bytes)?
         .into_iter()
@@ -429,7 +441,7 @@ pub fn export_debug_certificate(platform: &str, out: &Path) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
 
-    std::fs::write(
+    crorust_common::write_secret_file(
         out,
         crorust_common::identity_keypair::DEFAULT_DEBUG_PEM.as_bytes(),
     )

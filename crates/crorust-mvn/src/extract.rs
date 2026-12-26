@@ -20,7 +20,7 @@ impl ParallelAarUnpacker {
             source_aar,
             dest_dir,
             0,
-            crorust_common::boundary_archive::ArchiveExtractionLimits::DEFAULT,
+            crorust_common::boundary_archive::ArchiveExtractionLimits::AAR_DEPENDENCY,
         )
     }
 }

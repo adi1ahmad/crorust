@@ -274,10 +274,67 @@ fn resolve_output_artifact(app_dir: &Path, format: PackageFormat, opt: TargetOpt
         .join(file_leaf)
 }
 
+/// Resolves Gradle `implementation '...'` dependency coordinates from `manifest.toml`
+/// dependencies, pinning versions from `crorust-mvn.lock` when present without ever
+/// injecting raw lockfile TOML text into `app/build.gradle`.
+pub fn resolve_gradle_dependency_coordinates(
+    dependencies: &[String],
+    project_root: &Path,
+) -> Result<Vec<String>> {
+    let lock_path = project_root.join(crorust_mvn::MAVEN_LOCKFILE_NAME);
+    let Some(lockfile) = crorust_mvn::MavenLockfile::load(&lock_path)? else {
+        return Ok(dependencies.to_vec());
+    };
+
+    let mut locked_versions: std::collections::HashMap<(&str, &str), &str> =
+        std::collections::HashMap::with_capacity(lockfile.artifacts.len());
+    for artifact in &lockfile.artifacts {
+        locked_versions
+            .entry((artifact.group.as_str(), artifact.name.as_str()))
+            .or_insert(artifact.version.as_str());
+    }
+
+    let mut resolved = Vec::with_capacity(dependencies.len());
+    for dep in dependencies {
+        let trimmed = dep.trim();
+        let mut parts = trimmed.splitn(3, ':');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(group), Some(artifact), Some(version_spec)) => {
+                if let Some(locked_ver) = locked_versions.get(&(group, artifact)) {
+                    let ext_suffix = version_spec
+                        .split_once('@')
+                        .map(|(_, ext)| format!("@{ext}"));
+                    resolved.push(format!(
+                        "{group}:{artifact}:{locked_ver}{}",
+                        ext_suffix.as_deref().unwrap_or("")
+                    ));
+                } else {
+                    resolved.push(trimmed.to_string());
+                }
+            }
+            _ => resolved.push(trimmed.to_string()),
+        }
+    }
+    Ok(resolved)
+}
+
+fn sign_gradle_aab(
+    staged_pkg: &Path,
+    signer: Option<&crorust_common::IdentityKeypair>,
+) -> Result<()> {
+    let effective = signer.unwrap_or_else(|| crorust_common::IdentityKeypair::debug_identity());
+    crorust_android::package::jar_sign::inject_v1_jar_signature_with_options(
+        staged_pkg,
+        effective,
+        &crorust_android::package::jar_sign::JarSignOptions::aab_v1_only(),
+    )
+}
+
 pub fn build(
     env: &SessionExecutionContext,
     libraries: Vec<(AndroidAbi, PathBuf)>,
     destination_package: &Path,
+    signing: Option<&crate::core::plan::SigningMaterial>,
 ) -> Result<()> {
     let root_build_dir = env.target_platform_dir();
     let project_dir = root_build_dir.join("gradle");
@@ -288,7 +345,7 @@ pub fn build(
     let res_dest = src_main_dir.join("res");
     let assets_dest = src_main_dir.join("assets");
 
-    clean_gradle_staging_dirs(&[&kt_dest, &jni_dest, &assets_dest])?;
+    clean_gradle_staging_dirs(&[&kt_dest, &jni_dest, &res_dest, &assets_dest])?;
     let _ = std::fs::remove_dir_all(project_dir.join("baseAssets"));
     std::fs::create_dir_all(&kt_dest)?;
     let android_cfg = env.manifest_config().android_platform_config();
@@ -337,11 +394,31 @@ pub fn build(
         .take()
         .unwrap_or(sdk_levels.compile_sdk);
 
+    crate::packaging::android::assemble::ensure_release_not_debuggable(env, &app_manifest)?;
     app_manifest.compile_sdk_version = None;
     app_manifest.compile_sdk_version_codename = None;
     app_manifest.platform_build_version_code = None;
     app_manifest.platform_build_version_name = None;
     app_manifest.application.debuggable = None;
+
+    let pkg_res_dir = env.cargo_session().package_root_path().join("res");
+    if pkg_res_dir.is_dir() {
+        crorust_common::copy_dir_all(&pkg_res_dir, &res_dest)?;
+    }
+    if app_manifest.application.network_security_config.as_deref()
+        == Some("@xml/network_security_config")
+    {
+        let nsc_dest = res_dest.join("xml").join("network_security_config.xml");
+        if !nsc_dest.exists() {
+            if let Some(parent) = nsc_dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(
+                &nsc_dest,
+                crorust_android::manifest::manifest_dom::NetworkSecurityConfig::loopback_only(),
+            )?;
+        }
+    }
 
     let mut configured_asset_dirs = Vec::new();
     for asset_entry in &android_cfg.assets {
@@ -409,6 +486,10 @@ pub fn build(
         }
     }
 
+    let effective_deps = resolve_gradle_dependency_coordinates(
+        &android_cfg.dependencies,
+        env.cargo_session().package_root_path(),
+    )?;
     let build_gradle_body = generate_app_build_gradle(
         &app_pkg,
         compile_api,
@@ -418,10 +499,10 @@ pub fn build(
         &vname,
         android_cfg.jvm_target(),
         &configured_asset_dirs,
-        &android_cfg.dependencies,
+        &effective_deps,
     );
 
-    if let Some(icon_asset) = env.icon.as_ref() {
+    if let Some(icon_asset) = env.app_icon_path() {
         let mut raster = crorust_common::RasterResizer::open(icon_asset)?;
         raster.optimize();
         let anydpi_folder = res_dest.join("mipmap-anydpi-v26");
@@ -457,25 +538,10 @@ pub fn build(
     std::fs::write(app_mod_dir.join("build.gradle"), build_gradle_body)?;
     std::fs::write(
         src_main_dir.join("AndroidManifest.xml"),
-        quick_xml::se::to_string(&app_manifest)?,
+        app_manifest.to_xml_string()?,
     )?;
 
-    let user_kt_dir = env.cargo_session().package_root_path().join("kotlin");
-    if user_kt_dir.exists() {
-        for entry in walkdir::WalkDir::new(&user_kt_dir)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-        {
-            if let Ok(rel) = entry.path().strip_prefix(&user_kt_dir) {
-                let target = kt_dest.join(rel);
-                if let Some(parent) = target.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::copy(entry.path(), &target)?;
-            }
-        }
-    }
+    copy_android_kotlin_sources(&env.android_kotlin_source_dirs(), &kt_dest)?;
 
     for (target_triple, lib_path) in libraries {
         let fname = lib_path.file_name().context("invalid lib leaf")?;
@@ -521,7 +587,12 @@ pub fn build(
             .join("tools")
             .join("gradle")
             .join(format!("custom-{}-{}", gradle_version, url_hash));
-        manager.ensure_dynamic_zip(&format!("gradle-{}", gradle_version), url, &dest_dir, None)?;
+        manager.ensure_dynamic_zip(
+            &format!("gradle-{}", gradle_version),
+            url,
+            &dest_dir,
+            gradle_cfg.and_then(|g| g.distribution_sha256.as_deref()),
+        )?;
         let bin_name = if cfg!(target_os = "windows") {
             "gradle.bat"
         } else {
@@ -531,20 +602,54 @@ pub fn build(
         if direct_bin.is_file() {
             (dest_dir, direct_bin)
         } else {
-            let nested = std::fs::read_dir(&dest_dir)?
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .find(|p| p.is_dir() && p.join("bin").join(bin_name).is_file())
-                .with_context(|| {
-                    format!(
-                        "Custom Gradle distribution from `{}` did not contain `bin/{}` under {}",
-                        url,
-                        bin_name,
-                        dest_dir.display()
-                    )
-                })?;
+            let mut nested = None;
+            for entry in std::fs::read_dir(&dest_dir)? {
+                let p = entry?.path();
+                if p.is_dir() && p.join("bin").join(bin_name).is_file() {
+                    nested = Some(p);
+                    break;
+                }
+            }
+            let nested = nested.with_context(|| {
+                format!(
+                    "Custom Gradle distribution from `{}` did not contain `bin/{}` under {}",
+                    url,
+                    bin_name,
+                    dest_dir.display()
+                )
+            })?;
             let bin_path = nested.join("bin").join(bin_name);
             (nested, bin_path)
+        }
+    } else if let Some(gradle_desc) =
+        crate::toolchain::catalog::ToolCatalog::get_gradle(gradle_version)
+    {
+        let bin_name = if cfg!(target_os = "windows") {
+            "gradle.bat"
+        } else {
+            "gradle"
+        };
+        let manager = crate::toolchain::manager::ToolManager::new(env)?;
+        if let Some(extracted) = manager.find_installed(&gradle_desc) {
+            let bin_path = extracted.join("bin").join(bin_name);
+            (extracted, bin_path)
+        } else if !env.is_offline() {
+            let extracted = manager.ensure_tool(&gradle_desc)?;
+            let bin_path = extracted.join("bin").join(bin_name);
+            (extracted, bin_path)
+        } else if let Ok(bin) = which::which("gradle") {
+            let real = dunce::canonicalize(&bin).unwrap_or(bin);
+            let root = real
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| real.clone());
+            (root, real)
+        } else {
+            anyhow::bail!(
+                "Offline mode enabled: Gradle `{}` is not cached and `gradle` is not on PATH.",
+                gradle_version
+            );
         }
     } else if let Ok(bin) = which::which("gradle") {
         let real = dunce::canonicalize(&bin).unwrap_or(bin);
@@ -555,22 +660,12 @@ pub fn build(
             .unwrap_or_else(|| real.clone());
         (root, real)
     } else {
-        let gradle_desc = crate::toolchain::catalog::ToolCatalog::get_gradle(gradle_version)
-            .with_context(|| {
-                format!(
-                    "Gradle version `{}` is not in the built-in catalog (supported: 8.7, 8.8). \
-                     Set `[android.gradle] distribution_url` to use a custom Gradle archive.",
-                    gradle_version
-                )
-            })?;
-        let manager = crate::toolchain::manager::ToolManager::new(env)?;
-        let extracted = manager.ensure_tool(&gradle_desc)?;
-        let bin_path = if cfg!(target_os = "windows") {
-            extracted.join("bin").join("gradle.bat")
-        } else {
-            extracted.join("bin").join("gradle")
-        };
-        (extracted, bin_path)
+        anyhow::bail!(
+            "Gradle version `{}` is not in the built-in catalog (supported: 8.7, 8.8) and \
+             `gradle` was not found on PATH. Set `[android.gradle] distribution_url` to use a \
+             custom Gradle archive.",
+            gradle_version
+        );
     };
 
     let mut execution = crorust_common::create_platform_command(&gradle_binary);
@@ -593,7 +688,82 @@ pub fn build(
     task::run(&mut execution)?;
 
     let compiled_file = resolve_output_artifact(&app_mod_dir, build_format, build_opt);
-    std::fs::copy(compiled_file, destination_package)?;
+    let dest_parent = destination_package
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dest_parent)?;
+    let mut staged_guard = crorust_common::TempPathGuard::new(
+        crorust_common::unique_temp_path(dest_parent, ".gradle-pkg"),
+    );
+    let staged_pkg = staged_guard.path().to_path_buf();
+    std::fs::copy(&compiled_file, &staged_pkg).with_context(|| {
+        format!(
+            "Failed staging Gradle output `{}` to `{}`",
+            compiled_file.display(),
+            staged_pkg.display()
+        )
+    })?;
+    let owned_signing;
+    let effective_signing = match signing {
+        Some(s) => s,
+        None => {
+            owned_signing = env.signing_material();
+            &owned_signing
+        }
+    };
+    if build_format == PackageFormat::Aab {
+        let signing_opts = crate::packaging::android::assemble::resolve_apk_signing_options(
+            env,
+            min_api,
+            effective_signing,
+        )?;
+        sign_gradle_aab(&staged_pkg, signing_opts.primary_signer.as_ref())?;
+    } else if build_opt == TargetOpt::Release {
+        let signing_opts = crate::packaging::android::assemble::resolve_apk_signing_options(
+            env,
+            min_api,
+            effective_signing,
+        )?;
+        crorust_android::sign_apk_with_options(&staged_pkg, &signing_opts)?;
+    }
+    crorust_common::fs::atomic_replace_file(&staged_pkg, destination_package)?;
+    staged_guard.disarm();
+    Ok(())
+}
+
+fn copy_android_kotlin_sources(source_dirs: &[PathBuf], kt_dest: &Path) -> Result<()> {
+    for kt_src_dir in source_dirs {
+        if !kt_src_dir.exists() {
+            continue;
+        }
+        for entry_res in walkdir::WalkDir::new(kt_src_dir) {
+            let entry = entry_res.with_context(|| {
+                format!(
+                    "Failed walking Kotlin source directory `{}`",
+                    kt_src_dir.display()
+                )
+            })?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let is_jvm_source = entry
+                .path()
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext == "kt" || ext == "java");
+            if !is_jvm_source {
+                continue;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(kt_src_dir) {
+                let target = kt_dest.join(rel);
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(entry.path(), &target)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -670,6 +840,38 @@ mod tests {
         clean_gradle_staging_dirs(&[&kt, &tmp.path().join("jniLibs")])?;
         assert!(!kt.exists());
         assert!(!tmp.path().join("jniLibs").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_copy_android_kotlin_sources_includes_generated_and_skips_pro() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let user_kt = tmp.path().join("kotlin");
+        let wry_kt = tmp.path().join("generated_kotlin/app/wry");
+        let tauri_kt = tmp.path().join("generated_kotlin/app/tauri");
+        let dest = tmp.path().join("src/main/kotlin");
+
+        std::fs::create_dir_all(user_kt.join("dev/dioxus/main"))?;
+        std::fs::create_dir_all(&wry_kt)?;
+        std::fs::create_dir_all(&tauri_kt)?;
+
+        std::fs::write(
+            user_kt.join("dev/dioxus/main/MainActivity.kt"),
+            "class MainActivity",
+        )?;
+        std::fs::write(wry_kt.join("WryActivity.kt"), "abstract class WryActivity")?;
+        std::fs::write(wry_kt.join("proguard-wry.pro"), "-keep class *")?;
+        std::fs::write(
+            tauri_kt.join("TauriActivity.kt"),
+            "abstract class TauriActivity",
+        )?;
+
+        copy_android_kotlin_sources(&[user_kt, wry_kt, tauri_kt], &dest)?;
+
+        assert!(dest.join("dev/dioxus/main/MainActivity.kt").is_file());
+        assert!(dest.join("WryActivity.kt").is_file());
+        assert!(dest.join("TauriActivity.kt").is_file());
+        assert!(!dest.join("proguard-wry.pro").exists());
         Ok(())
     }
 }

@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cross-Platform Rust Packaging Matrix — Android, iOS, macOS, Windows, Linux, Web | crorust</title>
+  <link rel="canonical" href="https://crorust.com/platforms.html" />
+  <meta name="description" content="Host-to-target compatibility and pure-Rust signing details for Android APK/AAB, iOS IPA, macOS HFSX DMG, Windows MSIX, Linux AppImage, and WebAssembly." />
+  <meta name="robots" content="index, follow" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://crorust.com/platforms.html" />
+  <meta property="og:title" content="Cross-Platform Rust Packaging &amp; Signing Matrix — crorust" />
+  <meta property="og:description" content="What each host OS can build, sign, and run across Android, iOS, macOS, Windows, Linux, and Web." />
+  <meta property="og:image" content="https://crorust.com/assets/og-card.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://crorust.com/assets/og-card.png" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Cross-Platform Rust Packaging and Signing Matrix",
+    "url": "https://crorust.com/platforms.html",
+    "isPartOf": { "@id": "https://crorust.com/#website" }
+  }
+  </script>
+  <style>
+    body { max-width: 880px; margin: 0 auto; padding: 32px 20px; background: #121214; color: #e6edf3; font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    a { color: #58a6ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, pre { background: #1c1e24; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; }
+    code { padding: 2px 6px; }
+    nav { font-size: 14px; margin-bottom: 24px; color: #8b949e; }
+    table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 15px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #30363d; }
+    footer { margin-top: 36px; padding-top: 16px; border-top: 1px solid #30363d; font-size: 14px; color: #8b949e; }
+  </style>
+</head>
+<body>
+  <nav><a href="/">crorust.com</a> · <a href="/templates/">Templates</a> · <a href="/existing-project.html">Existing Projects</a> · <strong>Platforms</strong> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust">GitHub</a></nav>
+  <main>
+    <h1>Cross-Platform Rust Packaging &amp; Signing Matrix</h1>
+    <p>Any host workstation (Linux, macOS, or Windows) can compile, bundle, and sign distribution artifacts for all 6 targets using pure-Rust packagers. Platform-native execution limits are listed plainly below.</p>
+
+    <h2>Host-to-Target Compatibility</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Target</th>
+          <th>Outputs</th>
+          <th>Build &amp; Sign Host</th>
+          <th>Run / Simulator Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Android</strong></td>
+          <td><code>.apk</code>, <code>.aab</code></td>
+          <td>Linux, macOS, Windows</td>
+          <td>Physical phone or emulator via ADB on all 3 hosts</td>
+        </tr>
+        <tr>
+          <td><strong>iOS</strong></td>
+          <td><code>.app</code>, <code>.ipa</code></td>
+          <td>Linux, macOS, Windows</td>
+          <td>Physical iPhone via <code>libimobiledevice</code> on all 3 hosts; <strong>iOS Simulator requires macOS</strong></td>
+        </tr>
+        <tr>
+          <td><strong>macOS</strong></td>
+          <td><code>.app</code>, <code>.dmg</code></td>
+          <td>Linux, macOS, Windows</td>
+          <td>Native execution on macOS only</td>
+        </tr>
+        <tr>
+          <td><strong>Windows</strong></td>
+          <td><code>.exe</code>, <code>.msix</code></td>
+          <td>Linux, macOS, Windows</td>
+          <td>Native execution on Windows only</td>
+        </tr>
+        <tr>
+          <td><strong>Linux</strong></td>
+          <td>AppDir, <code>.AppImage</code></td>
+          <td>Linux, macOS, Windows</td>
+          <td>Native execution on Linux only</td>
+        </tr>
+        <tr>
+          <td><strong>Web (WASM)</strong></td>
+          <td>Static <code>dist/</code></td>
+          <td>Linux, macOS, Windows</td>
+          <td>Any browser via Trunk</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>Pure-Rust Format Engines</h2>
+    <ul>
+      <li><strong>Android (<a href="https://docs.rs/crorust-android"><code>crorust-android</code></a> + <a href="https://docs.rs/crorust-mvn"><code>crorust-mvn</code></a>):</strong> Standalone <code>kotlinc</code>/<code>javac</code> + D8 + PubGrub Maven solver (no Gradle by default; <code>--gradle</code> opt-in). Pure-Rust AXML/ProtoXML/ARSC compiler, <code>.9.png</code> <code>npTc</code> crunching, 16KB <code>mmap</code> alignment, and APK Signature Scheme v2/v3/v3.1 (key rotation, ECDSA/RSA-PSS).</li>
+      <li><strong>macOS &amp; iOS (<a href="https://docs.rs/crorust-apple"><code>crorust-apple</code></a>):</strong> <code>.app</code>, <code>.ipa</code>, streaming Read-Only HFSX UDIF <code>.dmg</code>, clean-room Mach-O <code>CS_SuperBlob</code> (<code>v0x20500</code>), offline CloudKit ticket stapling, and Apple Notary v2.</li>
+      <li><strong>Windows (<a href="https://docs.rs/crorust-windows"><code>crorust-windows</code></a>):</strong> <code>.exe</code> default; <code>--format msix</code> or <code>--store microsoft</code> builds OPC containers with 64 KiB <code>Z_FULL_FLUSH</code> block maps, PKCS#7 Authenticode + RFC 3161 TSA, and opt-in <code>experimental-mrm</code> PRI.</li>
+      <li><strong>Linux (<a href="https://docs.rs/crorust-linux"><code>crorust-linux</code></a>):</strong> Debug AppDir; release Type-2 FUSE-free AppImage with Gzip SquashFS (<code>backhand</code>), static-PIE musl stub, and OpenPGP v4 ELF signatures.</li>
+    </ul>
+
+    <h2>Verification &amp; Caching</h2>
+    <p>Verify any built artifact with <code>crorust verify &lt;artifact&gt; --json</code>. Share verified SDKs across projects in the default global cache (<code>~/.cache/crorust/</code>), isolate with <code>--project-cache</code>, or lock CI builds with <code>--offline</code>.</p>
+  </main>
+  <footer>
+    <a href="/templates/">Compare all 7 starter templates</a> · <a href="/existing-project.html">Add crorust to an existing Rust project</a> · <a href="https://github.com/adi1ahmad/crorust/blob/main/docs/signing-and-release.md">Signing &amp; Release Guide</a>
+  </footer>
+</body>
+</html>

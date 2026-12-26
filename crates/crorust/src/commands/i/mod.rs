@@ -4,8 +4,11 @@ mod probe;
 mod provision;
 mod system_install;
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use audit::SideloadItem;
-pub use cache_audit::audit_and_clean_cache;
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
+pub use cache_audit::{audit_and_clean_cache, audit_and_clean_cache_with_options};
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use provision::{determine_info_target_cache, UNIVERSAL_TARGET_TRIPLES};
 
 use crate::core::target::{TargetArch, TargetCompilationUnit, TargetOpt, TargetPlatform};
@@ -55,6 +58,10 @@ pub struct IArgs {
     #[clap(long)]
     pub clean_cache: bool,
 
+    /// With --clean-cache: delete incomplete cache directories even if modified within the last 60s
+    #[clap(long)]
+    pub force: bool,
+
     /// Run host system package manager (apt, dnf, pacman, brew, winget) to install missing system tools
     #[clap(long)]
     pub system: bool,
@@ -82,6 +89,10 @@ pub struct IArgs {
 
     #[clap(long)]
     pub sideload_out: Option<PathBuf>,
+
+    /// Emit structured JSON diagnostics instead of human-readable text
+    #[clap(long)]
+    pub json: bool,
 }
 
 pub struct ToolStatus {
@@ -139,11 +150,18 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
     }
 
     if args.clean_cache || args.fix {
-        println!("Auditing and cleaning crorust toolchain caches...");
+        eprintln!("Auditing and cleaning crorust toolchain caches...");
+        let clean_cache_root = |root: &Path, label: &str| -> Result<(usize, u64)> {
+            if args.force {
+                audit_and_clean_cache_with_options(root, label, std::time::Duration::ZERO, true)
+            } else {
+                audit_and_clean_cache(root, label)
+            }
+        };
         if target_cache != global_cache {
-            let (count, bytes) = audit_and_clean_cache(&target_cache, "Target Cache")?;
+            let (count, bytes) = clean_cache_root(&target_cache, "Target Cache")?;
             if count > 0 {
-                println!(
+                eprintln!(
                     "  Cleaned {} corrupted/incomplete item(s) ({}) from Target Cache.",
                     count,
                     crate::commands::cache::format_bytes(bytes)
@@ -152,9 +170,9 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
         }
         if let Some(proj_cache) = &project_cache {
             if *proj_cache != target_cache {
-                let (count, bytes) = audit_and_clean_cache(proj_cache, "Project Cache")?;
+                let (count, bytes) = clean_cache_root(proj_cache, "Project Cache")?;
                 if count > 0 {
-                    println!(
+                    eprintln!(
                         "  Cleaned {} corrupted/incomplete item(s) ({}) from Project Cache.",
                         count,
                         crate::commands::cache::format_bytes(bytes)
@@ -162,19 +180,19 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
                 }
             }
         }
-        let (count, bytes) = audit_and_clean_cache(&global_cache, "Global Cache")?;
+        let (count, bytes) = clean_cache_root(&global_cache, "Global Cache")?;
         if count > 0 {
-            println!(
+            eprintln!(
                 "  Cleaned {} corrupted/incomplete item(s) ({}) from Global Cache.",
                 count,
                 crate::commands::cache::format_bytes(bytes)
             );
         }
-        println!();
+        eprintln!();
     }
 
     if args.fix {
-        println!("Running diagnostic self-healing (`crorust i --fix`)...");
+        eprintln!("Running diagnostic self-healing (`crorust i --fix`)...");
         let host_platform = TargetPlatform::detect_host()?;
         let host_target =
             TargetCompilationUnit::new(host_platform, TargetArch::detect_host()?, TargetOpt::Debug);
@@ -183,9 +201,9 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
             resolve_rustup_targets_for_platforms(host_triple, host_platform, &args.platforms);
         let added = ensure_rustup_targets(&target_triples)?;
         if added.is_empty() {
-            println!("  [i --fix] ✓ Requested Rust target triples are already installed.");
+            eprintln!("  [i --fix] ✓ Requested Rust target triples are already installed.");
         } else {
-            println!(
+            eprintln!(
                 "  [i --fix] ✓ Added Rust target triples: {}",
                 added.join(", ")
             );
@@ -193,11 +211,11 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
 
         let added_components = ensure_rustup_components(&["llvm-tools-preview"])?;
         if added_components.is_empty() {
-            println!(
+            eprintln!(
                 "  [i --fix] ✓ Required Rustup components (`llvm-tools-preview`) already installed."
             );
         } else {
-            println!(
+            eprintln!(
                 "  [i --fix] ✓ Added Rustup components: {}",
                 added_components.join(", ")
             );
@@ -219,7 +237,7 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
             args.include_gradle,
             args.allow_partial,
         )?;
-        println!();
+        eprintln!();
     }
 
     let mut cache_roots: Vec<PathBuf> = Vec::new();
@@ -245,23 +263,24 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
         .unwrap_or(35);
 
     let inspector = SystemIEngine::default();
-    inspector.print_platform_readiness_summary(&cache_roots, compile_sdk);
-    print!("{}", inspector.render_report(&cache_roots));
+    if !args.json {
+        inspector.print_platform_readiness_summary(&cache_roots, compile_sdk);
+        eprint!("{}", inspector.render_report(&cache_roots));
+    }
 
     let managed = inspector.check_managed_tools_for_api(&cache_roots, compile_sdk);
-    if !managed.is_empty() {
-        println!("\n-----------------------managed tools------------------------");
-        for tool in managed {
+    if !args.json && !managed.is_empty() {
+        eprintln!("\n-----------------------managed tools------------------------");
+        for tool in &managed {
             let status = match (&tool.managed_version, &tool.system_version) {
                 (Some(managed), _) => managed.clone(),
                 (None, Some(system)) => system.clone(),
                 (None, None) => "Not installed (run `crorust i --fix` to provision)".into(),
             };
-            println!("{:<30} {}", tool.name, status);
+            eprintln!("{:<30} {}", tool.name, status);
         }
     }
 
-    println!("\nCache Diagnostics:");
     let scope_label = if target_cache == global_cache {
         "global (shared across projects)"
     } else if project_cache.as_ref() == Some(&target_cache) {
@@ -269,48 +288,74 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
     } else {
         "custom"
     };
-    println!("  Active Cache Scope:      {scope_label}");
-    println!(
-        "  Active Cache Directory:  {} ({})",
-        target_cache.display(),
-        crate::commands::cache::format_bytes(crate::commands::cache::compute_dir_size(
-            &target_cache
-        ))
-    );
-    if let Some(proj_cache) = &project_cache {
-        if *proj_cache != target_cache {
-            let proj_size = crate::commands::cache::compute_dir_size(proj_cache);
+    let active_cache_size = crate::commands::cache::compute_dir_size(&target_cache);
+    let project_cache_size = project_cache
+        .as_ref()
+        .filter(|p| *p != &target_cache)
+        .map(|p| crate::commands::cache::compute_dir_size(p));
+    let global_size = if global_cache == target_cache {
+        active_cache_size
+    } else if project_cache.as_ref() == Some(&global_cache) {
+        project_cache_size
+            .unwrap_or_else(|| crate::commands::cache::compute_dir_size(&global_cache))
+    } else {
+        crate::commands::cache::compute_dir_size(&global_cache)
+    };
+
+    if !args.json {
+        eprintln!("\nCache Diagnostics:");
+        eprintln!("  Active Cache Scope:      {scope_label}");
+        eprintln!(
+            "  Active Cache Directory:  {} ({})",
+            target_cache.display(),
+            crate::commands::cache::format_bytes(active_cache_size)
+        );
+        if let (Some(proj_cache), Some(proj_size)) = (&project_cache, project_cache_size) {
             if proj_size > 0 {
-                println!(
+                eprintln!(
                     "  Project Cache Directory: {} ({})",
                     proj_cache.display(),
                     crate::commands::cache::format_bytes(proj_size)
                 );
             }
         }
-    }
-
-    let global_size = crate::commands::cache::compute_dir_size(&global_cache);
-    if global_cache != target_cache {
-        println!(
-            "  Global Cache Directory:  {} ({})",
-            global_cache.display(),
-            crate::commands::cache::format_bytes(global_size)
-        );
+        if global_cache != target_cache {
+            eprintln!(
+                "  Global Cache Directory:  {} ({})",
+                global_cache.display(),
+                crate::commands::cache::format_bytes(global_size)
+            );
+        }
     }
 
     let missing_sys = inspector.missing_system_packages_in(&cache_roots);
     let missing_imobile = inspector.missing_optional_imobile_tools(&cache_roots);
     let nix_override = parsed_manifest.as_ref().and_then(|m| m.toolchain.nix);
+    let audit_dir = manifest_base_dir
+        .map(|p| {
+            if p.is_file() {
+                p.parent().unwrap_or(Path::new(".")).to_path_buf()
+            } else {
+                p.to_path_buf()
+            }
+        })
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let project_root =
+        crate::toolchain::linux_sys_deps::find_cargo_lock_root(&audit_dir).unwrap_or(audit_dir);
+    let missing_linux_deps =
+        crate::toolchain::linux_sys_deps::find_missing_host_deps(&project_root);
     if args.fix && args.system {
         let mut all_missing = missing_sys.clone();
         all_missing.extend(missing_imobile.iter().copied());
         execute_system_package_installation(&all_missing, nix_override)?;
-    } else {
+        system_install::install_linux_project_sys_deps(&missing_linux_deps, nix_override)?;
+    } else if !args.json {
         print_system_remediation_hints(&missing_sys, &missing_imobile, nix_override);
+        system_install::print_linux_project_sys_dep_hints(&missing_linux_deps, nix_override);
     }
 
     let emit_sideload = args.emit_sideload_manifest || args.sideload_out.is_some();
+    let mut offline_ready: Option<bool> = None;
     if args.offline || emit_sideload {
         let host_platform = TargetPlatform::detect_host()?;
         let host_arch = TargetArch::detect_host()?;
@@ -325,9 +370,53 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
             emit_sideload,
             args.sideload_out.as_deref(),
         )?;
+        offline_ready = Some(ready);
         if args.offline && !ready {
-            std::process::exit(1);
+            if args.json {
+                let json_payload = serde_json::json!({
+                    "cache_scope": scope_label,
+                    "active_cache_dir": target_cache,
+                    "active_cache_bytes": active_cache_size,
+                    "global_cache_dir": global_cache,
+                    "global_cache_bytes": global_size,
+                    "project_root": project_root,
+                    "managed_tools": managed.iter().map(|t| serde_json::json!({
+                        "name": t.name,
+                        "managed_version": t.managed_version,
+                        "system_version": t.system_version,
+                    })).collect::<Vec<_>>(),
+                    "missing_system_packages": missing_sys,
+                    "missing_imobile_tools": missing_imobile,
+                    "missing_linux_deps": missing_linux_deps,
+                    "offline_ready": ready,
+                });
+                println!("{}", serde_json::to_string_pretty(&json_payload)?);
+            }
+            anyhow::bail!(
+                "Offline readiness audit failed: one or more required toolchains are missing"
+            );
         }
+    }
+
+    if args.json {
+        let json_payload = serde_json::json!({
+            "cache_scope": scope_label,
+            "active_cache_dir": target_cache,
+            "active_cache_bytes": active_cache_size,
+            "global_cache_dir": global_cache,
+            "global_cache_bytes": global_size,
+            "project_root": project_root,
+            "managed_tools": managed.iter().map(|t| serde_json::json!({
+                "name": t.name,
+                "managed_version": t.managed_version,
+                "system_version": t.system_version,
+            })).collect::<Vec<_>>(),
+            "missing_system_packages": missing_sys,
+            "missing_imobile_tools": missing_imobile,
+            "missing_linux_deps": missing_linux_deps,
+            "offline_ready": offline_ready,
+        });
+        println!("{}", serde_json::to_string_pretty(&json_payload)?);
     }
 
     Ok(())
@@ -367,7 +456,13 @@ mod tests {
         std::fs::create_dir_all(&valid_tool).unwrap();
         std::fs::write(valid_tool.join(".complete"), b"ok").unwrap();
 
-        let (removed, freed) = audit_and_clean_cache(cache_root, "Test Cache").unwrap();
+        let (removed, freed) = audit_and_clean_cache_with_options(
+            cache_root,
+            "Test Cache",
+            std::time::Duration::ZERO,
+            false,
+        )
+        .unwrap();
         assert!(removed >= 2);
         assert!(freed > 0);
         assert!(

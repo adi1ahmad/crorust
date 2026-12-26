@@ -2,27 +2,40 @@ use super::{is_not_found_error, Download, RepositoryClient};
 use crate::model::coordinate::{MavenCoordinates, RemoteArtifactRef, SemverVersion};
 use crate::model::dependency::{DependencyExclusion, DependencyRequirement};
 use crate::model::gradle_module::GradleModuleMetadata;
-use crate::model::pom::{interpolate_properties, EffectivePom, ProjectObjectModel};
+use crate::model::pom::{try_interpolate_properties, EffectivePom, ProjectObjectModel};
 use anyhow::{ensure, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
+pub(super) enum PomFetchOutcome {
+    Found(Box<ProjectObjectModel>),
+    NotFound(anyhow::Error),
+}
+
 impl<D: Download> RepositoryClient<D> {
-    pub(super) fn pom(&self, artifact: RemoteArtifactRef) -> Result<ProjectObjectModel> {
+    pub(super) fn fetch_pom(&self, artifact: RemoteArtifactRef) -> Result<PomFetchOutcome> {
         match self.artifact(artifact, "pom") {
             Ok(pom_path) => {
                 let content = std::fs::read_to_string(&pom_path)?;
-                ProjectObjectModel::from_xml(&content)
-                    .with_context(|| format!("Failed parsing POM from {}", pom_path.display()))
+                let parsed = ProjectObjectModel::from_xml(&content)
+                    .with_context(|| format!("Failed parsing POM from {}", pom_path.display()))?;
+                Ok(PomFetchOutcome::Found(Box::new(parsed)))
             }
             Err(err) => {
                 if !is_not_found_error(&err) {
                     return Err(err);
                 }
                 tracing::debug!("POM not found for {artifact}: {err}");
-                Ok(Default::default())
+                Ok(PomFetchOutcome::NotFound(err))
             }
+        }
+    }
+
+    pub(super) fn pom(&self, artifact: RemoteArtifactRef) -> Result<ProjectObjectModel> {
+        match self.fetch_pom(artifact)? {
+            PomFetchOutcome::Found(pom) => Ok(*pom),
+            PomFetchOutcome::NotFound(_) => Ok(Default::default()),
         }
     }
 
@@ -65,24 +78,33 @@ impl<D: Download> RepositoryClient<D> {
                 "POM inheritance / BOM depth limit exceeded while resolving {artifact}"
             );
 
-            let raw_pom = self.pom(artifact)?;
+            let raw_pom = match self.fetch_pom(artifact)? {
+                PomFetchOutcome::Found(pom) => pom,
+                PomFetchOutcome::NotFound(err) => return Err(err),
+            };
             let mut properties: HashMap<String, String> = HashMap::new();
             let mut parent_managed: HashMap<
-                (String, String),
+                (String, String, String, String),
                 crate::model::pom::ManagedDependencySpec,
             > = HashMap::new();
             let mut parent_dependencies: Vec<DependencyRequirement> = Vec::new();
 
             // Pass 1: Inherit from <parent> chain
             if let Some(ref parent) = raw_pom.parent {
+                let parent_ver_raw =
+                    try_interpolate_properties(parent.version.trim(), &raw_pom.properties)?;
                 let parent_ver =
-                    SemverVersion::from_str(parent.version.trim()).with_context(|| {
+                    SemverVersion::from_str(parent_ver_raw.trim()).with_context(|| {
                         format!(
                             "Invalid parent POM version `{}` in {artifact}",
                             parent.version
                         )
                     })?;
-                let parent_coord = MavenCoordinates::new(parent.group.trim(), parent.name.trim());
+                let parent_group =
+                    try_interpolate_properties(parent.group.trim(), &raw_pom.properties)?;
+                let parent_name =
+                    try_interpolate_properties(parent.name.trim(), &raw_pom.properties)?;
+                let parent_coord = MavenCoordinates::new(parent_group.trim(), parent_name.trim());
                 let parent_ref = RemoteArtifactRef::new(&parent_coord, &parent_ver);
                 match self.resolve_effective_pom_inner(parent_ref, depth + 1, visiting, chain) {
                     Ok(parent_eff) => {
@@ -116,9 +138,9 @@ impl<D: Download> RepositoryClient<D> {
                 .effective_version()
                 .unwrap_or_else(|| artifact.version.as_raw());
 
-            let group = interpolate_properties(raw_group, &properties);
-            let name = interpolate_properties(raw_name, &properties);
-            let version = interpolate_properties(raw_version, &properties);
+            let group = try_interpolate_properties(raw_group, &properties)?;
+            let name = try_interpolate_properties(raw_name, &properties)?;
+            let version = try_interpolate_properties(raw_version, &properties)?;
 
             properties.insert("project.groupId".to_string(), group.clone());
             properties.insert("pom.groupId".to_string(), group.clone());
@@ -127,51 +149,86 @@ impl<D: Download> RepositoryClient<D> {
             properties.insert("project.version".to_string(), version.clone());
             properties.insert("pom.version".to_string(), version.clone());
 
+            let norm_type = |t: Option<&str>| -> String {
+                t.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "jar".to_string())
+            };
+            let norm_cls =
+                |c: Option<&str>| -> String { c.map(str::trim).unwrap_or("").to_string() };
+
             // Pass 2 & 3: Expand <dependencyManagement> (direct entries + BOM imports; first-declared wins)
             let mut direct_managed: HashMap<
-                (String, String),
+                (String, String, String, String),
                 crate::model::pom::ManagedDependencySpec,
             > = HashMap::new();
             let mut bom_imports: Vec<(MavenCoordinates, SemverVersion)> = Vec::new();
 
             for dep in &raw_pom.dependency_management.dependencies.dependencies {
-                let g = interpolate_properties(&dep.group, &properties);
-                let n = interpolate_properties(&dep.name, &properties);
+                let g = try_interpolate_properties(&dep.group, &properties)?;
+                let n = try_interpolate_properties(&dep.name, &properties)?;
                 let v = dep
                     .version
                     .as_deref()
-                    .map(|raw| interpolate_properties(raw, &properties));
+                    .map(|raw| try_interpolate_properties(raw, &properties))
+                    .transpose()?;
                 let s = dep
                     .scope
                     .as_deref()
-                    .map(|raw| interpolate_properties(raw, &properties));
+                    .map(|raw| try_interpolate_properties(raw, &properties))
+                    .transpose()?;
+                let t = dep
+                    .artifact_type
+                    .as_deref()
+                    .map(|raw| try_interpolate_properties(raw, &properties))
+                    .transpose()?;
                 let c = dep
                     .classifier
                     .as_deref()
-                    .map(|raw| interpolate_properties(raw, &properties));
-                if dep.is_bom_import() {
+                    .map(|raw| try_interpolate_properties(raw, &properties))
+                    .transpose()?;
+                let is_bom = s
+                    .as_deref()
+                    .is_some_and(|sv| sv.trim().eq_ignore_ascii_case("import"))
+                    && t.as_deref()
+                        .is_some_and(|tv| tv.trim().eq_ignore_ascii_case("pom"));
+                let mut interpolated_exclusions = Vec::with_capacity(dep.exclusions().len());
+                for ex in dep.exclusions() {
+                    interpolated_exclusions.push(DependencyExclusion {
+                        group: try_interpolate_properties(&ex.group, &properties)?,
+                        name: try_interpolate_properties(&ex.name, &properties)?,
+                    });
+                }
+                if is_bom {
                     if let Some(bom_v_str) = v {
                         match SemverVersion::from_str(&bom_v_str) {
                             Ok(bom_ver) => {
                                 bom_imports.push((MavenCoordinates::new(&g, &n), bom_ver));
                             }
                             Err(err) => {
-                                tracing::warn!(
+                                let msg = format!(
                                     "Ignoring BOM import `{g}:{n}` with unparseable version `{bom_v_str}`: {err}"
                                 );
+                                tracing::warn!("{msg}");
+                                self.push_warning("MVN_BOM_VERSION_IGNORED", msg, None);
                             }
                         }
                     }
-                } else if v.is_some() || s.is_some() || c.is_some() || !dep.exclusions().is_empty()
+                } else if v.is_some()
+                    || s.is_some()
+                    || c.is_some()
+                    || !interpolated_exclusions.is_empty()
                 {
-                    direct_managed.entry((g, n)).or_insert(
-                        crate::model::pom::ManagedDependencySpec {
+                    let key = (g, n, norm_type(t.as_deref()), norm_cls(c.as_deref()));
+                    direct_managed
+                        .entry(key)
+                        .or_insert(crate::model::pom::ManagedDependencySpec {
                             version: v,
                             scope: s,
                             classifier: c,
-                            exclusions: dep.exclusions().to_vec(),
-                        },
-                    );
+                            exclusions: interpolated_exclusions,
+                        });
                 }
             }
 
@@ -198,53 +255,90 @@ impl<D: Download> RepositoryClient<D> {
                 managed_versions.entry(k).or_insert(v);
             }
 
-            let apply_managed =
-                |dep: &mut DependencyRequirement,
-                 table: &HashMap<(String, String), crate::model::pom::ManagedDependencySpec>,
-                 override_existing: bool| {
-                    let key = (dep.group.to_string(), dep.name.to_string());
-                    if let Some(managed) = table.get(&key) {
-                        if override_existing || dep.version.is_none() {
-                            if let Some(ref managed_ver) = managed.version {
-                                dep.version = Some(managed_ver.clone());
-                            }
-                        }
-                        if override_existing || dep.scope.is_none() {
-                            if let Some(ref managed_scope) = managed.scope {
-                                dep.scope = Some(managed_scope.clone());
-                            }
-                        }
-                        if override_existing || dep.classifier.is_none() {
-                            if let Some(ref managed_cls) = managed.classifier {
-                                dep.classifier = Some(managed_cls.clone());
-                            }
-                        }
-                        if dep.exclusions.exclusions.is_empty() && !managed.exclusions.is_empty() {
-                            dep.exclusions.exclusions = managed.exclusions.clone();
+            let apply_managed = |dep: &mut DependencyRequirement,
+                                 table: &HashMap<
+                (String, String, String, String),
+                crate::model::pom::ManagedDependencySpec,
+            >,
+                                 override_existing: bool| {
+                let t_key = norm_type(dep.artifact_type.as_deref());
+                let c_key = norm_cls(dep.classifier.as_deref());
+                let exact_key = (
+                    dep.group.to_string(),
+                    dep.name.to_string(),
+                    t_key.clone(),
+                    c_key.clone(),
+                );
+                let managed = table.get(&exact_key).or_else(|| {
+                    if c_key.is_empty() && t_key != "jar" {
+                        table.get(&(
+                            dep.group.to_string(),
+                            dep.name.to_string(),
+                            "jar".to_string(),
+                            String::new(),
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(managed) = managed {
+                    if override_existing || dep.version.is_none() {
+                        if let Some(ref managed_ver) = managed.version {
+                            dep.version = Some(managed_ver.clone());
                         }
                     }
-                };
+                    if override_existing || dep.scope.is_none() {
+                        if let Some(ref managed_scope) = managed.scope {
+                            dep.scope = Some(managed_scope.clone());
+                        }
+                    }
+                    if override_existing || dep.classifier.is_none() {
+                        if let Some(ref managed_cls) = managed.classifier {
+                            dep.classifier = Some(managed_cls.clone());
+                        }
+                    }
+                    if dep.exclusions.exclusions.is_empty() && !managed.exclusions.is_empty() {
+                        dep.exclusions.exclusions = managed.exclusions.clone();
+                    }
+                }
+            };
 
             // Interpolate direct <dependencies> and fill missing versions/scopes from managed_versions
             let mut dependencies = Vec::new();
-            let mut child_declared_coords: HashSet<(String, String)> = HashSet::new();
+            let mut child_declared_coords: HashSet<(String, String, String, String)> =
+                HashSet::new();
             for mut dep in raw_pom.dependencies.dependencies.clone() {
-                let g = interpolate_properties(&dep.group, &properties);
-                let n = interpolate_properties(&dep.name, &properties);
-                child_declared_coords.insert((g.clone(), n.clone()));
+                let g = try_interpolate_properties(&dep.group, &properties)?;
+                let n = try_interpolate_properties(&dep.name, &properties)?;
+                if let Some(ref opt) = dep.optional {
+                    dep.optional = Some(try_interpolate_properties(opt, &properties)?);
+                }
+                if let Some(ref t) = dep.artifact_type {
+                    dep.artifact_type = Some(try_interpolate_properties(t, &properties)?);
+                }
+                for ex in &mut dep.exclusions.exclusions {
+                    ex.group = try_interpolate_properties(&ex.group, &properties)?;
+                    ex.name = try_interpolate_properties(&ex.name, &properties)?;
+                }
+                if let Some(ref c) = dep.classifier {
+                    dep.classifier = Some(try_interpolate_properties(c, &properties)?);
+                }
+                child_declared_coords.insert((
+                    g.clone(),
+                    n.clone(),
+                    norm_type(dep.artifact_type.as_deref()),
+                    norm_cls(dep.classifier.as_deref()),
+                ));
                 if dep.is_optional() {
                     continue;
                 }
                 dep.group = Arc::from(g.as_str());
                 dep.name = Arc::from(n.as_str());
                 if let Some(ref v) = dep.version {
-                    dep.version = Some(interpolate_properties(v, &properties));
+                    dep.version = Some(try_interpolate_properties(v, &properties)?);
                 }
                 if let Some(ref s) = dep.scope {
-                    dep.scope = Some(interpolate_properties(s, &properties));
-                }
-                if let Some(ref c) = dep.classifier {
-                    dep.classifier = Some(interpolate_properties(c, &properties));
+                    dep.scope = Some(try_interpolate_properties(s, &properties)?);
                 }
                 apply_managed(&mut dep, &managed_versions, false);
                 dependencies.push(dep);
@@ -254,7 +348,12 @@ impl<D: Download> RepositoryClient<D> {
             // Child <dependencyManagement> overrides inherited parent dependency versions/scopes
             // even when the parent had an explicit version.
             for mut parent_dep in parent_dependencies {
-                let dep_key = (parent_dep.group.to_string(), parent_dep.name.to_string());
+                let dep_key = (
+                    parent_dep.group.to_string(),
+                    parent_dep.name.to_string(),
+                    norm_type(parent_dep.artifact_type.as_deref()),
+                    norm_cls(parent_dep.classifier.as_deref()),
+                );
                 if !child_declared_coords.contains(&dep_key) {
                     apply_managed(&mut parent_dep, &child_managed, true);
                     apply_managed(&mut parent_dep, &managed_versions, false);
@@ -273,19 +372,22 @@ impl<D: Download> RepositoryClient<D> {
                 let target_group = reloc
                     .group_id
                     .as_deref()
-                    .map(|s| interpolate_properties(s, &properties))
+                    .map(|s| try_interpolate_properties(s, &properties))
+                    .transpose()?
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| group.clone());
                 let target_name = reloc
                     .artifact_id
                     .as_deref()
-                    .map(|s| interpolate_properties(s, &properties))
+                    .map(|s| try_interpolate_properties(s, &properties))
+                    .transpose()?
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| name.clone());
                 let target_ver_str = reloc
                     .version
                     .as_deref()
-                    .map(|s| interpolate_properties(s, &properties))
+                    .map(|s| try_interpolate_properties(s, &properties))
+                    .transpose()?
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| version.clone());
 
@@ -331,6 +433,7 @@ impl<D: Download> RepositoryClient<D> {
                             classifier: None,
                             optional: None,
                             exclusions: Default::default(),
+                            rejects: Vec::new(),
                         });
                     }
                 }
@@ -377,12 +480,26 @@ impl<D: Download> RepositoryClient<D> {
                                         .entry((
                                             constraint.group.clone(),
                                             constraint.module.clone(),
+                                            "jar".to_string(),
+                                            String::new(),
                                         ))
                                         .or_default();
                                     if entry.version.is_none() {
                                         entry.version = Some(ver);
                                     }
                                 }
+                            }
+
+                            // When the POM carries Gradle's `published-with-gradle-metadata`
+                            // marker, its `<dependencies>` act as a legacy Maven fallback (e.g.
+                            // KMP `-jvm` redirects). Once a matching `.module` variant supplies
+                            // `available_at` or `dependencies`, replace those fallback POM
+                            // dependencies so `-jvm` and `-android` variants never collide.
+                            if raw_pom.has_gradle_metadata_marker
+                                && (variant.available_at.is_some()
+                                    || !variant.dependencies.is_empty())
+                            {
+                                dependencies.clear();
                             }
 
                             // 4b. Handle KMP available-at redirect
@@ -401,6 +518,7 @@ impl<D: Download> RepositoryClient<D> {
                                         classifier: None,
                                         optional: None,
                                         exclusions: Default::default(),
+                                        rejects: Vec::new(),
                                     });
                                 }
                             }
@@ -461,8 +579,22 @@ impl<D: Download> RepositoryClient<D> {
                                         && d.name.as_ref() == gdep.module
                                         && d.classifier == cls
                                 }) {
-                                    if existing.version.is_none() && ver_opt.is_some() {
+                                    let is_strict = gdep
+                                        .version
+                                        .as_ref()
+                                        .and_then(|v| v.strictly.as_ref())
+                                        .is_some();
+                                    if (is_strict || existing.version.is_none())
+                                        && ver_opt.is_some()
+                                    {
                                         existing.version = ver_opt;
+                                    }
+                                    if let Some(ref gv) = gdep.version {
+                                        for rej in &gv.rejects {
+                                            if !existing.rejects.contains(rej) {
+                                                existing.rejects.push(rej.clone());
+                                            }
+                                        }
                                     }
                                     for ex in mapped_exclusions {
                                         if !existing.exclusions.exclusions.contains(&ex) {
@@ -481,6 +613,11 @@ impl<D: Download> RepositoryClient<D> {
                                         exclusions: crate::model::dependency::ExclusionContainer {
                                             exclusions: mapped_exclusions,
                                         },
+                                        rejects: gdep
+                                            .version
+                                            .as_ref()
+                                            .map(|v| v.rejects.clone())
+                                            .unwrap_or_default(),
                                     };
                                     apply_managed(&mut req, &managed_versions, false);
                                     dependencies.push(req);

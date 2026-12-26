@@ -8,6 +8,33 @@ use std::io::{Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Maximum allowed source image width or height before refusing to decode pixels (`[F-08]`).
+pub const MAX_RASTER_SOURCE_DIM: u32 = 8192;
+
+/// Decodes an image from `bytes` after probing its header dimensions first, failing closed
+/// if width or height is zero or exceeds `(max_width, max_height)` before allocating pixel buffers.
+pub fn decode_image_bounded(bytes: &[u8], max_width: u32, max_height: u32) -> Result<DynamicImage> {
+    let reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .context("Failed detecting image format from bytes")?;
+    let (w, h) = reader
+        .into_dimensions()
+        .context("Unable to probe image dimensions")?;
+    anyhow::ensure!(
+        w > 0 && h > 0,
+        "Image must have non-zero dimensions (received {w}x{h})"
+    );
+    anyhow::ensure!(
+        w <= max_width && h <= max_height,
+        "Image dimensions {w}x{h} exceed maximum allowed {max_width}x{max_height}"
+    );
+    ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .context("Failed detecting image format from bytes")?
+        .decode()
+        .context("Failed decoding bounded image bitmap")
+}
+
 pub struct RasterResizer {
     source_path: PathBuf,
     raw_bytes: Vec<u8>,
@@ -20,33 +47,49 @@ pub struct RasterResizer {
 impl RasterResizer {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let path = path.as_ref();
-        let raw_bytes = std::fs::read(path).with_context(|| {
-            format!(
-                "RasterResizer failed reading source asset `{}`",
-                path.display()
-            )
-        })?;
-        let source_hash = format!("{:x}", Sha256::digest(&raw_bytes));
-
-        let reader = ImageReader::new(Cursor::new(&raw_bytes))
+        let (w, h) = ImageReader::open(path)
+            .with_context(|| {
+                format!(
+                    "RasterResizer failed opening source asset `{}`",
+                    path.display()
+                )
+            })?
             .with_guessed_format()
             .with_context(|| {
                 format!(
                     "RasterResizer failed detecting format of `{}`",
                     path.display()
                 )
+            })?
+            .into_dimensions()
+            .with_context(|| {
+                format!(
+                    "RasterResizer unable to probe dimensions of `{}`",
+                    path.display()
+                )
             })?;
-        let (w, h) = reader.into_dimensions().with_context(|| {
+        anyhow::ensure!(
+            w > 0 && h > 0 && w <= MAX_RASTER_SOURCE_DIM && h <= MAX_RASTER_SOURCE_DIM,
+            "Application icon dimensions {w}x{h} must be between 1x1 and {MAX_RASTER_SOURCE_DIM}x{MAX_RASTER_SOURCE_DIM}"
+        );
+        anyhow::ensure!(w == h, "Application icon must be square (received {w}x{h})");
+        if w < 512 {
+            tracing::warn!(
+                path = %path.display(),
+                width = w,
+                height = h,
+                "Application icon is smaller than recommended 512x512 pixels ({w}x{h}); \
+                 larger icon variants will be upscaled and may appear blurry"
+            );
+        }
+
+        let raw_bytes = std::fs::read(path).with_context(|| {
             format!(
-                "RasterResizer unable to probe dimensions of `{}`",
+                "RasterResizer failed reading source asset `{}`",
                 path.display()
             )
         })?;
-        anyhow::ensure!(w == h, "Application icon must be square (received {w}x{h})");
-        anyhow::ensure!(
-            w >= 512,
-            "Application icon must be at least 512x512 pixels (received {w}x{h})"
-        );
+        let source_hash = hex::encode(Sha256::digest(&raw_bytes));
 
         Ok(Self {
             source_path: path.to_path_buf(),
@@ -104,21 +147,17 @@ impl RasterResizer {
             return action(decoded);
         }
 
-        let mut decoded = ImageReader::new(Cursor::new(&self.raw_bytes))
-            .with_guessed_format()
-            .with_context(|| {
-                format!(
-                    "RasterResizer failed identifying image format for `{}`",
-                    self.source_path.display()
-                )
-            })?
-            .decode()
-            .with_context(|| {
-                format!(
-                    "RasterResizer failed decoding bitmap at `{}`",
-                    self.source_path.display()
-                )
-            })?;
+        let mut decoded = decode_image_bounded(
+            &self.raw_bytes,
+            MAX_RASTER_SOURCE_DIM,
+            MAX_RASTER_SOURCE_DIM,
+        )
+        .with_context(|| {
+            format!(
+                "RasterResizer failed decoding bitmap at `{}`",
+                self.source_path.display()
+            )
+        })?;
 
         if self.optimized {
             Self::compact_pixel_depth(&mut decoded);
@@ -200,6 +239,13 @@ impl RasterResizer {
         writer: &mut W,
         spec: TransformConstraint,
     ) -> Result<()> {
+        anyhow::ensure!(
+            spec.target_width > 0 && spec.target_height > 0 && spec.scaled_size > 0,
+            "RasterResizer target dimensions and scaled_size must all be non-zero (received {}x{}, scaled={})",
+            spec.target_width,
+            spec.target_height,
+            spec.scaled_size
+        );
         self.with_decoded_image(|source| {
             let resampled = source.resize(spec.scaled_size, spec.scaled_size, spec.filter);
             if spec.scaled_size == spec.target_width && spec.scaled_size == spec.target_height {
@@ -214,12 +260,17 @@ impl RasterResizer {
                     offset_x as i64,
                     offset_y as i64,
                 );
-                surface.write_to(writer, ImageFormat::Png)?;
+                let mut surface_img = DynamicImage::ImageRgba8(surface);
+                if self.optimized {
+                    Self::compact_pixel_depth(&mut surface_img);
+                }
+                surface_img.write_to(writer, ImageFormat::Png)?;
             }
             Ok(())
         })
     }
 
+    #[deprecated(note = "use canonical RasterResizer::generate_resampled_variant")]
     pub fn write_variant<W: Write + Seek>(
         &self,
         writer: &mut W,
@@ -414,5 +465,31 @@ mod tests {
                 assert!(bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]));
             }
         }
+    }
+
+    #[test]
+    fn test_f08_decode_image_bounded_and_zero_dimension_guard() -> Result<()> {
+        let img = RgbaImage::from_pixel(32, 32, image::Rgba([0x11, 0x22, 0x33, 0xFF]));
+        let mut png_bytes = Vec::new();
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)?;
+
+        assert!(decode_image_bounded(&png_bytes, 32, 32).is_ok());
+        let err = decode_image_bounded(&png_bytes, 16, 16)
+            .expect_err("dimensions exceeding max must be rejected");
+        assert!(err.to_string().contains("exceed maximum allowed"));
+
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("icon.png");
+        std::fs::write(&src, &png_bytes)?;
+        let resizer = RasterResizer::open(&src)?;
+        let zero_spec = TransformConstraint {
+            target_width: 0,
+            target_height: 32,
+            scaled_size: 32,
+            filter: FilterType::Lanczos3,
+        };
+        assert!(resizer.render_to_buffer(zero_spec).is_err());
+        Ok(())
     }
 }

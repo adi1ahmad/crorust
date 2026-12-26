@@ -61,7 +61,7 @@ Add `crorust-android` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crorust-android = "0.0.3"
+crorust-android = "0.0.4"
 ```
 
 ### Programmatic APK Assembly Example

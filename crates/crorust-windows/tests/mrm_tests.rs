@@ -253,3 +253,321 @@ fn test_mrm_pri_read_rejects_odd_utf16_and_header_mismatch() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn test_mrm_pri_aliasing_and_candidate_bomb_rejected() -> anyhow::Result<()> {
+    use byteorder::{LittleEndian, WriteBytesExt};
+
+    fn pad8(buf: &mut Vec<u8>) {
+        let rem = buf.len() % 8;
+        if rem != 0 {
+            buf.extend(std::iter::repeat_n(0u8, 8 - rem));
+        }
+    }
+
+    fn frame_section(id: &[u8; 16], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id);
+        out.write_u32::<LittleEndian>(0).unwrap();
+        out.write_u32::<LittleEndian>(0).unwrap();
+        let total_len = 32 + payload.len() + 8;
+        let pad_len = (8 - (total_len % 8)) % 8;
+        let full_len = (total_len + pad_len) as u32;
+        out.write_u32::<LittleEndian>(full_len).unwrap();
+        out.write_u32::<LittleEndian>(0).unwrap();
+        out.extend_from_slice(payload);
+        out.extend(std::iter::repeat_n(0u8, pad_len + 4));
+        out.write_u32::<LittleEndian>(0xDEF5_FADE).unwrap();
+        out
+    }
+
+    // Section 0: [mrm_pridescex]
+    let mut pridesc = Vec::new();
+    for val in [0u16, 1, 1, 1, 1, 1, 1, 2, 3, 4] {
+        pridesc.write_u16::<LittleEndian>(val)?;
+    }
+
+    // Section 1: [mrm_hschemaex]
+    let mut hschema = Vec::new();
+    hschema.write_u16::<LittleEndian>(1)?;
+    hschema.write_u16::<LittleEndian>(0)?;
+    hschema.write_u32::<LittleEndian>(3)?; // pkg len "App"
+    hschema.write_u32::<LittleEndian>(1)?; // 1 res name
+    for cu in "App".encode_utf16().chain(std::iter::once(0)) {
+        hschema.write_u16::<LittleEndian>(cu)?;
+    }
+    hschema.write_u16::<LittleEndian>(4)?; // "Logo"
+    for cu in "Logo".encode_utf16().chain(std::iter::once(0)) {
+        hschema.write_u16::<LittleEndian>(cu)?;
+    }
+
+    // Section 2: [mrm_decn_info]
+    let mut decn = Vec::new();
+    decn.write_u16::<LittleEndian>(1)?; // 1 qualifier
+    decn.write_u16::<LittleEndian>(1)?;
+    decn.write_u16::<LittleEndian>(1)?;
+    decn.write_u16::<LittleEndian>(0)?;
+    decn.write_u16::<LittleEndian>(0)?;
+    decn.write_u16::<LittleEndian>(1000)?;
+    decn.write_u32::<LittleEndian>(100)?;
+
+    // Section 4: [mrm_dataitem] with 1 large (~4 KiB) UTF-16LE string
+    let big_str: String = "a".repeat(2000);
+    let mut utf16 = Vec::new();
+    for cu in big_str.encode_utf16().chain(std::iter::once(0)) {
+        utf16.write_u16::<LittleEndian>(cu)?;
+    }
+    let mut di = Vec::new();
+    di.write_u32::<LittleEndian>(1)?; // num_items = 1
+    di.write_u32::<LittleEndian>(0)?; // off = 0
+    di.write_u32::<LittleEndian>(utf16.len() as u32)?;
+    di.extend_from_slice(&utf16);
+
+    // Section 3: [mrm_res_map2_] with 10,000 candidates all aliasing data_idx = 0
+    let mut rm = Vec::new();
+    rm.write_u16::<LittleEndian>(1)?;
+    rm.write_u16::<LittleEndian>(2)?;
+    rm.write_u32::<LittleEndian>(1)?; // map_count = 1
+    rm.write_u16::<LittleEndian>(0)?; // item_idx = 0
+    rm.write_u16::<LittleEndian>(10_000)?; // cand_count = 10,000
+    for _ in 0..10_000 {
+        rm.write_u16::<LittleEndian>(0)?; // scale_idx = 0
+        rm.write_u16::<LittleEndian>(0)?; // data_idx = 0
+    }
+
+    let sec_ids: [&[u8; 16]; 5] = [
+        b"[mrm_pridescex] ",
+        b"[mrm_hschemaex] ",
+        b"[mrm_decn_info] ",
+        b"[mrm_res_map2_] ",
+        b"[mrm_dataitem]  ",
+    ];
+    let payloads: [&[u8]; 5] = [&pridesc, &hschema, &decn, &rm, &di];
+    let framed: Vec<Vec<u8>> = sec_ids
+        .iter()
+        .zip(payloads.iter())
+        .map(|(id, p)| frame_section(id, p))
+        .collect();
+
+    let toc_offset = 48u32;
+    let section_data_offset = toc_offset + (5 * 32);
+    let mut rel_off = 0u32;
+    let mut toc = Vec::new();
+    let mut sec_blob = Vec::new();
+    for (id, sec) in sec_ids.iter().zip(framed.iter()) {
+        toc.extend_from_slice(*id);
+        toc.write_u16::<LittleEndian>(0)?;
+        toc.write_u16::<LittleEndian>(0)?;
+        toc.write_u32::<LittleEndian>(0)?;
+        toc.write_u32::<LittleEndian>(rel_off)?;
+        toc.write_u32::<LittleEndian>(sec.len() as u32)?;
+        sec_blob.extend_from_slice(sec);
+        pad8(&mut sec_blob);
+        rel_off = sec_blob.len() as u32;
+    }
+
+    let total_file_size = section_data_offset + sec_blob.len() as u32 + 16;
+    let mut pri = Vec::new();
+    pri.extend_from_slice(b"mrm_pri2");
+    pri.write_u16::<LittleEndian>(0)?;
+    pri.write_u16::<LittleEndian>(1)?;
+    pri.write_u32::<LittleEndian>(total_file_size)?;
+    pri.write_u32::<LittleEndian>(toc_offset)?;
+    pri.write_u32::<LittleEndian>(section_data_offset)?;
+    pri.write_u16::<LittleEndian>(5)?;
+    pri.write_u16::<LittleEndian>(0)?;
+    pri.resize(48, 0);
+    pri.extend_from_slice(&toc);
+    pri.extend_from_slice(&sec_blob);
+    pri.write_u32::<LittleEndian>(0xDEFF_FADE)?;
+    pri.write_u32::<LittleEndian>(total_file_size)?;
+    pri.extend_from_slice(b"mrm_pri2");
+
+    let err = MrmPriPackage::read(&mut Cursor::new(&pri))
+        .expect_err("candidate-aliasing OOM bomb must be rejected");
+    assert!(
+        format!("{err:#}").contains("amplification cap"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_mrm_pri_nul_prefixed_zero_byte_aliasing_and_oversized_schema_names_rejected(
+) -> anyhow::Result<()> {
+    use byteorder::{LittleEndian, WriteBytesExt};
+
+    fn pad8(buf: &mut Vec<u8>) {
+        let rem = buf.len() % 8;
+        if rem != 0 {
+            buf.extend(std::iter::repeat_n(0u8, 8 - rem));
+        }
+    }
+
+    fn frame_section(id: &[u8; 16], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(id);
+        out.write_u32::<LittleEndian>(0).unwrap();
+        out.write_u32::<LittleEndian>(0).unwrap();
+        let total_len = 32 + payload.len() + 8;
+        let pad_len = (8 - (total_len % 8)) % 8;
+        let full_len = (total_len + pad_len) as u32;
+        out.write_u32::<LittleEndian>(full_len).unwrap();
+        out.write_u32::<LittleEndian>(0).unwrap();
+        out.extend_from_slice(payload);
+        out.extend(std::iter::repeat_n(0u8, pad_len + 4));
+        out.write_u32::<LittleEndian>(0xDEF5_FADE).unwrap();
+        out
+    }
+
+    let build_pri = |hschema: &[u8], rm: &[u8], di: &[u8]| -> Result<Vec<u8>> {
+        let mut pridesc = Vec::new();
+        for val in [0u16, 1, 1, 1, 1, 1, 1, 2, 3, 4] {
+            pridesc.write_u16::<LittleEndian>(val)?;
+        }
+        let mut decn = Vec::new();
+        decn.write_u16::<LittleEndian>(1)?;
+        decn.write_u16::<LittleEndian>(1)?;
+        decn.write_u16::<LittleEndian>(1)?;
+        decn.write_u16::<LittleEndian>(0)?;
+        decn.write_u16::<LittleEndian>(0)?;
+        decn.write_u16::<LittleEndian>(1000)?;
+        decn.write_u32::<LittleEndian>(100)?;
+
+        let sec_ids: [&[u8; 16]; 5] = [
+            b"[mrm_pridescex] ",
+            b"[mrm_hschemaex] ",
+            b"[mrm_decn_info] ",
+            b"[mrm_res_map2_] ",
+            b"[mrm_dataitem]  ",
+        ];
+        let payloads: [&[u8]; 5] = [&pridesc, hschema, &decn, rm, di];
+        let framed: Vec<Vec<u8>> = sec_ids
+            .iter()
+            .zip(payloads.iter())
+            .map(|(id, p)| frame_section(id, p))
+            .collect();
+
+        let toc_offset = 48u32;
+        let section_data_offset = toc_offset + (5 * 32);
+        let mut rel_off = 0u32;
+        let mut toc = Vec::new();
+        let mut sec_blob = Vec::new();
+        for (id, sec) in sec_ids.iter().zip(framed.iter()) {
+            toc.extend_from_slice(*id);
+            toc.write_u16::<LittleEndian>(0)?;
+            toc.write_u16::<LittleEndian>(0)?;
+            toc.write_u32::<LittleEndian>(0)?;
+            toc.write_u32::<LittleEndian>(rel_off)?;
+            toc.write_u32::<LittleEndian>(sec.len() as u32)?;
+            sec_blob.extend_from_slice(sec);
+            pad8(&mut sec_blob);
+            rel_off = sec_blob.len() as u32;
+        }
+
+        let total_file_size = section_data_offset + sec_blob.len() as u32 + 16;
+        let mut pri = Vec::new();
+        pri.extend_from_slice(b"mrm_pri2");
+        pri.write_u16::<LittleEndian>(0)?;
+        pri.write_u16::<LittleEndian>(1)?;
+        pri.write_u32::<LittleEndian>(total_file_size)?;
+        pri.write_u32::<LittleEndian>(toc_offset)?;
+        pri.write_u32::<LittleEndian>(section_data_offset)?;
+        pri.write_u16::<LittleEndian>(5)?;
+        pri.write_u16::<LittleEndian>(0)?;
+        pri.resize(48, 0);
+        pri.extend_from_slice(&toc);
+        pri.extend_from_slice(&sec_blob);
+        pri.write_u32::<LittleEndian>(0xDEFF_FADE)?;
+        pri.write_u32::<LittleEndian>(total_file_size)?;
+        pri.extend_from_slice(b"mrm_pri2");
+        Ok(pri)
+    };
+
+    // 1. NUL-prefixed 0-byte [mrm_dataitem] aliased across 5,000 candidates must exceed ParseBudget.
+    let mut hschema = Vec::new();
+    hschema.write_u16::<LittleEndian>(1)?;
+    hschema.write_u16::<LittleEndian>(0)?;
+    hschema.write_u32::<LittleEndian>(3)?;
+    hschema.write_u32::<LittleEndian>(1)?;
+    for cu in "App".encode_utf16().chain(std::iter::once(0)) {
+        hschema.write_u16::<LittleEndian>(cu)?;
+    }
+    hschema.write_u16::<LittleEndian>(4)?;
+    for cu in "Logo".encode_utf16().chain(std::iter::once(0)) {
+        hschema.write_u16::<LittleEndian>(cu)?;
+    }
+
+    let mut di = Vec::new();
+    di.write_u32::<LittleEndian>(1)?; // 1 data item
+    di.write_u32::<LittleEndian>(0)?; // off = 0
+    di.write_u32::<LittleEndian>(2)?; // len = 2 bytes ([0x00, 0x00] -> decoded len 0!)
+    di.write_u16::<LittleEndian>(0)?; // immediate UTF-16LE NUL
+
+    let mut rm = Vec::new();
+    rm.write_u16::<LittleEndian>(1)?;
+    rm.write_u16::<LittleEndian>(2)?;
+    rm.write_u32::<LittleEndian>(1)?; // 1 resource map entry
+    rm.write_u16::<LittleEndian>(0)?; // item_idx = 0
+    rm.write_u16::<LittleEndian>(5_000)?; // 5,000 candidates aliasing the 0-byte item
+    for _ in 0..5_000 {
+        rm.write_u16::<LittleEndian>(0)?;
+        rm.write_u16::<LittleEndian>(0)?;
+    }
+
+    let nul_bomb = build_pri(&hschema, &rm, &di)?;
+    let err = MrmPriPackage::read(&mut Cursor::new(&nul_bomb))
+        .expect_err("NUL-prefixed 0-byte candidate aliasing bomb must be rejected by ParseBudget");
+    assert!(
+        format!("{err:#}").contains("parse memory budget"),
+        "expected ParseBudget error, got: {err:#}"
+    );
+
+    // 2. Oversized pkg_len (> 4096 UTF-16 units) must be rejected before allocation.
+    let mut big_pkg_hs = Vec::new();
+    big_pkg_hs.write_u16::<LittleEndian>(1)?;
+    big_pkg_hs.write_u16::<LittleEndian>(0)?;
+    big_pkg_hs.write_u32::<LittleEndian>(4097)?;
+    big_pkg_hs.write_u32::<LittleEndian>(0)?;
+    for _ in 0..4097 {
+        big_pkg_hs.write_u16::<LittleEndian>(b'A' as u16)?;
+    }
+    big_pkg_hs.write_u16::<LittleEndian>(0)?;
+    let mut empty_rm = Vec::new();
+    empty_rm.write_u16::<LittleEndian>(1)?;
+    empty_rm.write_u16::<LittleEndian>(2)?;
+    empty_rm.write_u32::<LittleEndian>(0)?;
+    let mut empty_di = Vec::new();
+    empty_di.write_u32::<LittleEndian>(0)?;
+    let big_pkg_pri = build_pri(&big_pkg_hs, &empty_rm, &empty_di)?;
+    let err_pkg = MrmPriPackage::read(&mut Cursor::new(&big_pkg_pri))
+        .expect_err("pkg_len > 4096 must be rejected");
+    assert!(
+        format!("{err_pkg:#}").contains("exceeds maximum"),
+        "unexpected error: {err_pkg:#}"
+    );
+
+    // 3. Oversized resource name nlen (> 4096 UTF-16 units) must be rejected before allocation.
+    let mut big_name_hs = Vec::new();
+    big_name_hs.write_u16::<LittleEndian>(1)?;
+    big_name_hs.write_u16::<LittleEndian>(0)?;
+    big_name_hs.write_u32::<LittleEndian>(3)?;
+    big_name_hs.write_u32::<LittleEndian>(1)?;
+    for cu in "App".encode_utf16().chain(std::iter::once(0)) {
+        big_name_hs.write_u16::<LittleEndian>(cu)?;
+    }
+    big_name_hs.write_u16::<LittleEndian>(4097)?;
+    for _ in 0..4097 {
+        big_name_hs.write_u16::<LittleEndian>(b'N' as u16)?;
+    }
+    big_name_hs.write_u16::<LittleEndian>(0)?;
+    let big_name_pri = build_pri(&big_name_hs, &empty_rm, &empty_di)?;
+    let err_name = MrmPriPackage::read(&mut Cursor::new(&big_name_pri))
+        .expect_err("nlen > 4096 must be rejected");
+    assert!(
+        format!("{err_name:#}").contains("exceeds maximum"),
+        "unexpected error: {err_name:#}"
+    );
+
+    Ok(())
+}

@@ -15,6 +15,74 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIAGRAMS_DIR="$ROOT_DIR/templates/crorust.ruxt/assets/manual/diagrams"
 OUTPUT_DIR="$ROOT_DIR/templates/crorust.ruxt/assets/manual/svg"
 CACHE_DIR="$ROOT_DIR/.cache/diagrams"
+MANIFEST_FILE="$ROOT_DIR/scripts/manual-diagrams.sha256"
+
+hash_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    else
+        shasum -a 256 "$1" | awk '{print $1}'
+    fi
+}
+
+recorded_hash_for() {
+    local name="$1"
+    local svg="$2"
+    local embedded=""
+    if [ -f "$svg" ]; then
+        embedded="$(sed -nE 's/.*<!-- crorust-mmd-sha256: ([0-9a-f]{64}) -->.*/\1/p' "$svg" | head -n1)"
+    fi
+    if [ -n "$embedded" ]; then
+        echo "$embedded"
+        return 0
+    fi
+    if [ -f "$MANIFEST_FILE" ]; then
+        awk -v target="${name}.mmd" '$2 == target {print $1; exit}' "$MANIFEST_FILE"
+        return 0
+    fi
+    if [ -f "$CACHE_DIR/$name.sha256" ]; then
+        cat "$CACHE_DIR/$name.sha256"
+        return 0
+    fi
+    echo ""
+}
+
+validate_svg() {
+    local svg="$1"
+    if [ ! -s "$svg" ]; then
+        echo "❌ Validation failed: $svg is empty!" >&2
+        return 1
+    fi
+    if ! grep -q "<svg" "$svg" || ! grep -q "</svg>" "$svg"; then
+        echo "❌ Validation failed: $svg does not contain valid <svg> root element!" >&2
+        return 1
+    fi
+    if grep -q "Syntax error in graph" "$svg"; then
+        echo "❌ Mermaid syntax error detected inside $svg!" >&2
+        return 1
+    fi
+    if grep -q "@keyframes" "$svg"; then
+        echo "❌ Rejection: $svg contains @keyframes CSS rules which cannot be rendered by simplecss!" >&2
+        return 1
+    fi
+    if grep -q ":root" "$svg"; then
+        echo "❌ Rejection: $svg contains :root CSS selectors which cannot be parsed by simplecss!" >&2
+        return 1
+    fi
+    if grep -q "<foreignObject" "$svg"; then
+        echo "❌ Rejection: $svg contains <foreignObject> HTML elements which cannot be rendered by resvg!" >&2
+        return 1
+    fi
+    if ! grep -q "<text" "$svg"; then
+        echo "❌ Rejection: $svg does not contain any native <text> elements!" >&2
+        return 1
+    fi
+    if grep -E '<rect[ >]' "$svg" | grep -v 'width=' | grep -q .; then
+        echo "❌ Rejection: $svg contains <rect> tags lacking a valid width attribute!" >&2
+        return 1
+    fi
+    return 0
+}
 
 CHECK_MODE=false
 FORCE_MODE=false
@@ -38,26 +106,28 @@ done
 
 mkdir -p "$OUTPUT_DIR" "$CACHE_DIR"
 
-# 1. Verify Mermaid CLI Availability
+# 1. Verify Mermaid CLI Availability (not required in --check mode)
 MMDC_CMD=""
-if command -v mmdc >/dev/null 2>&1; then
-    MMDC_CMD="mmdc"
-elif command -v npx >/dev/null 2>&1; then
-    MMDC_CMD="npx -y @mermaid-js/mermaid-cli"
-else
-    if [ "$CHECK_MODE" = true ]; then
-        echo "Error: Node.js / npx / mmdc not found, cannot verify in CI mode!"
-        exit 1
+if [ "$CHECK_MODE" = false ]; then
+    if command -v mmdc >/dev/null 2>&1; then
+        MMDC_CMD="mmdc"
+    elif command -v npx >/dev/null 2>&1; then
+        MMDC_CMD="npx -y @mermaid-js/mermaid-cli"
+    else
+        echo "⚠️  Warning: Neither 'mmdc' nor 'npx' was found."
+        echo "   Using pre-existing compiled SVGs in $OUTPUT_DIR without rebuilding."
+        exit 0
     fi
-    echo "⚠️  Warning: Neither 'mmdc' nor 'npx' was found."
-    echo "   Using pre-existing compiled SVGs in $OUTPUT_DIR without rebuilding."
-    exit 0
 fi
 
 echo "=== Ruxt Manual Vector Diagram Pipeline ==="
 echo "Source: $DIAGRAMS_DIR"
 echo "Target: $OUTPUT_DIR"
-echo "Tool:   $MMDC_CMD"
+if [ "$CHECK_MODE" = true ]; then
+    echo "Mode:   --check (zero-tooling SHA-256 + SVG validation)"
+else
+    echo "Tool:   $MMDC_CMD"
+fi
 echo ""
 
 STALE_COUNT=0
@@ -120,19 +190,22 @@ for mmd in "$DIAGRAMS_DIR"/*.mmd; do
     svg="$OUTPUT_DIR/$name.svg"
     hash_file="$CACHE_DIR/$name.sha256"
 
-    current_hash="$(sha256sum "$mmd" | cut -d' ' -f1)"
-    cached_hash=""
-    if [ -f "$hash_file" ]; then
-        cached_hash="$(cat "$hash_file")"
-    fi
+    current_hash="$(hash_file "$mmd")"
+    cached_hash="$(recorded_hash_for "$name" "$svg")"
 
-    if [ "$FORCE_MODE" = false ] && [ -f "$svg" ] && [ "$current_hash" = "$cached_hash" ]; then
+    if [ "$CHECK_MODE" = true ]; then
+        if [ ! -f "$svg" ] || [ "$current_hash" != "$cached_hash" ]; then
+            echo "❌ [STALE] $name.svg is missing or out-of-date compared to $name.mmd"
+            STALE_COUNT=$((STALE_COUNT + 1))
+            continue
+        fi
+        if ! validate_svg "$svg"; then
+            STALE_COUNT=$((STALE_COUNT + 1))
+        fi
         continue
     fi
 
-    if [ "$CHECK_MODE" = true ]; then
-        echo "❌ [STALE] $name.svg is missing or out-of-date compared to $name.mmd"
-        STALE_COUNT=$((STALE_COUNT + 1))
+    if [ "$FORCE_MODE" = false ] && [ -f "$svg" ] && [ "$current_hash" = "$cached_hash" ]; then
         continue
     fi
 
@@ -145,57 +218,27 @@ for mmd in "$DIAGRAMS_DIR"/*.mmd; do
         -c "$MERMAID_CFG" \
         --quiet
 
-    # Strict SVG XML Integrity Check
-    if [ ! -s "$svg" ]; then
-        echo "❌ Compilation failed: $svg is empty!"
-        exit 1
-    fi
-
-    if ! grep -q "<svg" "$svg" || ! grep -q "</svg>" "$svg"; then
-        echo "❌ Compilation failed: $svg does not contain valid <svg> root element!"
-        exit 1
-    fi
-
-    if grep -q "Syntax error in graph" "$svg"; then
-        echo "❌ Mermaid syntax error detected inside $svg!"
-        exit 1
-    fi
-
     # Sanitize SVG for strict simplecss / resvg compatibility
     python3 "$ROOT_DIR/scripts/sanitize_svg.py" "$svg" >/dev/null
 
-    # Reject unsupported CSS rules
-    if grep -q "@keyframes" "$svg"; then
-        echo "❌ Rejection: $svg contains @keyframes CSS rules which cannot be rendered by simplecss!"
-        exit 1
-    fi
-    if grep -q ":root" "$svg"; then
-        echo "❌ Rejection: $svg contains :root CSS selectors which cannot be parsed by simplecss!"
-        exit 1
-    fi
+    # Embed source hash comment for zero-tooling --check verification
+    printf '\n<!-- crorust-mmd-sha256: %s -->\n' "$current_hash" >> "$svg"
 
-    # Reject HTML <foreignObject> elements (unsupported by resvg)
-    if grep -q "<foreignObject" "$svg"; then
-        echo "❌ Rejection: $svg contains <foreignObject> HTML elements which cannot be rendered by resvg!"
-        exit 1
-    fi
-
-    # Assert presence of native SVG <text> elements
-    if ! grep -q "<text" "$svg"; then
-        echo "❌ Rejection: $svg does not contain any native <text> elements!"
-        exit 1
-    fi
-
-    # Assert all <rect> elements have valid width attributes
-    if grep -E '<rect[ >]' "$svg" | grep -v 'width=' | grep -q .; then
-        echo "❌ Rejection: $svg contains <rect> tags lacking a valid width attribute!"
-        exit 1
-    fi
+    validate_svg "$svg" || exit 1
 
     echo "$current_hash" > "$hash_file"
     COMPILED_COUNT=$((COMPILED_COUNT + 1))
     echo "✓ Generated $name.svg ($(wc -c < "$svg") bytes)"
 done
+
+if [ "$CHECK_MODE" = false ] && [ "$COMPILED_COUNT" -gt 0 ]; then
+    tmp_manifest="$(mktemp)"
+    for mmd in "$DIAGRAMS_DIR"/*.mmd; do
+        [ -f "$mmd" ] || continue
+        printf '%s  %s\n' "$(hash_file "$mmd")" "$(basename "$mmd")" >> "$tmp_manifest"
+    done
+    mv "$tmp_manifest" "$MANIFEST_FILE"
+fi
 
 if [ "$CHECK_MODE" = true ]; then
     if [ "$STALE_COUNT" -gt 0 ]; then

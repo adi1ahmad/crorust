@@ -28,14 +28,14 @@ flowchart TB
 
     subgraph Cryptography["Codesigning & Offline Stapling"]
         Sign["codesign::mod.rs<br/><i>Clean-room Mach-O CS_SuperBlob (v0x20500/v0x20400)</i>"]
-        Staple["staple::mod.rs<br/><i>Offline CloudKit Ticket Stapling (0x00010002)</i>"]
+        Staple["codesign::staple_ticket_to_{app,dmg}<br/><i>Offline CloudKit Ticket Stapling (0x00010002)</i>"]
         Bundle --> Sign
         Cert --> Sign
         Sign --> Staple
     end
 
     subgraph Outputs["Distribution Artifacts"]
-        Sign --> DMG["dmg::create_and_sign_dmg<br/><i>Streaming HFSX + UDIF UDZO + koly signer</i>"]
+        Sign --> DMG["dmg::create_disk_image + sign_disk_image<br/><i>Streaming HFSX + UDIF UDZO + koly signer</i>"]
         Sign --> IPA["ipa::create_ipa (.ipa)"]
     end
 
@@ -48,7 +48,7 @@ flowchart TB
     %% Class Assignments
     class Bin,Icon,Man,Cert input
     class Plist,ICNS,Bundle assembly
-    class Sign,Notary crypto
+    class Sign,Staple crypto
     class DMG,IPA output
 ```
 
@@ -66,7 +66,7 @@ MyApp.app/
     ├── MacOS/
     │   └── my_app                    # 64-bit Mach-O executable (0o755 permissions)
     ├── Resources/
-    │   └── AppIcon.icns              # Multi-resolution ICNS icon (16x16 to 512x512)
+    │   └── AppIcon.icns              # Multi-resolution ICNS icon (16x16 to 1024x1024)
     ├── Frameworks/
     │   └── libhelper.dylib           # Dynamic link libraries
     └── Info.plist                    # Bundle metadata (CFBundleIdentifier, etc.)
@@ -78,7 +78,7 @@ iOS bundles use a flat structure without `Contents/`:
 MyApp.app/
 ├── my_app                            # Mach-O executable
 ├── Info.plist                        # Bundle metadata
-├── AppIcon60x60@2x.png               # Pre-scaled iOS icons
+├── icon_120x120.png                  # Pre-scaled iOS icons (icon_{size}x{size}.png)
 ├── embedded.mobileprovision          # Apple mobile provisioning profile
 └── _CodeSignature/
     └── CodeResources                 # XML plist containing resource SHA-256 hashes
@@ -110,10 +110,13 @@ Apple's kernel verifies thin and Universal (`arm64`/`x86_64`) executables by ins
 │ │   └── XML Entitlements plist (0xfade7171)            │
 │ ├── CSSLOT_DER_ENTITLEMENTS (0x0007)                   │
 │ │   └── DER Entitlements (0xfade7172)                  │
-│ ├── CSSLOT_SIGNATURESLOT (0x10000)                     │
-│ │   └── Canonical DER CMS / PKCS#7 Signature Envelope  │
-│ └── CSSLOT_TICKETSLOT (0x00010002)                     │
-│     └── Offline CloudKit Notarization Ticket           │
+│ └── CSSLOT_SIGNATURESLOT (0x10000)                     │
+│     └── Canonical DER CMS / PKCS#7 Signature Envelope  │
+├────────────────────────────────────────────────────────┤
+│ Offline CloudKit Notarization Stapling:                │
+│ ├── .app bundle -> <App>.app/Contents/CodeResources    │
+│ └── .dmg image  -> CSSLOT_TICKETSLOT (0x00010002) in   │
+│                    koly-referenced CS_SuperBlob        │
 └────────────────────────────────────────────────────────┘
 ```
 

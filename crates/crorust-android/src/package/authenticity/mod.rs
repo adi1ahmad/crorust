@@ -4,11 +4,14 @@ mod verify;
 
 pub use merkle::{compute_apk_digest_parallel, compute_apk_digests_parallel, ApkContentDigests};
 pub use v2_v3_codec::{
-    emit_signing_block, inspect_signing_block_envelope, seal_apk_signing_block_with_options,
-    sign_apk_file, sign_apk_v2_only, sign_apk_with_options, AuxiliarySigningRecord,
-    SigningEnvelopeMetadata,
+    inspect_signing_block_envelope, seal_apk_signing_block_with_options, sign_apk_file,
+    sign_apk_with_options, AuxiliarySigningRecord, SigningEnvelopeMetadata,
 };
-pub use verify::{verify_apk_signature, verify_apk_v1_and_v2};
+pub(crate) use verify::evaluate_x509_trust_policy;
+pub use verify::{
+    verify_apk_authenticity, verify_apk_authenticity_reader, verify_apk_signature,
+    verify_apk_signature_reader, verify_apk_v1_and_v2,
+};
 
 use crate::package::jar_sign::JarSignOptions;
 use crate::package::lineage::SigningCertificateLineage;
@@ -96,7 +99,14 @@ impl Default for ApkSigningOptions {
 }
 
 impl ApkSigningOptions {
+    pub fn is_v3_only_rotation(&self) -> bool {
+        self.lineage.is_some() && self.legacy_v2_signer.is_none()
+    }
+
     pub fn should_sign_v1(&self) -> bool {
+        if self.is_v3_only_rotation() {
+            return false;
+        }
         match self.scheme {
             AndroidSigningScheme::Auto => self.min_sdk < 24,
             AndroidSigningScheme::V1V2V3 => true,

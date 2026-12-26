@@ -1,9 +1,13 @@
 use crate::config::AndroidDebugIdentityConfig;
 use crate::devices::{DeviceBackend, TargetDevice};
 use crate::toolchain::host_discovery::{
-    locate_adb_in_roots, ordered_cache_roots, LocatedTool, ToolSource,
+    locate_adb_in_roots, LocatedTool, ToolSource,
 };
-use crate::{SessionExecutionContext, TargetArch, TargetPlatform};
+#[cfg(test)]
+use super::ordered_cache_roots;
+use crate::{TargetArch, TargetPlatform};
+#[cfg(test)]
+use crate::SessionExecutionContext;
 use anyhow::{bail, Context, Result};
 use crorust_android::AndroidPackageContainer;
 use std::io::{BufRead, BufReader};
@@ -89,10 +93,12 @@ impl AndroidDebugBridgeController {
         &self.source
     }
 
+    #[cfg(test)]
     pub fn locate_adb_executable() -> Result<Self> {
         Self::locate_with_optional_env(None)
     }
 
+    #[cfg(test)]
     pub fn which() -> Result<Self> {
         Self::locate_adb_executable()
     }
@@ -152,6 +158,7 @@ impl AndroidDebugBridgeController {
         Self::locate_in_cache_roots(cache_roots)
     }
 
+    #[cfg(test)]
     pub fn locate_with_optional_env(env: Option<&SessionExecutionContext>) -> Result<Self> {
         let project_root = crate::commands::cache::detect_project_root(None);
         let mut roots = Vec::new();
@@ -165,7 +172,6 @@ impl AndroidDebugBridgeController {
         }
 
         if let Some(e) = env {
-            // Also check manifest-configured Android SDK if present
             let sdk_adb = e
                 .locate_android_sdk()
                 .join("platform-tools")
@@ -185,7 +191,7 @@ impl AndroidDebugBridgeController {
     }
 
     fn adb_cmd(&self, serial: &str) -> Command {
-        let mut cmd = Command::new(&self.path);
+        let mut cmd = crorust_common::create_platform_command(&self.path);
         cmd.args(["-s", serial]);
         cmd
     }
@@ -217,18 +223,13 @@ impl AndroidDebugBridgeController {
         Ok(cmd)
     }
 
-    pub fn query_connected_devices(&self, devices: &mut Vec<TargetDevice>) -> Result<()> {
-        let _ = self.query_connected_devices_with_warnings(devices)?;
-        Ok(())
-    }
-
     /// Runs `adb devices -l`, appending ready devices to `devices` and returning
     /// actionable warnings for non-ready devices (`unauthorized`, `offline`, `no permissions`, etc.).
     pub fn query_connected_devices_with_warnings(
         &self,
         devices: &mut Vec<TargetDevice>,
     ) -> Result<Vec<String>> {
-        let query_cmd = Command::new(&self.path)
+        let query_cmd = crorust_common::create_platform_command(&self.path)
             .args(["devices", "-l"])
             .output()
             .with_context(|| format!("Failed running '{} devices -l'", self.path.display()))?;
@@ -335,14 +336,27 @@ impl AndroidDebugBridgeController {
         target_activity: &str,
         cli_args: &[String],
     ) -> Result<()> {
+        self.start_activity_inner(serial, target_package, target_activity, false, cli_args)
+    }
+
+    fn start_activity_inner(
+        &self,
+        serial: &str,
+        target_package: &str,
+        target_activity: &str,
+        wait_for_debugger: bool,
+        cli_args: &[String],
+    ) -> Result<()> {
         validate_android_package_name(target_package)?;
         validate_android_activity_name(target_activity)?;
         let component = quote_adb_shell_arg(&format!("{target_package}/{target_activity}"))?;
 
         let mut cmd = self.shell_cmd(serial, None)?;
+        cmd.args(["am", "start"]);
+        if wait_for_debugger {
+            cmd.arg("-D");
+        }
         cmd.args([
-            "am",
-            "start",
             "-a",
             "android.intent.action.MAIN",
             "-n",
@@ -360,6 +374,39 @@ impl AndroidDebugBridgeController {
             bail!("am start exited with error code {:?}", status.code());
         }
         Ok(())
+    }
+
+    fn poll_package_pid(
+        &self,
+        serial: &str,
+        target_package: &str,
+        timeout: Duration,
+    ) -> Result<Option<u32>> {
+        validate_android_package_name(target_package)?;
+        let quoted_pkg = quote_adb_shell_arg(target_package)?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let output = self
+                .shell_cmd(serial, None)?
+                .args(["pidof", &quoted_pkg])
+                .output()
+                .with_context(|| {
+                    format!("Failed querying PID for '{target_package}' on device {serial}")
+                })?;
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                if let Some(pid) = stdout
+                    .split_whitespace()
+                    .find_map(|tok| tok.parse::<u32>().ok())
+                {
+                    return Ok(Some(pid));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn force_stop(&self, serial: &str, target_package: &str) -> Result<()> {
@@ -383,6 +430,10 @@ impl AndroidDebugBridgeController {
         debug_cfg: &AndroidDebugIdentityConfig,
     ) -> Result<()> {
         for (local, remote) in &debug_cfg.forward {
+            validate_adb_port_spec(local)
+                .with_context(|| format!("Invalid adb forward local spec `{local}`"))?;
+            validate_adb_port_spec(remote)
+                .with_context(|| format!("Invalid adb forward remote spec `{remote}`"))?;
             let status = self
                 .adb_cmd(serial)
                 .args(["forward", local, remote])
@@ -392,6 +443,10 @@ impl AndroidDebugBridgeController {
             }
         }
         for (remote, local) in &debug_cfg.reverse {
+            validate_adb_port_spec(remote)
+                .with_context(|| format!("Invalid adb reverse remote spec `{remote}`"))?;
+            validate_adb_port_spec(local)
+                .with_context(|| format!("Invalid adb reverse local spec `{local}`"))?;
             let status = self
                 .adb_cmd(serial)
                 .args(["reverse", remote, local])
@@ -491,34 +546,66 @@ impl AndroidDebugBridgeController {
         Ok(local_port)
     }
 
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub fn lldb(&self, serial: &str, executable: &Path, lldb_server: &Path) -> Result<()> {
+        self.lldb_with_apk(serial, executable, lldb_server, None)
+    }
+
+    pub fn lldb_with_apk(
+        &self,
+        serial: &str,
+        executable: &Path,
+        lldb_server: &Path,
+        apk_path: Option<&Path>,
+    ) -> Result<()> {
         const REMOTE_LLDB_SERVER: &str = "./lldb-server";
+        const REMOTE_LLDB_PORT: u16 = 10086;
+
+        let app_pid = if let Some(apk) = apk_path.filter(|p| p.is_file()) {
+            let entry_point = AndroidPackageContainer::query_entry_point(apk)?;
+            self.force_stop(serial, &entry_point.package)?;
+            self.install_package(serial, apk)?;
+            self.start_activity_inner(
+                serial,
+                &entry_point.package,
+                &entry_point.activity,
+                true,
+                &[],
+            )?;
+            self.poll_package_pid(serial, &entry_point.package, Duration::from_secs(5))?
+        } else {
+            None
+        };
+
         self.push_file(serial, lldb_server)?;
 
-        let server_process = self
+        // Redirect lldb-server stdout/stderr to /dev/null after printing the shell PID (`$$`)
+        // so dropping the host `BufReader` on the stdout pipe never kills `lldb-server` via SIGPIPE.
+        let launch_cmd = format!(
+            "cd /data/local/tmp && chmod 755 {REMOTE_LLDB_SERVER} && echo $$ && exec {REMOTE_LLDB_SERVER} platform --listen 127.0.0.1:{REMOTE_LLDB_PORT} --server >/dev/null 2>&1"
+        );
+        let mut server_process = self
             .shell_cmd(serial, None)?
-            .args([
-                "cd",
-                "/data/local/tmp",
-                "&&",
-                "chmod",
-                "755",
-                REMOTE_LLDB_SERVER,
-                "&&",
-                REMOTE_LLDB_SERVER,
-                "platform",
-                "--listen",
-                "*:10086",
-                "--server",
-            ])
+            .arg(&launch_cmd)
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
             .context("Failed to launch remote lldb-server on device")?;
+
+        let remote_pid = server_process.stdout.take().and_then(|stdout| {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(n) if n > 0 => line.trim().parse::<u32>().ok(),
+                _ => None,
+            }
+        });
 
         struct AdbDebugCleanup<'a> {
             adb: &'a AndroidDebugBridgeController,
             serial: &'a str,
             local_port: Option<u16>,
+            remote_pid: Option<u32>,
             server_process: std::process::Child,
         }
         impl Drop for AdbDebugCleanup<'_> {
@@ -532,8 +619,10 @@ impl AndroidDebugBridgeController {
                         .args(["forward", "--remove", &format!("tcp:{port}")])
                         .output();
                 }
-                if let Ok(mut cmd) = self.adb.shell_cmd(self.serial, None) {
-                    let _ = cmd.args(["pkill", "-f", "lldb-server"]).output();
+                if let Some(pid) = self.remote_pid {
+                    if let Ok(mut cmd) = self.adb.shell_cmd(self.serial, None) {
+                        let _ = cmd.args(["kill", "-TERM", &pid.to_string()]).output();
+                    }
                 }
             }
         }
@@ -541,32 +630,34 @@ impl AndroidDebugBridgeController {
             adb: self,
             serial,
             local_port: None,
+            remote_pid,
             server_process,
         };
 
         std::thread::sleep(Duration::from_millis(150));
-        let local_port = self.forward_tcp_port(serial, 10086)?;
+        let local_port = self.forward_tcp_port(serial, REMOTE_LLDB_PORT)?;
         cleanup.local_port = Some(local_port);
 
         let lldb_bin =
             crate::cargo::tool_resolver::locate_readonly(&crate::cargo::tool_resolver::LLDB, &[])
                 .map(|t| t.path)
                 .unwrap_or_else(|| PathBuf::from("lldb"));
-        let lldb_session = Command::new(&lldb_bin)
-            .args([
-                "-O",
-                "platform select remote-android",
-                "-O",
-                &format!("platform connect connect://127.0.0.1:{local_port}"),
-            ])
-            .arg(executable)
-            .status()
-            .with_context(|| {
-                format!(
-                    "Failed executing host LLDB debugger (`{}`)",
-                    lldb_bin.display()
-                )
-            })?;
+        let mut lldb_cmd = crorust_common::create_platform_command(&lldb_bin);
+        lldb_cmd.args([
+            "-O",
+            "platform select remote-android",
+            "-O",
+            &format!("platform connect connect://127.0.0.1:{local_port}"),
+        ]);
+        if let Some(pid) = app_pid {
+            lldb_cmd.args(["-o", &format!("process attach -p {pid}")]);
+        }
+        let lldb_session = lldb_cmd.arg(executable).status().with_context(|| {
+            format!(
+                "Failed executing host LLDB debugger (`{}`)",
+                lldb_bin.display()
+            )
+        })?;
 
         drop(cleanup);
         if !lldb_session.success() {
@@ -752,6 +843,85 @@ pub(crate) fn validate_android_activity_name(activity: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validates a single ADB `forward` / `reverse` socket specification
+/// (e.g. `tcp:8080`, `localabstract:my_sock`, `jdwp:1234`, `vsock:2:5000`).
+/// Rejects flag injection (leading `-`), whitespace, control characters,
+/// shell metacharacters, and unknown socket schemes.
+pub(crate) fn validate_adb_port_spec(spec: &str) -> Result<()> {
+    anyhow::ensure!(!spec.is_empty(), "ADB socket spec must not be empty");
+    anyhow::ensure!(
+        !spec.starts_with('-'),
+        "ADB socket spec `{spec}` must not start with `-` (flag injection rejected)"
+    );
+    anyhow::ensure!(
+        !spec.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    ';' | '|'
+                        | '&'
+                        | '$'
+                        | '`'
+                        | '\''
+                        | '"'
+                        | '\\'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '*'
+                        | '?'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '~'
+                        | '#'
+                )
+        }),
+        "ADB socket spec `{spec}` contains disallowed whitespace or metacharacters"
+    );
+
+    if let Some(port_str) = spec.strip_prefix("tcp:") {
+        anyhow::ensure!(
+            !port_str.is_empty() && port_str.parse::<u16>().is_ok(),
+            "ADB tcp socket spec `{spec}` must specify a valid u16 port (0..=65535)"
+        );
+        return Ok(());
+    }
+    if let Some(pid_str) = spec.strip_prefix("jdwp:") {
+        let pid = pid_str
+            .parse::<u32>()
+            .with_context(|| format!("ADB jdwp socket spec `{spec}` must specify a numeric PID"))?;
+        anyhow::ensure!(pid > 0, "ADB jdwp socket spec `{spec}` must use PID > 0");
+        return Ok(());
+    }
+    if let Some(vsock_rest) = spec.strip_prefix("vsock:") {
+        let (cid, port) = vsock_rest.split_once(':').with_context(|| {
+            format!("ADB vsock socket spec `{spec}` must have the form `vsock:<cid>:<port>`")
+        })?;
+        anyhow::ensure!(
+            cid.parse::<u32>().is_ok() && port.parse::<u32>().is_ok(),
+            "ADB vsock socket spec `{spec}` must have numeric CID and port"
+        );
+        return Ok(());
+    }
+    for prefix in ["localabstract:", "localreserved:", "localfilesystem:"] {
+        if let Some(name) = spec.strip_prefix(prefix) {
+            anyhow::ensure!(
+                !name.is_empty(),
+                "ADB socket spec `{spec}` must have a non-empty socket name after `{prefix}`"
+            );
+            return Ok(());
+        }
+    }
+
+    bail!(
+        "Unsupported ADB socket spec `{spec}`; expected one of `tcp:`, `localabstract:`, `localreserved:`, `localfilesystem:`, `jdwp:`, or `vsock:`"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -876,5 +1046,45 @@ RECOVERY123            recovery product:redfin model:Pixel_5
         let adb = located.expect("ADB must be located from managed cache even when PATH is empty");
         assert_eq!(adb.executable_path(), dunce::simplified(&adb_bin));
         assert!(matches!(adb.tool_source(), ToolSource::ManagedCache { .. }));
+    }
+
+    #[test]
+    fn test_sec02_validate_adb_port_spec_rejects_flags_and_metacharacters() {
+        for valid in [
+            "tcp:8080",
+            "tcp:0",
+            "localabstract:crorust_sock",
+            "localreserved:debug.sock",
+            "localfilesystem:/data/local/tmp/app.sock",
+            "jdwp:4215",
+            "vsock:2:5000",
+        ] {
+            assert!(
+                validate_adb_port_spec(valid).is_ok(),
+                "expected valid ADB spec `{valid}` to pass"
+            );
+        }
+
+        for invalid in [
+            "",
+            "-s evil",
+            "--remove-all",
+            "--no-rebind",
+            "tcp:8080;id",
+            "tcp:8080 $(whoami)",
+            "tcp:70000",
+            "tcp:",
+            "jdwp:0",
+            "jdwp:abc",
+            "vsock:onlycid",
+            "localabstract:",
+            "dev:/dev/null",
+            "tcp:8080\n",
+        ] {
+            assert!(
+                validate_adb_port_spec(invalid).is_err(),
+                "expected invalid ADB spec `{invalid}` to be rejected"
+            );
+        }
     }
 }

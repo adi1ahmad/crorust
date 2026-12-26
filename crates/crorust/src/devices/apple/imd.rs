@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use std::io::Cursor;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 
 /// RAII guard for a running `idevicedebugserverproxy` child process.
 /// Ensures the proxy is terminated and reaped when the LLDB session ends or errors out.
@@ -66,7 +66,7 @@ impl AppleMobileDeviceBridge {
             .device_info_tool
             .as_ref()
             .context("ideviceinfo executable not found on host PATH")?;
-        let output = Command::new(tool)
+        let output = crorust_common::create_platform_command(tool)
             .args(["--udid", udid, "--key", property_key])
             .output()
             .with_context(|| {
@@ -88,7 +88,7 @@ impl AppleMobileDeviceBridge {
             .installer_tool
             .as_ref()
             .context("ideviceinstaller executable not found on host PATH")?;
-        let status = Command::new(tool)
+        let status = crorust_common::create_platform_command(tool)
             .args(["--udid", udid, "--install"])
             .arg(app_path)
             .status()
@@ -110,7 +110,7 @@ impl AppleMobileDeviceBridge {
             .debug_tool
             .as_ref()
             .context("idevicedebug executable not found on host PATH")?;
-        let status = Command::new(tool)
+        let status = crorust_common::create_platform_command(tool)
             .args(["--udid", udid, "run", bundle_id])
             .args(args)
             .status()
@@ -130,7 +130,7 @@ impl AppleMobileDeviceBridge {
             .image_mounter_tool
             .as_ref()
             .context("ideviceimagemounter executable not found on host PATH")?;
-        let output = Command::new(tool)
+        let output = crorust_common::create_platform_command(tool)
             .args(["--udid", udid, "-l"])
             .output()
             .context("Failed to query mounted disk images via ideviceimagemounter")?;
@@ -160,7 +160,7 @@ impl AppleMobileDeviceBridge {
             .image_mounter_tool
             .as_ref()
             .context("ideviceimagemounter executable not found on host PATH")?;
-        let status = Command::new(tool)
+        let status = crorust_common::create_platform_command(tool)
             .args(["--udid", udid])
             .arg(image_path)
             .status()
@@ -190,7 +190,7 @@ impl AppleMobileDeviceBridge {
     }
 
     pub fn query_connected_devices(&self, devices: &mut Vec<TargetDevice>) -> Result<()> {
-        let output = Command::new(&self.device_id_tool)
+        let output = crorust_common::create_platform_command(&self.device_id_tool)
             .args(["-l", "-d"])
             .output()
             .context("Failed to query connected iOS devices via idevice_id")?;
@@ -265,7 +265,7 @@ impl AppleMobileDeviceBridge {
             .installer_tool
             .as_ref()
             .context("ideviceinstaller executable not found on host PATH")?;
-        let output = Command::new(tool)
+        let output = crorust_common::create_platform_command(tool)
             .args(["--udid", udid, "-l", "-o", "xml"])
             .output()
             .context("Failed listing installed applications on iOS device")?;
@@ -297,7 +297,7 @@ impl AppleMobileDeviceBridge {
             .debug_server_proxy_tool
             .as_ref()
             .context("idevicedebugserverproxy executable not found on host PATH")?;
-        let child = Command::new(tool)
+        let child = crorust_common::create_platform_command(tool)
             .args(["--udid", udid, "--lldb", &port.to_string()])
             .stdin(Stdio::null())
             .spawn()
@@ -319,8 +319,51 @@ impl AppleMobileDeviceBridge {
             .context("App bundle has no valid parent directory")?;
 
         let sdk_path = env.resolve_ios_sdk();
-        let disk_app = path.join(env.app_name());
+        let (_ipa_guard, disk_app) = if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ipa"))
+        {
+            let ipa_extract_dir = crorust_common::unique_temp_path(work_dir, "crorust_ipa_debug");
+            let guard = crorust_common::TempPathGuard::new(ipa_extract_dir.clone());
+            crorust_common::unpack_archive_stream_with_strip(path, &ipa_extract_dir, 0)
+                .with_context(|| {
+                    format!(
+                        "Failed extracting `.ipa` bundle `{}` for LLDB symbol resolution",
+                        path.display()
+                    )
+                })?;
+            let payload_dir = ipa_extract_dir.join("Payload");
+            let mut found_app = None;
+            if payload_dir.is_dir() {
+                for entry in std::fs::read_dir(&payload_dir)? {
+                    let entry = entry?;
+                    let p = entry.path();
+                    if p.is_dir()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+                    {
+                        found_app = Some(p);
+                        break;
+                    }
+                }
+            }
+            let app_bundle = found_app.with_context(|| {
+                format!(
+                    "No `.app` bundle found under `Payload/` inside `{}`",
+                    path.display()
+                )
+            })?;
+            let exec_path = resolve_bundle_executable(&app_bundle, env.app_name());
+            (Some(guard), exec_path)
+        } else {
+            (None, resolve_bundle_executable(path, env.app_name()))
+        };
+        let cmd_script_path = work_dir.join("crorust_lldb.cmd");
         let py_script_path = work_dir.join("crorust_lldb.py");
+        let _cmd_script_guard = crorust_common::TempPathGuard::new(cmd_script_path.clone());
+        let _py_script_guard = crorust_common::TempPathGuard::new(py_script_path.clone());
 
         let lldb_commands = format_lldb_script(
             &sdk_path,
@@ -330,16 +373,37 @@ impl AppleMobileDeviceBridge {
             &device_app_path,
         )?;
 
-        std::fs::write(work_dir.join("crorust_lldb.cmd"), lldb_commands)?;
+        std::fs::write(&cmd_script_path, lldb_commands)?;
         std::fs::write(&py_script_path, include_str!("../../../scripts/lldb.py"))?;
 
-        let _proxy_guard = self.start_debug_server_proxy(udid, debug_port)?;
+        let mut proxy_guard = self.start_debug_server_proxy(udid, debug_port)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(exit_status) = proxy_guard
+                .0
+                .try_wait()
+                .context("Failed polling idevicedebugserverproxy child status")?
+            {
+                bail!(
+                    "idevicedebugserverproxy exited unexpectedly ({exit_status}) before listening on 127.0.0.1:{debug_port}"
+                );
+            }
+            if std::net::TcpStream::connect(("127.0.0.1", debug_port)).is_ok() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                bail!(
+                    "Timed out waiting for idevicedebugserverproxy to listen on 127.0.0.1:{debug_port}"
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
 
         let lldb_bin =
             crate::cargo::tool_resolver::locate_readonly(&crate::cargo::tool_resolver::LLDB, &[])
                 .map(|t| t.path)
                 .unwrap_or_else(|| PathBuf::from("lldb"));
-        let status = Command::new(&lldb_bin)
+        let status = crorust_common::create_platform_command(&lldb_bin)
             .current_dir(work_dir)
             .args(["-s", "crorust_lldb.cmd"])
             .status()
@@ -355,6 +419,33 @@ impl AppleMobileDeviceBridge {
         }
         Ok(())
     }
+}
+
+/// Resolves the main Mach-O executable path inside an iOS `.app` bundle by reading
+/// `CFBundleExecutable` from `Info.plist`, falling back to the `.app` stem or `fallback_name`.
+pub(crate) fn resolve_bundle_executable(app_bundle: &Path, fallback_name: &str) -> PathBuf {
+    let info_plist = app_bundle.join("Info.plist");
+    if let Ok(plist_val) = plist::Value::from_file(&info_plist) {
+        if let Some(exec_name) = plist_val
+            .as_dictionary()
+            .and_then(|d| d.get("CFBundleExecutable"))
+            .and_then(|v| v.as_string())
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty() && !s.contains('/') && !s.contains('\\') && *s != "." && *s != ".."
+            })
+        {
+            return app_bundle.join(exec_name);
+        }
+    }
+    if let Some(stem) = app_bundle
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+    {
+        return app_bundle.join(stem);
+    }
+    app_bundle.join(fallback_name)
 }
 
 /// Resolves the local TCP port for `idevicedebugserverproxy`: honors `CRORUST_IOS_DEBUG_PORT`
@@ -508,6 +599,33 @@ mod tests {
             Some(v) => std::env::set_var("CRORUST_IOS_DEBUG_PORT", v),
             None => std::env::remove_var("CRORUST_IOS_DEBUG_PORT"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_apple10_resolve_bundle_executable_reads_cfbundleexecutable_and_falls_back() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let app_dir = tmp.path().join("MyDisplayApp.app");
+        std::fs::create_dir_all(&app_dir)?;
+
+        // Without Info.plist, falls back to the `.app` bundle stem.
+        assert_eq!(
+            resolve_bundle_executable(&app_dir, "fallback_bin"),
+            app_dir.join("MyDisplayApp")
+        );
+
+        // With CFBundleExecutable in Info.plist, uses the declared Mach-O binary name.
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "CFBundleExecutable".to_string(),
+            plist::Value::String("custom_macho_bin".to_string()),
+        );
+        plist::Value::Dictionary(dict).to_file_xml(app_dir.join("Info.plist"))?;
+        assert_eq!(
+            resolve_bundle_executable(&app_dir, "fallback_bin"),
+            app_dir.join("custom_macho_bin")
+        );
         Ok(())
     }
 }

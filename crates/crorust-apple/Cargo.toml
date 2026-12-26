@@ -1,6 +1,6 @@
 [package]
 name = "crorust-apple"
-description = "Library for assembling and codesigning macOS, iOS, visionOS, and tvOS app bundles for CroRust."
+description = "Pure-Rust macOS and iOS packager: .app/IPA bundles, Mach-O CS_SuperBlob codesigning, HFSX UDIF DMG creation, and CloudKit ticket stapling without Xcode."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,9 +17,13 @@ categories = ["development-tools::build-utils", "os::macos-apis"]
 all-features = true
 rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
-crorust-common = { workspace = true, default-features = true }
+crorust-common = { workspace = true, default-features = false, features = ["archive", "crypto", "imaging"] }
+dunce.workspace = true
 flate2.workspace = true
 hex.workspace = true
 plist.workspace = true
@@ -34,6 +38,10 @@ walkdir.workspace = true
 
 [dev-dependencies]
 base64.workspace = true
+criterion.workspace = true
 image = { workspace = true, features = ["png"] }
-tracing-subscriber.workspace = true
 zip.workspace = true
+
+[[bench]]
+name = "apple_perf"
+harness = false

@@ -1,6 +1,6 @@
 # Crate: `crorust` (CLI & Workflow Orchestrator)
 
-> **Ecosystem Links:** [Official Website (crorust.com)](https://crorust.com) | [Crates.io: crorust](https://crates.io/crates/crorust) | [Docs.rs: crorust API v0.0.3](https://docs.rs/crorust/latest/crorust/) | [GitHub Repository](https://github.com/adi1ahmad/crorust)
+> **Ecosystem Links:** [Official Website (crorust.com)](https://crorust.com) | [Crates.io: crorust](https://crates.io/crates/crorust) | [Docs.rs: crorust API v0.0.4](https://docs.rs/crorust/latest/crorust/) | [GitHub Repository](https://github.com/adi1ahmad/crorust)
 
 ## 1. Overview & Architectural Role
 
@@ -27,8 +27,11 @@ flowchart TB
         CMD -->|deploy| C_Dep["commands::deploy"]
         CMD -->|debug| C_Dbg["commands::debug"]
         CMD -->|devices| C_Dev["commands::devices"]
-        CMD -->|i / info| C_I["commands::i"]
+        CMD -->|i / doctor| C_I["commands::i"]
+        CMD -->|cert| C_Crt["commands::cert"]
+        CMD -->|verify| C_Ver["commands::verify"]
         CMD -->|cache| C_Cch["commands::cache"]
+        CMD -->|completions| C_Cmp["commands::completions"]
         CMD -->|template| C_Tmp["commands::template"]
     end
 
@@ -36,7 +39,7 @@ flowchart TB
         C_Bld & C_Run & C_Dep --> ToolMgr["toolchain::ToolManager"]
         C_Bld & C_Run & C_Dep --> Synth["cargo::CargoCompilationEnvironment"]
         C_Bld & C_Run & C_Dep --> Exec["cargo::CargoWorkspaceSession"]
-        C_Run & C_Dbg --> DevBridge["devices::TargetDevice"]
+        C_Run & C_Dep & C_Dbg --> DevBridge["devices::TargetDevice"]
     end
 
     %% Subgraph Styling
@@ -46,7 +49,7 @@ flowchart TB
 
     %% Class Assignments
     class Args,Man,Ctx cli
-    class CMD,C_Bld,C_Run,C_Dep,C_Dbg,C_Dev,C_I,C_Cch,C_Tmp cmd
+    class CMD,C_Bld,C_Run,C_Dep,C_Dbg,C_Dev,C_I,C_Crt,C_Ver,C_Cch,C_Cmp,C_Tmp cmd
     class ToolMgr,Synth,Exec,DevBridge driver
 ```
 
@@ -57,13 +60,16 @@ flowchart TB
 ### 1. `cli.rs` & `commands/`
 `crorust` uses `clap` with derive macros to parse user input. Subcommands are cleanly separated into dedicated modules:
 - `commands::build`: Coordinates compilation and packaging without running the artifact.
-- `commands::run`: Builds, installs to target device, launches the process, and streams stdout/logcat logs.
-- `commands::deploy`: Release-mode equivalent of `run`.
+- `commands::run`: Builds, installs to target device, launches the process, and streams stdout/logcat logs (supports `--release` for release runs).
+- `commands::deploy`: Builds, packages, and launches a release artifact on the target device.
 - `commands::debug`: Builds a debug artifact and opens an interactive LLDB debugging session via port forwarding for Android devices, physical iOS devices, and host targets (iOS Simulator LLDB is not yet supported).
 - `commands::devices`: Discovers and displays connected physical and virtual devices.
-- `commands::i`: Audits compilers, linkers, and SDKs. With `--fix`, provisions all missing components automatically.
-- `commands::cache`: Manages disk usage, cleaning targets, and pruning orphaned locks.
-- `commands::template`: Scaffolds new projects from the embedded `minimal` stable-Rust starter (`templates/minimal/`) or the full egui/wgpu showcase (`--template showcase`, `templates/crorust.ruxt/`).
+- `commands::i`: Audits compilers, linkers, and SDKs (`crorust i`, alias `doctor`). With `--fix`, provisions all missing components automatically.
+- `commands::cert`: Inspects signing certificates, exports built-in debug certificates, and generates Apple signing credentials (`cert inspect`, `cert export-debug`, `cert apple-api-key`, `cert apple-cert`).
+- `commands::verify`: Verifies cryptographic integrity and trust policy compliance of packaged artifacts (`.apk`, `.aab`, `.msix`, `.AppImage`, `.app`, `.dmg`, `.ipa`).
+- `commands::cache`: Manages disk usage, cleaning targets, and pruning stale `.staging-*` / `.part-*` entries (> 1h) while preserving `.lock` inodes.
+- `commands::completions`: Generates shell completion scripts (`bash`, `zsh`, `fish`, `powershell`).
+- `commands::template`: Lists (`template list`), inspects (`template info`), checks, and scaffolds new projects from all 7 templates: the embedded `minimal` stable-Rust starter (`templates/minimal/`), framework starters (`bevy`, `slint`, `gpui`, `iced`, `dioxus`), and the full egui/wgpu showcase (`--template showcase`, `templates/crorust.ruxt/`).
 
 ### 2. `core/`
 Encapsulates domain models:

@@ -4,7 +4,7 @@ use crorust_common::IdentityKeypair;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, serde::Serialize)]
 pub enum TargetOpt {
     Debug,
     Release,
@@ -20,7 +20,7 @@ impl fmt::Display for TargetOpt {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, Hash, ValueEnum, serde::Serialize)]
 pub enum TargetPlatform {
     Android,
     Ios,
@@ -58,7 +58,7 @@ impl fmt::Display for TargetPlatform {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, ValueEnum, serde::Serialize)]
 pub enum TargetArch {
     Arm64,
     X64,
@@ -86,7 +86,7 @@ impl fmt::Display for TargetArch {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, ValueEnum, serde::Serialize)]
 pub enum PackageFormat {
     Aab,
     Apk,
@@ -178,7 +178,7 @@ impl PackageFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, ValueEnum, serde::Serialize)]
 pub enum AppStore {
     Apple,
     Microsoft,
@@ -198,7 +198,7 @@ impl fmt::Display for AppStore {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, serde::Serialize)]
 pub enum AppleTargetEnv {
     Device,
     Simulator,
@@ -215,7 +215,17 @@ impl fmt::Display for AppleTargetEnv {
 }
 
 #[derive(
-    Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    PartialEq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum LinuxLibcVariant {
@@ -234,7 +244,7 @@ impl fmt::Display for LinuxLibcVariant {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord, serde::Serialize)]
 pub struct TargetCompilationUnit {
     platform: TargetPlatform,
     arch: TargetArch,

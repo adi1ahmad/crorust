@@ -8,7 +8,6 @@ use crate::toolchain::host_discovery::{
     detect_host_linux_info, detect_host_windows_sdk, locate_adb_in_roots,
     locate_android_platform_jar, locate_gradle_in_roots, locate_java_jdk_in_roots,
     locate_kotlinc_in_roots, locate_managed_sysroot, locate_managed_tool_dir, locate_trunk,
-    ordered_cache_roots,
 };
 use anyhow::Result;
 use std::collections::HashSet;
@@ -37,7 +36,7 @@ impl SystemIEngine {
             "install clang & lld (or `crorust i --fix --system`)"
         };
 
-        println!("====================== Platform Readiness ======================");
+        eprintln!("====================== Platform Readiness ======================");
 
         // 1. Windows
         let win_line = if host_platform == TargetPlatform::Windows {
@@ -72,7 +71,7 @@ impl SystemIEngine {
                 format!("– cross-compile needs {}", missing.join(" + "))
             }
         };
-        println!("  {:<18} {}", "Windows (x64)", win_line);
+        eprintln!("  {:<18} {}", "Windows (x64)", win_line);
 
         // 2. Android
         let has_android_target = installed_targets.contains("aarch64-linux-android")
@@ -120,7 +119,7 @@ impl SystemIEngine {
                     missing.join(", ")
                 )
             };
-        println!("  {:<18} {}", "Android (arm64)", android_line);
+        eprintln!("  {:<18} {}", "Android (arm64)", android_line);
 
         // 3. Web (WASM)
         let has_wasm_target = installed_targets.contains("wasm32-unknown-unknown");
@@ -136,7 +135,7 @@ impl SystemIEngine {
             }
             (false, false) => "– run `crorust i --fix --platform web`".to_string(),
         };
-        println!("  {:<18} {}", "Web (wasm32)", web_line);
+        eprintln!("  {:<18} {}", "Web (wasm32)", web_line);
 
         // 4. Linux
         let linux_line = if host_platform == TargetPlatform::Linux {
@@ -179,7 +178,7 @@ impl SystemIEngine {
                 format!("– cross-compile needs {}", missing.join(" + "))
             }
         };
-        println!("  {:<18} {}", format!("Linux ({host_arch})"), linux_line);
+        eprintln!("  {:<18} {}", format!("Linux ({host_arch})"), linux_line);
 
         // 5. macOS
         let macos_line = if host_platform == TargetPlatform::Macos {
@@ -205,7 +204,7 @@ impl SystemIEngine {
                 format!("– cross-compile needs {}", missing.join(" + "))
             }
         };
-        println!("  {:<18} {}", "macOS (arm64)", macos_line);
+        eprintln!("  {:<18} {}", "macOS (arm64)", macos_line);
 
         // 6. iOS
         let ios_line = if host_platform == TargetPlatform::Macos {
@@ -242,10 +241,11 @@ impl SystemIEngine {
                 )
             }
         };
-        println!("  {:<18} {}", "iOS (arm64)", ios_line);
-        println!("================================================================\n");
+        eprintln!("  {:<18} {}", "iOS (arm64)", ios_line);
+        eprintln!("================================================================\n");
     }
 
+    #[cfg(test)]
     pub fn check_managed_tools(&self, cache_roots: &[PathBuf]) -> Vec<ToolStatus> {
         self.check_managed_tools_for_api(cache_roots, 35)
     }
@@ -409,12 +409,6 @@ impl SystemIEngine {
         statuses
     }
 
-    pub fn missing_required_tools(&self) -> Vec<&'static str> {
-        let project_root = crate::commands::cache::detect_project_root(None);
-        let roots = ordered_cache_roots(None, project_root.as_deref(), None);
-        self.missing_system_packages_in(&roots)
-    }
-
     /// Returns tools that are genuinely missing across `PATH`, standard host directories,
     /// and `cache_roots` for system package remediation (`--system` / hints).
     pub fn missing_system_packages_in(&self, cache_roots: &[PathBuf]) -> Vec<&'static str> {
@@ -459,9 +453,9 @@ impl SystemIEngine {
     ) -> Result<bool> {
         let mut missing_items: Vec<SideloadItem> = Vec::new();
 
-        println!("\n================== [crorust: Offline Readiness Audit] ==================");
-        println!("Host:          {} {}", host_platform, host_arch);
-        println!(
+        eprintln!("\n================== [crorust: Offline Readiness Audit] ==================");
+        eprintln!("Host:          {} {}", host_platform, host_arch);
+        eprintln!(
             "Cache Roots:   {}",
             cache_roots
                 .iter()
@@ -469,7 +463,7 @@ impl SystemIEngine {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        println!("------------------------------------------------------------------------");
+        eprintln!("------------------------------------------------------------------------");
 
         self.check_offline_artifact(
             cache_roots,
@@ -512,22 +506,22 @@ impl SystemIEngine {
         }
 
         if missing_items.is_empty() {
-            println!("✓ Status: Workstation is 100% READY for offline compilation.");
-            println!("  All required SDKs, compilers, and library descriptors are present with valid .complete markers.");
+            eprintln!("✓ Status: Workstation is 100% READY for offline compilation.");
+            eprintln!("  All required SDKs, compilers, and library descriptors are present with valid .complete markers.");
             return Ok(true);
         }
 
-        println!("✗ Status: Workstation is NOT ready for offline compilation.");
-        println!(
+        eprintln!("✗ Status: Workstation is NOT ready for offline compilation.");
+        eprintln!(
             "  {} required toolchain component(s) are missing from local cache.\n",
             missing_items.len()
         );
 
         for item in &missing_items {
-            println!("  - Missing: {} v{}", item.name, item.version);
-            println!("    Expected Path: {}", item.target_cache_dir.display());
-            println!("    SHA-256:       {}", item.sha256);
-            println!("    Download URL:  {}\n", item.url);
+            eprintln!("  - Missing: {} v{}", item.name, item.version);
+            eprintln!("    Expected Path: {}", item.target_cache_dir.display());
+            eprintln!("    SHA-256:       {}", item.sha256);
+            eprintln!("    Download URL:  {}\n", item.url);
         }
 
         if emit_sideload {
@@ -535,19 +529,28 @@ impl SystemIEngine {
                 .map(|p| p.to_path_buf())
                 .unwrap_or_else(|| PathBuf::from("sideload_tools.sh"));
 
+            let quote_bash = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+            let quote_ps1 = |s: &str| format!("'{}'", s.replace('\'', "''"));
+
             let mut script = String::from(
                 "#!/usr/bin/env bash\n# crorust Air-Gapped Sideload Script\nset -euo pipefail\n\n",
             );
             for item in &missing_items {
-                let filename = item.url.rsplit('/').next().unwrap_or("tool.tar.gz");
+                let filename = crate::download::manager::safe_archive_filename(
+                    &item.url,
+                    "tool.tar.gz",
+                )?;
                 let check_cmd = if item.sha256.len() == 40 {
                     "sha1sum -c -"
                 } else {
                     "sha256sum -c -"
                 };
+                let q_file = quote_bash(&filename);
+                let q_url = quote_bash(&item.url);
+                let q_sha_line = quote_bash(&format!("{}  {}", item.sha256, filename));
                 script.push_str(&format!(
-                    "# Tool: {} v{}\necho \"Fetching {}...\"\ncurl -Lo \"{}\" \"{}\"\necho \"{}  {}\" | {}\n\n",
-                    item.name, item.version, item.name, filename, item.url, item.sha256, filename, check_cmd
+                    "# Tool: {} v{}\necho \"Fetching {}...\"\ncurl -Lo {} {}\necho {} | {}\n\n",
+                    item.name, item.version, item.name, q_file, q_url, q_sha_line, check_cmd
                 ));
             }
 
@@ -557,7 +560,7 @@ impl SystemIEngine {
                 }
             }
             std::fs::write(&out_file, &script)?;
-            println!(
+            eprintln!(
                 "✓ Generated air-gapped download script: {}",
                 out_file.display()
             );
@@ -567,19 +570,24 @@ impl SystemIEngine {
                 "# crorust Air-Gapped Sideload Script (Windows PowerShell)\n$ErrorActionPreference = 'Stop'\n\n",
             );
             for item in &missing_items {
-                let filename = item.url.rsplit('/').next().unwrap_or("tool.zip");
+                let filename =
+                    crate::download::manager::safe_archive_filename(&item.url, "tool.zip")?;
                 let ps_algo = if item.sha256.len() == 40 {
                     "SHA1"
                 } else {
                     "SHA256"
                 };
+                let q_url = quote_ps1(&item.url);
+                let q_file = quote_ps1(&filename);
+                let q_sha = quote_ps1(&item.sha256.to_lowercase());
+                let q_name = quote_ps1(&item.name);
                 ps1_script.push_str(&format!(
-                    "# Tool: {} v{}\nWrite-Host \"Fetching {}...\"\nInvoke-WebRequest -Uri \"{}\" -OutFile \"{}\"\n$hash = (Get-FileHash -Path \"{}\" -Algorithm {}).Hash.ToLower()\nif ($hash -ne \"{}\") {{ throw \"Checksum mismatch for {}! Expected {}, got $hash\" }}\n\n",
-                    item.name, item.version, item.name, item.url, filename, filename, ps_algo, item.sha256.to_lowercase(), item.name, item.sha256.to_lowercase()
+                    "# Tool: {} v{}\nWrite-Host \"Fetching {}...\"\nInvoke-WebRequest -Uri {} -OutFile {}\n$hash = (Get-FileHash -Path {} -Algorithm {}).Hash.ToLower()\nif ($hash -ne {}) {{ throw \"Checksum mismatch for $($({}))! Expected {}, got $hash\" }}\n\n",
+                    item.name, item.version, item.name, q_url, q_file, q_file, ps_algo, q_sha, q_name, item.sha256.to_lowercase()
                 ));
             }
             std::fs::write(&ps1_file, ps1_script)?;
-            println!(
+            eprintln!(
                 "✓ Generated air-gapped PowerShell script: {}",
                 ps1_file.display()
             );
@@ -652,7 +660,7 @@ impl SystemIEngine {
         }
 
         if is_installed {
-            println!("  [INSTALLED] {} v{}", art.name, art.version);
+            eprintln!("  [INSTALLED] {} v{}", art.name, art.version);
         } else {
             let primary_root = cache_roots
                 .first()
@@ -663,7 +671,7 @@ impl SystemIEngine {
                 host_triple,
                 &art,
             );
-            println!("  [MISSING]   {} v{}", art.name, art.version);
+            eprintln!("  [MISSING]   {} v{}", art.name, art.version);
             missing.push(SideloadItem {
                 name: art.name,
                 version: art.version,

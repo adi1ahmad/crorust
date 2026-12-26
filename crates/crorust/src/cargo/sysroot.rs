@@ -77,9 +77,19 @@ impl CargoCompilationEnvironment {
         target: TargetCompilationUnit,
     ) -> Result<()> {
         let canonical_root = dunce::canonicalize(sdk_root)?;
-        let arch_dir_name = match target.target_arch() {
-            TargetArch::X64 => "x86_64",
-            TargetArch::Arm64 => "arm64",
+        let (primary_arch, fallback_arch) = match target.target_arch() {
+            TargetArch::X64 => ("x86_64", "x64"),
+            TargetArch::Arm64 => ("aarch64", "arm64"),
+        };
+        let resolve_case_insensitive = |relative: &str| -> PathBuf {
+            crorust_common::case_fold_lookup(&canonical_root, Path::new(relative))
+                .unwrap_or_else(|| canonical_root.join(relative))
+        };
+        let primary_crt_lib = resolve_case_insensitive(&format!("crt/lib/{primary_arch}"));
+        let arch_dir_name = if primary_crt_lib.is_dir() {
+            primary_arch
+        } else {
+            fallback_arch
         };
 
         self.configure_msvc_toolchain()?;
@@ -88,20 +98,22 @@ impl CargoCompilationEnvironment {
         // when compiling C++ sources (e.g. libmimalloc-sys) with Clang 18 on Linux/macOS cross-compilation hosts.
         self.define_macro_constant("_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "1");
 
-        let resolve_case_insensitive = |relative: &str| -> PathBuf {
-            crorust_common::case_fold_lookup(&canonical_root, Path::new(relative))
-                .unwrap_or_else(|| canonical_root.join(relative))
-        };
-
         let include_crt = resolve_case_insensitive("crt/include");
         let include_um = resolve_case_insensitive("sdk/include/um");
         let include_ucrt = resolve_case_insensitive("sdk/include/ucrt");
         let include_shared = resolve_case_insensitive("sdk/include/shared");
 
-        self.append_msvc_include_dir(&include_crt);
-        self.append_msvc_include_dir(&include_um);
-        self.append_msvc_include_dir(&include_ucrt);
-        self.append_msvc_include_dir(&include_shared);
+        // Route `-imsvc` and `-vfsoverlay` via `CL` so `clang-cl` receives them while
+        // GNU-driver `clang` (invoked directly by crates like `ring`) ignores `CL`
+        // instead of failing on unknown `-imsvc` arguments in `CFLAGS`.
+        // `bindgen` (libclang, GNU-driver) receives `-isystem` / `-ivfsoverlay` via
+        // `BINDGEN_EXTRA_CLANG_ARGS`.
+        for inc in [&include_crt, &include_um, &include_ucrt, &include_shared] {
+            let clean = crorust_common::sanitize_path(inc);
+            self.append_msvc_cl_flag(&format!("-imsvc{clean}"));
+            self.append_bindgen_clang_flag("-isystem");
+            self.append_bindgen_clang_flag(&clean);
+        }
 
         let lib_crt = resolve_case_insensitive(&format!("crt/lib/{arch_dir_name}"));
         let lib_um = resolve_case_insensitive(&format!("sdk/lib/um/{arch_dir_name}"));
@@ -118,10 +130,10 @@ impl CargoCompilationEnvironment {
                 self.write_clang_vfs_overlay("windows", &canonical_root, &include_tree)
             {
                 let overlay_arg = crorust_common::sanitize_path(&overlay_yaml);
-                // Note: c_compiler_flags is automatically prepended to CXXFLAGS in execute_compilation_task,
-                // so appending here applies the overlay cleanly to both C and C++ without duplicate flags.
-                self.append_c_compiler_flag("-vfsoverlay");
-                self.append_c_compiler_flag(&overlay_arg);
+                self.append_msvc_cl_flag("-vfsoverlay");
+                self.append_msvc_cl_flag(&overlay_arg);
+                self.append_bindgen_clang_flag("-ivfsoverlay");
+                self.append_bindgen_clang_flag(&overlay_arg);
             }
         }
 
@@ -137,8 +149,9 @@ impl CargoCompilationEnvironment {
         let canonical_sdk = dunce::canonicalize(sdk_root)?;
         let triple_name = target.rust_target_triple()?;
 
-        #[cfg(not(target_os = "macos"))]
-        self.execution_command.env("SDKROOT", &canonical_sdk);
+        // Set SDKROOT unconditionally (including on macOS hosts) so a shell-level
+        // `SDKROOT=<MacOSX.sdk>` cannot leak into iOS C/Obj-C dependency builds.
+        self.set_env_var("SDKROOT", &canonical_sdk);
 
         let linker_flavor = if cfg!(target_os = "macos") {
             None
@@ -199,8 +212,9 @@ impl CargoCompilationEnvironment {
         let canonical_sdk = dunce::canonicalize(sdk_root)?;
         let triple_name = target.rust_target_triple()?;
 
-        #[cfg(not(target_os = "macos"))]
-        self.execution_command.env("SDKROOT", &canonical_sdk);
+        // Set SDKROOT unconditionally (including on macOS hosts) so a shell-level
+        // `SDKROOT=<MacOSX.sdk>` cannot leak into iOS C/Obj-C dependency builds.
+        self.set_env_var("SDKROOT", &canonical_sdk);
 
         let linker_flavor = if cfg!(target_os = "macos") {
             None
@@ -338,6 +352,46 @@ impl CargoCompilationEnvironment {
 
         Ok(())
     }
+
+    /// Configures LLVM (`clang`, `clang++`, `llvm-ar`, `lld`) and optional musl sysroot/headers
+    /// for `*-unknown-linux-musl` targets without requiring `<arch>-linux-musl-gcc`.
+    pub fn attach_linux_musl_toolchain(
+        &mut self,
+        target: TargetCompilationUnit,
+        musl_sysroot: Option<&Path>,
+        allow_host_discovery: bool,
+    ) -> Result<()> {
+        let triple_name = target.rust_target_triple()?;
+        self.configure_llvm_toolchain(Some("lld"), &[])?;
+
+        self.append_c_compiler_flag(&format!("--target={triple_name}"));
+        self.append_linker_arg(&format!("--target={triple_name}"));
+
+        if let Some(sysroot) = musl_sysroot {
+            if sysroot.exists() {
+                let canonical = dunce::canonicalize(sysroot)?;
+                self.configure_sysroot_path(&canonical);
+            }
+        } else if cfg!(target_os = "linux") && allow_host_discovery {
+            let musl_inc_arch = match target.target_arch() {
+                TargetArch::X64 => "x86_64-linux-musl",
+                TargetArch::Arm64 => "aarch64-linux-musl",
+            };
+            let host_musl_inc = PathBuf::from("/usr/include").join(musl_inc_arch);
+            if host_musl_inc.is_dir() {
+                self.append_c_compiler_flag("-isystem");
+                self.append_c_compiler_flag(&crorust_common::sanitize_path(&host_musl_inc));
+            }
+        } else {
+            tracing::warn!(
+                target = %triple_name,
+                "Cross-compiling Linux musl without an explicit musl sysroot on a non-Linux host; \
+                 C-dependent crates may fail if musl C headers are unavailable."
+            );
+        }
+
+        Ok(())
+    }
 }
 
 pub fn find_ndk_clang_lib_dir(ndk_sysroot: &Path, arch: TargetArch) -> Option<PathBuf> {
@@ -398,9 +452,15 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let fake_cl = temp.path().join("fake-clang-cl");
-        std::fs::write(&fake_cl, "").unwrap();
+        std::fs::write(&fake_cl, "#!/bin/sh\n").unwrap();
         let fake_lib = temp.path().join("fake-llvm-lib");
-        std::fs::write(&fake_lib, "").unwrap();
+        std::fs::write(&fake_lib, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_cl, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&fake_lib, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         let _cl_guard = EnvVarGuard::set("CRORUST_CLANG_CL", &fake_cl);
         let _lib_guard = EnvVarGuard::set("CRORUST_LLVM_LIB", &fake_lib);
@@ -442,10 +502,16 @@ mod tests {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let count = cflags.matches("-vfsoverlay").count();
+            env.finalize_environment().unwrap();
+            let cl = env
+                .command_envs_for_test()
+                .into_iter()
+                .find_map(|(k, v)| (k == "CL").then_some(v).flatten())
+                .expect("CL env var must be set for clang-cl");
+            let count = cl.matches("-vfsoverlay").count();
             assert_eq!(
                 count, 1,
-                "Expected exactly 1 -vfsoverlay flag in CFLAGS, found {}",
+                "Expected exactly 1 -vfsoverlay flag in CL, found {}",
                 count
             );
         }
@@ -556,5 +622,121 @@ mod tests {
                 "Expected VFS overlay to be generated in target/vfs_overlays/"
             );
         }
+    }
+
+    #[test]
+    fn windows_sdk_routes_imsvc_to_cl_and_isystem_to_bindgen() {
+        let temp = tempfile::tempdir().unwrap();
+        let sdk_root = temp.path().join("Windows.sdk");
+        for sub in [
+            "crt/include",
+            "sdk/include/um",
+            "sdk/include/ucrt",
+            "sdk/include/shared",
+            "crt/lib/arm64",
+            "sdk/lib/um/arm64",
+            "sdk/lib/ucrt/arm64",
+        ] {
+            std::fs::create_dir_all(sdk_root.join(sub)).unwrap();
+        }
+
+        let target = TargetCompilationUnit::new(
+            TargetPlatform::Windows,
+            TargetArch::Arm64,
+            TargetOpt::Release,
+        );
+
+        let mut env = CargoCompilationEnvironment::new(
+            target,
+            &[],
+            false,
+            temp.path(),
+            &temp.path().join("target"),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        env.attach_windows_sdk_sysroot(&sdk_root, target).unwrap();
+        env.finalize_environment().unwrap();
+
+        let envs: std::collections::HashMap<String, String> = env
+            .command_envs_for_test()
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|val| (k, val)))
+            .collect();
+
+        let cflags = envs
+            .get("CFLAGS_aarch64-pc-windows-msvc")
+            .expect("CFLAGS_aarch64-pc-windows-msvc must be set");
+        assert!(
+            !cflags.contains("-imsvc"),
+            "CFLAGS must not contain -imsvc (breaks GNU-driver clang in ring): {cflags}"
+        );
+        assert!(
+            !cflags.contains("-vfsoverlay"),
+            "CFLAGS must not contain -vfsoverlay (breaks GNU-driver clang): {cflags}"
+        );
+
+        let cl = envs.get("CL").expect("CL env var must be set for clang-cl");
+        assert!(cl.contains("-imsvc"), "CL must contain -imsvc: {cl}");
+        #[cfg(not(target_os = "windows"))]
+        assert!(
+            cl.contains("-vfsoverlay"),
+            "CL must contain -vfsoverlay on non-Windows: {cl}"
+        );
+
+        let bindgen = envs
+            .get("BINDGEN_EXTRA_CLANG_ARGS_aarch64_pc_windows_msvc")
+            .expect("BINDGEN_EXTRA_CLANG_ARGS must be set");
+        assert!(
+            bindgen.contains("-isystem"),
+            "BINDGEN_EXTRA_CLANG_ARGS must use -isystem: {bindgen}"
+        );
+        #[cfg(not(target_os = "windows"))]
+        assert!(
+            bindgen.contains("-ivfsoverlay"),
+            "BINDGEN_EXTRA_CLANG_ARGS must use -ivfsoverlay on non-Windows: {bindgen}"
+        );
+    }
+
+    #[test]
+    fn windows_arm64_sysroot_prefers_xwin_aarch64_and_falls_back_to_arm64() {
+        let temp = tempfile::tempdir().unwrap();
+        let sdk_root = temp.path().join("Windows.sdk");
+        for sub in [
+            "crt/include",
+            "sdk/include/um",
+            "sdk/include/ucrt",
+            "sdk/include/shared",
+            "crt/lib/aarch64",
+            "sdk/lib/um/aarch64",
+            "sdk/lib/ucrt/aarch64",
+        ] {
+            std::fs::create_dir_all(sdk_root.join(sub)).unwrap();
+        }
+        let target = TargetCompilationUnit::new(
+            TargetPlatform::Windows,
+            TargetArch::Arm64,
+            TargetOpt::Release,
+        );
+        let mut env = CargoCompilationEnvironment::new(
+            target,
+            &[],
+            false,
+            temp.path(),
+            &temp.path().join("target"),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        env.attach_windows_sdk_sysroot(&sdk_root, target).unwrap();
+        let rustflags = env.build_encoded_rustflags();
+        assert!(
+            rustflags.contains("crt/lib/aarch64") && rustflags.contains("sdk/lib/ucrt/aarch64"),
+            "expected xwin aarch64 lib dirs in RUSTFLAGS, got: {rustflags}"
+        );
     }
 }

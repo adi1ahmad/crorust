@@ -42,10 +42,6 @@ struct JsonDevicesOutput {
     backends: JsonBackends,
 }
 
-pub fn list_connected_devices() -> Result<()> {
-    list_connected_devices_with_args(&DevicesArgs::default())
-}
-
 pub fn list_connected_devices_with_args(args: &DevicesArgs) -> Result<()> {
     let search_dir = args
         .project

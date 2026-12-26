@@ -23,32 +23,35 @@ pub enum Strictness {
 /// by both the binary AXML backend (APK) and the protobuf XML backend (AAB).
 #[derive(Debug, Clone, PartialEq)]
 pub enum CompiledAttrValue {
-    Reference(u32),   // TYPE_REFERENCE (0x01)
-    Attribute(u32),   // TYPE_ATTRIBUTE (0x02)
-    String(String),   // TYPE_STRING (0x03)
-    Float(f32),       // TYPE_FLOAT (0x04)
-    Dimension(u32),   // TYPE_DIMENSION (0x05)
-    Fraction(u32),    // TYPE_FRACTION (0x06)
-    IntDec(i32),      // TYPE_INT_DEC (0x10)
-    IntHex(u32),      // TYPE_INT_HEX (0x11)
-    IntBoolean(bool), // TYPE_INT_BOOLEAN (0x12)
-    ColorArgb8(u32),  // TYPE_INT_COLOR_ARGB8 (0x1c)
-    ColorRgb8(u32),   // TYPE_INT_COLOR_RGB8 (0x1d)
-    ColorArgb4(u32),  // TYPE_INT_COLOR_ARGB4 (0x1e)
-    ColorRgb4(u32),   // TYPE_INT_COLOR_RGB4 (0x1f)
-    NullUndefined,    // TYPE_NULL (0x00, data=0, @null)
-    NullEmpty,        // TYPE_NULL (0x00, data=1, @empty)
+    Reference(u32),        // TYPE_REFERENCE (0x01)
+    Attribute(u32),        // TYPE_ATTRIBUTE (0x02)
+    String(String),        // TYPE_STRING (0x03)
+    EscapedString(String), // TYPE_STRING (0x03), explicitly escaped (e.g. `\@foo`, `\?bar`)
+    Float(f32),            // TYPE_FLOAT (0x04)
+    Dimension(u32),        // TYPE_DIMENSION (0x05)
+    Fraction(u32),         // TYPE_FRACTION (0x06)
+    IntDec(i32),           // TYPE_INT_DEC (0x10)
+    IntHex(u32),           // TYPE_INT_HEX (0x11)
+    IntBoolean(bool),      // TYPE_INT_BOOLEAN (0x12)
+    ColorArgb8(u32),       // TYPE_INT_COLOR_ARGB8 (0x1c)
+    ColorRgb8(u32),        // TYPE_INT_COLOR_RGB8 (0x1d)
+    ColorArgb4(u32),       // TYPE_INT_COLOR_ARGB4 (0x1e)
+    ColorRgb4(u32),        // TYPE_INT_COLOR_RGB4 (0x1f)
+    NullUndefined,         // TYPE_NULL (0x00, data=0, @null)
+    NullEmpty,             // TYPE_NULL (0x00, data=1, @empty)
 }
 
 impl CompiledAttrValue {
-    /// Converts this IR value into an AXML `TypedResourceValue`, interning strings into `pool`
-    /// via `intern_general` so they never collide with resource-mapped attribute slots.
-    pub fn to_typed_resource_value(&self, pool: &mut StringPoolBuilder) -> TypedResourceValue {
+    /// Converts this IR value into a `TypedResourceValue`, interning strings via `intern`.
+    pub fn to_typed_resource_value_with_interner(
+        &self,
+        intern: &mut impl FnMut(&str) -> u32,
+    ) -> TypedResourceValue {
         match self {
             Self::Reference(id) => TypedResourceValue::new(ResourceValueType::Reference, *id),
             Self::Attribute(id) => TypedResourceValue::new(ResourceValueType::Attribute, *id),
-            Self::String(s) => {
-                let idx = pool.intern_general(s);
+            Self::String(s) | Self::EscapedString(s) => {
+                let idx = intern(s);
                 TypedResourceValue::new(ResourceValueType::String, idx)
             }
             Self::Float(f) => TypedResourceValue::new(ResourceValueType::Float, f.to_bits()),
@@ -67,6 +70,12 @@ impl CompiledAttrValue {
             Self::NullUndefined => TypedResourceValue::new(ResourceValueType::Null, 0),
             Self::NullEmpty => TypedResourceValue::new(ResourceValueType::Null, 1),
         }
+    }
+
+    /// Converts this IR value into an AXML `TypedResourceValue`, interning strings into `pool`
+    /// via `intern_general` so they never collide with resource-mapped attribute slots.
+    pub fn to_typed_resource_value(&self, pool: &mut StringPoolBuilder) -> TypedResourceValue {
+        self.to_typed_resource_value_with_interner(&mut |s| pool.intern_general(s))
     }
 }
 
@@ -340,6 +349,9 @@ pub fn parse_dimension(val: &str) -> Option<u32> {
     for &(suffix, unit_code) in UNITS {
         if let Some(num_str) = val.strip_suffix(suffix) {
             if let Ok(num) = num_str.trim().parse::<f32>() {
+                if !num.is_finite() {
+                    return None;
+                }
                 return Some(pack_complex(num, unit_code));
             }
         }
@@ -356,18 +368,24 @@ pub fn parse_fraction(val: &str) -> Option<u32> {
         (s, 0u32) // COMPLEX_UNIT_FRACTION
     };
     let num = num_str.trim().parse::<f32>().ok()? / 100.0;
+    if !num.is_finite() {
+        return None;
+    }
     Some(pack_complex(num, unit_code))
 }
 
 fn pack_complex(num: f32, unit_code: u32) -> u32 {
+    const MAX_MANTISSA_ABS: f32 = 8_388_608.0; // 1 << 23
     let (mantissa, radix) = if (num - num.trunc()).abs() < 1e-5 || num.abs() >= 32768.0 {
         (num.round() as i32, 0u32) // COMPLEX_RADIX_23p0
-    } else if num.abs() < 1.0 {
+    } else if (num * 8_388_608.0).round().abs() < MAX_MANTISSA_ABS {
         ((num * 8_388_608.0).round() as i32, 3u32) // COMPLEX_RADIX_0p23
-    } else if num.abs() < 128.0 {
-        ((num * 32768.0).round() as i32, 2u32) // COMPLEX_RADIX_8p15
-    } else {
+    } else if (num * 32_768.0).round().abs() < MAX_MANTISSA_ABS {
+        ((num * 32_768.0).round() as i32, 2u32) // COMPLEX_RADIX_8p15
+    } else if (num * 128.0).round().abs() < MAX_MANTISSA_ABS {
         ((num * 128.0).round() as i32, 1u32) // COMPLEX_RADIX_16p7
+    } else {
+        (num.round() as i32, 0u32) // COMPLEX_RADIX_23p0
     };
     (((mantissa as u32) & 0x00ff_ffff) << 8) | (radix << 4) | unit_code
 }
@@ -514,29 +532,5 @@ pub fn lookup_manifest_enum(attr_name: &str, enum_name: &str) -> Option<u32> {
             _ => None,
         },
         _ => None,
-    }
-}
-
-/// Resolves a manifest flag or enum attribute string (including pipe-delimited bitmasks)
-/// into `(is_hex_flag, value)` for shared use by AXML and AAB protobuf encoders.
-pub fn resolve_manifest_flag_or_enum(attr_name: &str, value: &str) -> Option<(bool, u32)> {
-    if value.contains('|') {
-        let mut flag_data = 0u32;
-        let mut matched = false;
-        for part in value.split('|') {
-            if let Some(val) = lookup_manifest_flag(attr_name, part.trim()) {
-                flag_data |= val;
-                matched = true;
-            }
-        }
-        if matched {
-            Some((true, flag_data))
-        } else {
-            None
-        }
-    } else if let Some(val) = lookup_manifest_enum(attr_name, value) {
-        Some((false, val))
-    } else {
-        lookup_manifest_flag(attr_name, value).map(|val| (true, val))
     }
 }

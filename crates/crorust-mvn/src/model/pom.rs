@@ -1,10 +1,14 @@
 use crate::model::dependency::{DependencyExclusion, DependencyRequirement};
-use anyhow::{Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+pub const MAX_INTERPOLATED_VALUE_BYTES: usize = 64 * 1024;
+pub const MAX_POM_PROPERTY_COUNT: usize = 4_096;
+pub const MAX_POM_PROPERTY_TOTAL_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ParentReference {
@@ -69,7 +73,7 @@ impl ProjectObjectModel {
     pub fn from_xml(xml: &str) -> Result<Self> {
         let mut pom: Self =
             quick_xml::de::from_str(xml).context("Failed to deserialize POM XML")?;
-        pom.properties = parse_pom_properties(xml);
+        pom.properties = try_parse_pom_properties(xml)?;
         pom.has_gradle_metadata_marker = xml.contains("published-with-gradle-metadata");
         Ok(pom)
     }
@@ -167,59 +171,122 @@ pub struct EffectivePom {
     pub version: String,
     pub packaging: String,
     pub properties: HashMap<String, String>,
-    pub managed_versions: HashMap<(String, String), ManagedDependencySpec>,
+    pub managed_versions: HashMap<(String, String, String, String), ManagedDependencySpec>,
     pub dependencies: Vec<DependencyRequirement>,
     pub has_gradle_metadata_marker: bool,
 }
 
-/// Interpolates `${property}` placeholders iteratively (up to 8 passes to resolve chained properties).
-pub fn interpolate_properties(input: &str, props: &HashMap<String, String>) -> String {
+/// Interpolates `${property}` placeholders iteratively (up to 8 passes to resolve chained properties),
+/// failing closed if the expanded value exceeds [`MAX_INTERPOLATED_VALUE_BYTES`] (64 KiB) to prevent
+/// "Billion Laughs"-style quadratic/exponential OOM attacks in untrusted POMs.
+pub fn try_interpolate_properties(input: &str, props: &HashMap<String, String>) -> Result<String> {
+    ensure!(
+        input.len() <= MAX_INTERPOLATED_VALUE_BYTES,
+        "Maven POM property input exceeded maximum allowed length ({MAX_INTERPOLATED_VALUE_BYTES} bytes)"
+    );
     let mut current = input.to_string();
     for _ in 0..8 {
         if !current.contains("${") {
             break;
         }
-        let mut next = String::with_capacity(current.len());
+        let mut next = String::with_capacity(current.len().min(MAX_INTERPOLATED_VALUE_BYTES));
         let mut rest = current.as_str();
         let mut changed = false;
 
+        let push_bounded = |dst: &mut String, addition: &str| -> Result<()> {
+            ensure!(
+                dst.len().saturating_add(addition.len()) <= MAX_INTERPOLATED_VALUE_BYTES,
+                "Maven POM property interpolation exceeded maximum allowed length ({MAX_INTERPOLATED_VALUE_BYTES} bytes)"
+            );
+            dst.push_str(addition);
+            Ok(())
+        };
+
         while let Some(start) = rest.find("${") {
-            next.push_str(&rest[..start]);
+            push_bounded(&mut next, &rest[..start])?;
             let after_open = &rest[start + 2..];
             if let Some(end) = after_open.find('}') {
                 let key = after_open[..end].trim();
                 if let Some(val) = props.get(key) {
-                    next.push_str(val);
+                    push_bounded(&mut next, val)?;
                     changed = true;
                 } else {
-                    next.push_str("${");
-                    next.push_str(&after_open[..=end]);
+                    push_bounded(&mut next, "${")?;
+                    push_bounded(&mut next, &after_open[..=end])?;
                 }
                 rest = &after_open[end + 1..];
             } else {
-                next.push_str(&rest[start..]);
+                push_bounded(&mut next, &rest[start..])?;
                 rest = "";
                 break;
             }
         }
-        next.push_str(rest);
+        push_bounded(&mut next, rest)?;
         current = next;
         if !changed {
             break;
         }
     }
-    current
+    Ok(current)
 }
 
-/// Extracts `<project><properties><key>value</key></properties></project>` using a depth-aware XML reader.
-pub fn parse_pom_properties(xml: &str) -> HashMap<String, String> {
-    let mut props = HashMap::new();
+/// Interpolates `${property}` placeholders iteratively (up to 8 passes to resolve chained properties),
+/// capping output at [`MAX_INTERPOLATED_VALUE_BYTES`] (64 KiB).
+pub fn interpolate_properties(input: &str, props: &HashMap<String, String>) -> String {
+    match try_interpolate_properties(input, props) {
+        Ok(expanded) => expanded,
+        Err(_) => {
+            if input.len() <= MAX_INTERPOLATED_VALUE_BYTES {
+                input.to_string()
+            } else {
+                let mut end = MAX_INTERPOLATED_VALUE_BYTES;
+                while end > 0 && !input.is_char_boundary(end) {
+                    end -= 1;
+                }
+                input[..end].to_string()
+            }
+        }
+    }
+}
+
+/// Extracts `<project><properties><key>value</key></properties></project>` using a depth-aware XML reader,
+/// handling self-closing `<prop/>` elements and enforcing count ([`MAX_POM_PROPERTY_COUNT`]) and
+/// cumulative byte ([`MAX_POM_PROPERTY_TOTAL_BYTES`]) limits.
+pub fn try_parse_pom_properties(xml: &str) -> Result<HashMap<String, String>> {
+    let mut props: HashMap<String, String> = HashMap::new();
     let mut reader = Reader::from_str(xml);
 
     let mut path: Vec<String> = Vec::new();
     let mut current_key: Option<String> = None;
     let mut current_value = String::new();
+    let mut total_bytes: usize = 0;
     let mut buf = Vec::new();
+
+    let insert_prop = |props: &mut HashMap<String, String>,
+                       total_bytes: &mut usize,
+                       key: String,
+                       val: String|
+     -> Result<()> {
+        let is_new = !props.contains_key(&key);
+        if is_new {
+            ensure!(
+                props.len() < MAX_POM_PROPERTY_COUNT,
+                "Maven POM <properties> count exceeded limit ({MAX_POM_PROPERTY_COUNT})"
+            );
+        }
+        let added_bytes = if is_new {
+            key.len().saturating_add(val.len())
+        } else {
+            val.len()
+        };
+        *total_bytes = total_bytes.saturating_add(added_bytes);
+        ensure!(
+            *total_bytes <= MAX_POM_PROPERTY_TOTAL_BYTES,
+            "Maven POM <properties> total size exceeded limit ({MAX_POM_PROPERTY_TOTAL_BYTES} bytes)"
+        );
+        props.insert(key, val);
+        Ok(())
+    };
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -231,42 +298,76 @@ pub fn parse_pom_properties(xml: &str) -> HashMap<String, String> {
                 }
                 path.push(name);
             }
+            Ok(Event::Empty(e)) => {
+                if path.len() == 2 && path[0] == "project" && path[1] == "properties" {
+                    let name = e.local_name().as_ref().to_string();
+                    insert_prop(&mut props, &mut total_bytes, name, String::new())?;
+                }
+            }
             Ok(Event::Text(t)) => {
                 if current_key.is_some() && path.len() == 3 {
-                    current_value.push_str(&t.xml10_content());
+                    let text = t.xml10_content();
+                    ensure!(
+                        current_value.len().saturating_add(text.len())
+                            <= MAX_POM_PROPERTY_TOTAL_BYTES,
+                        "Maven POM property value exceeded limit ({MAX_POM_PROPERTY_TOTAL_BYTES} bytes)"
+                    );
+                    current_value.push_str(&text);
                 }
             }
             Ok(Event::GeneralRef(r)) => {
                 if current_key.is_some() && path.len() == 3 {
                     if let Ok(Some(ch)) = r.resolve_char_ref() {
+                        ensure!(
+                            current_value.len().saturating_add(ch.len_utf8())
+                                <= MAX_POM_PROPERTY_TOTAL_BYTES,
+                            "Maven POM property value exceeded limit ({MAX_POM_PROPERTY_TOTAL_BYTES} bytes)"
+                        );
                         current_value.push(ch);
                     } else if let Some(ent) = quick_xml::escape::resolve_predefined_entity(&r) {
+                        ensure!(
+                            current_value.len().saturating_add(ent.len())
+                                <= MAX_POM_PROPERTY_TOTAL_BYTES,
+                            "Maven POM property value exceeded limit ({MAX_POM_PROPERTY_TOTAL_BYTES} bytes)"
+                        );
                         current_value.push_str(ent);
                     }
                 }
             }
             Ok(Event::CData(c)) => {
                 if current_key.is_some() && path.len() == 3 {
-                    current_value.push_str(c.as_ref());
+                    let text = c.as_ref();
+                    ensure!(
+                        current_value.len().saturating_add(text.len())
+                            <= MAX_POM_PROPERTY_TOTAL_BYTES,
+                        "Maven POM property value exceeded limit ({MAX_POM_PROPERTY_TOTAL_BYTES} bytes)"
+                    );
+                    current_value.push_str(text);
                 }
             }
             Ok(Event::End(_)) => {
                 if path.len() == 3 {
                     if let Some(key) = current_key.take() {
-                        props.insert(key, current_value.trim().to_string());
+                        let trimmed = current_value.trim().to_string();
                         current_value.clear();
+                        insert_prop(&mut props, &mut total_bytes, key, trimmed)?;
                     }
                 }
                 path.pop();
             }
             Ok(Event::Eof) => break,
-            Err(_) => break,
+            Err(err) => bail!("Malformed XML in Maven POM <properties>: {err}"),
             _ => {}
         }
         buf.clear();
     }
 
-    props
+    Ok(props)
+}
+
+/// Extracts `<project><properties><key>value</key></properties></project>` using a depth-aware XML reader.
+pub fn parse_pom_properties(xml: &str) -> HashMap<String, String> {
+    try_parse_pom_properties(xml).unwrap_or_default()
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -400,6 +501,49 @@ mod tests {
         assert_eq!(reloc.group_id.as_deref(), Some("com.new"));
         assert_eq!(reloc.artifact_id.as_deref(), Some("modern-lib"));
         assert_eq!(reloc.version.as_deref(), Some("2.0.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_pom_interpolation_billion_laughs_capped_and_empty_property_parsed() -> Result<()> {
+        // 1. Exponential property chain (`${p0}` -> 10x `${p1}` -> ... -> 10^6x payload) must fail
+        //    cleanly under MAX_INTERPOLATED_VALUE_BYTES without OOMing.
+        let mut props = HashMap::new();
+        props.insert("p0".to_string(), "A".repeat(128));
+        for i in 1..=6 {
+            let prev = format!("${{p{}}}", i - 1);
+            props.insert(format!("p{i}"), prev.repeat(10));
+        }
+        let err = try_interpolate_properties("${p6}", &props)
+            .expect_err("exponential POM interpolation must fail closed");
+        assert!(
+            err.to_string().contains("exceeded maximum allowed length"),
+            "unexpected error: {err}"
+        );
+        let capped = interpolate_properties("${p6}", &props);
+        assert!(capped.len() <= MAX_INTERPOLATED_VALUE_BYTES);
+
+        // 2. Self-closing `<empty.prop/>` in `<properties>` is recorded as `""` (MVN-04).
+        let xml = r#"
+        <project>
+            <groupId>com.acme</groupId>
+            <artifactId>empty-prop</artifactId>
+            <version>1.0.0</version>
+            <properties>
+                <empty.prop/>
+                <non.empty>ok</non.empty>
+            </properties>
+        </project>
+        "#;
+        let pom = ProjectObjectModel::from_xml(xml)?;
+        assert_eq!(
+            pom.properties.get("empty.prop").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(
+            pom.properties.get("non.empty").map(String::as_str),
+            Some("ok")
+        );
         Ok(())
     }
 }

@@ -1,11 +1,16 @@
-use super::{PackagingContext, PackagingOutput, PlatformPackager};
+use super::{
+    Deliverable, DeliverableKind, PackagingContext, PackagingOutput, PackagingReport,
+    PackagingRequest, PlatformPackager,
+};
 use crate::cargo::CompilationCrateKind;
 use crate::core::env::SessionExecutionContext;
+use crate::core::plan::SigningMaterial;
 use crate::core::target::{PackageFormat, TargetOpt, TargetPlatform};
 use crate::packaging_cache::{IncrementalDecision, PackagingStamp};
 use anyhow::{Context, Result};
-use crorust_apple::AppleBundleContainer;
-use sha2::{Digest, Sha256};
+use crorust_apple::{
+    assemble_darwin_package_with_options, DarwinPackageOptions, DarwinPackageSpec,
+};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,7 +30,7 @@ fn build_apple_tsa_transport(
     if is_development || offline {
         return Ok(None);
     }
-    let client = crate::download::http::create_http_client_with_timeout(Duration::from_secs(30))?;
+    let client = crate::core::services::BuildServices::shared_http_client()?;
     Ok(Some(Box::new(move |req_der: &[u8]| -> Result<Vec<u8>> {
         let resp = crate::apple_notary::retry::send_with_retry(
             crate::apple_notary::retry::RetryPolicy::default(),
@@ -33,6 +38,7 @@ fn build_apple_tsa_transport(
             || {
                 client
                     .post(APPLE_TSA_URL)
+                    .timeout(Duration::from_secs(30))
                     .header("Content-Type", "application/timestamp-query")
                     .body(req_der.to_vec())
                     .send()
@@ -43,11 +49,111 @@ fn build_apple_tsa_transport(
             "Apple TSA `{APPLE_TSA_URL}` returned HTTP {}",
             resp.status()
         );
-        let bytes = resp
-            .bytes()
-            .with_context(|| format!("Failed reading Apple TSA response from `{APPLE_TSA_URL}`"))?;
-        Ok(bytes.to_vec())
+        let bytes = crate::download::http::read_response_bytes_limited(
+            resp,
+            1024 * 1024,
+            "Apple RFC 3161 TSA",
+        )?;
+        Ok(bytes)
     })))
+}
+
+pub(crate) fn resolved_macos_bundle_name_from_config<'a>(
+    config: &'a crate::config::ManifestConfig,
+    app_name: &'a str,
+) -> &'a str {
+    config
+        .macos_platform_config()
+        .info
+        .bundle_name
+        .as_deref()
+        .unwrap_or(app_name)
+}
+
+pub(crate) fn resolved_ios_bundle_name_from_config<'a>(
+    config: &'a crate::config::ManifestConfig,
+    app_name: &'a str,
+) -> &'a str {
+    config
+        .ios_platform_config()
+        .info
+        .bundle_name
+        .as_deref()
+        .unwrap_or(app_name)
+}
+
+fn resolved_macos_bundle_name(env: &SessionExecutionContext) -> &str {
+    resolved_macos_bundle_name_from_config(env.manifest_config(), env.app_name())
+}
+
+fn resolved_ios_bundle_name(env: &SessionExecutionContext) -> &str {
+    resolved_ios_bundle_name_from_config(env.manifest_config(), env.app_name())
+}
+
+fn resolve_source_date_epoch() -> Option<u32> {
+    std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+/// Recomputes size and sealed digest for a macOS `.app` after notarization staples
+/// `Contents/CodeResources` so the recorded deliverable reflects the final on-disk bundle.
+fn compute_stapled_app_bundle_deliverable(
+    app_dir: &Path,
+    pre_staple_desc: &crorust_common::PackageOutputDescriptor,
+    required: bool,
+    signing_summary: String,
+) -> Result<Deliverable> {
+    use sha2::{Digest, Sha256};
+
+    let mut total_size = 0u64;
+    for entry in walkdir::WalkDir::new(app_dir).follow_links(false) {
+        let entry = entry.with_context(|| {
+            format!(
+                "Failed walking stapled macOS bundle directory `{}`",
+                app_dir.display()
+            )
+        })?;
+        if entry.file_type().is_file() {
+            total_size += entry
+                .metadata()
+                .with_context(|| {
+                    format!("Failed reading metadata for `{}`", entry.path().display())
+                })?
+                .len();
+        }
+    }
+
+    let ticket_path = app_dir.join("Contents").join("CodeResources");
+    let sha256 = if ticket_path.is_file() {
+        let (ticket_digest, ticket_len) = crorust_common::hash_file_streaming(&ticket_path)
+            .with_context(|| {
+                format!(
+                    "Failed hashing stapled notarization ticket `{}`",
+                    ticket_path.display()
+                )
+            })?;
+        let mut hasher = Sha256::new();
+        hasher.update(pre_staple_desc.sha256.as_bytes());
+        hasher.update(b":Contents/CodeResources:");
+        hasher.update(ticket_len.to_le_bytes());
+        hasher.update(ticket_digest.as_bytes());
+        Some(hex::encode(hasher.finalize()))
+    } else if pre_staple_desc.sha256.is_empty() {
+        None
+    } else {
+        Some(pre_staple_desc.sha256.clone())
+    };
+
+    Ok(Deliverable {
+        path: app_dir.to_path_buf(),
+        kind: DeliverableKind::AppBundle,
+        sha256,
+        size_bytes: total_size,
+        required,
+        format: Some(PackageFormat::Appbundle),
+        signing_summary: Some(signing_summary),
+    })
 }
 
 #[derive(Default)]
@@ -93,7 +199,8 @@ impl PlatformPackager for MacosPackager {
             }
         }
 
-        let app_out = arch_dir.join(format!("{}.app", env.app_name()));
+        let bundle_name = resolved_macos_bundle_name(env);
+        let app_out = arch_dir.join(format!("{bundle_name}.app"));
         let prev_stamp = PackagingStamp::load(&stamp_path);
         let current_stamp = PackagingStamp::compute_incremental(
             &ctx.config_bytes,
@@ -120,6 +227,17 @@ impl PlatformPackager for MacosPackager {
         decision: IncrementalDecision,
         stamp: PackagingStamp,
     ) -> Result<PackagingOutput> {
+        self.package_with_request(env, ctx, decision, stamp, None)
+    }
+
+    fn package_with_request(
+        &self,
+        env: &SessionExecutionContext,
+        ctx: &PackagingContext,
+        decision: IncrementalDecision,
+        stamp: PackagingStamp,
+        request: Option<&PackagingRequest<'_>>,
+    ) -> Result<PackagingOutput> {
         let archs = env.build_target().target_architectures();
         anyhow::ensure!(
             archs.len() == 1,
@@ -139,10 +257,23 @@ impl PlatformPackager for MacosPackager {
             env.build_target().package_format(),
         ));
 
+        let owned_signing;
+        let signing = match request {
+            Some(req) => req.signing,
+            None => {
+                owned_signing = SigningMaterial::from_build_target(env.build_target());
+                &owned_signing
+            }
+        };
+
         let is_development = env.build_target().optimization_profile() == TargetOpt::Debug;
-        if env.build_target().apple_api_key().is_some() {
+        let api_key_opt = signing
+            .apple_api_key_path
+            .as_deref()
+            .or_else(|| env.build_target().apple_api_key());
+        if api_key_opt.is_some() {
             anyhow::ensure!(
-                env.build_target().target_signer().is_some(),
+                signing.identity.is_some(),
                 "Apple notarization requires a valid Developer ID signing certificate (--apple-api-key cannot be used with ad-hoc signing)."
             );
             anyhow::ensure!(
@@ -155,118 +286,212 @@ impl PlatformPackager for MacosPackager {
             );
         }
 
-        let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
-        let cdylib = if ctx.has_cdylib {
-            let lib =
-                env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Cdylib)?;
-            Some(lib)
+        let bundle_name = resolved_macos_bundle_name(env);
+        let format = env.build_target().package_format();
+        let app_required = format == PackageFormat::Appbundle;
+        let app_signing_summary = if signing.identity.is_some() {
+            if is_development {
+                "debug-custom".to_string()
+            } else if api_key_opt.is_some() {
+                "release+notarized".to_string()
+            } else {
+                "release".to_string()
+            }
         } else {
-            None
+            "adhoc".to_string()
         };
+        let dmg_signing_summary = if signing.identity.is_some() {
+            if is_development {
+                "debug-custom".to_string()
+            } else if api_key_opt.is_some() {
+                "release+notarized".to_string()
+            } else {
+                "release".to_string()
+            }
+        } else {
+            "unsigned".to_string()
+        };
+        let mut report = PackagingReport::new();
 
         let app_out = if decision != IncrementalDecision::SkipAll {
-            let mut app = if decision == IncrementalDecision::FastPathBinaryOnly {
-                let mut app = AppleBundleContainer::open_or_new(
-                    &arch_dir,
-                    env.manifest_config().macos_platform_config().info.clone(),
-                )?;
-                if env.app_icon_path().is_some() {
-                    app.register_existing_icon();
+            let main = match request
+                .and_then(|req| req.compiled.get(&target))
+                .and_then(|c| c.binary.as_ref())
+            {
+                Some(p) => p.clone(),
+                None => env.resolve_cargo_artifact(
+                    &ctx.cargo_dir,
+                    target,
+                    CompilationCrateKind::Bin,
+                )?,
+            };
+            let cdylib = if ctx.has_cdylib {
+                match request
+                    .and_then(|req| req.compiled.get(&target))
+                    .and_then(|c| c.cdylib.as_ref())
+                {
+                    Some(p) => Some(p.clone()),
+                    None => Some(env.resolve_cargo_artifact(
+                        &ctx.cargo_dir,
+                        target,
+                        CompilationCrateKind::Cdylib,
+                    )?),
                 }
-                app
             } else {
-                let mut app = AppleBundleContainer::new(
-                    &arch_dir,
-                    env.manifest_config().macos_platform_config().info.clone(),
-                )?;
-                app.set_icon_cache_dir(env.icon_cache_dir());
-                if let Some(icon) = env.app_icon_path() {
-                    app.attach_application_icon(icon)?;
-                }
-                app
+                None
             };
 
-            app.set_development_signing(is_development);
-            app.stage_executable_binary(&main)?;
-
-            if let Some(lib) = cdylib {
-                app.stage_library(&lib)?;
-            }
-
-            let mut tsa_transport = if env.build_target().target_signer().is_some() {
+            let mut tsa_transport = if signing.identity.is_some() {
                 build_apple_tsa_transport(is_development, env.is_offline())?
             } else {
                 None
             };
-            match tsa_transport.as_mut() {
-                Some(cb) => {
-                    let mut forward = |req: &[u8]| cb(req);
-                    app.finalize_bundle_with_tsa(
-                        env.build_target().target_signer().cloned(),
-                        Some(&mut forward),
-                    )?;
-                }
-                None => {
-                    app.finalize_bundle_with_tsa(
-                        env.build_target().target_signer().cloned(),
-                        None,
-                    )?;
-                }
-            }
-            if env.build_target().package_format() == PackageFormat::Dmg {
+
+            let entitlements = env
+                .manifest_config()
+                .macos_platform_config()
+                .entitlements
+                .as_ref()
+                .and_then(|e| e.to_plist_value());
+
+            let icon_cache_dir = env.icon_cache_dir();
+            let metadata = env.manifest_config().macos_platform_config().info.clone();
+            let frameworks: Vec<&Path> = cdylib.as_deref().into_iter().collect();
+            let spec = DarwinPackageSpec {
+                bundle_name,
+                executable_binary: &main,
+                metadata,
+                icon_path: env.app_icon_path(),
+                frameworks: &frameworks,
+                provisioning_profile: None,
+                output_dir: &arch_dir,
+                signing_identity: signing.identity.as_ref(),
+            };
+            let opts = DarwinPackageOptions {
+                development_signing: Some(is_development),
+                icon_cache_dir: Some(&icon_cache_dir),
+                provisioning_profile_bytes: None,
+                extra_resources: &[],
+                entitlements,
+                incremental_reuse: decision == IncrementalDecision::FastPathBinaryOnly,
+            };
+            let mut forward = tsa_transport.as_mut().map(|cb| move |req: &[u8]| cb(req));
+            let desc = assemble_darwin_package_with_options(
+                &spec,
+                &opts,
+                forward
+                    .as_mut()
+                    .map(|f| f as &mut dyn FnMut(&[u8]) -> Result<Vec<u8>>),
+            )?;
+            let app_dir = desc.path.clone();
+
+            if format == PackageFormat::Dmg {
                 let out = arch_dir.join(format!("{}.dmg", env.app_name()));
-                crorust_apple::create_disk_image(app.bundle_appdir(), &out, env.app_name())?;
-                if let Some(signer) = env.build_target().target_signer() {
+                let dmg_opts = crorust_apple::DmgOptions {
+                    hfs_timestamp: resolve_source_date_epoch(),
+                    ..Default::default()
+                };
+                crorust_apple::create_disk_image_with_options(
+                    &app_dir,
+                    &out,
+                    env.app_name(),
+                    &dmg_opts,
+                )?;
+                if let Some(signer) = signing.identity.as_ref() {
+                    let bundle_id = env
+                        .manifest_config()
+                        .macos_platform_config()
+                        .info
+                        .bundle_identifier
+                        .as_deref()
+                        .unwrap_or("com.crorust.app");
                     match tsa_transport.as_mut() {
                         Some(cb) => {
                             let mut forward = |req: &[u8]| cb(req);
-                            app.sign_dmg_archive_with_tsa(&out, signer, Some(&mut forward))?;
+                            crorust_apple::sign_disk_image_with_tsa(
+                                &out,
+                                signer,
+                                bundle_id,
+                                is_development,
+                                Some(&mut forward),
+                            )?;
                         }
                         None => {
-                            app.sign_dmg_archive_with_tsa(&out, signer, None)?;
+                            crorust_apple::sign_disk_image_with_tsa(
+                                &out,
+                                signer,
+                                bundle_id,
+                                is_development,
+                                None,
+                            )?;
                         }
                     }
                 }
-                if let Some(api_key) = env.build_target().apple_api_key() {
+                if let Some(api_key) = api_key_opt {
                     crate::apple_notary::notarize_and_staple_macos_artifacts(
                         api_key,
                         &out,
-                        Some(app.bundle_appdir()),
+                        Some(&app_dir),
                         env.is_offline(),
                     )?;
                 }
-            } else if let Some(api_key) = env.build_target().apple_api_key() {
+            } else if let Some(api_key) = api_key_opt {
                 crate::apple_notary::notarize_and_staple_macos_artifacts(
                     api_key,
-                    app.bundle_appdir(),
+                    &app_dir,
                     None,
                     env.is_offline(),
                 )?;
             }
 
+            if api_key_opt.is_some() {
+                report.push_deliverable(compute_stapled_app_bundle_deliverable(
+                    &app_dir,
+                    &desc,
+                    app_required,
+                    app_signing_summary,
+                )?);
+                report.extend_warnings(desc.warnings.iter().cloned());
+            } else {
+                report.push_descriptor(
+                    &desc,
+                    DeliverableKind::AppBundle,
+                    app_required,
+                    Some(PackageFormat::Appbundle),
+                    Some(app_signing_summary),
+                );
+            }
+
             stamp.save(&stamp_path)?;
-            app.bundle_appdir().to_path_buf()
+            app_dir
         } else {
-            // Find existing .app directory in arch_dir or fallback to app_name.app
-            arch_dir
-                .read_dir()
-                .ok()
-                .and_then(|mut entries| {
-                    entries.find_map(|e| {
-                        let p = e.ok()?.path();
-                        if p.extension().and_then(|ext| ext.to_str()) == Some("app") {
-                            Some(p)
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .unwrap_or_else(|| arch_dir.join(format!("{}.app", env.app_name())))
+            let app_dir = arch_dir.join(format!("{bundle_name}.app"));
+            report.push_deliverable(
+                Deliverable::try_from_path(
+                    app_dir.clone(),
+                    DeliverableKind::AppBundle,
+                    app_required,
+                )?
+                .with_format(PackageFormat::Appbundle)
+                .with_signing_summary(app_signing_summary),
+            );
+            app_dir
         };
 
-        let mut output = PackagingOutput::single(app_out);
-        if env.build_target().package_format() == PackageFormat::Dmg {
-            output = output.with_auxiliary(arch_dir.join(format!("{}.dmg", env.app_name())));
+        let mut output = PackagingOutput::single(app_out).with_report(report);
+        if format == PackageFormat::Dmg {
+            let dmg_path = arch_dir.join(format!("{}.dmg", env.app_name()));
+            output = output
+                .with_deliverable(
+                    Deliverable::try_from_path(
+                        dmg_path.clone(),
+                        DeliverableKind::DiskImage,
+                        true,
+                    )?
+                    .with_format(PackageFormat::Dmg)
+                    .with_signing_summary(dmg_signing_summary),
+                )
+                .with_auxiliary(dmg_path);
         }
         Ok(output)
     }
@@ -278,7 +503,18 @@ impl PlatformPackager for MacosPackager {
             artifact.display()
         );
         match artifact.extension().and_then(|ext| ext.to_str()) {
-            Some("app") => verify_apple_bundle_signature(artifact, true),
+            Some("app") => {
+                let report = crorust_apple::verify_bundle(
+                    artifact,
+                    &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+                )?;
+                anyhow::ensure!(
+                    report.verified_integrity,
+                    "macOS bundle integrity verification failed for {}",
+                    artifact.display()
+                );
+                Ok(())
+            }
             Some("dmg") => crorust_apple::dmg::verify_dmg_archive(artifact),
             other => anyhow::bail!(
                 "Unsupported macOS artifact extension {:?} for `{}`",
@@ -299,7 +535,8 @@ impl PlatformPackager for MacosPackager {
             .next()
             .context("No Apple compile target configured")?;
         let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
-        let mut output = PackagingOutput::single(arch_dir.join(format!("{}.app", env.app_name())));
+        let bundle_name = resolved_macos_bundle_name(env);
+        let mut output = PackagingOutput::single(arch_dir.join(format!("{bundle_name}.app")));
         if env.build_target().package_format() == PackageFormat::Dmg {
             output = output.with_auxiliary(arch_dir.join(format!("{}.dmg", env.app_name())));
         }
@@ -341,20 +578,30 @@ impl PlatformPackager for IosPackager {
         ));
 
         let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
-        let app_out = arch_dir.join(format!("{}.app", env.app_name()));
+        let mut bins = vec![main];
+        if ctx.has_cdylib {
+            if let Ok(lib) =
+                env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Cdylib)
+            {
+                bins.push(lib);
+            }
+        }
+        let bundle_name = resolved_ios_bundle_name(env);
+        let app_out = arch_dir.join(format!("{bundle_name}.app"));
         let prev_stamp = PackagingStamp::load(&stamp_path);
+        let pkg_root = env.cargo_session().package_root_path();
         let asset_roots: Vec<PathBuf> = env
             .manifest_config()
             .ios_platform_config()
             .assets_car
             .iter()
-            .cloned()
+            .map(|p| if p.is_absolute() { p.clone() } else { pkg_root.join(p) })
             .collect();
         let current_stamp = PackagingStamp::compute_incremental(
             &ctx.config_bytes,
             env.app_icon_path(),
             &asset_roots,
-            std::slice::from_ref(&main),
+            &bins,
             None,
             prev_stamp.as_ref(),
         )?;
@@ -375,6 +622,17 @@ impl PlatformPackager for IosPackager {
         decision: IncrementalDecision,
         stamp: PackagingStamp,
     ) -> Result<PackagingOutput> {
+        self.package_with_request(env, ctx, decision, stamp, None)
+    }
+
+    fn package_with_request(
+        &self,
+        env: &SessionExecutionContext,
+        ctx: &PackagingContext,
+        decision: IncrementalDecision,
+        stamp: PackagingStamp,
+        request: Option<&PackagingRequest<'_>>,
+    ) -> Result<PackagingOutput> {
         let archs = env.build_target().target_architectures();
         anyhow::ensure!(
             archs.len() == 1,
@@ -394,92 +652,163 @@ impl PlatformPackager for IosPackager {
             env.build_target().package_format(),
         ));
 
-        let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
-        let app_out = if decision != IncrementalDecision::SkipAll {
-            let mut app = if decision == IncrementalDecision::FastPathBinaryOnly {
-                let mut app = AppleBundleContainer::open_or_new(
-                    &arch_dir,
-                    env.manifest_config().ios_platform_config().info.clone(),
-                )?;
-                if env.app_icon_path().is_some() {
-                    app.register_existing_icon();
-                }
-                app
+        let owned_signing;
+        let signing = match request {
+            Some(req) => req.signing,
+            None => {
+                owned_signing = SigningMaterial::from_build_target(env.build_target());
+                &owned_signing
+            }
+        };
+
+        let bundle_name = resolved_ios_bundle_name(env);
+        let format = env.build_target().package_format();
+        let app_required = format == PackageFormat::Appbundle;
+        let is_development = env.build_target().optimization_profile() == TargetOpt::Debug;
+        let ios_signing_summary = if signing.identity.is_some() {
+            if is_development {
+                "debug-custom".to_string()
             } else {
-                let mut app = AppleBundleContainer::new(
-                    &arch_dir,
-                    env.manifest_config().ios_platform_config().info.clone(),
-                )?;
-                app.set_icon_cache_dir(env.icon_cache_dir());
-                if let Some(icon) = env.app_icon_path() {
-                    app.attach_application_icon(icon)?;
-                }
-                if let Some(assets_car) = env
-                    .manifest_config()
-                    .ios_platform_config()
-                    .assets_car
-                    .as_ref()
+                "release".to_string()
+            }
+        } else {
+            "adhoc".to_string()
+        };
+        let mut report = PackagingReport::new();
+
+        let app_out = if decision != IncrementalDecision::SkipAll {
+            let main = match request
+                .and_then(|req| req.compiled.get(&target))
+                .and_then(|c| c.binary.as_ref())
+            {
+                Some(p) => p.clone(),
+                None => env.resolve_cargo_artifact(
+                    &ctx.cargo_dir,
+                    target,
+                    CompilationCrateKind::Bin,
+                )?,
+            };
+            let cdylib = if ctx.has_cdylib {
+                match request
+                    .and_then(|req| req.compiled.get(&target))
+                    .and_then(|c| c.cdylib.as_ref())
                 {
-                    app.install_resource_file(assets_car, "Assets.car".as_ref())?;
+                    Some(p) => Some(p.clone()),
+                    None => Some(env.resolve_cargo_artifact(
+                        &ctx.cargo_dir,
+                        target,
+                        CompilationCrateKind::Cdylib,
+                    )?),
                 }
-                app
+            } else {
+                None
             };
 
-            let is_development = env.build_target().optimization_profile() == TargetOpt::Debug;
-            app.set_development_signing(is_development);
-            app.stage_executable_binary(&main)?;
-            if let Some(provisioning_profile) = env.build_target().apple_provisioning_profile() {
-                app.install_provisioning_profile(provisioning_profile)?;
-            }
-            let mut tsa_transport = if env.build_target().target_signer().is_some() {
+            let mut tsa_transport = if signing.identity.is_some() {
                 build_apple_tsa_transport(is_development, env.is_offline())?
             } else {
                 None
             };
-            match tsa_transport.as_mut() {
-                Some(cb) => {
-                    let mut forward = |req: &[u8]| cb(req);
-                    app.finalize_bundle_with_tsa(
-                        env.build_target().target_signer().cloned(),
-                        Some(&mut forward),
-                    )?;
-                }
-                None => {
-                    app.finalize_bundle_with_tsa(
-                        env.build_target().target_signer().cloned(),
-                        None,
-                    )?;
-                }
-            }
 
-            if env.build_target().package_format() == PackageFormat::Ipa {
-                let app_dir = app.bundle_appdir();
+            let entitlements = env
+                .manifest_config()
+                .ios_platform_config()
+                .entitlements
+                .as_ref()
+                .and_then(|e| e.to_plist_value());
+
+            let icon_cache_dir = env.icon_cache_dir();
+            let metadata = env.manifest_config().ios_platform_config().info.clone();
+            let pkg_root = env.cargo_session().package_root_path();
+            let resolved_assets_car = env
+                .manifest_config()
+                .ios_platform_config()
+                .assets_car
+                .as_ref()
+                .map(|p| {
+                    if p.is_absolute() {
+                        p.clone()
+                    } else {
+                        pkg_root.join(p)
+                    }
+                });
+            let extra_resources: Vec<(&Path, &Path)> = resolved_assets_car
+                .as_deref()
+                .into_iter()
+                .map(|p| (p, Path::new("Assets.car")))
+                .collect();
+            let frameworks: Vec<&Path> = cdylib.as_deref().into_iter().collect();
+
+            let spec = DarwinPackageSpec {
+                bundle_name,
+                executable_binary: &main,
+                metadata,
+                icon_path: env.app_icon_path(),
+                frameworks: &frameworks,
+                provisioning_profile: None,
+                output_dir: &arch_dir,
+                signing_identity: signing.identity.as_ref(),
+            };
+            let opts = DarwinPackageOptions {
+                development_signing: Some(is_development),
+                icon_cache_dir: Some(&icon_cache_dir),
+                provisioning_profile_bytes: signing.provisioning_profile.as_deref(),
+                extra_resources: &extra_resources,
+                entitlements,
+                incremental_reuse: decision == IncrementalDecision::FastPathBinaryOnly,
+            };
+            let mut forward = tsa_transport.as_mut().map(|cb| move |req: &[u8]| cb(req));
+            let desc = assemble_darwin_package_with_options(
+                &spec,
+                &opts,
+                forward
+                    .as_mut()
+                    .map(|f| f as &mut dyn FnMut(&[u8]) -> Result<Vec<u8>>),
+            )?;
+            let app_dir = desc.path.clone();
+            report.push_descriptor(
+                &desc,
+                DeliverableKind::AppBundle,
+                app_required,
+                Some(PackageFormat::Appbundle),
+                Some(ios_signing_summary.clone()),
+            );
+
+            if format == PackageFormat::Ipa {
                 let out = arch_dir.join(format!("{}.ipa", env.app_name()));
-                crorust_apple::create_ipa(app_dir, &out, env.app_name())?;
+                crorust_apple::create_ipa(&app_dir, &out, bundle_name)?;
             }
 
             stamp.save(&stamp_path)?;
-            app.bundle_appdir().to_path_buf()
+            app_dir
         } else {
-            arch_dir
-                .read_dir()
-                .ok()
-                .and_then(|mut entries| {
-                    entries.find_map(|e| {
-                        let p = e.ok()?.path();
-                        if p.extension().and_then(|ext| ext.to_str()) == Some("app") {
-                            Some(p)
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .unwrap_or_else(|| arch_dir.join(format!("{}.app", env.app_name())))
+            let app_dir = arch_dir.join(format!("{bundle_name}.app"));
+            report.push_deliverable(
+                Deliverable::try_from_path(
+                    app_dir.clone(),
+                    DeliverableKind::AppBundle,
+                    app_required,
+                )?
+                .with_format(PackageFormat::Appbundle)
+                .with_signing_summary(ios_signing_summary.clone()),
+            );
+            app_dir
         };
 
-        let mut output = PackagingOutput::single(app_out);
-        if env.build_target().package_format() == PackageFormat::Ipa {
-            output = output.with_auxiliary(arch_dir.join(format!("{}.ipa", env.app_name())));
+        let mut output = PackagingOutput::single(app_out).with_report(report);
+        if format == PackageFormat::Ipa {
+            let ipa_path = arch_dir.join(format!("{}.ipa", env.app_name()));
+            output = output
+                .with_deliverable(
+                    Deliverable::try_from_path(
+                        ipa_path.clone(),
+                        DeliverableKind::PrimaryPackage,
+                        true,
+                    )?
+                    .with_format(PackageFormat::Ipa)
+                    .with_signing_summary(ios_signing_summary),
+                )
+                .with_auxiliary(ipa_path);
         }
         Ok(output)
     }
@@ -491,8 +820,30 @@ impl PlatformPackager for IosPackager {
             artifact.display()
         );
         match artifact.extension().and_then(|ext| ext.to_str()) {
-            Some("app") => verify_apple_bundle_signature(artifact, false),
-            Some("ipa") => verify_ipa_archive(artifact),
+            Some("app") => {
+                let report = crorust_apple::verify_bundle(
+                    artifact,
+                    &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+                )?;
+                anyhow::ensure!(
+                    report.verified_integrity,
+                    "iOS bundle integrity verification failed for {}",
+                    artifact.display()
+                );
+                Ok(())
+            }
+            Some("ipa") => {
+                let report = crorust_apple::ipa::verify_ipa_authenticity(
+                    artifact,
+                    &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+                )?;
+                anyhow::ensure!(
+                    report.verified_integrity,
+                    "iOS IPA integrity verification failed for {}",
+                    artifact.display()
+                );
+                Ok(())
+            }
             other => anyhow::bail!(
                 "Unsupported iOS artifact extension {:?} for `{}`",
                 other,
@@ -512,7 +863,8 @@ impl PlatformPackager for IosPackager {
             .next()
             .context("No Apple compile target configured")?;
         let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
-        let mut output = PackagingOutput::single(arch_dir.join(format!("{}.app", env.app_name())));
+        let bundle_name = resolved_ios_bundle_name(env);
+        let mut output = PackagingOutput::single(arch_dir.join(format!("{bundle_name}.app")));
         if env.build_target().package_format() == PackageFormat::Ipa {
             output = output.with_auxiliary(arch_dir.join(format!("{}.ipa", env.app_name())));
         }
@@ -520,148 +872,13 @@ impl PlatformPackager for IosPackager {
     }
 }
 
-fn verify_apple_bundle_signature(bundle_dir: &Path, is_macos: bool) -> Result<()> {
-    let plist_path = if is_macos {
-        bundle_dir.join("Contents").join("Info.plist")
-    } else {
-        bundle_dir.join("Info.plist")
-    };
-    anyhow::ensure!(
-        plist_path.is_file(),
-        "Apple bundle is missing Info.plist: {}",
-        plist_path.display()
-    );
-    let info = crorust_apple::DarwinPropertyList::read_from_file(&plist_path)
-        .with_context(|| format!("Failed reading Info.plist at {}", plist_path.display()))?;
-    let plist_bytes = std::fs::read(&plist_path).with_context(|| {
-        format!(
-            "Failed reading Info.plist bytes at {}",
-            plist_path.display()
-        )
-    })?;
-    let exe_name = info
-        .executable_name
-        .as_deref()
-        .context("Info.plist is missing CFBundleExecutable")?;
-    let exe_path = if is_macos {
-        bundle_dir.join("Contents").join("MacOS").join(exe_name)
-    } else {
-        bundle_dir.join(exe_name)
-    };
-    anyhow::ensure!(
-        exe_path.is_file(),
-        "Apple bundle main executable is missing: {}",
-        exe_path.display()
-    );
-    let bytes = std::fs::read(&exe_path)
-        .with_context(|| format!("Failed reading bundle executable {}", exe_path.display()))?;
-    if crorust_apple::codesign::is_macho_bytes(&bytes) {
-        let code_directories = crorust_apple::codesign::verify_macho_signature(&bytes)
-            .with_context(|| {
-                format!(
-                    "Mach-O code signature verification failed for {}",
-                    exe_path.display()
-                )
-            })?;
-
-        // The bundle seals Info.plist in special slot -1 and _CodeSignature/CodeResources in
-        // special slot -3. When a CodeDirectory declares either slot, the corresponding file
-        // must exist and hash to the recorded value; otherwise the bundle contents were
-        // modified after signing.
-        let plist_hash = Sha256::digest(&plist_bytes);
-        let code_resources_path = if is_macos {
-            bundle_dir
-                .join("Contents")
-                .join("_CodeSignature")
-                .join("CodeResources")
-        } else {
-            bundle_dir.join("_CodeSignature").join("CodeResources")
-        };
-        let code_resources_bytes = match std::fs::read(&code_resources_path) {
-            Ok(bytes) => Some(bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!(
-                        "Failed reading CodeResources at {}",
-                        code_resources_path.display()
-                    )
-                });
-            }
-        };
-
-        for cd in &code_directories {
-            if let Some(expected) = cd.special_slot(1) {
-                anyhow::ensure!(
-                    expected == plist_hash.as_slice(),
-                    "Apple bundle Info.plist does not match CS_CodeDirectory special slot -1 \
-                     ({}); contents were modified after signing",
-                    plist_path.display()
-                );
-            }
-            if let Some(expected) = cd.special_slot(3) {
-                let code_resources = code_resources_bytes.as_ref().context(format!(
-                    "CS_CodeDirectory declares special slot -3 but {} is missing",
-                    code_resources_path.display()
-                ))?;
-                let actual = Sha256::digest(code_resources);
-                anyhow::ensure!(
-                    expected == actual.as_slice(),
-                    "Apple bundle _CodeSignature/CodeResources does not match CS_CodeDirectory \
-                     special slot -3 ({}); contents were modified after signing",
-                    code_resources_path.display()
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Verifies that an `.ipa` is a readable ZIP archive containing at least one
-/// `Payload/<App>.app/Info.plist` entry.
-fn verify_ipa_archive(path: &Path) -> Result<()> {
-    anyhow::ensure!(
-        path.is_file(),
-        "iOS IPA was not created: {}",
-        path.display()
-    );
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("Failed opening IPA `{}`", path.display()))?;
-    let mut archive = zip::ZipArchive::new(file)
-        .with_context(|| format!("IPA `{}` is not a valid ZIP archive", path.display()))?;
-    let mut found_info_plist = false;
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i)?;
-        let name = entry.name()?;
-        let Some(rest) = name.strip_prefix("Payload/") else {
-            continue;
-        };
-        let mut parts = rest.split('/');
-        let Some(bundle_dir) = parts.next() else {
-            continue;
-        };
-        if !bundle_dir.ends_with(".app") || bundle_dir.len() <= ".app".len() {
-            continue;
-        }
-        if parts.next() != Some("Info.plist") || parts.next().is_some() {
-            continue;
-        }
-        found_info_plist = true;
-        break;
-    }
-    anyhow::ensure!(
-        found_info_plist,
-        "IPA `{}` is missing a Payload/*.app/Info.plist entry",
-        path.display()
-    );
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::prelude::*;
-    use crorust_apple::{create_disk_image, sign_disk_image_with_tsa, DarwinPropertyList};
+    use crorust_apple::{
+        create_disk_image, sign_disk_image_with_tsa, AppleBundleContainer, DarwinPropertyList,
+    };
     use crorust_common::IdentityKeypair;
     use std::io::Read;
 
@@ -708,7 +925,11 @@ mod tests {
         let app_dir = build_signed_macos_app(temp.path())?;
 
         // Positive: signed Mach-O plus special slots -1 (Info.plist) and -3 (CodeResources).
-        verify_apple_bundle_signature(&app_dir, true)?;
+        let report = crorust_apple::verify_bundle(
+            &app_dir,
+            &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+        )?;
+        assert!(report.verified_integrity);
 
         let plist_path = app_dir.join("Contents").join("Info.plist");
         let plist_original = std::fs::read_to_string(&plist_path)?;
@@ -716,8 +937,11 @@ mod tests {
             plist_original.replace("com.example.verifyapp", "com.example.verifyapx");
         assert_ne!(plist_original, tampered_plist);
         std::fs::write(&plist_path, &tampered_plist)?;
-        let err = verify_apple_bundle_signature(&app_dir, true)
-            .expect_err("tampered Info.plist must fail bundle verification");
+        let err = crorust_apple::verify_bundle(
+            &app_dir,
+            &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+        )
+        .expect_err("tampered Info.plist must fail bundle verification");
         assert!(
             err.to_string().contains("Info.plist"),
             "unexpected error: {err:#}"
@@ -732,8 +956,11 @@ mod tests {
         let mut code_resources = std::fs::read(&code_resources_path)?;
         code_resources.extend_from_slice(b"\n");
         std::fs::write(&code_resources_path, &code_resources)?;
-        let err = verify_apple_bundle_signature(&app_dir, true)
-            .expect_err("tampered CodeResources must fail bundle verification");
+        let err = crorust_apple::verify_bundle(
+            &app_dir,
+            &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+        )
+        .expect_err("tampered CodeResources must fail bundle verification");
         assert!(
             err.to_string().contains("CodeResources"),
             "unexpected error: {err:#}"
@@ -855,15 +1082,14 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let packager = IosPackager::new();
 
+        let exe_path = temp.path().join("demo");
+        std::fs::write(&exe_path, minimal_macho_executable())?;
+        let info = DarwinPropertyList::new_ios_app("com.example.demo", "Demo", "demo", "1.0.0");
+        let mut bundle = AppleBundleContainer::new(temp.path(), info)?;
+        bundle.stage_executable_binary(&exe_path)?;
+        bundle.finalize_bundle(Some(IdentityKeypair::debug_identity().clone()))?;
         let valid_ipa = temp.path().join("valid.ipa");
-        {
-            let file = std::fs::File::create(&valid_ipa)?;
-            let mut writer = zip::ZipWriter::new(file);
-            let opts = zip::write::SimpleFileOptions::default();
-            writer.start_file("Payload/Demo.app/Info.plist", opts)?;
-            writer.write_all(b"plist")?;
-            writer.finish()?;
-        }
+        crorust_apple::create_ipa(bundle.bundle_appdir(), &valid_ipa, "Demo")?;
         packager.verify(&valid_ipa)?;
 
         let missing_plist_ipa = temp.path().join("missing.ipa");
@@ -886,6 +1112,99 @@ mod tests {
         let corrupt_ipa = temp.path().join("corrupt.ipa");
         std::fs::write(&corrupt_ipa, b"not a zip archive")?;
         assert!(packager.verify(&corrupt_ipa).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_apple08_ios_ipa_uses_custom_bundle_name_and_skip_all_metadata() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut env = crate::packaging::tests::test_session_env(
+            temp.path(),
+            TargetPlatform::Ios,
+            PackageFormat::Ipa,
+            "my_ios_app",
+            false,
+        );
+        env.project.config.ios.info.bundle_name = Some("CustomIosBundle".to_string());
+        env.project.config.ios.info.bundle_identifier =
+            Some("com.example.customios".to_string());
+        env.project.config.ios.info.requires_ios = Some(true);
+
+        let exe_path = temp.path().join("my_ios_app");
+        std::fs::write(&exe_path, minimal_macho_executable())?;
+
+        let target = env.build_target().iter_compile_targets().next().unwrap();
+        let mut compiled = std::collections::BTreeMap::new();
+        compiled.insert(
+            target,
+            crate::packaging::CompiledArtifacts {
+                binary: Some(exe_path),
+                cdylib: None,
+            },
+        );
+        let signing = SigningMaterial::default();
+        let platform_dir = env.target_platform_dir();
+        let request = PackagingRequest {
+            compiled,
+            output_dir: &platform_dir,
+            signing: &signing,
+        };
+        let ctx = PackagingContext::from_env(&env, Vec::new(), Vec::new());
+
+        let packager = IosPackager::new();
+        let fresh = packager.package_with_request(
+            &env,
+            &ctx,
+            IncrementalDecision::FullRebuild,
+            PackagingStamp::default(),
+            Some(&request),
+        )?;
+
+        let ipa_path = platform_dir.join("arm64").join("my_ios_app.ipa");
+        assert!(ipa_path.is_file(), "IPA must be created");
+
+        // Verify the IPA contains Payload/CustomIosBundle.app/Info.plist (not my_ios_app.app).
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&ipa_path)?)?;
+        assert!(
+            zip.by_name("Payload/CustomIosBundle.app/Info.plist").is_ok(),
+            "IPA must stage Payload/<bundle_name>.app/Info.plist"
+        );
+
+        let check_report = |report: &PackagingReport, label: &str| {
+            let app_d = report
+                .deliverables
+                .iter()
+                .find(|d| d.kind == DeliverableKind::AppBundle)
+                .unwrap_or_else(|| panic!("{label}: missing AppBundle deliverable"));
+            assert!(app_d.path.ends_with("CustomIosBundle.app"));
+            assert!(!app_d.required, "{label}: intermediate .app must be required=false for IPA");
+            assert_eq!(app_d.format, Some(PackageFormat::Appbundle));
+            assert_eq!(app_d.signing_summary.as_deref(), Some("adhoc"));
+
+            let ipa_d = report
+                .deliverables
+                .iter()
+                .find(|d| d.kind == DeliverableKind::PrimaryPackage)
+                .unwrap_or_else(|| panic!("{label}: missing IPA PrimaryPackage deliverable"));
+            assert_eq!(ipa_d.path, ipa_path);
+            assert!(ipa_d.required);
+            assert_eq!(ipa_d.format, Some(PackageFormat::Ipa));
+            assert_eq!(ipa_d.signing_summary.as_deref(), Some("adhoc"));
+            assert!(ipa_d.sha256.is_some());
+            assert!(ipa_d.size_bytes > 0);
+        };
+
+        check_report(&fresh.report, "fresh");
+
+        // Verify SkipAll produces identical deliverable metadata without touching the build.
+        let cached = packager.package_with_request(
+            &env,
+            &ctx,
+            IncrementalDecision::SkipAll,
+            PackagingStamp::default(),
+            Some(&request),
+        )?;
+        check_report(&cached.report, "SkipAll");
         Ok(())
     }
 }

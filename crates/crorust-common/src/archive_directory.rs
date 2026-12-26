@@ -51,7 +51,17 @@ impl CentralDirectoryLocator {
             || cd_size_32 == u32::MAX
             || cd_offset_32 == u32::MAX;
 
-        if needs_zip64 {
+        let has_zip64_locator = if cde_start >= ZIP64_LOCATOR_LEN {
+            let locator_pos = cde_start - ZIP64_LOCATOR_LEN;
+            reader.seek(SeekFrom::Start(locator_pos))?;
+            let mut probe = [0u8; 4];
+            reader.read_exact(&mut probe)?;
+            u32::from_le_bytes(probe) == ZIP64_EOCD_LOCATOR_SIG
+        } else {
+            false
+        };
+
+        if needs_zip64 || has_zip64_locator {
             ensure!(
                 cde_start >= ZIP64_LOCATOR_LEN,
                 "ZIP64 sentinel set in EOCD, but archive has no room for ZIP64 EOCD Locator"
@@ -87,6 +97,24 @@ impl CentralDirectoryLocator {
             ensure!(
                 rec_sig == ZIP64_EOCD_RECORD_SIG,
                 "Invalid ZIP64 EOCD Record signature: 0x{rec_sig:08x}"
+            );
+            let size_of_record = u64::from_le_bytes(rec_buf[4..12].try_into().unwrap());
+            ensure!(
+                size_of_record >= 44,
+                "Invalid ZIP64 EOCD Record size ({size_of_record} < 44)"
+            );
+            ensure!(
+                zip64_eocd_offset
+                    .checked_add(12)
+                    .and_then(|v| v.checked_add(size_of_record))
+                    .is_some_and(|end| end <= locator_pos),
+                "ZIP64 EOCD Record length exceeds locator offset"
+            );
+            let rec_disk_num = u32::from_le_bytes(rec_buf[16..20].try_into().unwrap());
+            let rec_cd_disk = u32::from_le_bytes(rec_buf[20..24].try_into().unwrap());
+            ensure!(
+                rec_disk_num == 0 && rec_cd_disk == 0,
+                "Multi-disk ZIP64 EOCD record not supported (disk={rec_disk_num}, cd_disk={rec_cd_disk})"
             );
             let cd_size = u64::from_le_bytes(rec_buf[40..48].try_into().unwrap());
             let cd_start = u64::from_le_bytes(rec_buf[48..56].try_into().unwrap());

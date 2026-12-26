@@ -5,6 +5,9 @@ use std::path::Path;
 /// Pinned iOS SDK version shared between the tool catalog and Info.plist harmonization.
 pub const DEFAULT_IOS_SDK_VERSION: &str = "16.5";
 
+/// Pinned R8/D8 version shared between the tool catalog and Android compiler wiring.
+pub const DEFAULT_R8_VERSION: &str = "9.5.26";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArchiveKind {
     Zip,
@@ -343,18 +346,18 @@ impl ToolCatalog {
         let (platform_slug, checksum) = match platform {
             TargetPlatform::Linux => (
                 "linux",
-                // Verified SHA-256 of official Google android-ndk-r26d-linux.zip
-                "eefeafe7ccf177de7cc57158da585e7af119bb7504a63604ad719e4b2a328b54",
+                // Verified SHA-256 of official Google android-ndk-r30-linux.zip
+                "753611f410d002cfcd3f3dc2ef49aad532089d3180b436c060a90bf0fcb64df2",
             ),
             TargetPlatform::Macos => (
                 "darwin",
-                // Verified SHA-256 of official Google android-ndk-r26d-darwin.zip
-                "ee2d0531685a69164fc0a66705d3a30109223f6fc01f1008ca5d8bc3a32d628d",
+                // Verified SHA-256 of official Google android-ndk-r30-darwin.zip
+                "d125634de97b26deb1e1bb1a562f9d839aa5803d1784a1e414485f5ccbe6739f",
             ),
             TargetPlatform::Windows => (
                 "windows",
-                // Verified SHA-256 of official Google android-ndk-r26d-windows.zip
-                "9b285da57a36818cb65ea5b93ec74f8138f48a40182ff2994f6aade4580ed597",
+                // Verified SHA-256 of official Google android-ndk-r30-windows.zip
+                "b830098aaf18b67a42eb831c404e15e5f2990a474f054ac145b0bc957ac6d729",
             ),
             _ => return Self::get_ndk_for_platform(TargetPlatform::Linux),
         };
@@ -362,14 +365,12 @@ impl ToolCatalog {
         ToolArtifact {
             category: ToolCategory::Ndk,
             name: Cow::Borrowed("Android.ndk"),
-            version: Cow::Borrowed("26.3.11579264"),
+            version: Cow::Borrowed("30.0.16248370"),
             url: Cow::Borrowed(match platform_slug {
-                "linux" => "https://dl.google.com/android/repository/android-ndk-r26d-linux.zip",
-                "darwin" => "https://dl.google.com/android/repository/android-ndk-r26d-darwin.zip",
-                "windows" => {
-                    "https://dl.google.com/android/repository/android-ndk-r26d-windows.zip"
-                }
-                _ => "https://dl.google.com/android/repository/android-ndk-r26d-linux.zip",
+                "linux" => "https://dl.google.com/android/repository/android-ndk-r30-linux.zip",
+                "darwin" => "https://dl.google.com/android/repository/android-ndk-r30-darwin.zip",
+                "windows" => "https://dl.google.com/android/repository/android-ndk-r30-windows.zip",
+                _ => "https://dl.google.com/android/repository/android-ndk-r30-linux.zip",
             }),
             sha256: Cow::Borrowed(checksum),
             archive_kind: ArchiveKind::Zip,
@@ -439,6 +440,28 @@ impl ToolCatalog {
                 binary_rel_paths: &[],
                 extraction_policy: ExtractionPolicy::default(),
             }),
+            "Linux.musl-sysroot-x86_64" => Some(ToolArtifact {
+                category: ToolCategory::Sysroot,
+                name: Cow::Borrowed("Linux.musl-sysroot-x86_64"),
+                version: Cow::Borrowed("2024.05-1"),
+                url: Cow::Borrowed("https://toolchains.bootlin.com/downloads/releases/toolchains/x86-64/tarballs/x86-64--musl--stable-2024.05-1.tar.xz"),
+                sha256: Cow::Borrowed("f3cf417d28e7df95bdab632ff837de66ac03145bd0e1dd78cc89aadfa6e31526"),
+                archive_kind: ArchiveKind::TarXz,
+                strip_components: 1,
+                binary_rel_paths: &[],
+                extraction_policy: ExtractionPolicy::default(),
+            }),
+            "Linux.musl-sysroot-aarch64" => Some(ToolArtifact {
+                category: ToolCategory::Sysroot,
+                name: Cow::Borrowed("Linux.musl-sysroot-aarch64"),
+                version: Cow::Borrowed("2024.05-1"),
+                url: Cow::Borrowed("https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64/tarballs/aarch64--musl--stable-2024.05-1.tar.xz"),
+                sha256: Cow::Borrowed("f847da1195325525f3f07eef045ef40c6b48464a37e0f7fea77360dfe0bc1aa1"),
+                archive_kind: ArchiveKind::TarXz,
+                strip_components: 1,
+                binary_rel_paths: &[],
+                extraction_policy: ExtractionPolicy::default(),
+            }),
             _ => None,
         }
     }
@@ -503,6 +526,8 @@ impl ToolCatalog {
             "Windows.sdk",
             "Linux.sysroot-x86_64",
             "Linux.sysroot-aarch64",
+            "Linux.musl-sysroot-x86_64",
+            "Linux.musl-sysroot-aarch64",
         ] {
             if let Some(sys) = Self::get_sysroot(s) {
                 list.push(sys);
@@ -593,6 +618,7 @@ pub fn read_jdk_version(jdk_root: &Path) -> Option<String> {
     None
 }
 
+#[cfg(any(test, feature = "unstable-internals"))]
 pub fn read_platform_tools_version(pt_root: &Path) -> Option<String> {
     let props_path = pt_root.join("source.properties");
     let content = std::fs::read_to_string(props_path).ok()?;
@@ -604,14 +630,6 @@ pub fn read_platform_tools_version(pt_root: &Path) -> Option<String> {
         }
     }
     None
-}
-
-pub fn is_version_compatible(actual: Option<&str>, expected: Option<&str>) -> bool {
-    match (actual, expected) {
-        (_, None) => true,
-        (Some(act), Some(exp)) => act == exp || act.starts_with(exp) || exp.starts_with(act),
-        (None, Some(_)) => false,
-    }
 }
 
 #[cfg(test)]
@@ -681,11 +699,11 @@ mod tests {
                 art.sha256
             );
         }
-        // All NDK r26d host variants carry verified 64-char SHA-256 digests
+        // All NDK r30 host variants carry verified 64-char SHA-256 digests
         for (platform, filename) in [
-            (TargetPlatform::Linux, "android-ndk-r26d-linux.zip"),
-            (TargetPlatform::Macos, "android-ndk-r26d-darwin.zip"),
-            (TargetPlatform::Windows, "android-ndk-r26d-windows.zip"),
+            (TargetPlatform::Linux, "android-ndk-r30-linux.zip"),
+            (TargetPlatform::Macos, "android-ndk-r30-darwin.zip"),
+            (TargetPlatform::Windows, "android-ndk-r30-windows.zip"),
         ] {
             let ndk = ToolCatalog::get_ndk_for_platform(platform);
             assert_eq!(ndk.sha256.len(), 64);
@@ -712,6 +730,6 @@ mod tests {
                 ndk.version.as_ref()
             )
         );
-        assert!(dir.ends_with("tools/x86_64-unknown-linux-gnu/ndk/26.3.11579264"));
+        assert!(dir.ends_with("tools/x86_64-unknown-linux-gnu/ndk/30.0.16248370"));
     }
 }

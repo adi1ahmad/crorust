@@ -1,15 +1,20 @@
+use crate::aab::Aab;
 use crate::manifest::manifest_dom::AndroidXmlManifestDescriptor;
-use crate::package::authenticity::sign_apk_file;
-use crate::package::boundary_align::{
-    ANDROID_ARSC_ALIGNMENT, ANDROID_DEX_ALIGNMENT, ANDROID_SO_ALIGNMENT,
+use crate::manifest::typed_values::Strictness;
+use crate::package::apk_container::AndroidPackageContainer;
+use crate::package::authenticity::{AndroidSigningScheme, ApkSigningOptions};
+use crate::package::boundary_align::{ANDROID_DEX_ALIGNMENT, ANDROID_SO_ALIGNMENT};
+use crate::resources::{
+    compile_xml_resource_for_aab, compile_xml_resource_for_apk, crunch_nine_patch_png,
+    is_binary_axml, split_aapt_inline_attrs, ResourceCatalogTable, ResourceSymbols, ResourceTreeIr,
 };
-use crate::resources::compile_resources;
-use crate::resources::ResourceSymbols;
+use crate::utils::AndroidAbi;
 use anyhow::{Context, Result};
-use crorust_common::boundary_archive::{AlignedArchiveSink, EntryCompressionStrategy};
 use crorust_common::identity_keypair::IdentityKeypair;
-use std::io::Cursor;
-use std::path::Path;
+use crorust_common::ArchiveEntryOptions;
+use std::path::{Path, PathBuf};
+
+pub use crorust_common::PackageOutputDescriptor;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeLibraryArtifact {
@@ -29,102 +34,723 @@ pub struct AndroidPackageSpec<'a> {
     pub output_path: &'a Path,
 }
 
-pub use crorust_common::PackageOutputDescriptor;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AndroidOutputFormat {
+    #[default]
+    Apk,
+    Aab,
+}
 
-pub fn assemble_android_package(spec: &AndroidPackageSpec) -> Result<PackageOutputDescriptor> {
-    let mut table = crate::resources::ResourceCatalogTable::default();
-    let compiled_arsc = if let Some(catalog) = spec.resource_catalog {
-        let pkg_name = spec
-            .manifest
-            .package
-            .as_deref()
-            .unwrap_or("com.example.app");
-        let chunk = compile_resources(pkg_name, None, None, Some(catalog))
-            .context("failed to compile resources.arsc catalog")?;
-        table.import_chunk(&chunk);
-        let mut arsc_bytes = Vec::new();
-        chunk.write(&mut Cursor::new(&mut arsc_bytes))?;
-        Some(arsc_bytes)
-    } else {
-        None
-    };
+#[derive(Clone, Debug)]
+pub enum AndroidPayloadSource<'a> {
+    File(&'a Path),
+    Bytes { name: String, data: &'a [u8] },
+}
 
-    let xml = quick_xml::se::to_string(spec.manifest)?;
-    let manifest_chunk =
-        crate::manifest::compile_xml_with_symbols(&xml, &table, spec.resource_catalog)
-            .context("failed to compile AndroidManifest.xml into binary AXML")?;
-    let mut manifest_bytes = Vec::new();
-    manifest_chunk.write(&mut manifest_bytes)?;
+#[derive(Clone, Debug)]
+pub struct AndroidResourceInput<'a> {
+    /// Archive-relative path starting with `res/`, e.g. `res/layout/activity_main.xml`.
+    pub archive_rel_path: String,
+    pub source_path: &'a Path,
+    pub package_name: Option<&'a str>,
+}
 
-    let parent_dir = spec.output_path.parent().unwrap_or_else(|| Path::new("."));
-    let intermediate_path = crorust_common::unique_temp_path(parent_dir, ".apk-unsealed");
-    {
-        let mut sink =
-            AlignedArchiveSink::create_target(&intermediate_path).with_context(|| {
-                format!(
-                    "failed to initialize archive sink at {}",
-                    intermediate_path.display()
-                )
-            })?;
+#[derive(Clone, Debug)]
+pub struct AndroidFullPackageSpec<'a> {
+    pub format: AndroidOutputFormat,
+    pub manifest: &'a AndroidXmlManifestDescriptor,
+    pub dex_inputs: &'a [AndroidPayloadSource<'a>],
+    pub native_libraries: &'a [(String, AndroidPayloadSource<'a>)],
+    pub resource_inputs: &'a [AndroidResourceInput<'a>],
+    pub assets_dirs: &'a [&'a Path],
+    pub resource_symbols: Option<&'a ResourceSymbols>,
+    pub resource_tree_ir: Option<&'a ResourceTreeIr>,
+    pub android_jar: Option<&'a Path>,
+    pub framework_table: Option<&'a ResourceCatalogTable>,
+    pub icon_path: Option<&'a Path>,
+    pub icon_cache_dir: Option<&'a Path>,
+    pub theme: Option<&'a str>,
+    pub signing_options: &'a ApkSigningOptions,
+    pub output_path: &'a Path,
+}
 
-        sink.write_entry(
-            "AndroidManifest.xml",
-            &manifest_bytes,
-            EntryCompressionStrategy::CompressedDeflate,
-        )?;
+#[derive(Clone, Debug)]
+pub struct AndroidRepackageSpec<'a> {
+    pub apk_path: &'a Path,
+    pub native_libraries: &'a [(AndroidAbi, PathBuf)],
+    pub signing_options: &'a ApkSigningOptions,
+    pub alignment: u32,
+}
 
-        if let Some(arsc_bytes) = &compiled_arsc {
-            sink.write_entry(
-                "resources.arsc",
-                arsc_bytes,
-                EntryCompressionStrategy::StoredBoundaryAligned(ANDROID_ARSC_ALIGNMENT),
-            )?;
-        }
+pub(crate) fn validate_single_path_segment(segment: &str, label: &str) -> Result<()> {
+    anyhow::ensure!(
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && !segment.contains(['/', '\\', '\0']),
+        "Invalid {label} `{segment}`: must be a single path segment without separators or traversal"
+    );
+    let mut comps = Path::new(segment).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => anyhow::bail!("Invalid {label} `{segment}`: must be a single normal path component"),
+    }
+}
 
-        if !spec.bytecode_dex.is_empty() {
-            sink.write_entry(
-                "classes.dex",
-                spec.bytecode_dex,
-                EntryCompressionStrategy::StoredBoundaryAligned(ANDROID_DEX_ALIGNMENT),
-            )?;
-        }
+fn is_raw_res_path(rel_path: &str) -> bool {
+    let rest = rel_path.strip_prefix("res/").unwrap_or(rel_path);
+    rest.starts_with("raw/") || rest.starts_with("raw-")
+}
 
-        for lib in spec.native_libraries {
-            let entry_name = format!("lib/{}/{}", lib.abi, lib.filename);
-            sink.write_entry(
-                &entry_name,
-                &lib.data,
-                EntryCompressionStrategy::StoredBoundaryAligned(ANDROID_SO_ALIGNMENT),
-            )?;
-        }
+fn res_type_and_base_from_rel_path(rel_path: &str) -> (&str, &str) {
+    let rest = rel_path.strip_prefix("res/").unwrap_or(rel_path);
+    let (folder, file) = rest.split_once('/').unwrap_or(("xml", rest));
+    let res_type = folder.split('-').next().unwrap_or(folder);
+    let base_name = file.split('.').next().unwrap_or(file);
+    (res_type, base_name)
+}
 
-        if let Some(assets_dir) = spec.assets_directory {
-            if assets_dir.is_dir() {
-                sink.ingest_directory_recursive("assets", assets_dir)?;
-            }
-        }
+enum CompiledResourceAction {
+    CopyFile,
+    WriteBytes(Vec<u8>),
+}
 
-        sink.finalize()?;
+fn prepare_resource_entry(
+    input: &AndroidResourceInput<'_>,
+    format: AndroidOutputFormat,
+    table: &ResourceCatalogTable,
+    symbols: Option<&ResourceSymbols>,
+) -> Result<Vec<(String, CompiledResourceAction)>> {
+    if is_raw_res_path(&input.archive_rel_path) {
+        return Ok(vec![(
+            input.archive_rel_path.clone(),
+            CompiledResourceAction::CopyFile,
+        )]);
     }
 
-    sign_apk_file(&intermediate_path, Some(spec.signing_identity))
-        .context("failed to sign APK with APK Signature Scheme v2")?;
-
-    let sealed_path = spec.output_path;
-    crorust_common::atomic_replace_file(&intermediate_path, sealed_path)
-        .context("failed to move signed archive to output destination")?;
-
-    let (sha256_hex, file_size_bytes) = crorust_common::hash_file_streaming(sealed_path)
-        .with_context(|| {
+    if input.archive_rel_path.ends_with(".9.png") {
+        let raw_bytes = std::fs::read(input.source_path).with_context(|| {
             format!(
-                "failed to compute streaming digest of sealed package at {}",
-                sealed_path.display()
+                "Failed reading 9-patch PNG `{}`",
+                input.source_path.display()
             )
         })?;
+        let crunched = crunch_nine_patch_png(&raw_bytes).with_context(|| {
+            format!(
+                "Failed crunching 9-patch PNG `{}`",
+                input.source_path.display()
+            )
+        })?;
+        return Ok(vec![(
+            input.archive_rel_path.clone(),
+            CompiledResourceAction::WriteBytes(crunched),
+        )]);
+    }
 
-    Ok(PackageOutputDescriptor {
-        path: sealed_path.to_path_buf(),
-        sha256: sha256_hex,
-        file_size_bytes,
-    })
+    if input.archive_rel_path.ends_with(".xml") {
+        let raw_bytes = std::fs::read(input.source_path).with_context(|| {
+            format!(
+                "Failed reading XML resource `{}`",
+                input.source_path.display()
+            )
+        })?;
+        if is_binary_axml(&raw_bytes) {
+            let compiled = match format {
+                AndroidOutputFormat::Apk => raw_bytes,
+                AndroidOutputFormat::Aab => {
+                    compile_xml_resource_for_aab(&raw_bytes, table, symbols)?
+                }
+            };
+            return Ok(vec![(
+                input.archive_rel_path.clone(),
+                CompiledResourceAction::WriteBytes(compiled),
+            )]);
+        }
+
+        let xml_str = std::str::from_utf8(&raw_bytes).with_context(|| {
+            format!(
+                "Non-UTF8 plain-text XML resource `{}`",
+                input.source_path.display()
+            )
+        })?;
+        let (res_type, base_name) = res_type_and_base_from_rel_path(&input.archive_rel_path);
+        let split = split_aapt_inline_attrs(xml_str, res_type, base_name)?;
+        let mut out = Vec::with_capacity(1 + split.synthetic_siblings.len());
+        let compile_one = |xml: &str| -> Result<Vec<u8>> {
+            match format {
+                AndroidOutputFormat::Apk => compile_xml_resource_for_apk(
+                    xml.as_bytes(),
+                    table,
+                    symbols,
+                    Strictness::Permissive,
+                ),
+                AndroidOutputFormat::Aab => {
+                    compile_xml_resource_for_aab(xml.as_bytes(), table, symbols)
+                }
+            }
+        };
+        out.push((
+            input.archive_rel_path.clone(),
+            CompiledResourceAction::WriteBytes(compile_one(&split.primary_xml)?),
+        ));
+        let parent_dir = input
+            .archive_rel_path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .unwrap_or("res/drawable");
+        for (sib_rel, sib_xml) in split.synthetic_siblings {
+            let sib_archive_path = if sib_rel.starts_with("res/") && sib_rel.ends_with(".xml") {
+                sib_rel
+            } else {
+                format!("{parent_dir}/{sib_rel}.xml")
+            };
+            out.push((
+                sib_archive_path,
+                CompiledResourceAction::WriteBytes(compile_one(&sib_xml)?),
+            ));
+        }
+        return Ok(out);
+    }
+
+    Ok(vec![(
+        input.archive_rel_path.clone(),
+        CompiledResourceAction::CopyFile,
+    )])
+}
+
+pub fn assemble_android_package_full(
+    spec: &AndroidFullPackageSpec<'_>,
+) -> Result<PackageOutputDescriptor> {
+    let owned_framework;
+    let framework_table = match spec.framework_table {
+        Some(fw) => Some(fw),
+        None => match spec.android_jar {
+            Some(jar) => {
+                let mut t = ResourceCatalogTable::default();
+                t.import_apk(jar)?;
+                owned_framework = t;
+                Some(&owned_framework)
+            }
+            None => None,
+        },
+    };
+
+    match spec.format {
+        AndroidOutputFormat::Apk => assemble_apk_canonical(spec, framework_table),
+        AndroidOutputFormat::Aab => assemble_aab_canonical(spec, framework_table),
+    }
+}
+
+fn assemble_apk_canonical(
+    spec: &AndroidFullPackageSpec<'_>,
+    framework_table: Option<&ResourceCatalogTable>,
+) -> Result<PackageOutputDescriptor> {
+    let mut apk =
+        AndroidPackageContainer::new(spec.output_path.to_path_buf(), spec.manifest.clone(), true)?;
+    if let Some(cache_dir) = spec.icon_cache_dir {
+        apk.set_icon_cache_dir(cache_dir);
+    }
+
+    let table = apk.bundle_resources_with_symbols_and_framework(
+        spec.icon_path,
+        None,
+        framework_table,
+        spec.theme,
+        spec.resource_symbols,
+    )?;
+
+    for (idx, dex) in spec.dex_inputs.iter().enumerate() {
+        match dex {
+            AndroidPayloadSource::File(path) => apk.bundle_dex(path)?,
+            AndroidPayloadSource::Bytes { name, data } => {
+                let dest_name = if name.is_empty() {
+                    if idx == 0 {
+                        "classes.dex".to_string()
+                    } else {
+                        format!("classes{}.dex", idx + 1)
+                    }
+                } else {
+                    validate_single_path_segment(name, "DEX filename")?;
+                    name.clone()
+                };
+                apk.add_raw_file(
+                    Path::new(&dest_name),
+                    ArchiveEntryOptions::Aligned(ANDROID_DEX_ALIGNMENT as u16),
+                    data,
+                )?;
+            }
+        }
+    }
+
+    for (abi, payload) in spec.native_libraries {
+        validate_single_path_segment(abi, "native library ABI")?;
+        match payload {
+            AndroidPayloadSource::File(path) => {
+                let filename = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .context("native library path missing valid UTF-8 filename")?;
+                validate_single_path_segment(filename, "native library filename")?;
+                let dest = Path::new("lib").join(abi).join(filename);
+                apk.add_file_at(
+                    path,
+                    &dest,
+                    ArchiveEntryOptions::Aligned(ANDROID_SO_ALIGNMENT as u16),
+                )?;
+            }
+            AndroidPayloadSource::Bytes { name, data } => {
+                validate_single_path_segment(name, "native library filename")?;
+                let dest = Path::new("lib").join(abi).join(name);
+                apk.add_raw_file(
+                    &dest,
+                    ArchiveEntryOptions::Aligned(ANDROID_SO_ALIGNMENT as u16),
+                    data,
+                )?;
+            }
+        }
+    }
+
+    for input in spec.resource_inputs {
+        let actions = prepare_resource_entry(
+            input,
+            AndroidOutputFormat::Apk,
+            &table,
+            spec.resource_symbols,
+        )?;
+        for (rel_path, action) in actions {
+            match action {
+                CompiledResourceAction::CopyFile => {
+                    let opts = if rel_path.ends_with(".png") {
+                        ArchiveEntryOptions::Aligned(4)
+                    } else {
+                        ArchiveEntryOptions::Compressed
+                    };
+                    apk.add_file_at(input.source_path, Path::new(&rel_path), opts)?;
+                }
+                CompiledResourceAction::WriteBytes(bytes) => {
+                    let opts = if rel_path.ends_with(".png") {
+                        ArchiveEntryOptions::Aligned(4)
+                    } else {
+                        ArchiveEntryOptions::Compressed
+                    };
+                    apk.add_raw_file(Path::new(&rel_path), opts, &bytes)?;
+                }
+            }
+        }
+    }
+
+    for assets_dir in spec.assets_dirs {
+        if assets_dir.is_dir() {
+            apk.add_asset_with_dest(assets_dir, Path::new(""), ArchiveEntryOptions::Compressed)?;
+        }
+    }
+
+    apk.finalize_apk_with_options(spec.signing_options)
+}
+
+fn add_aab_assets_recursive(aab: &mut Aab, base_dir: &Path) -> Result<()> {
+    for entry in crorust_common::walk_contained_files(base_dir)? {
+        aab.add_asset(&entry.canonical_source, &entry.relative_path)?;
+    }
+    Ok(())
+}
+
+fn assemble_aab_canonical(
+    spec: &AndroidFullPackageSpec<'_>,
+    framework_table: Option<&ResourceCatalogTable>,
+) -> Result<PackageOutputDescriptor> {
+    let mut aab = Aab::new(spec.output_path.to_path_buf(), spec.manifest.clone())?;
+    if let Some(cache_dir) = spec.icon_cache_dir {
+        aab.set_icon_cache_dir(cache_dir);
+    }
+    aab.add_bundle_config()?;
+    aab.add_manifest_with_symbols(spec.resource_symbols)?;
+    aab.add_resources_with_framework(
+        spec.icon_path,
+        spec.resource_symbols,
+        framework_table,
+        spec.theme,
+    )?;
+
+    let fallback_catalog = ResourceCatalogTable::default();
+    let table = framework_table.unwrap_or(&fallback_catalog);
+
+    for (idx, dex) in spec.dex_inputs.iter().enumerate() {
+        match dex {
+            AndroidPayloadSource::File(path) => aab.add_dex(path, idx)?,
+            AndroidPayloadSource::Bytes { data, .. } => {
+                let dex_name = if idx == 0 {
+                    "classes.dex".to_string()
+                } else {
+                    format!("classes{}.dex", idx + 1)
+                };
+                aab.add_resource_bytes(Path::new(&format!("dex/{dex_name}")), data.to_vec())?;
+            }
+        }
+    }
+
+    for (abi, payload) in spec.native_libraries {
+        validate_single_path_segment(abi, "native library ABI")?;
+        match payload {
+            AndroidPayloadSource::File(path) => aab.add_lib(abi, path)?,
+            AndroidPayloadSource::Bytes { name, data } => {
+                validate_single_path_segment(name, "native library filename")?;
+                let rel = Path::new("lib").join(abi).join(name);
+                aab.add_resource_bytes(&rel, data.to_vec())?;
+            }
+        }
+    }
+
+    for input in spec.resource_inputs {
+        let actions = prepare_resource_entry(
+            input,
+            AndroidOutputFormat::Aab,
+            table,
+            spec.resource_symbols,
+        )?;
+        for (rel_path, action) in actions {
+            match action {
+                CompiledResourceAction::CopyFile => {
+                    aab.add_resource_file(input.source_path, Path::new(&rel_path))?;
+                }
+                CompiledResourceAction::WriteBytes(bytes) => {
+                    aab.add_resource_bytes(Path::new(&rel_path), bytes)?;
+                }
+            }
+        }
+    }
+
+    for assets_dir in spec.assets_dirs {
+        if assets_dir.is_dir() {
+            add_aab_assets_recursive(&mut aab, assets_dir)?;
+        }
+    }
+
+    aab.finish(spec.signing_options.primary_signer.clone())
+}
+
+/// Legacy `AndroidPackageSpec` wrapper delegating directly to `assemble_android_package_full`
+/// so existing external tests & README doctests keep compiling without duplicating archive logic.
+pub fn assemble_android_package(spec: &AndroidPackageSpec<'_>) -> Result<PackageOutputDescriptor> {
+    let dex_slice: Vec<AndroidPayloadSource<'_>> = if spec.bytecode_dex.is_empty() {
+        Vec::new()
+    } else {
+        vec![AndroidPayloadSource::Bytes {
+            name: "classes.dex".to_string(),
+            data: spec.bytecode_dex,
+        }]
+    };
+    let native_libs: Vec<(String, AndroidPayloadSource<'_>)> = spec
+        .native_libraries
+        .iter()
+        .map(|lib| {
+            (
+                lib.abi.clone(),
+                AndroidPayloadSource::Bytes {
+                    name: lib.filename.clone(),
+                    data: &lib.data,
+                },
+            )
+        })
+        .collect();
+    let assets_dirs: Vec<&Path> = spec.assets_directory.into_iter().collect();
+    let signing_options = ApkSigningOptions {
+        primary_signer: Some(spec.signing_identity.clone()),
+        min_sdk: spec.manifest.sdk.min_sdk_version.unwrap_or(21),
+        scheme: AndroidSigningScheme::Auto,
+        ..Default::default()
+    };
+    let full = AndroidFullPackageSpec {
+        format: AndroidOutputFormat::Apk,
+        manifest: spec.manifest,
+        dex_inputs: &dex_slice,
+        native_libraries: &native_libs,
+        resource_inputs: &[],
+        assets_dirs: &assets_dirs,
+        resource_symbols: spec.resource_catalog,
+        resource_tree_ir: None,
+        android_jar: None,
+        framework_table: None,
+        icon_path: None,
+        icon_cache_dir: None,
+        theme: None,
+        signing_options: &signing_options,
+        output_path: spec.output_path,
+    };
+    assemble_android_package_full(&full)
+}
+
+pub fn repackage_android_libraries(
+    spec: &AndroidRepackageSpec<'_>,
+) -> Result<PackageOutputDescriptor> {
+    AndroidPackageContainer::repackage_libs_with_options(
+        spec.apk_path,
+        spec.native_libraries,
+        spec.signing_options,
+        spec.alignment,
+        true,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::AndroidApplicationDescriptor;
+    use crate::resources::{ResourceConfig, ResourceTableIr, ResourceValueIr};
+    use std::io::Read;
+
+    #[test]
+    fn test_aapt_inline_attr_synthetic_sibling_paths_match_arsc_and_aab() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drawable_src = tmp.path().join("avd_test.xml");
+        let avd_xml = r##"<?xml version="1.0" encoding="utf-8"?>
+<animated-vector
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt">
+    <aapt:attr name="android:drawable">
+        <vector
+            android:width="24dp"
+            android:height="24dp"
+            android:viewportWidth="24"
+            android:viewportHeight="24">
+            <path android:pathData="M0,0 L24,24" android:fillColor="#FFFFFFFF" />
+        </vector>
+    </aapt:attr>
+</animated-vector>"##;
+        std::fs::write(&drawable_src, avd_xml)?;
+
+        let mut ir = ResourceTableIr::default();
+        ir.insert_entry(
+            "drawable",
+            "avd_test",
+            ResourceConfig::default(),
+            ResourceValueIr::FileRef {
+                relative_path: "res/drawable/avd_test.xml".to_string(),
+                is_proto_xml: true,
+            },
+        );
+        ir.insert_entry(
+            "drawable",
+            "$avd_test__0",
+            ResourceConfig::default(),
+            ResourceValueIr::FileRef {
+                relative_path: "res/drawable/$avd_test__0.xml".to_string(),
+                is_proto_xml: true,
+            },
+        );
+
+        let mut symbols = ResourceSymbols {
+            table_ir: Some(ir),
+            ..Default::default()
+        };
+        symbols.add_symbol("drawable", "avd_test", 0x7f02_0000);
+        symbols.add_symbol("drawable", "$avd_test__0", 0x7f02_0001);
+
+        let manifest = AndroidXmlManifestDescriptor {
+            package: Some("com.example.aapt".to_string()),
+            application: AndroidApplicationDescriptor {
+                label: Some("AaptTest".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let signing = ApkSigningOptions {
+            min_sdk: 24,
+            scheme: AndroidSigningScheme::Auto,
+            ..Default::default()
+        };
+        let res_inputs = [AndroidResourceInput {
+            archive_rel_path: "res/drawable/avd_test.xml".to_string(),
+            source_path: &drawable_src,
+            package_name: Some("com.example.aapt"),
+        }];
+
+        // 1. APK assembly
+        let apk_path = tmp.path().join("aapt_test.apk");
+        assemble_android_package_full(&AndroidFullPackageSpec {
+            format: AndroidOutputFormat::Apk,
+            manifest: &manifest,
+            dex_inputs: &[],
+            native_libraries: &[],
+            resource_inputs: &res_inputs,
+            assets_dirs: &[],
+            resource_symbols: Some(&symbols),
+            resource_tree_ir: None,
+            android_jar: None,
+            framework_table: None,
+            icon_path: None,
+            icon_cache_dir: None,
+            theme: None,
+            signing_options: &signing,
+            output_path: &apk_path,
+        })?;
+        {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&apk_path)?)?;
+            let names: Vec<String> = (0..zip.len())
+                .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
+                .collect();
+            assert!(
+                names.contains(&"res/drawable/avd_test.xml".to_string()),
+                "APK missing primary drawable: {names:?}"
+            );
+            assert!(
+                names.contains(&"res/drawable/$avd_test__0.xml".to_string()),
+                "APK missing synthetic sibling under res/drawable/: {names:?}"
+            );
+            assert!(
+                !names.contains(&"$avd_test__0".to_string()),
+                "APK must not contain root-level $avd_test__0 entry: {names:?}"
+            );
+            let mut arsc_bytes = Vec::new();
+            zip.by_name("resources.arsc")?
+                .read_to_end(&mut arsc_bytes)?;
+            let arsc_str = String::from_utf8_lossy(&arsc_bytes);
+            assert!(
+                arsc_str.contains("res/drawable/$avd_test__0.xml"),
+                "resources.arsc must reference res/drawable/$avd_test__0.xml"
+            );
+        }
+
+        // 2. AAB assembly
+        let aab_path = tmp.path().join("aapt_test.aab");
+        assemble_android_package_full(&AndroidFullPackageSpec {
+            format: AndroidOutputFormat::Aab,
+            manifest: &manifest,
+            dex_inputs: &[],
+            native_libraries: &[],
+            resource_inputs: &res_inputs,
+            assets_dirs: &[],
+            resource_symbols: Some(&symbols),
+            resource_tree_ir: None,
+            android_jar: None,
+            framework_table: None,
+            icon_path: None,
+            icon_cache_dir: None,
+            theme: None,
+            signing_options: &signing,
+            output_path: &aab_path,
+        })?;
+        {
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&aab_path)?)?;
+            let names: Vec<String> = (0..zip.len())
+                .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
+                .collect();
+            assert!(
+                names.contains(&"base/res/drawable/avd_test.xml".to_string()),
+                "AAB missing primary drawable: {names:?}"
+            );
+            assert!(
+                names.contains(&"base/res/drawable/$avd_test__0.xml".to_string()),
+                "AAB missing synthetic sibling under base/res/drawable/: {names:?}"
+            );
+            assert!(
+                !names
+                    .iter()
+                    .any(|n| n == "$avd_test__0" || n == "base/$avd_test__0"),
+                "AAB must not contain bare $avd_test__0 entry: {names:?}"
+            );
+            let mut pb_bytes = Vec::new();
+            zip.by_name("base/resources.pb")?
+                .read_to_end(&mut pb_bytes)?;
+            let pb_str = String::from_utf8_lossy(&pb_bytes);
+            assert!(
+                pb_str.contains("res/drawable/$avd_test__0.xml"),
+                "base/resources.pb must reference res/drawable/$avd_test__0.xml"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_asset_dir_internal_symlink_succeeds_and_escaping_symlink_fails() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let outside_secret = tmp.path().join("secret.txt");
+        std::fs::write(&outside_secret, b"top-secret")?;
+
+        let manifest = AndroidXmlManifestDescriptor {
+            package: Some("com.example.symlinks".to_string()),
+            ..Default::default()
+        };
+        let signing = ApkSigningOptions {
+            min_sdk: 24,
+            scheme: AndroidSigningScheme::Auto,
+            ..Default::default()
+        };
+
+        // 1. Valid internal symlink succeeds for both APK and AAB.
+        let safe_assets = tmp.path().join("safe_assets");
+        std::fs::create_dir_all(&safe_assets)?;
+        std::fs::write(safe_assets.join("real.txt"), b"hello")?;
+        std::os::unix::fs::symlink(Path::new("real.txt"), safe_assets.join("alias.txt"))?;
+
+        for (fmt, fname, expected_entry) in [
+            (AndroidOutputFormat::Apk, "safe.apk", "assets/alias.txt"),
+            (
+                AndroidOutputFormat::Aab,
+                "safe.aab",
+                "base/assets/alias.txt",
+            ),
+        ] {
+            let out = tmp.path().join(fname);
+            assemble_android_package_full(&AndroidFullPackageSpec {
+                format: fmt,
+                manifest: &manifest,
+                dex_inputs: &[],
+                native_libraries: &[],
+                resource_inputs: &[],
+                assets_dirs: &[safe_assets.as_path()],
+                resource_symbols: None,
+                resource_tree_ir: None,
+                android_jar: None,
+                framework_table: None,
+                icon_path: None,
+                icon_cache_dir: None,
+                theme: None,
+                signing_options: &signing,
+                output_path: &out,
+            })?;
+            let mut zip = zip::ZipArchive::new(std::fs::File::open(&out)?)?;
+            let mut content = String::new();
+            zip.by_name(expected_entry)?.read_to_string(&mut content)?;
+            assert_eq!(content, "hello");
+        }
+
+        // 2. Escaping `..` symlink fails closed for both APK and AAB.
+        let evil_assets = tmp.path().join("evil_assets");
+        std::fs::create_dir_all(&evil_assets)?;
+        std::os::unix::fs::symlink(Path::new("../secret.txt"), evil_assets.join("leak.txt"))?;
+
+        for (fmt, fname) in [
+            (AndroidOutputFormat::Apk, "evil.apk"),
+            (AndroidOutputFormat::Aab, "evil.aab"),
+        ] {
+            let out = tmp.path().join(fname);
+            let err = assemble_android_package_full(&AndroidFullPackageSpec {
+                format: fmt,
+                manifest: &manifest,
+                dex_inputs: &[],
+                native_libraries: &[],
+                resource_inputs: &[],
+                assets_dirs: &[evil_assets.as_path()],
+                resource_symbols: None,
+                resource_tree_ir: None,
+                android_jar: None,
+                framework_table: None,
+                icon_path: None,
+                icon_cache_dir: None,
+                theme: None,
+                signing_options: &signing,
+                output_path: &out,
+            })
+            .expect_err("escaping symlink in assets dir must fail closed");
+            assert!(
+                err.to_string().contains("outside root"),
+                "unexpected error for {fmt:?}: {err:#}"
+            );
+        }
+
+        Ok(())
+    }
 }

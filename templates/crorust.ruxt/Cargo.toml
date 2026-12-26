@@ -72,10 +72,13 @@ serde = { version = "1.0", features = ["derive"], optional = true }
 [dev-dependencies]
 egui_kittest = { version = "0.36.2", features = ["snapshot", "wgpu"] }
 
+# Native desktop and iOS dependencies:
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
+env_logger = { version = "0.11", features = ["auto-color", "humantime"] }
+
 # Native desktop dependencies:
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
 eframe = { version = "0.36.2", features = ["inspection"] }
-env_logger = { version = "0.11", features = ["auto-color", "humantime"] }
 mimalloc = "0.1"
 rfd = { version = "0.17", optional = true }
 

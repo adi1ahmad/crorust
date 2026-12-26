@@ -1,4 +1,4 @@
-use crate::apple_notary::cloudkit::fetch_cloudkit_ticket_at;
+use crate::apple_notary::cloudkit::{fetch_cloudkit_ticket_at, fetch_cloudkit_ticket_at_until};
 use crate::apple_notary::jwt::AppleApiKeyConfig;
 use crate::apple_notary::notary::{submit_and_wait_with_options, NotarySubmitOptions};
 use crate::apple_notary::retry::RetryPolicy;
@@ -668,6 +668,51 @@ fn test_mock_s3_omits_empty_security_token_header() -> Result<()> {
     )?;
 
     handle.join().expect("mock S3 server panicked");
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn test_apple09_mock_cloudkit_enforces_overall_deadline_during_not_found_backoff() -> Result<()> {
+    let (base_url, recorded, handle) = spawn_mock_http_server(1, |_idx, req| {
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.target, "/records/lookup");
+        MockResponse::ok_json(
+            serde_json::json!({
+                "records": [{
+                    "serverErrorCode": "NOT_FOUND",
+                    "reason": "Record not yet propagated"
+                }]
+            })
+            .to_string(),
+        )
+    });
+
+    let client = crate::download::http::create_hardened_http_client()?;
+    let url = format!("{base_url}/records/lookup");
+    let cdhash = "0123456789abcdef0123456789abcdef01234567";
+    let start = std::time::Instant::now();
+    let deadline = start + Duration::from_millis(80);
+    let err = fetch_cloudkit_ticket_at_until(
+        &client,
+        &url,
+        cdhash,
+        &[Duration::from_secs(30)],
+        RetryPolicy::fast_for_tests(),
+        Some(deadline),
+    )
+    .expect_err("CloudKit lookup must abort once the shared deadline expires");
+
+    handle.join().expect("mock CloudKit server panicked");
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected timeout error, got: {err:#}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "CloudKit lookup should not sleep past deadline (elapsed {:?})",
+        start.elapsed()
+    );
     assert_eq!(recorded.lock().unwrap().len(), 1);
     Ok(())
 }

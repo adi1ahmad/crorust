@@ -27,8 +27,8 @@ flowchart TB
     end
 
     subgraph Assembly["APK Assembly & Cryptography"]
-        Zip["crates/crorust-android/src/package/container.rs<br/><i>Aligned ZIP stream (ZIP64 guard)</i>"]
-        Sig["authenticity.rs<br/><i>APK Sig v2 / v3 / v3.1 + Key Rotation</i>"]
+        Zip["package/container.rs & apk_container.rs<br/><i>Aligned ZIP stream (ZIP64 guard)</i>"]
+        Sig["package/authenticity/mod.rs<br/><i>APK Sig v2 / v3 / v3.1 + Key Rotation</i>"]
     end
 
     XML & AAR --> Merge --> AXML
@@ -83,9 +83,9 @@ The Android dynamic linker loads uncompressed native libraries (`.so`) directly 
 - **4096 bytes (4KB)**: ARMv7 and legacy 64-bit Android kernels.
 - **16384 bytes (16KB)**: Android 15+ kernels with 16KB page support. Aligning to 16KB satisfies both 4KB and 16KB page configurations.
 
-`AlignedArchiveSink` calculates the local file header length:
+`crorust_common::AlignedArchiveSink` calculates the local file header length:
 $$\text{Local Header Size} = 30 + \text{Length of Filename} + \text{Length of Extra Field}$$
-It inserts padding bytes into the ZIP local header extra field (`0xd935` Android alignment tag) to guarantee zero-copy memory mapping.
+It configures `SimpleFileOptions::with_alignment(align)` to pad the ZIP local header extra field so uncompressed `.so` payloads start on exact page boundaries for zero-copy memory mapping.
 
 ---
 
@@ -117,3 +117,13 @@ Schemes v2 (`0x7109871a`), v3 (`0xf05368c0`), and v3.1 (`0x1b93ad61`, `POR_ATTR_
 
 ### Merkle Tree Hashing with Rayon
 To minimize signing latency on multi-gigabyte games or media applications, `crorust-android` splits Section 1, Section 3, and Section 4 into 1MB chunks. Parallel Rayon worker threads compute SHA-256 digests of each chunk concurrently. The leaf hashes are concatenated and hashed into a final root digest, which is signed by the developer's private key.
+
+---
+
+## 5. Module Layout & `R$styleable` Responsibility
+
+- `manifest/`: `manifest_dom.rs` (`AndroidXmlManifestDescriptor`, `visit_dom`, `to_xml_string`), `merger.rs` (`merge_manifests`, `merge_manifest_xml_str`), `axml_encoder.rs`, `typed_values.rs`.
+- `protocol/`: `chunks.rs`, `chunk_stream.rs`, `string_pool.rs` (`StringPoolBuilder`).
+- `resources/`: `ir.rs`, `tree_ir.rs`, `aapt_attr.rs`, `values_parser.rs` (`ResourceTableIr`, `<public>` ID pins, `clean_android_string`), `table_compiler.rs`, `xml_resource_compiler.rs`, `nine_patch.rs`, `config_qualifier.rs`, `symbol_catalog.rs`, `attribute_index.rs`, `framework_ids_gen.rs`. Note: `ResourceTableIr::styleables` collects `<declare-styleable>` metadata without allocating a `0x7f` runtime `TypeId` (matching AOSP `aapt2`), while `R$styleable` Java/bytecode arrays are emitted by `crates/crorust`'s `RClassGenerator`.
+- `package/`: `container.rs`, `apk_container.rs`, `boundary_align.rs`, `jar_sign.rs`, `lineage.rs`, `authenticity/` (`mod.rs`, `merkle.rs`, `v2_v3_codec.rs`, `verify.rs`).
+- `aab/`: `mod.rs`, `proto/` (`mod.rs`, `table_proto.rs`, `wire.rs`, `xml_proto.rs`), `sign.rs`.

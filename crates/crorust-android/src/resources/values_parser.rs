@@ -1,190 +1,23 @@
-use crate::manifest::typed_values::{
-    parse_color_typed, parse_dimension, parse_fraction, CompiledAttrValue,
-};
+use crate::manifest::axml_encoder::MAX_XML_ELEMENT_DEPTH;
+use crate::manifest::typed_values::CompiledAttrValue;
 use crate::resources::config_qualifier::ResourceConfig;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 /// AOSP `ResTable_map` attribute format bitmask constants (`ATTR_TYPE = 0x01000000`).
-pub const ATTR_TYPE_MAP_KEY: u32 = 0x0100_0000;
-pub const ATTR_FORMAT_REFERENCE: u32 = 1 << 0;
-pub const ATTR_FORMAT_STRING: u32 = 1 << 1;
-pub const ATTR_FORMAT_INTEGER: u32 = 1 << 2;
-pub const ATTR_FORMAT_BOOLEAN: u32 = 1 << 3;
-pub const ATTR_FORMAT_COLOR: u32 = 1 << 4;
-pub const ATTR_FORMAT_FLOAT: u32 = 1 << 5;
-pub const ATTR_FORMAT_DIMENSION: u32 = 1 << 6;
-pub const ATTR_FORMAT_FRACTION: u32 = 1 << 7;
-pub const ATTR_FORMAT_ENUM: u32 = 1 << 16;
-pub const ATTR_FORMAT_FLAG: u32 = 1 << 17;
-pub const ATTR_FORMAT_ANY: u32 = 0x0000_FFFF;
-
-/// AOSP `ResTable_map` plural quantity IDs.
-pub const PLURAL_OTHER: u32 = 0x0100_0004;
-pub const PLURAL_ZERO: u32 = 0x0100_0005;
-pub const PLURAL_ONE: u32 = 0x0100_0006;
-pub const PLURAL_TWO: u32 = 0x0100_0007;
-pub const PLURAL_FEW: u32 = 0x0100_0008;
-pub const PLURAL_MANY: u32 = 0x0100_0009;
-
-/// AOSP `Res_MAKEARRAY(idx) = 0x02000000 | (idx & 0xFFFF)`.
-#[inline]
-pub const fn res_make_array(idx: usize) -> u32 {
-    0x0200_0000 | ((idx as u32) & 0xFFFF)
-}
-
-const MAX_MACRO_RECURSION_DEPTH: usize = 16;
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ResourceTableIr {
-    /// `res_type` (e.g. "string", "color", "style", "drawable", "attr") ->
-    /// `entry_name` (exact literal, preserving `$` and `.`) ->
-    /// `ResourceConfig` -> value.
-    pub entries: BTreeMap<String, BTreeMap<String, BTreeMap<ResourceConfig, ResourceValueIr>>>,
-    /// Global `<attr>` format & `<enum>`/`<flag>` integer definitions from Pass 1.
-    pub attrs: BTreeMap<String, AttrDefIr>,
-    /// `<declare-styleable>` definitions keyed by `(package_name, styleable_name)`.
-    pub styleables: BTreeMap<(String, String), Vec<String>>,
-    /// Optional `<public type="..." name="..." id="0x7f..."/>` pins.
-    pub public_pins: BTreeMap<(String, String), u32>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AttrDefIr {
-    pub formats: u32,
-    pub symbols: BTreeMap<String, i32>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum ResourceValueIr {
-    Scalar(CompiledAttrValue),
-    /// Deferred `@...` or `?attr/...` reference resolved once `0x7fTTNNNN` IDs are finalized.
-    DeferredRef {
-        raw: String,
-        is_attr: bool,
-    },
-    FileRef {
-        relative_path: String,
-        is_proto_xml: bool,
-    },
-    /// Complex style bag. `parent == Some("")` explicitly clears implicit dotted inheritance.
-    Style {
-        parent: Option<String>,
-        items: BTreeMap<String, String>,
-    },
-    /// Complex plurals bag keyed by `PLURAL_OTHER..=PLURAL_MANY`.
-    Plurals {
-        items: BTreeMap<u32, String>,
-    },
-    /// Complex array bag emitted with `res_make_array(idx)`.
-    Array {
-        items: Vec<CompiledAttrValue>,
-    },
-    Attr(AttrDefIr),
-}
+pub use super::aapt_attr::*;
+pub use super::ir::*;
 
 impl ResourceTableIr {
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.attrs.is_empty() && self.styleables.is_empty()
-    }
-
-    pub fn insert_entry(
-        &mut self,
-        res_type: impl Into<String>,
-        entry_name: impl Into<String>,
-        config: ResourceConfig,
-        value: ResourceValueIr,
-    ) {
-        self.entries
-            .entry(res_type.into())
-            .or_default()
-            .entry(entry_name.into())
-            .or_default()
-            .insert(config, value);
-    }
-
     /// Parses all `res/values*/**/*.xml` and file resources across a list of `(package_name, res_dir)`
     /// roots in strict overlay precedence order (topological AAR leaves first, direct AARs next,
     /// application `res/` last so later entries win on identical `(type, name, ResourceConfig)`).
     pub fn parse_res_dirs<P: AsRef<Path>>(pkg_res_dirs: &[(String, P)]) -> Result<Self> {
-        let mut xml_inputs: Vec<(String, ResourceConfig, String)> = Vec::new();
-        let mut ir = Self::default();
-
-        for (pkg_name, res_dir_ref) in pkg_res_dirs {
-            let res_dir = res_dir_ref.as_ref();
-            if !res_dir.is_dir() {
-                continue;
-            }
-            let mut subdirs: Vec<_> = std::fs::read_dir(res_dir)
-                .with_context(|| format!("Failed reading res dir `{}`", res_dir.display()))?
-                .filter_map(|e| e.ok())
-                .filter(|e| e.path().is_dir())
-                .collect();
-            subdirs.sort_by_key(|e| e.file_name());
-
-            for subdir_entry in subdirs {
-                let subdir_path = subdir_entry.path();
-                let folder_name = subdir_entry.file_name().to_string_lossy().into_owned();
-                let (res_type, qualifier) = match folder_name.split_once('-') {
-                    Some((t, q)) => (t.to_string(), q.to_string()),
-                    None => (folder_name.clone(), String::new()),
-                };
-
-                let config = match ResourceConfig::parse_qualifier(&qualifier) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        tracing::debug!(
-                            "Skipping unsupported qualifier `{qualifier}` in `{}`: {e}",
-                            subdir_path.display()
-                        );
-                        continue;
-                    }
-                };
-
-                let mut files: Vec<_> = std::fs::read_dir(&subdir_path)
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|e| e.ok())
-                    .filter(|e| e.path().is_file())
-                    .collect();
-                files.sort_by_key(|e| e.file_name());
-
-                if res_type == "values" {
-                    for file_entry in files {
-                        let path = file_entry.path();
-                        if path.extension().is_some_and(|ext| ext == "xml") {
-                            let content = std::fs::read_to_string(&path).with_context(|| {
-                                format!("Failed reading values XML `{}`", path.display())
-                            })?;
-                            xml_inputs.push((pkg_name.clone(), config.clone(), content));
-                        }
-                    }
-                } else {
-                    for file_entry in files {
-                        let file_name = file_entry.file_name().to_string_lossy().into_owned();
-                        let base_name = strip_android_resource_extension(&file_name);
-                        let rel_path = format!("res/{folder_name}/{file_name}");
-                        let is_proto_xml = res_type != "raw" && file_name.ends_with(".xml");
-                        ir.insert_entry(
-                            res_type.clone(),
-                            base_name,
-                            config.clone(),
-                            ResourceValueIr::FileRef {
-                                relative_path: rel_path,
-                                is_proto_xml,
-                            },
-                        );
-                    }
-                }
-            }
-        }
-
-        ir.parse_values_xml_batch(&xml_inputs)?;
-        Ok(ir)
+        crate::resources::tree_ir::ResourceTreeIr::collect_pkg_res_dirs(pkg_res_dirs)?
+            .to_resource_table_ir()
     }
 
     /// Two-pass parser for a batch of `(package_name, ResourceConfig, xml_content)` inputs.
@@ -231,30 +64,36 @@ impl ResourceTableIr {
         let mut in_macro: Option<(String, String)> = None;
         let mut in_styleable: Option<(String, Vec<String>)> = None;
         let mut active_attr: Option<(String, AttrDefIr)> = None;
+        let mut elem_depth: usize = 0;
 
         loop {
             match reader.read_event_into(&mut buf)? {
                 Event::Start(ref e) => {
+                    anyhow::ensure!(
+                        elem_depth < MAX_XML_ELEMENT_DEPTH,
+                        "Values XML element nesting depth exceeded limit ({MAX_XML_ELEMENT_DEPTH})"
+                    );
+                    elem_depth += 1;
                     let raw_name = e.name();
                     let tag = local_tag_name(raw_name.as_ref());
                     match tag {
                         "macro" => {
-                            if let Some(name) = get_attr(e, "name") {
+                            if let Some(name) = get_attr(e, "name")? {
                                 in_macro = Some((name, String::new()));
                             }
                         }
                         "declare-styleable" => {
-                            if let Some(name) = get_attr(e, "name") {
+                            if let Some(name) = get_attr(e, "name")? {
                                 in_styleable = Some((name, Vec::new()));
                             }
                         }
                         "attr" => {
-                            if let Some(name) = get_attr(e, "name") {
+                            if let Some(name) = get_attr(e, "name")? {
                                 if let Some((_, ref mut members)) = in_styleable {
                                     members.push(name.clone());
                                 }
                                 if !name.starts_with("android:") {
-                                    let fmt = parse_attr_format(get_attr(e, "format").as_deref());
+                                    let fmt = parse_attr_format(get_attr(e, "format")?.as_deref());
                                     active_attr = Some((
                                         name,
                                         AttrDefIr {
@@ -273,36 +112,48 @@ impl ResourceTableIr {
                                     def.formats |= ATTR_FORMAT_FLAG;
                                 }
                                 if let (Some(sym_name), Some(val_str)) =
-                                    (get_attr(e, "name"), get_attr(e, "value"))
+                                    (get_attr(e, "name")?, get_attr(e, "value")?)
                                 {
                                     if let Some(v) = parse_int_or_hex(&val_str) {
-                                        def.symbols.insert(sym_name, v);
+                                        def.symbols.insert(sym_name.clone(), v);
+                                        self.insert_entry(
+                                            "id",
+                                            sym_name,
+                                            ResourceConfig::default(),
+                                            ResourceValueIr::Scalar(CompiledAttrValue::IntBoolean(
+                                                false,
+                                            )),
+                                        );
                                     }
                                 }
                             }
                         }
                         "public" => {
-                            self.record_public_pin(e);
+                            self.record_public_pin(e)?;
                         }
                         _ => {}
                     }
                 }
                 Event::Empty(ref e) => {
+                    anyhow::ensure!(
+                        elem_depth < MAX_XML_ELEMENT_DEPTH,
+                        "Values XML element nesting depth exceeded limit ({MAX_XML_ELEMENT_DEPTH})"
+                    );
                     let raw_name = e.name();
                     let tag = local_tag_name(raw_name.as_ref());
                     match tag {
                         "macro" => {
-                            if let Some(name) = get_attr(e, "name") {
+                            if let Some(name) = get_attr(e, "name")? {
                                 macros.insert(name, String::new());
                             }
                         }
                         "attr" => {
-                            if let Some(name) = get_attr(e, "name") {
+                            if let Some(name) = get_attr(e, "name")? {
                                 if let Some((_, ref mut members)) = in_styleable {
                                     members.push(name.clone());
                                 }
                                 if !name.starts_with("android:") {
-                                    let fmt = parse_attr_format(get_attr(e, "format").as_deref());
+                                    let fmt = parse_attr_format(get_attr(e, "format")?.as_deref());
                                     self.merge_attr_def(
                                         name,
                                         AttrDefIr {
@@ -321,23 +172,31 @@ impl ResourceTableIr {
                                     def.formats |= ATTR_FORMAT_FLAG;
                                 }
                                 if let (Some(sym_name), Some(val_str)) =
-                                    (get_attr(e, "name"), get_attr(e, "value"))
+                                    (get_attr(e, "name")?, get_attr(e, "value")?)
                                 {
                                     if let Some(v) = parse_int_or_hex(&val_str) {
-                                        def.symbols.insert(sym_name, v);
+                                        def.symbols.insert(sym_name.clone(), v);
+                                        self.insert_entry(
+                                            "id",
+                                            sym_name,
+                                            ResourceConfig::default(),
+                                            ResourceValueIr::Scalar(CompiledAttrValue::IntBoolean(
+                                                false,
+                                            )),
+                                        );
                                     }
                                 }
                             }
                         }
                         "declare-styleable" => {
-                            if let Some(name) = get_attr(e, "name") {
+                            if let Some(name) = get_attr(e, "name")? {
                                 self.styleables
                                     .entry((pkg_name.to_string(), name))
                                     .or_default();
                             }
                         }
                         "public" => {
-                            self.record_public_pin(e);
+                            self.record_public_pin(e)?;
                         }
                         "eat-comment" | "skip" => {}
                         _ => {}
@@ -363,6 +222,7 @@ impl ResourceTableIr {
                     }
                 }
                 Event::End(ref e) => {
+                    elem_depth = elem_depth.saturating_sub(1);
                     let raw_name = e.name();
                     let tag = local_tag_name(raw_name.as_ref());
                     match tag {
@@ -417,10 +277,12 @@ impl ResourceTableIr {
         }
     }
 
-    fn record_public_pin(&mut self, e: &BytesStart<'_>) {
-        if let (Some(ty), Some(name), Some(id_str)) =
-            (get_attr(e, "type"), get_attr(e, "name"), get_attr(e, "id"))
-        {
+    fn record_public_pin(&mut self, e: &BytesStart<'_>) -> Result<()> {
+        if let (Some(ty), Some(name), Some(id_str)) = (
+            get_attr(e, "type")?,
+            get_attr(e, "name")?,
+            get_attr(e, "id")?,
+        ) {
             if let Some(hex) = id_str
                 .strip_prefix("0x")
                 .or_else(|| id_str.strip_prefix("0X"))
@@ -432,6 +294,7 @@ impl ResourceTableIr {
                 }
             }
         }
+        Ok(())
     }
 
     fn pass2_compile(
@@ -479,10 +342,16 @@ impl ResourceTableIr {
         }
 
         let mut active: Option<ActiveElem> = None;
+        let mut elem_depth: usize = 0;
 
         loop {
             match reader.read_event_into(&mut buf)? {
                 Event::Start(ref e) => {
+                    anyhow::ensure!(
+                        elem_depth < MAX_XML_ELEMENT_DEPTH,
+                        "Values XML element nesting depth exceeded limit ({MAX_XML_ELEMENT_DEPTH})"
+                    );
+                    elem_depth += 1;
                     let raw_name = e.name();
                     let tag = local_tag_name(raw_name.as_ref());
                     match &mut active {
@@ -493,11 +362,11 @@ impl ResourceTableIr {
                                 active = Some(ActiveElem::Skip { depth: 1 });
                             }
                             "string" | "color" | "dimen" | "bool" | "integer" | "fraction" => {
-                                if let Some(name) = get_attr(e, "name") {
+                                if let Some(name) = get_attr(e, "name")? {
                                     active = Some(ActiveElem::Scalar {
                                         res_type: tag.to_string(),
                                         name,
-                                        format: get_attr(e, "format"),
+                                        format: get_attr(e, "format")?,
                                         text: String::new(),
                                         depth: 1,
                                     });
@@ -506,9 +375,11 @@ impl ResourceTableIr {
                                 }
                             }
                             "item" => {
-                                if let Some(name) = get_attr(e, "name") {
-                                    let res_type = get_attr(e, "type").unwrap_or_else(|| {
-                                        match get_attr(e, "format").as_deref() {
+                                if let Some(name) = get_attr(e, "name")? {
+                                    let explicit_format = get_attr(e, "format")?;
+                                    let res_type = match get_attr(e, "type")? {
+                                        Some(t) => t,
+                                        None => match explicit_format.as_deref() {
                                             Some("float") | Some("dimension") => "dimen".into(),
                                             Some("color") => "color".into(),
                                             Some("boolean") => "bool".into(),
@@ -516,12 +387,12 @@ impl ResourceTableIr {
                                             Some("fraction") => "fraction".into(),
                                             Some("string") => "string".into(),
                                             _ => "id".into(),
-                                        }
-                                    });
+                                        },
+                                    };
                                     active = Some(ActiveElem::Scalar {
                                         res_type,
                                         name,
-                                        format: get_attr(e, "format"),
+                                        format: explicit_format,
                                         text: String::new(),
                                         depth: 1,
                                     });
@@ -530,8 +401,8 @@ impl ResourceTableIr {
                                 }
                             }
                             "style" => {
-                                if let Some(name) = get_attr(e, "name") {
-                                    let parent = get_attr(e, "parent");
+                                if let Some(name) = get_attr(e, "name")? {
+                                    let parent = get_attr(e, "parent")?;
                                     active = Some(ActiveElem::Style {
                                         name,
                                         parent,
@@ -543,7 +414,7 @@ impl ResourceTableIr {
                                 }
                             }
                             "plurals" => {
-                                if let Some(name) = get_attr(e, "name") {
+                                if let Some(name) = get_attr(e, "name")? {
                                     active = Some(ActiveElem::Plurals {
                                         name,
                                         items: BTreeMap::new(),
@@ -555,7 +426,7 @@ impl ResourceTableIr {
                                 }
                             }
                             "string-array" | "integer-array" | "array" => {
-                                if let Some(name) = get_attr(e, "name") {
+                                if let Some(name) = get_attr(e, "name")? {
                                     active = Some(ActiveElem::Array {
                                         res_type: "array".to_string(),
                                         name,
@@ -582,7 +453,7 @@ impl ResourceTableIr {
                         }
                         Some(ActiveElem::Style { current_item, .. }) => {
                             if tag == "item" {
-                                if let Some(attr_name) = get_attr(e, "name") {
+                                if let Some(attr_name) = get_attr(e, "name")? {
                                     *current_item = Some((attr_name, String::new()));
                                 }
                             }
@@ -594,7 +465,7 @@ impl ResourceTableIr {
                         }) => {
                             if *item_depth == 0 && tag == "item" {
                                 if let Some(q) =
-                                    get_attr(e, "quantity").and_then(|s| plural_quantity_id(&s))
+                                    get_attr(e, "quantity")?.and_then(|s| plural_quantity_id(&s))
                                 {
                                     *current_item = Some((q, String::new()));
                                     *item_depth = 1;
@@ -618,14 +489,18 @@ impl ResourceTableIr {
                     }
                 }
                 Event::Empty(ref e) => {
+                    anyhow::ensure!(
+                        elem_depth < MAX_XML_ELEMENT_DEPTH,
+                        "Values XML element nesting depth exceeded limit ({MAX_XML_ELEMENT_DEPTH})"
+                    );
                     let raw_name = e.name();
                     let tag = local_tag_name(raw_name.as_ref());
                     if active.is_none() {
                         match tag {
                             "item" => {
-                                if let Some(name) = get_attr(e, "name") {
+                                if let Some(name) = get_attr(e, "name")? {
                                     let res_type =
-                                        get_attr(e, "type").unwrap_or_else(|| "id".to_string());
+                                        get_attr(e, "type")?.unwrap_or_else(|| "id".to_string());
                                     if res_type == "id" {
                                         self.insert_entry(
                                             "id",
@@ -639,8 +514,8 @@ impl ResourceTableIr {
                                 }
                             }
                             "style" => {
-                                if let Some(name) = get_attr(e, "name") {
-                                    let parent = get_attr(e, "parent");
+                                if let Some(name) = get_attr(e, "name")? {
+                                    let parent = get_attr(e, "parent")?;
                                     self.insert_entry(
                                         "style",
                                         name,
@@ -653,7 +528,7 @@ impl ResourceTableIr {
                                 }
                             }
                             "string" => {
-                                if let Some(name) = get_attr(e, "name") {
+                                if let Some(name) = get_attr(e, "name")? {
                                     self.insert_entry(
                                         "string",
                                         name,
@@ -663,6 +538,30 @@ impl ResourceTableIr {
                                         )),
                                     );
                                 }
+                            }
+                            _ => {}
+                        }
+                    } else if tag == "item" {
+                        match &mut active {
+                            Some(ActiveElem::Style { items, .. }) => {
+                                if let Some(attr_name) = get_attr(e, "name")? {
+                                    items.insert(attr_name, String::new());
+                                }
+                            }
+                            Some(ActiveElem::Plurals { items, .. }) => {
+                                if let Some(q_str) = get_attr(e, "quantity")? {
+                                    if let Some(q_code) = plural_quantity_id(&q_str) {
+                                        items.insert(q_code, String::new());
+                                    }
+                                }
+                            }
+                            Some(ActiveElem::Array {
+                                is_integer,
+                                is_string,
+                                items,
+                                ..
+                            }) => {
+                                items.push(compile_array_item("", *is_integer, *is_string));
                             }
                             _ => {}
                         }
@@ -732,6 +631,7 @@ impl ResourceTableIr {
                     }
                 }
                 Event::End(ref e) => {
+                    elem_depth = elem_depth.saturating_sub(1);
                     let raw_name = e.name();
                     let tag = local_tag_name(raw_name.as_ref());
                     let mut finished = false;
@@ -874,344 +774,15 @@ fn local_tag_name(raw: &str) -> &str {
     raw.rsplit_once(':').map(|(_, l)| l).unwrap_or(raw)
 }
 
-fn get_attr(e: &BytesStart<'_>, name: &str) -> Option<String> {
-    for attr in e.attributes().filter_map(|a| a.ok()) {
+fn get_attr(e: &BytesStart<'_>, name: &str) -> Result<Option<String>> {
+    for attr_res in e.attributes() {
+        let attr = attr_res.context("Malformed XML attribute in values XML")?;
         if attr.key.as_ref() == name {
-            if let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) {
-                return Some(val.into_owned());
-            }
+            let val = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .context("Malformed XML attribute value in values XML")?;
+            return Ok(Some(val.into_owned()));
         }
     }
-    None
-}
-
-pub(crate) fn strip_android_resource_extension(file_name: &str) -> String {
-    for ext in &[".9.png", ".xml", ".png", ".webp", ".jpg", ".jpeg", ".gif"] {
-        if let Some(stem) = file_name.strip_suffix(ext) {
-            return stem.to_string();
-        }
-    }
-    if let Some((stem, _)) = file_name.rsplit_once('.') {
-        stem.to_string()
-    } else {
-        file_name.to_string()
-    }
-}
-
-fn parse_attr_format(fmt: Option<&str>) -> u32 {
-    let Some(fmt) = fmt else {
-        return ATTR_FORMAT_ANY;
-    };
-    let mut mask = 0u32;
-    for part in fmt.split('|') {
-        match part.trim() {
-            "reference" => mask |= ATTR_FORMAT_REFERENCE,
-            "string" => mask |= ATTR_FORMAT_STRING,
-            "integer" => mask |= ATTR_FORMAT_INTEGER,
-            "boolean" => mask |= ATTR_FORMAT_BOOLEAN,
-            "color" => mask |= ATTR_FORMAT_COLOR,
-            "float" => mask |= ATTR_FORMAT_FLOAT,
-            "dimension" => mask |= ATTR_FORMAT_DIMENSION,
-            "fraction" => mask |= ATTR_FORMAT_FRACTION,
-            "enum" => mask |= ATTR_FORMAT_ENUM,
-            "flag" => mask |= ATTR_FORMAT_FLAG,
-            _ => {}
-        }
-    }
-    if mask == 0 {
-        ATTR_FORMAT_ANY
-    } else {
-        mask
-    }
-}
-
-fn parse_int_or_hex(s: &str) -> Option<i32> {
-    let trimmed = s.trim();
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        u32::from_str_radix(hex, 16).ok().map(|v| v as i32)
-    } else {
-        trimmed.parse::<i32>().ok()
-    }
-}
-
-fn plural_quantity_id(q: &str) -> Option<u32> {
-    match q.trim() {
-        "other" => Some(PLURAL_OTHER),
-        "zero" => Some(PLURAL_ZERO),
-        "one" => Some(PLURAL_ONE),
-        "two" => Some(PLURAL_TWO),
-        "few" => Some(PLURAL_FEW),
-        "many" => Some(PLURAL_MANY),
-        _ => None,
-    }
-}
-
-/// Expands `@macro/<name>` references up to `MAX_MACRO_RECURSION_DEPTH` levels.
-pub fn expand_macros(
-    input: &str,
-    macros: &BTreeMap<String, String>,
-    depth: usize,
-) -> Result<String> {
-    let trimmed = input.trim();
-    let Some(macro_name) = trimmed.strip_prefix("@macro/") else {
-        return Ok(input.to_string());
-    };
-    if depth >= MAX_MACRO_RECURSION_DEPTH {
-        bail!(
-            "Macro recursion depth limit ({MAX_MACRO_RECURSION_DEPTH}) exceeded while expanding `@macro/{macro_name}`"
-        );
-    }
-    if let Some(body) = macros.get(macro_name) {
-        expand_macros(body, macros, depth + 1)
-    } else {
-        Ok(input.to_string())
-    }
-}
-
-/// Cleans an Android XML string value: strips whitespace-preserving double quotes,
-/// collapses unquoted whitespace, and unescapes `\n`, `\t`, `\'`, `\"`, `\\`, `\@`, `\?`, `\uXXXX`.
-pub fn clean_android_string(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    let mut in_quotes = false;
-    let mut pending_space = false;
-
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if pending_space && !out.is_empty() {
-                out.push(' ');
-                pending_space = false;
-            }
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('\'') => out.push('\''),
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('@') => out.push('@'),
-                Some('?') => out.push('?'),
-                Some('u') => {
-                    let mut hex = String::with_capacity(4);
-                    for _ in 0..4 {
-                        if let Some(h) = chars.next() {
-                            hex.push(h);
-                        }
-                    }
-                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
-                        }
-                    }
-                }
-                Some(other) => out.push(other),
-                None => {}
-            }
-        } else if c == '"' {
-            if !in_quotes && pending_space && !out.is_empty() {
-                out.push(' ');
-            }
-            pending_space = false;
-            in_quotes = !in_quotes;
-        } else if !in_quotes && c.is_ascii_whitespace() {
-            pending_space = true;
-        } else {
-            if pending_space && !out.is_empty() {
-                out.push(' ');
-                pending_space = false;
-            }
-            out.push(c);
-        }
-    }
-
-    out
-}
-
-fn compile_scalar_ir(
-    res_type: &str,
-    explicit_format: Option<&str>,
-    raw: &str,
-) -> Result<ResourceValueIr> {
-    let trimmed = raw.trim();
-
-    if res_type == "id" {
-        return Ok(ResourceValueIr::Scalar(CompiledAttrValue::IntBoolean(
-            false,
-        )));
-    }
-
-    if trimmed == "@null" {
-        return Ok(ResourceValueIr::Scalar(CompiledAttrValue::NullUndefined));
-    }
-    if trimmed == "@empty" {
-        return Ok(ResourceValueIr::Scalar(CompiledAttrValue::NullEmpty));
-    }
-
-    // Check unescaped `@...` or `?attr/...` references
-    if trimmed.starts_with('@') && !raw.trim_start().starts_with("\\@") {
-        return Ok(ResourceValueIr::DeferredRef {
-            raw: trimmed.to_string(),
-            is_attr: false,
-        });
-    }
-    if trimmed.starts_with('?') && !raw.trim_start().starts_with("\\?") {
-        return Ok(ResourceValueIr::DeferredRef {
-            raw: trimmed.to_string(),
-            is_attr: true,
-        });
-    }
-
-    if explicit_format == Some("float") {
-        if let Ok(f) = trimmed.parse::<f32>() {
-            return Ok(ResourceValueIr::Scalar(CompiledAttrValue::Float(f)));
-        }
-    }
-
-    match res_type {
-        "string" => Ok(ResourceValueIr::Scalar(CompiledAttrValue::String(
-            clean_android_string(raw),
-        ))),
-        "color" => {
-            if let Some(c) = parse_color_typed(trimmed) {
-                Ok(ResourceValueIr::Scalar(c))
-            } else {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::String(
-                    trimmed.to_string(),
-                )))
-            }
-        }
-        "dimen" => {
-            if let Some(d) = parse_dimension(trimmed) {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::Dimension(d)))
-            } else if let Some(f) = parse_fraction(trimmed) {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::Fraction(f)))
-            } else if let Ok(f) = trimmed.parse::<f32>() {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::Float(f)))
-            } else {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::String(
-                    trimmed.to_string(),
-                )))
-            }
-        }
-        "bool" => Ok(ResourceValueIr::Scalar(CompiledAttrValue::IntBoolean(
-            trimmed.eq_ignore_ascii_case("true"),
-        ))),
-        "integer" => {
-            if let Some(hex) = trimmed
-                .strip_prefix("0x")
-                .or_else(|| trimmed.strip_prefix("0X"))
-                .and_then(|h| u32::from_str_radix(h, 16).ok())
-            {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::IntHex(hex)))
-            } else if let Ok(n) = trimmed.parse::<i32>() {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::IntDec(n)))
-            } else {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::IntDec(0)))
-            }
-        }
-        "fraction" => {
-            if let Some(f) = parse_fraction(trimmed) {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::Fraction(f)))
-            } else {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::String(
-                    trimmed.to_string(),
-                )))
-            }
-        }
-        _ => {
-            if let Some(c) = parse_color_typed(trimmed) {
-                Ok(ResourceValueIr::Scalar(c))
-            } else if let Some(d) = parse_dimension(trimmed) {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::Dimension(d)))
-            } else if let Some(f) = parse_fraction(trimmed) {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::Fraction(f)))
-            } else if trimmed == "true" {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::IntBoolean(true)))
-            } else if trimmed == "false" {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::IntBoolean(
-                    false,
-                )))
-            } else if let Ok(n) = trimmed.parse::<i32>() {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::IntDec(n)))
-            } else if trimmed.contains('.') {
-                if let Ok(f) = trimmed.parse::<f32>() {
-                    return Ok(ResourceValueIr::Scalar(CompiledAttrValue::Float(f)));
-                }
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::String(
-                    clean_android_string(raw),
-                )))
-            } else {
-                Ok(ResourceValueIr::Scalar(CompiledAttrValue::String(
-                    clean_android_string(raw),
-                )))
-            }
-        }
-    }
-}
-
-fn compile_array_item(raw: &str, is_integer: bool, is_string: bool) -> CompiledAttrValue {
-    let trimmed = raw.trim();
-    if trimmed == "@null" {
-        return CompiledAttrValue::NullUndefined;
-    }
-    if trimmed == "@empty" {
-        return CompiledAttrValue::NullEmpty;
-    }
-    if is_integer {
-        if let Some(v) = parse_int_or_hex(trimmed) {
-            return CompiledAttrValue::IntDec(v);
-        }
-    }
-    if is_string {
-        if (trimmed.starts_with('@') || trimmed.starts_with('?'))
-            && !raw.trim_start().starts_with('\\')
-        {
-            return CompiledAttrValue::String(trimmed.to_string());
-        }
-        return CompiledAttrValue::String(clean_android_string(raw));
-    }
-    // Generic `<array>`: compile colors, dimensions, fractions, booleans, ints, floats;
-    // keep `@...` / `?attr/...` as String so ARSC/AAB compilers resolve them to Reference/Attribute!
-    if (trimmed.starts_with('@') || trimmed.starts_with('?')) && !raw.trim_start().starts_with('\\')
-    {
-        return CompiledAttrValue::String(trimmed.to_string());
-    }
-    if let Some(c) = parse_color_typed(trimmed) {
-        return c;
-    }
-    if let Some(d) = parse_dimension(trimmed) {
-        return CompiledAttrValue::Dimension(d);
-    }
-    if let Some(f) = parse_fraction(trimmed) {
-        return CompiledAttrValue::Fraction(f);
-    }
-    if trimmed == "true" {
-        return CompiledAttrValue::IntBoolean(true);
-    }
-    if trimmed == "false" {
-        return CompiledAttrValue::IntBoolean(false);
-    }
-    if let Some(v) = parse_int_or_hex(trimmed) {
-        return CompiledAttrValue::IntDec(v);
-    }
-    if trimmed.contains('.') {
-        if let Ok(f) = trimmed.parse::<f32>() {
-            return CompiledAttrValue::Float(f);
-        }
-    }
-    CompiledAttrValue::String(clean_android_string(raw))
-}
-
-/// Resolves a style parent name (explicit `parent="..."` or implicit dotted prefix `Foo.Bar` -> `Foo`).
-/// Returns `None` when `parent` is explicitly `""` or when no parent applies.
-pub fn effective_style_parent(style_name: &str, explicit_parent: Option<&str>) -> Option<String> {
-    match explicit_parent {
-        Some("") => None,
-        Some(p) => Some(p.to_string()),
-        None => style_name
-            .rsplit_once('.')
-            .map(|(prefix, _)| prefix.to_string()),
-    }
+    Ok(None)
 }

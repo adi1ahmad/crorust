@@ -369,7 +369,7 @@ fn test_chunk_depth_exceeds_32_returns_err() {
     let mut cur = Cursor::new(&buf);
     let err = AndroidChunk::parse(&mut cur).unwrap_err();
     assert!(
-        err.to_string().contains("max depth"),
+        err.to_string().contains("nesting depth") || err.to_string().contains("max depth"),
         "unexpected error: {err}"
     );
 }
@@ -877,4 +877,49 @@ fn test_aapt_attr_inline_splitting_and_layout_axml_proto_compilation() {
     let layout_proto =
         compile_xml_resource_for_aab(layout_xml.as_bytes(), &table, Some(&symbols)).unwrap();
     assert!(String::from_utf8_lossy(&layout_proto).contains("LinearLayout"));
+}
+
+#[test]
+fn test_parse_budget_scales_for_large_framework_arsc_and_bounds_small_inputs() {
+    assert_eq!(AndroidChunk::parse_budget_bytes_for_len(1024), 64 * 1024);
+    assert_eq!(
+        AndroidChunk::parse_budget_bytes_for_len(1024 * 1024),
+        16 * 1024 * 1024
+    );
+    assert_eq!(
+        AndroidChunk::parse_budget_bytes_for_len(17_156_616),
+        256 * 1024 * 1024
+    );
+    assert_eq!(
+        AndroidChunk::parse_budget_bytes_for_len(64 * 1024 * 1024),
+        256 * 1024 * 1024
+    );
+    assert_eq!(
+        AndroidChunk::parse_budget_bytes_for_len(u64::MAX),
+        256 * 1024 * 1024
+    );
+}
+
+#[test]
+fn test_sparse_table_type_cumulative_budget_still_blocks_small_amplification_bomb() {
+    // Build a minimal TableType chunk with FLAG_SPARSE, entry_count=1, idx=4000.
+    // It stays below the per-chunk max_allowed_slots (4096) guard, yet expands to
+    // 4001 * size_of::<Option<ResourceTableEntry>>() (> 64 KiB budget for this tiny stream).
+    let mut table_type = Vec::with_capacity(24);
+    table_type.extend_from_slice(&0x0201u16.to_le_bytes()); // TableType
+    table_type.extend_from_slice(&20u16.to_le_bytes()); // header_size
+    table_type.extend_from_slice(&24u32.to_le_bytes()); // chunk_size
+    table_type.push(1); // id
+    table_type.push(0x01); // flags = FLAG_SPARSE
+    table_type.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    table_type.extend_from_slice(&1u32.to_le_bytes()); // entry_count = 1
+    table_type.extend_from_slice(&24u32.to_le_bytes()); // entries_start
+    table_type.extend_from_slice(&4000u16.to_le_bytes()); // sparse idx
+    table_type.extend_from_slice(&0u16.to_le_bytes()); // sparse off_word
+
+    let err = AndroidChunk::parse(&mut Cursor::new(&table_type)).unwrap_err();
+    assert!(
+        err.to_string().contains("parse memory budget"),
+        "expected parse memory budget error, got: {err}"
+    );
 }

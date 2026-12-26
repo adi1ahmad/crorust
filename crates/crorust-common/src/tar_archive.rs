@@ -1,11 +1,11 @@
 use crate::boundary_archive::{
-    ensure_no_symlink_ancestors, validate_contained_symlink_target,
-    verify_extracted_symlinks_contained, ArchiveExtractionLimits, ArchiveSecurityError,
+    ensure_no_symlink_ancestors, materialize_deferred_symlinks, ArchiveExtractionLimits,
+    ArchiveSecurityError, ExtractionLimitTracker,
 };
 use crate::path::is_path_contained;
 use anyhow::{Context, Result};
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use tar::Archive;
 
 /// Controls platform-specific filtering and link handling during TAR extraction.
@@ -30,26 +30,8 @@ impl ExtractionPolicy {
 
 /// Validates that a TAR entry path is strictly relative with no `..`, root, or prefix components.
 pub fn validate_safe_relative_tar_path(path: &Path) -> Result<PathBuf> {
-    let mut clean = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Normal(seg) => clean.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                    "TAR entry '{}' escapes destination root",
-                    path.display()
-                ))));
-            }
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-            "TAR entry '{}' resolves to empty path",
-            path.display()
-        ))));
-    }
-    Ok(clean)
+    crorust_path_policy::validate_safe_relative_tar_path(path)
+        .map_err(|err| anyhow::Error::new(ArchiveSecurityError::from(err)))
 }
 
 /// Streams regular files from a TAR reader with strict traversal, entry-type, entry-count,
@@ -68,21 +50,22 @@ where
         .saturating_mul(2)
         .max(16 * 1024 * 1024);
     let mut archive = Archive::new(reader.take(stream_cap));
-    let mut entry_count: usize = 0;
-    let mut total_bytes: u64 = 0;
+    let mut tracker = ExtractionLimitTracker::new(limits);
 
     for entry_res in archive.entries().context("Failed reading TAR entries")? {
         let entry = entry_res.context("Failed parsing TAR entry header")?;
-        entry_count += 1;
-        if entry_count > limits.max_entries {
-            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                "TAR archive exceeds safety limit of {} entries",
-                limits.max_entries
-            ))));
-        }
+        tracker.record_entry("TAR archive")?;
 
         let etype = entry.header().entry_type();
-        if etype.is_dir() {
+        if etype.is_dir()
+            || matches!(
+                etype,
+                tar::EntryType::XGlobalHeader
+                    | tar::EntryType::XHeader
+                    | tar::EntryType::GNULongName
+                    | tar::EntryType::GNULongLink
+            )
+        {
             continue;
         }
         if !etype.is_file() {
@@ -105,8 +88,7 @@ where
             .filter(|&m| (m & 0o0777) != 0)
             .unwrap_or(0o644);
 
-        let remaining = limits.max_total_bytes.saturating_sub(total_bytes);
-        let cap = limits.max_entry_bytes.min(remaining);
+        let cap = tracker.remaining_entry_cap("TAR archive")?;
         let mut buf = Vec::new();
         let mut limited = entry.take(cap.saturating_add(1));
         limited
@@ -120,7 +102,7 @@ where
                 cap
             ))));
         }
-        total_bytes = total_bytes.saturating_add(buf.len() as u64);
+        tracker.record_bytes(buf.len() as u64, "TAR archive")?;
         on_file(&clean_rel, buf, mode)?;
     }
 
@@ -178,44 +160,6 @@ pub fn unpack_tar_reader_with_limits<R: Read>(
     unpack_tar_archive_with_limits(&mut archive, staging_dir, strip, policy, limits)
 }
 
-/// Sums regular file sizes under `path`, stopping early with `ArchiveSecurityError` if the
-/// accumulated size exceeds `remaining_budget`.
-fn measure_copy_bytes_within_budget(path: &Path, remaining_budget: u64) -> Result<u64> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_file() {
-        let len = meta.len();
-        if len > remaining_budget {
-            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                "TAR link copy fallback for '{}' ({len} bytes) exceeds remaining byte budget ({remaining_budget} bytes)",
-                path.display()
-            ))));
-        }
-        return Ok(len);
-    }
-    if meta.file_type().is_dir() {
-        let mut total: u64 = 0;
-        for entry in walkdir::WalkDir::new(path).follow_links(false) {
-            let entry = entry?;
-            if entry.file_type().is_file() {
-                let len = entry.metadata()?.len();
-                total = total.checked_add(len).ok_or_else(|| {
-                    anyhow::Error::new(ArchiveSecurityError(
-                        "TAR link copy fallback byte count overflow".into(),
-                    ))
-                })?;
-                if total > remaining_budget {
-                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                        "TAR directory link copy fallback for '{}' exceeds remaining byte budget ({remaining_budget} bytes)",
-                        path.display()
-                    ))));
-                }
-            }
-        }
-        return Ok(total);
-    }
-    Ok(0)
-}
-
 /// Unpacks a TAR archive into `staging_dir` under explicit `policy` and `limits`, enforcing
 /// traversal containment, symlink ancestor verification, entry/byte caps, and deferred link
 /// validation.
@@ -243,17 +187,10 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
     let skip_colons = policy.skip_colons_on_windows && cfg!(target_os = "windows");
     let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut deferred_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut entry_count: usize = 0;
-    let mut total_extracted: u64 = 0;
+    let mut tracker = ExtractionLimitTracker::new(limits);
 
     for entry in archive.entries()? {
-        entry_count += 1;
-        if entry_count > limits.max_entries {
-            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                "TAR archive entry count exceeded limit {}",
-                limits.max_entries
-            ))));
-        }
+        tracker.record_entry("TAR archive")?;
 
         let mut entry = entry?;
         let entry_type = entry.header().entry_type();
@@ -287,20 +224,17 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                 }
             }
         }
-        let mut stripped_path = PathBuf::new();
-        for comp in path.components().skip(strip) {
-            match comp {
-                Component::Normal(seg) => stripped_path.push(seg),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                        "unsafe TAR entry path `{}` after stripping {} component(s)",
-                        path.display(),
-                        strip
-                    ))));
-                }
+        let clean_path = match crorust_path_policy::validate_safe_relative_tar_path(&path) {
+            Ok(clean) => clean,
+            Err(crorust_path_policy::PathPolicyError::EmptyPath { .. }) if entry_type.is_dir() => {
+                // Benign top-level "." directory entry emitted by `tar -cf archive.tar .`
+                continue;
             }
-        }
+            Err(err) => {
+                return Err(anyhow::Error::new(ArchiveSecurityError::from(err)));
+            }
+        };
+        let stripped_path: PathBuf = clean_path.components().skip(strip).collect();
         if stripped_path.as_os_str().is_empty() {
             continue;
         }
@@ -342,20 +276,11 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
             if let Some(target) = entry.link_name()? {
                 deferred_hardlinks.push((out_path, target.into_owned()));
             }
-        } else {
-            let remaining_total = limits
-                .max_total_bytes
-                .checked_sub(total_extracted)
-                .ok_or_else(|| {
-                    anyhow::Error::new(ArchiveSecurityError(format!(
-                        "TAR archive total extracted bytes exceeded limit {}",
-                        limits.max_total_bytes
-                    )))
-                })?;
-            let effective_cap = limits.max_entry_bytes.min(remaining_total);
+        } else if entry_type.is_file() {
+            let effective_cap = tracker.remaining_entry_cap("TAR archive")?;
 
             let entry_mode = entry.header().mode().ok();
-            let mut out_file = std::fs::File::create(&out_path).with_context(|| {
+            let mut out_file = crate::fs::create_file_nofollow(&out_path).with_context(|| {
                 format!(
                     "Failed creating TAR extracted file `{}`",
                     out_path.display()
@@ -375,7 +300,7 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                     effective_cap
                 ))));
             }
-            total_extracted += copied;
+            tracker.record_bytes(copied, "TAR archive")?;
 
             #[cfg(unix)]
             if let Some(mode) = entry_mode {
@@ -389,23 +314,30 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
             }
             #[cfg(not(unix))]
             let _ = entry_mode;
+        } else if entry_type == tar::EntryType::XGlobalHeader
+            || entry_type == tar::EntryType::XHeader
+            || entry_type == tar::EntryType::GNULongName
+            || entry_type == tar::EntryType::GNULongLink
+        {
+            continue;
+        } else {
+            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                "Rejected unsupported TAR entry type {:?} for '{}'",
+                entry_type,
+                path.display()
+            ))));
         }
     }
 
     for (hardlink_path, target_rel) in deferred_hardlinks {
-        let mut stripped_target = PathBuf::new();
-        for comp in target_rel.components().skip(strip) {
-            match comp {
-                Component::Normal(seg) => stripped_target.push(seg),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                        "unsafe TAR hardlink target `{}` after stripping {} component(s)",
-                        target_rel.display(),
-                        strip
-                    ))));
-                }
-            }
+        let clean_target = validate_safe_relative_tar_path(&target_rel)?;
+        let stripped_target: PathBuf = clean_target.components().skip(strip).collect();
+        if stripped_target.as_os_str().is_empty() {
+            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                "TAR hardlink target `{}` became empty after stripping {} component(s)",
+                target_rel.display(),
+                strip
+            ))));
         }
         let resolved_target = canonical_staging.join(&stripped_target);
         if let Ok(canon_target) = dunce::canonicalize(&resolved_target) {
@@ -420,7 +352,13 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
             ensure_no_symlink_ancestors(&canonical_staging, parent)?;
             std::fs::create_dir_all(parent)?;
         }
-        if hardlink_path.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(&hardlink_path) {
+            if meta.file_type().is_dir() {
+                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                    "TAR hardlink `{}` conflicts with existing directory",
+                    hardlink_path.display()
+                ))));
+            }
             let _ = std::fs::remove_file(&hardlink_path);
         }
         if let Ok(meta) = std::fs::symlink_metadata(&resolved_target) {
@@ -432,19 +370,9 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
             }
             if std::fs::hard_link(&resolved_target, &hardlink_path).is_err() {
                 let src_len = meta.len();
-                let new_total = total_extracted.checked_add(src_len).ok_or_else(|| {
-                    anyhow::Error::new(ArchiveSecurityError(
-                        "TAR hardlink copy total byte overflow".into(),
-                    ))
-                })?;
-                if new_total > limits.max_total_bytes {
-                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                        "TAR archive total extracted bytes exceeded limit {} via hardlink copy",
-                        limits.max_total_bytes
-                    ))));
-                }
+                tracker.check_additional_total_bytes(src_len, "TAR hardlink copy")?;
                 std::fs::copy(&resolved_target, &hardlink_path)?;
-                total_extracted = new_total;
+                tracker.record_bytes(src_len, "TAR hardlink copy")?;
             }
         } else {
             tracing::warn!(
@@ -455,99 +383,16 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
         }
     }
 
-    let mut created_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (symlink_path, target_rel) in deferred_symlinks {
-        if let Ok(existing_meta) = std::fs::symlink_metadata(&symlink_path) {
-            if existing_meta.file_type().is_dir() {
-                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                    "tar symlink '{}' conflicts with existing directory",
-                    symlink_path.display()
-                ))));
-            }
-        }
-
-        let contained_target =
-            validate_contained_symlink_target(&canonical_staging, &symlink_path, &target_rel)?;
-
-        if let Some(parent) = symlink_path.parent() {
-            ensure_no_symlink_ancestors(&canonical_staging, parent)?;
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let native_success = {
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(&target_rel, &symlink_path).is_ok()
-            }
-            #[cfg(windows)]
-            {
-                let normalized_rel = PathBuf::from(
-                    target_rel
-                        .to_string_lossy()
-                        .replace('/', std::path::MAIN_SEPARATOR_STR),
-                );
-                if contained_target.is_dir() {
-                    std::os::windows::fs::symlink_dir(&normalized_rel, &symlink_path).is_ok()
-                } else {
-                    std::os::windows::fs::symlink_file(&normalized_rel, &symlink_path).is_ok()
-                }
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                false
-            }
-        };
-
-        if native_success {
-            created_symlinks.push((target_rel, symlink_path));
-            continue;
-        }
-
-        let normalized_rel = if cfg!(windows) {
-            PathBuf::from(
-                target_rel
-                    .to_string_lossy()
-                    .replace('/', std::path::MAIN_SEPARATOR_STR),
-            )
-        } else {
-            target_rel.clone()
-        };
-
-        let base_parent = symlink_path.parent().unwrap_or(Path::new("."));
-        let resolved_target = if contained_target.exists() {
-            Some(contained_target)
-        } else {
-            crate::fs::case_fold_lookup(base_parent, &normalized_rel).filter(|p| {
-                dunce::canonicalize(p)
-                    .map(|c| is_path_contained(&c, &canonical_staging))
-                    .unwrap_or(false)
-            })
-        };
-
-        if let Some(target) = resolved_target {
-            tracing::debug!(
-                "Symlink unprivileged fallback: copying `{}` to `{}`",
-                target.display(),
-                symlink_path.display()
-            );
-            let remaining = limits.max_total_bytes.saturating_sub(total_extracted);
-            let copy_bytes = measure_copy_bytes_within_budget(&target, remaining)?;
-            if target.is_dir() {
-                crate::symlink::copy_dir_all(&target, &symlink_path)?;
-            } else {
-                std::fs::copy(&target, &symlink_path)?;
-            }
-            total_extracted = total_extracted.saturating_add(copy_bytes);
-        } else {
-            tracing::warn!(
-                "Dangling symlink in archive: `{}` -> `{}` (skipped)",
-                symlink_path.display(),
-                target_rel.display()
-            );
-        }
-    }
-
-    verify_extracted_symlinks_contained(&canonical_staging, &created_symlinks)?;
+    let pending_symlinks: Vec<(PathBuf, PathBuf)> = deferred_symlinks
+        .into_iter()
+        .map(|(link_path, target_rel)| (target_rel, link_path))
+        .collect();
+    materialize_deferred_symlinks(
+        &canonical_staging,
+        &pending_symlinks,
+        &mut tracker,
+        "TAR symlink copy",
+    )?;
 
     Ok(())
 }
@@ -665,6 +510,46 @@ mod stream_budget_tests {
         assert!(
             consumed < PAX_BODY_LEN,
             "stream cap must stop the reader before the full {PAX_BODY_LEN}-byte PAX body is consumed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_f15_for_each_safe_tar_entry_skips_pax_headers() -> Result<()> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            // Emit a PAX global header (`g`) followed by a regular file.
+            let mut pax_hdr = tar::Header::new_ustar();
+            pax_hdr.set_entry_type(tar::EntryType::XGlobalHeader);
+            let pax_body = b"15 comment=hi\n";
+            pax_hdr.set_size(pax_body.len() as u64);
+            pax_hdr.set_mode(0o644);
+            pax_hdr.set_cksum();
+            builder.append_data(&mut pax_hdr, "pax_global_header", &pax_body[..])?;
+
+            let payload = b"hello-pax";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, "src/main.rs", &payload[..])?;
+            builder.finish()?;
+        }
+
+        let mut seen = Vec::new();
+        for_each_safe_tar_entry(
+            std::io::Cursor::new(tar_bytes),
+            ArchiveExtractionLimits::TEMPLATE_ARCHIVE,
+            |rel, bytes, _mode| {
+                seen.push((rel.to_path_buf(), bytes));
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            seen,
+            vec![(PathBuf::from("src/main.rs"), b"hello-pax".to_vec())]
         );
         Ok(())
     }

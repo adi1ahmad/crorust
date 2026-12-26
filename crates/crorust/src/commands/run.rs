@@ -4,18 +4,6 @@ use crate::core::target::{TargetOpt, TargetPlatform};
 use anyhow::{Context, Result};
 use std::path::Path;
 
-pub fn resolve_web_dist_dir(
-    config: &WebPlatformConfig,
-    project_root: &Path,
-    default_platform_dist: &Path,
-) -> std::path::PathBuf {
-    if config.dist.is_some() {
-        crate::packaging::web::resolve_web_dist_dir(config, project_root)
-    } else {
-        default_platform_dist.to_path_buf()
-    }
-}
-
 pub fn build_trunk_serve_args(
     config: &WebPlatformConfig,
     is_release: bool,
@@ -63,7 +51,8 @@ pub fn build_trunk_serve_args(
                 }
             }
         } else {
-            let default_watch_targets = ["src", "index.html", "Cargo.toml", "assets", "static"];
+            let default_watch_targets =
+                ["src", "index.html", "Cargo.toml", "assets", "static", "ui"];
             for target in default_watch_targets {
                 let path = project_root.join(target);
                 if path.exists() {
@@ -165,7 +154,7 @@ pub fn run(env: &SessionExecutionContext, launch_args: &[String]) -> Result<()> 
                 build_trunk_serve_args(web_cfg, is_release, env.project_root_dir(), &dist_dir);
             merge_trunk_args(&mut serve_args, launch_args);
 
-            let mut trunk = std::process::Command::new(trunk_bin);
+            let mut trunk = crorust_common::create_platform_command(&trunk_bin);
             trunk.current_dir(env.project_root_dir());
             trunk.env_remove("RUSTUP_TOOLCHAIN");
             trunk.args(&serve_args);
@@ -280,7 +269,7 @@ mod tests {
 
         let empty_cfg = WebPlatformConfig::default();
         assert_eq!(
-            resolve_web_dist_dir(&empty_cfg, temp_dir.path(), &default_dist),
+            crate::packaging::web::resolve_web_dist_dir(&empty_cfg, temp_dir.path()),
             default_dist
         );
 
@@ -289,7 +278,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            resolve_web_dist_dir(&custom_rel, temp_dir.path(), &default_dist),
+            crate::packaging::web::resolve_web_dist_dir(&custom_rel, temp_dir.path()),
             temp_dir.path().join("custom_dist")
         );
     }

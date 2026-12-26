@@ -1,6 +1,7 @@
+#![forbid(unsafe_code)]
+#![allow(missing_docs)]
+
 use anyhow::Result;
-use clap::Parser;
-use crorust::cli;
 
 fn main() -> Result<()> {
     use tracing_subscriber::{fmt::format::FmtSpan, EnvFilter};
@@ -14,6 +15,5 @@ fn main() -> Result<()> {
     tracing::subscriber::set_global_default(subscriber).ok();
     log_panics::init();
 
-    let args = cli::CliArguments::parse();
-    args.run()
+    crorust::run_cli()
 }

@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cross-Platform Rust Starter Templates — Bevy, Slint, GPUI, Iced, Dioxus, egui | crorust</title>
+  <link rel="canonical" href="https://crorust.com/templates/" />
+  <meta name="description" content="Compare 7 cross-platform Rust starter templates for Android, iOS, macOS, Windows, Linux, and Web: minimal (egui), Bevy 0.20, Slint 1.19, GPUI 0.3.0, Iced 0.14, Dioxus 0.7.10, and showcase." />
+  <meta name="robots" content="index, follow" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://crorust.com/templates/" />
+  <meta property="og:title" content="Cross-Platform Rust Starter Templates — crorust" />
+  <meta property="og:description" content="7 working 6-platform Rust starters wired to one manifest.toml: egui, Bevy, Slint, GPUI, Iced, Dioxus, and showcase." />
+  <meta property="og:image" content="https://crorust.com/assets/og-card.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://crorust.com/assets/og-card.png" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "CollectionPage",
+    "name": "crorust Cross-Platform Rust Starter Templates",
+    "url": "https://crorust.com/templates/",
+    "isPartOf": { "@id": "https://crorust.com/#website" }
+  }
+  </script>
+  <style>
+    body { max-width: 880px; margin: 0 auto; padding: 32px 20px; background: #121214; color: #e6edf3; font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    a { color: #58a6ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, pre { background: #1c1e24; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; }
+    code { padding: 2px 6px; }
+    pre { padding: 14px; overflow-x: auto; border: 1px solid #30363d; }
+    nav { font-size: 14px; margin-bottom: 24px; color: #8b949e; }
+    table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 15px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #30363d; }
+    footer { margin-top: 36px; padding-top: 16px; border-top: 1px solid #30363d; font-size: 14px; color: #8b949e; }
+  </style>
+</head>
+<body>
+  <nav><a href="/">crorust.com</a> · <strong>Templates</strong> · <a href="/existing-project.html">Existing Projects</a> · <a href="/platforms.html">Platforms</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust">GitHub</a></nav>
+  <main>
+    <h1>Cross-Platform Rust Starter Templates</h1>
+    <p>Every template targets <strong>Android, iOS, macOS, Windows, Linux, and Web</strong> from a single Cargo project and <code>manifest.toml</code>. If you switch frameworks later, the <code>crorust</code> CLI commands and packaging config stay the same.</p>
+
+    <h2>30-Second Framework Chooser</h2>
+    <ul>
+      <li><strong>Just want to start fast with stable Rust?</strong> Pick <a href="/templates/minimal.html"><code>minimal</code> (egui 0.36.2)</a> — embedded inside the CLI, zero extra downloads to scaffold.</li>
+      <li><strong>2D/3D game or ECS architecture?</strong> Pick <a href="/templates/bevy.html"><code>bevy</code> (Bevy 0.20)</a>.</li>
+      <li><strong>Declarative UI with native feel and live-reload?</strong> Pick <a href="/templates/slint.html"><code>slint</code> (Slint 1.19)</a>.</li>
+      <li><strong>Zed's code-first GPU UI?</strong> Pick <a href="/templates/gpui.html"><code>gpui</code> (GPUI 0.3.0, nightly)</a>.</li>
+      <li><strong>Elm-architecture Rust GUI?</strong> Pick <a href="/templates/iced.html"><code>iced</code> (Iced 0.14)</a>.</li>
+      <li><strong>HTML/CSS-style reactive UI?</strong> Pick <a href="/templates/dioxus.html"><code>dioxus</code> (Dioxus 0.7.10)</a>.</li>
+      <li><strong>Want the full demo app behind crorust.com?</strong> Pick <a href="/templates/showcase.html"><code>showcase</code> (crorust.ruxt, nightly)</a>.</li>
+    </ul>
+
+    <h2>All 7 Starter Templates</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Template</th>
+          <th>Framework</th>
+          <th>Renderer</th>
+          <th>Toolchain</th>
+          <th>Scaffold Command</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><a href="/templates/minimal.html"><strong>minimal</strong></a> (default)</td>
+          <td>egui / eframe 0.36.2</td>
+          <td>wgpu</td>
+          <td>stable</td>
+          <td><code>crorust template init my_app</code></td>
+        </tr>
+        <tr>
+          <td><a href="/templates/bevy.html"><strong>bevy</strong></a></td>
+          <td>Bevy 0.20</td>
+          <td>wgpu (GameActivity)</td>
+          <td>stable</td>
+          <td><code>crorust template init my_game --template bevy</code></td>
+        </tr>
+        <tr>
+          <td><a href="/templates/slint.html"><strong>slint</strong></a></td>
+          <td>Slint 1.19</td>
+          <td>FemtoVG</td>
+          <td>stable</td>
+          <td><code>crorust template init my_ui --template slint</code></td>
+        </tr>
+        <tr>
+          <td><a href="/templates/gpui.html"><strong>gpui</strong></a></td>
+          <td>Zed GPUI 0.3.0</td>
+          <td>gpui_renderer_wgpu</td>
+          <td>nightly</td>
+          <td><code>crorust template init my_gpui --template gpui</code></td>
+        </tr>
+        <tr>
+          <td><a href="/templates/iced.html"><strong>iced</strong></a></td>
+          <td>Iced 0.14</td>
+          <td>iced_wgpu + winit</td>
+          <td>stable</td>
+          <td><code>crorust template init my_iced --template iced</code></td>
+        </tr>
+        <tr>
+          <td><a href="/templates/dioxus.html"><strong>dioxus</strong></a></td>
+          <td>Dioxus 0.7.10</td>
+          <td>wry / WebView</td>
+          <td>stable</td>
+          <td><code>crorust template init my_dioxus --template dioxus</code></td>
+        </tr>
+        <tr>
+          <td><a href="/templates/showcase.html"><strong>showcase</strong></a></td>
+          <td>egui 0.36.2 (crorust.ruxt)</td>
+          <td>wgpu + egui_kittest</td>
+          <td>nightly</td>
+          <td><code>crorust template init my_app --template showcase</code></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2>Quickstart</h2>
+    <pre><code>cargo install crorust
+crorust template list
+crorust template init my_app
+cd my_app
+crorust i --fix --platform android
+crorust run</code></pre>
+  </main>
+  <footer>
+    Already have a Rust project? <a href="/existing-project.html">Add crorust without a template</a> · <a href="/platforms.html">View platform &amp; signing matrix</a> · <a href="https://github.com/adi1ahmad/crorust/blob/main/docs/template-guide.md">Template Guide on GitHub</a>
+  </footer>
+</body>
+</html>

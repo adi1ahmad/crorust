@@ -24,11 +24,12 @@ pub use blobs::{
     CS_EXECSEG_SKIP_LV, CS_HASHTYPE_SHA256, CS_LINKER_SIGNED, CS_RUNTIME, CS_SUPPORTS_CODELIMIT64,
     CS_SUPPORTS_EXECSEG, CS_SUPPORTS_LINKAGE, CS_SUPPORTS_RUNTIME, CS_SUPPORTS_TEAMID,
 };
-pub use bundle::{sign_bundle, BundleSignOptions};
+pub use bundle::{sign_bundle, verify_bundle, BundleSignOptions};
 pub use cms::sign_code_directory_cms;
 pub use macho::{
-    is_macho_bytes, is_macho_file, sign_macho_bytes, sign_macho_file, verify_macho_signature,
-    MachFile, MachSlice, MachoSignOptions, SignedMachoInfo,
+    extract_superblob_from_macho_file, is_macho_bytes, is_macho_file, sign_macho_bytes,
+    sign_macho_file, verify_macho_authenticity, verify_macho_bytes_authenticity, verify_macho_file,
+    verify_macho_signature, MachFile, MachSlice, MachoSignOptions, SignedMachoInfo,
 };
 pub use requirements::{
     build_designated_requirement, encode_empty_requirements_set, extract_team_id_from_signer,
@@ -40,7 +41,8 @@ pub use resources::{
 };
 pub use staple::{
     extract_cdhash_20_hex, staple_ticket_to_app, staple_ticket_to_dmg,
-    validate_cloudkit_cms_ticket, KOLY_SIG_OFFSET_POS, KOLY_SIG_SIZE_POS, KOLY_SIZE,
+    validate_cloudkit_cms_ticket, validate_cloudkit_cms_ticket_for_cdhash, KOLY_SIG_OFFSET_POS,
+    KOLY_SIG_SIZE_POS, KOLY_SIZE,
 };
 
 pub fn extract_bundle_identifier_from_package(bundle: &Path) -> Result<String> {
@@ -53,7 +55,20 @@ pub fn extract_bundle_identifier_from_package(bundle: &Path) -> Result<String> {
     let plist_path = if macos_candidate.is_file() {
         macos_candidate
     } else if framework_candidate.is_file() {
-        framework_candidate
+        let canonical_bundle = dunce::canonicalize(bundle)
+            .with_context(|| format!("Failed canonicalizing bundle root {}", bundle.display()))?;
+        let resolved_plist = dunce::canonicalize(&framework_candidate).with_context(|| {
+            format!(
+                "Failed canonicalizing framework Info.plist {}",
+                framework_candidate.display()
+            )
+        })?;
+        anyhow::ensure!(
+            crorust_common::is_path_contained(&resolved_plist, &canonical_bundle),
+            "Framework Versions/Current symlink escapes bundle root: {}",
+            resolved_plist.display()
+        );
+        resolved_plist
     } else {
         bundle.join("Info.plist")
     };

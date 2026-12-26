@@ -1,12 +1,18 @@
-use super::{PackagingContext, PackagingOutput, PlatformPackager};
+use super::{
+    Deliverable, DeliverableKind, PackagingContext, PackagingOutput, PackagingReport,
+    PackagingRequest, PlatformPackager,
+};
 use crate::cargo::CompilationCrateKind;
 use crate::core::env::SessionExecutionContext;
+use crate::core::plan::SigningMaterial;
 use crate::core::target::{PackageFormat, TargetOpt, TargetPlatform};
 use crate::packaging_cache::{IncrementalDecision, PackagingStamp};
 use anyhow::{Context, Result};
-use crorust_common::ArchiveEntryOptions;
-use crorust_windows::{MsixDigestAlgorithm, WindowsPackageContainer};
-use std::path::Path;
+use crorust_windows::{
+    assemble_windows_package_unified, repackage_windows_binaries, UnifiedWindowsPackageSpec,
+    WindowsRepackageSpec,
+};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 type BoxedTsaTransport = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>>>;
@@ -17,37 +23,59 @@ fn build_tsa_transport(url: &str, offline: bool) -> Result<BoxedTsaTransport> {
         "Offline mode enabled: cannot contact RFC 3161 timestamp authority `{url}`"
     );
     let url = url.to_string();
-    let client = crate::toolchain::create_http_client_with_timeout(Duration::from_secs(30))?;
+    let client = crate::core::services::BuildServices::shared_http_client()?;
     Ok(Box::new(move |req_der: &[u8]| -> Result<Vec<u8>> {
-        let mut last_err = None;
-        for attempt in 1..=3 {
-            match client
-                .post(&url)
-                .header("Content-Type", "application/timestamp-query")
-                .body(req_der.to_vec())
-                .send()
-            {
-                Ok(resp) if resp.status().is_success() => {
-                    let bytes = resp
-                        .bytes()
-                        .with_context(|| format!("Failed reading TSA response from `{url}`"))?;
-                    return Ok(bytes.to_vec());
-                }
-                Ok(resp) => {
-                    last_err = Some(anyhow::anyhow!(
-                        "TSA `{url}` returned HTTP {} on attempt {attempt}",
-                        resp.status()
-                    ));
-                }
-                Err(err) => {
-                    last_err = Some(anyhow::Error::from(err).context(format!(
-                        "HTTP POST to TSA `{url}` failed on attempt {attempt}"
-                    )));
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("TSA request to `{url}` failed")))
+        let resp = crate::apple_notary::retry::send_with_retry(
+            crate::apple_notary::retry::RetryPolicy::default(),
+            &format!("Windows RFC 3161 TSA request to {url}"),
+            || {
+                client
+                    .post(&url)
+                    .timeout(Duration::from_secs(30))
+                    .header("Content-Type", "application/timestamp-query")
+                    .body(req_der.to_vec())
+                    .send()
+            },
+        )?;
+        anyhow::ensure!(
+            resp.status().is_success(),
+            "TSA `{url}` returned HTTP {}",
+            resp.status()
+        );
+        crate::download::http::read_response_bytes_limited(
+            resp,
+            1024 * 1024,
+            "Windows RFC 3161 TSA",
+        )
     }))
+}
+
+fn copy_file_atomic(src: &Path, dst: &Path) -> Result<()> {
+    use std::io::Write;
+
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let stem = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let (mut tmp_file, tmp_path) =
+        crorust_common::fs::create_temp_file_nofollow(parent, &format!(".{stem}.tmp-"))?;
+    let mut guard = crorust_common::TempPathGuard::new(tmp_path.clone());
+    let mut src_file = std::fs::File::open(src)
+        .with_context(|| format!("Failed opening `{}` for atomic staging", src.display()))?;
+    std::io::copy(&mut src_file, &mut tmp_file).with_context(|| {
+        format!(
+            "Failed copying `{}` into temporary file `{}`",
+            src.display(),
+            tmp_path.display()
+        )
+    })?;
+    tmp_file.flush()?;
+    drop(tmp_file);
+    crorust_common::atomic_replace_file(&tmp_path, dst)?;
+    guard.disarm();
+    Ok(())
 }
 
 #[derive(Default)]
@@ -57,27 +85,12 @@ impl WindowsPackager {
     pub fn new() -> Self {
         Self
     }
-}
 
-impl PlatformPackager for WindowsPackager {
-    fn name(&self) -> &'static str {
-        "Windows MSIX / Exe"
-    }
-
-    fn target_platform(&self) -> TargetPlatform {
-        TargetPlatform::Windows
-    }
-
-    fn check_incremental(
-        &self,
+    fn arch_paths(
         env: &SessionExecutionContext,
         ctx: &PackagingContext,
-    ) -> Result<(IncrementalDecision, PackagingStamp)> {
-        let target = env
-            .build_target()
-            .iter_compile_targets()
-            .next()
-            .context("No active Windows compile target")?;
+        target: crate::core::target::TargetCompilationUnit,
+    ) -> (PathBuf, PathBuf, PathBuf) {
         let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
         let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
             env.build_target().package_format(),
@@ -87,6 +100,15 @@ impl PlatformPackager for WindowsPackager {
             env.app_name(),
             env.build_target().package_format()
         ));
+        (arch_dir, stamp_path, out)
+    }
+
+    fn compute_arch_incremental(
+        env: &SessionExecutionContext,
+        ctx: &PackagingContext,
+        target: crate::core::target::TargetCompilationUnit,
+    ) -> Result<(IncrementalDecision, PackagingStamp, PathBuf, PathBuf)> {
+        let (_arch_dir, stamp_path, out) = Self::arch_paths(env, ctx, target);
 
         let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
         let mut bins = vec![main];
@@ -114,7 +136,49 @@ impl PlatformPackager for WindowsPackager {
             prev_stamp.as_ref(),
         )?;
         let decision = current_stamp.evaluate(prev_stamp.as_ref(), &out);
-        Ok((decision, current_stamp))
+        Ok((decision, current_stamp, stamp_path, out))
+    }
+}
+
+impl PlatformPackager for WindowsPackager {
+    fn name(&self) -> &'static str {
+        "Windows MSIX / Exe"
+    }
+
+    fn target_platform(&self) -> TargetPlatform {
+        TargetPlatform::Windows
+    }
+
+    fn check_incremental(
+        &self,
+        env: &SessionExecutionContext,
+        ctx: &PackagingContext,
+    ) -> Result<(IncrementalDecision, PackagingStamp)> {
+        let targets: Vec<_> = env.build_target().iter_compile_targets().collect();
+        anyhow::ensure!(!targets.is_empty(), "No active Windows compile target");
+
+        if targets.len() == 1 {
+            let (decision, stamp, _, _) = Self::compute_arch_incremental(env, ctx, targets[0])?;
+            return Ok((decision, stamp));
+        }
+
+        let mut all_skip = true;
+        let mut first_stamp = None;
+        for target in targets {
+            let (decision, stamp, _, _) = Self::compute_arch_incremental(env, ctx, target)?;
+            if first_stamp.is_none() {
+                first_stamp = Some(stamp);
+            }
+            if decision != IncrementalDecision::SkipAll {
+                all_skip = false;
+            }
+        }
+        let overall = if all_skip {
+            IncrementalDecision::SkipAll
+        } else {
+            IncrementalDecision::FullRebuild
+        };
+        Ok((overall, first_stamp.unwrap()))
     }
 
     fn package(
@@ -124,160 +188,234 @@ impl PlatformPackager for WindowsPackager {
         decision: IncrementalDecision,
         stamp: PackagingStamp,
     ) -> Result<PackagingOutput> {
-        let target = env
-            .build_target()
-            .iter_compile_targets()
-            .next()
-            .context("No active Windows compile target")?;
-        let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
-        std::fs::create_dir_all(&arch_dir)?;
-        let out = arch_dir.join(format!(
-            "{}.{}",
-            env.app_name(),
-            env.build_target().package_format()
-        ));
-        let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
-        let cdylib = if ctx.has_cdylib {
-            let lib =
-                env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Cdylib)?;
-            Some(lib)
-        } else {
-            None
+        self.package_with_request(env, ctx, decision, stamp, None)
+    }
+
+    fn package_with_request(
+        &self,
+        env: &SessionExecutionContext,
+        ctx: &PackagingContext,
+        decision: IncrementalDecision,
+        stamp: PackagingStamp,
+        request: Option<&PackagingRequest<'_>>,
+    ) -> Result<PackagingOutput> {
+        let targets: Vec<_> = env.build_target().iter_compile_targets().collect();
+        anyhow::ensure!(!targets.is_empty(), "No active Windows compile target");
+        let single_target = targets.len() == 1;
+
+        let owned_signing;
+        let signing = match request {
+            Some(req) => req.signing,
+            None => {
+                owned_signing = SigningMaterial::from_build_target(env.build_target());
+                &owned_signing
+            }
         };
 
-        let mut asset_roots = Vec::new();
-        let project_assets = env.cargo_session().package_root_path().join("assets");
-        if project_assets.is_dir() {
-            asset_roots.push(project_assets);
-        }
-
-        let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
-            env.build_target().package_format(),
-        ));
-
-        match env.build_target().package_format() {
-            PackageFormat::Exe => {
-                std::fs::copy(&main, &out)?;
-                stamp.save(&stamp_path)?;
+        let format = env.build_target().package_format();
+        let deliverable_kind = if format == PackageFormat::Exe {
+            DeliverableKind::Executable
+        } else {
+            DeliverableKind::PrimaryPackage
+        };
+        let signing_summary = if format == PackageFormat::Exe {
+            "unsigned".to_string()
+        } else {
+            let base = crate::core::plan::SigningPolicy::from_build_target(env.build_target()).mode;
+            if env.build_target().windows_timestamp_url().is_some() {
+                format!("{base}+tsa")
+            } else {
+                base
             }
-            PackageFormat::Msix => match decision {
-                IncrementalDecision::SkipAll => {
-                    tracing::debug!("Windows MSIX up to date; skipping packaging");
-                }
-                IncrementalDecision::FastPathBinaryOnly => {
-                    tracing::info!("Executing fast-path binary update for Windows MSIX");
-                    let mut repack_bins = vec![(&main, format!("{}.exe", env.app_name()))];
-                    if let Some(ref lib) = cdylib {
-                        let lib_file_name = lib.file_name().with_context(|| {
-                            format!(
-                                "Dynamic library path `{}` is missing a filename component",
-                                lib.display()
-                            )
-                        })?;
-                        repack_bins.push((lib, lib_file_name.to_string_lossy().to_string()));
-                    }
-                    let binaries_slice: Vec<(&Path, String)> = repack_bins
-                        .iter()
-                        .map(|(p, s)| (p.as_path(), s.clone()))
-                        .collect();
-                    let mut tsa_cb = match env.build_target().windows_timestamp_url() {
-                        Some(url) => Some(build_tsa_transport(url, env.is_offline())?),
-                        None => None,
-                    };
-                    WindowsPackageContainer::repackage_binaries_with_tsa(
-                        &out,
-                        &binaries_slice,
-                        env.build_target().target_signer().cloned(),
-                        target.optimization_profile() != TargetOpt::Debug,
-                        tsa_cb
-                            .as_mut()
-                            .map(|b| &mut **b as &mut dyn FnMut(&[u8]) -> Result<Vec<u8>>),
-                    )?;
-                    stamp.save(&stamp_path)?;
-                }
-                IncrementalDecision::FullRebuild => {
-                    let mut manifest = env
-                        .manifest_config()
-                        .windows_platform_config()
-                        .manifest
-                        .clone();
-                    let msix_arch = match target.target_arch() {
-                        crate::core::target::TargetArch::X64 => "x64",
-                        crate::core::target::TargetArch::Arm64 => "arm64",
-                    };
-                    manifest
-                        .identity
-                        .processor_architecture
-                        .get_or_insert_with(|| msix_arch.to_string());
-                    let exe_name = format!("{}.exe", env.app_name());
-                    if let Some(app_entry) = manifest.applications.application.first_mut() {
-                        app_entry.executable.get_or_insert_with(|| exe_name.clone());
-                    }
+        };
 
-                    let digest_alg = env
-                        .build_target()
-                        .target_signer()
-                        .map(MsixDigestAlgorithm::from_signer)
-                        .unwrap_or(MsixDigestAlgorithm::Sha256);
-                    let mut msix = WindowsPackageContainer::new_with_algorithm(
-                        out.clone(),
-                        manifest,
-                        target.optimization_profile() != TargetOpt::Debug,
-                        digest_alg,
-                    )?;
-                    msix.set_icon_cache_dir(env.icon_cache_dir());
-                    if let Some(icon) = env.app_icon_path() {
-                        msix.embed_application_icon(icon)?;
-                    }
+        let mut primary_artifact: Option<PathBuf> = None;
+        let mut auxiliary_artifacts: Vec<PathBuf> = Vec::new();
+        let mut report = PackagingReport::new();
 
-                    for asset_dir in &asset_roots {
-                        if asset_dir.is_dir() {
-                            msix.add_assets_dir(asset_dir, Path::new("assets"))?;
-                        }
-                    }
+        for (idx, target) in targets.into_iter().enumerate() {
+            let (arch_dir, stamp_path, out) = Self::arch_paths(env, ctx, target);
+            let (arch_decision, arch_stamp) =
+                if single_target || decision == IncrementalDecision::SkipAll {
+                    (decision, stamp.clone())
+                } else {
+                    let (d, s, _, _) = Self::compute_arch_incremental(env, ctx, target)?;
+                    (d, s)
+                };
+            std::fs::create_dir_all(&arch_dir)?;
 
-                    msix.embed_file(
-                        &main,
-                        format!("{}.exe", env.app_name()).as_ref(),
-                        ArchiveEntryOptions::Compressed,
-                    )?;
+            let is_primary = idx == 0;
 
-                    if let Some(lib) = cdylib {
-                        let lib_file_name = lib.file_name().with_context(|| {
-                            format!(
-                                "Dynamic library path `{}` is missing a filename component",
-                                lib.display()
-                            )
-                        })?;
-                        msix.embed_file(
-                            &lib,
-                            Path::new(lib_file_name),
-                            ArchiveEntryOptions::Compressed,
-                        )?;
-                    }
-
-                    let mut tsa_cb = match env.build_target().windows_timestamp_url() {
-                        Some(url) => Some(build_tsa_transport(url, env.is_offline())?),
-                        None => None,
-                    };
-                    msix.finalize_package_with_tsa(
-                        env.build_target().target_signer().cloned(),
-                        tsa_cb
-                            .as_mut()
-                            .map(|b| &mut **b as &mut dyn FnMut(&[u8]) -> Result<Vec<u8>>),
-                    )?;
-                    stamp.save(&stamp_path)?;
-                }
-            },
-            _ => {
-                anyhow::bail!(
-                    "Unsupported Windows format: {}",
-                    env.build_target().package_format()
+            let artifact = if arch_decision == IncrementalDecision::SkipAll {
+                report.push_deliverable(
+                    Deliverable::try_from_path(out.clone(), deliverable_kind, true)?
+                        .with_format(format)
+                        .with_signing_summary(signing_summary.clone()),
                 );
+                out
+            } else {
+                let main = match request
+                    .and_then(|req| req.compiled.get(&target))
+                    .and_then(|c| c.binary.as_ref())
+                {
+                    Some(p) => p.clone(),
+                    None => env.resolve_cargo_artifact(
+                        &ctx.cargo_dir,
+                        target,
+                        CompilationCrateKind::Bin,
+                    )?,
+                };
+                let cdylib = if ctx.has_cdylib {
+                    match request
+                        .and_then(|req| req.compiled.get(&target))
+                        .and_then(|c| c.cdylib.as_ref())
+                    {
+                        Some(p) => Some(p.clone()),
+                        None => Some(env.resolve_cargo_artifact(
+                            &ctx.cargo_dir,
+                            target,
+                            CompilationCrateKind::Cdylib,
+                        )?),
+                    }
+                } else {
+                    None
+                };
+
+                let mut asset_roots = Vec::new();
+                let project_assets = env.cargo_session().package_root_path().join("assets");
+                if project_assets.is_dir() {
+                    asset_roots.push(project_assets);
+                }
+
+                match format {
+                    PackageFormat::Exe => {
+                        copy_file_atomic(&main, &out)?;
+                        if let Some(ref lib) = cdylib {
+                            let lib_file_name = lib.file_name().with_context(|| {
+                                format!(
+                                    "Dynamic library path `{}` is missing a filename component",
+                                    lib.display()
+                                )
+                            })?;
+                            copy_file_atomic(lib, &arch_dir.join(lib_file_name))?;
+                        }
+                        arch_stamp.save(&stamp_path)?;
+                        report.push_deliverable(
+                            Deliverable::try_from_path(out.clone(), deliverable_kind, true)?
+                                .with_format(format)
+                                .with_signing_summary(signing_summary.clone()),
+                        );
+                        out
+                    }
+                    PackageFormat::Msix => {
+                        let mut tsa_cb = match env.build_target().windows_timestamp_url() {
+                            Some(url) => Some(build_tsa_transport(url, env.is_offline())?),
+                            None => None,
+                        };
+                        let tsa_ref = tsa_cb
+                            .as_mut()
+                            .map(|b| &mut **b as &mut dyn FnMut(&[u8]) -> Result<Vec<u8>>);
+
+                        let desc = match arch_decision {
+                            IncrementalDecision::SkipAll => unreachable!(),
+                            IncrementalDecision::FastPathBinaryOnly => {
+                                tracing::info!("Executing fast-path binary update for Windows MSIX");
+                                let mut repack_bins =
+                                    vec![(&main, format!("{}.exe", env.app_name()))];
+                                if let Some(ref lib) = cdylib {
+                                    let lib_file_name = lib.file_name().with_context(|| {
+                                        format!(
+                                            "Dynamic library path `{}` is missing a filename component",
+                                            lib.display()
+                                        )
+                                    })?;
+                                    repack_bins
+                                        .push((lib, lib_file_name.to_string_lossy().to_string()));
+                                }
+                                let binaries_slice: Vec<(&Path, String)> = repack_bins
+                                    .iter()
+                                    .map(|(p, s)| (p.as_path(), s.clone()))
+                                    .collect();
+                                let repack_spec = WindowsRepackageSpec {
+                                    msix_path: &out,
+                                    updated_binaries: &binaries_slice,
+                                    signing_identity: signing.identity.as_ref(),
+                                    compress: target.optimization_profile() != TargetOpt::Debug,
+                                };
+                                repackage_windows_binaries(&repack_spec, tsa_ref)?
+                            }
+                            IncrementalDecision::FullRebuild => {
+                                let manifest = &env
+                                    .manifest_config()
+                                    .windows_platform_config()
+                                    .manifest;
+                                let msix_arch = match target.target_arch() {
+                                    crate::core::target::TargetArch::X64 => "x64",
+                                    crate::core::target::TargetArch::Arm64 => "arm64",
+                                };
+                                let exe_name = format!("{}.exe", env.app_name());
+                                let icon_cache_dir = env.icon_cache_dir();
+                                let mut streaming_files =
+                                    vec![(main.as_path(), exe_name.clone())];
+                                if let Some(ref lib) = cdylib {
+                                    let lib_file_name = lib.file_name().with_context(|| {
+                                        format!(
+                                            "Dynamic library path `{}` is missing a filename component",
+                                            lib.display()
+                                        )
+                                    })?;
+                                    streaming_files.push((
+                                        lib.as_path(),
+                                        lib_file_name.to_string_lossy().to_string(),
+                                    ));
+                                }
+                                let asset_dir_refs: Vec<&Path> =
+                                    asset_roots.iter().map(|p| p.as_path()).collect();
+                                let spec = UnifiedWindowsPackageSpec {
+                                    manifest,
+                                    payload_files: &[],
+                                    streaming_files: &streaming_files,
+                                    assets_dirs: &asset_dir_refs,
+                                    icon_path: env.app_icon_path(),
+                                    icon_cache_dir: Some(&icon_cache_dir),
+                                    resource_index: None,
+                                    target_arch: Some(msix_arch),
+                                    default_executable: Some(&exe_name),
+                                    release_mode: target.optimization_profile() != TargetOpt::Debug,
+                                    signing_identity: signing.identity.as_ref(),
+                                    output_path: &out,
+                                };
+                                assemble_windows_package_unified(&spec, tsa_ref)?
+                            }
+                        };
+                        arch_stamp.save(&stamp_path)?;
+                        report.push_descriptor(
+                            &desc,
+                            deliverable_kind,
+                            true,
+                            Some(format),
+                            Some(signing_summary.clone()),
+                        );
+                        desc.path
+                    }
+                    _ => {
+                        anyhow::bail!("Unsupported Windows format: {format}");
+                    }
+                }
+            };
+
+            if is_primary {
+                primary_artifact = Some(artifact);
+            } else {
+                auxiliary_artifacts.push(artifact);
             }
         }
 
-        Ok(PackagingOutput::single(out))
+        let mut output = PackagingOutput::single(primary_artifact.unwrap()).with_report(report);
+        for aux in auxiliary_artifacts {
+            output = output.with_auxiliary(aux);
+        }
+        Ok(output)
     }
 
     fn verify(&self, artifact: &Path) -> Result<()> {
@@ -308,17 +446,17 @@ impl PlatformPackager for WindowsPackager {
         env: &SessionExecutionContext,
         ctx: &PackagingContext,
     ) -> Result<()> {
-        let target = env
-            .build_target()
-            .iter_compile_targets()
-            .next()
-            .context("No active Windows compile target")?;
-        let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
-        let out = arch_dir.join(format!(
-            "{}.{}",
-            env.app_name(),
-            env.build_target().package_format()
-        ));
-        self.verify(&out)
+        let targets: Vec<_> = env.build_target().iter_compile_targets().collect();
+        anyhow::ensure!(!targets.is_empty(), "No active Windows compile target");
+        for target in targets {
+            let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
+            let out = arch_dir.join(format!(
+                "{}.{}",
+                env.app_name(),
+                env.build_target().package_format()
+            ));
+            self.verify(&out)?;
+        }
+        Ok(())
     }
 }

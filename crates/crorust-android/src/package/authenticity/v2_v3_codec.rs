@@ -45,23 +45,12 @@ pub fn sign_apk_with_options(target_path: &Path, opts: &ApkSigningOptions) -> Re
         crate::package::jar_sign::inject_v1_jar_signature_with_options(
             target_path,
             v1_signer,
-            true,
             &jar_opts,
         )?;
+    } else {
+        crate::package::jar_sign::strip_v1_jar_signature_files(target_path)?;
     }
     seal_apk_signing_block_with_options(target_path, opts)
-}
-
-/// Applies APK Signature Scheme v2/v3 (`APK Sig Block 42`) to an already-finalized APK archive
-/// without rewriting v1 `META-INF/*` entries.
-pub fn sign_apk_v2_only(target_path: &Path, identity: Option<&IdentityKeypair>) -> Result<()> {
-    let opts = ApkSigningOptions {
-        primary_signer: identity.cloned(),
-        min_sdk: 24,
-        scheme: AndroidSigningScheme::V2V3,
-        ..Default::default()
-    };
-    seal_apk_signing_block_with_options(target_path, &opts)
 }
 
 /// Applies the APK Signing Block (v2, v3.0, and/or v3.1) to an already-finalized APK archive
@@ -184,6 +173,11 @@ pub(super) fn validate_signing_options(opts: &ApkSigningOptions) -> Result<()> {
             "Proof-of-Rotation key rotation lineage requires APK Signature Scheme v3/v3.1 and cannot be used with signing_scheme = \"v2-only\""
         );
     }
+    if opts.scheme == AndroidSigningScheme::V1V2V3 && opts.is_v3_only_rotation() {
+        bail!(
+            "APK Signature Scheme v1+v2+v3 with key rotation lineage requires `legacy_v2_signer` so v1/v2 can be signed with the lineage root ancestor"
+        );
+    }
 
     let effective_rotation_min_sdk = opts.rotation_min_sdk.unwrap_or(33);
     if opts.rotation_min_sdk.is_some() || opts.lineage.is_some() {
@@ -276,21 +270,9 @@ fn build_complete_signing_block(
             }
         }
         (Some(lineage), None) => {
-            // min_sdk >= effective_rotation_min_sdk guaranteed by validate_signing_options.
-            // Emit rotated signer directly in v3.0 (never emit standalone v3.1 without v3.0).
-            if emit_v2 {
-                let attrs = vec![(STRIPPING_PROTECTION_ATTR_ID, 3u32.to_le_bytes().to_vec())];
-                let mut v2_payload = Vec::new();
-                build_apk_v2_signature_block_multi(
-                    digests,
-                    primary,
-                    primary_alg.0,
-                    primary_alg.1,
-                    &attrs,
-                    &mut v2_payload,
-                )?;
-                pairs.push((APK_SIGNING_BLOCK_V2_ID, v2_payload));
-            }
+            // min_sdk >= effective_rotation_min_sdk (>= 28) is guaranteed by validate_signing_options.
+            // Without legacy_v2_signer we cannot sign v2 with the lineage root ancestor, so emit
+            // v3.0-only with Proof-of-Rotation (never emit standalone v3.1 without v3.0).
             let por_bytes = lineage.to_por_attr_bytes()?;
             let mut v3_payload = Vec::new();
             build_apk_v3_signature_block(
@@ -443,6 +425,13 @@ pub fn inspect_signing_block_envelope<R: Read + Seek>(
         !zip_loc.is_zip64,
         "Android APK Signature Scheme v2/v3 does not support ZIP64 APK containers (>4 GiB or >=65,535 entries). Build an Android App Bundle instead with `--format aab`."
     );
+    anyhow::ensure!(
+        zip_loc.cd_start.checked_add(zip_loc.cd_size) == Some(zip_loc.cde_start),
+        "Malformed ZIP: Central Directory end ({} + {}) != EOCD offset ({})",
+        zip_loc.cd_start,
+        zip_loc.cd_size,
+        zip_loc.cde_start
+    );
     let mut meta = SigningEnvelopeMetadata {
         cde_start: zip_loc.cde_start,
         cd_start: zip_loc.cd_start,
@@ -514,23 +503,6 @@ pub fn inspect_signing_block_envelope<R: Read + Seek>(
         "Malformed APK Signing Block: trailing bytes mismatch ({block_size_remaining})"
     );
     Ok(meta)
-}
-
-pub fn emit_signing_block<W: Write + Seek>(
-    w: &mut W,
-    hash: [u8; 32],
-    keypair: &IdentityKeypair,
-) -> Result<()> {
-    let digests = ApkContentDigests {
-        sha256: Some(hash),
-        sha512: None,
-    };
-    let (alg_id, alg) = select_apk_signing_algorithm(keypair, false);
-    let mut payload = Vec::new();
-    build_apk_v2_signature_block_multi(&digests, keypair, alg_id, alg, &[], &mut payload)?;
-    let block = assemble_signing_block_pairs(&[(APK_SIGNING_BLOCK_V2_ID, payload)], false)?;
-    w.write_all(&block)?;
-    Ok(())
 }
 
 pub(super) struct ParsedSignedData {
@@ -625,8 +597,8 @@ pub(super) fn read_v2_signature_block<R: Read>(
     );
     let mut remaining = read_u32_le(r)? as u64;
     anyhow::ensure!(
-        remaining <= pair_value_len - 4,
-        "Malformed APK v2 block: signers length ({remaining}) exceeds pair value length ({})",
+        remaining == pair_value_len - 4,
+        "Malformed APK v2 block: signers length ({remaining}) != pair value length ({})",
         pair_value_len - 4
     );
     while remaining > 0 {
@@ -680,8 +652,8 @@ pub(super) fn read_v3_signature_block<R: Read>(
     );
     let mut remaining = read_u32_le(r)? as u64;
     anyhow::ensure!(
-        remaining <= pair_value_len - 4,
-        "Malformed APK v3 block: signers length ({remaining}) exceeds pair value length ({})",
+        remaining == pair_value_len - 4,
+        "Malformed APK v3 block: signers length ({remaining}) != pair value length ({})",
         pair_value_len - 4
     );
     while remaining > 0 {
@@ -823,7 +795,13 @@ fn build_apk_v2_signature_block_multi(
     destination: &mut Vec<u8>,
 ) -> Result<()> {
     let digest_bytes = digests.digest_for_alg(alg_id)?;
-    let cert_der = keypair.leaf_certificate_der();
+    let chain = keypair.certificate_chain_der();
+    let certs: Vec<&[u8]> = if chain.is_empty() {
+        vec![keypair.leaf_certificate_der()]
+    } else {
+        chain.iter().map(|c| c.as_slice()).collect()
+    };
+    let certs_total_len: usize = certs.iter().map(|c| 4 + c.len()).sum();
 
     let mut signed_data = Vec::new();
     let digest_entry_size = 4 + 4 + digest_bytes.len() as u32;
@@ -833,9 +811,11 @@ fn build_apk_v2_signature_block_multi(
     write_u32_le(&mut signed_data, digest_bytes.len() as u32)?;
     signed_data.write_all(digest_bytes)?;
 
-    write_u32_le(&mut signed_data, (cert_der.len() + 4) as u32)?;
-    write_u32_le(&mut signed_data, cert_der.len() as u32)?;
-    signed_data.write_all(cert_der)?;
+    write_u32_le(&mut signed_data, certs_total_len as u32)?;
+    for cert_der in certs {
+        write_u32_le(&mut signed_data, cert_der.len() as u32)?;
+        signed_data.write_all(cert_der)?;
+    }
 
     write_additional_attributes(&mut signed_data, additional_attributes)?;
 
@@ -877,7 +857,13 @@ pub(super) fn build_apk_v3_signature_block(
     destination: &mut Vec<u8>,
 ) -> Result<()> {
     let digest_bytes = digests.digest_for_alg(alg_id)?;
-    let cert_der = keypair.leaf_certificate_der();
+    let chain = keypair.certificate_chain_der();
+    let certs: Vec<&[u8]> = if chain.is_empty() {
+        vec![keypair.leaf_certificate_der()]
+    } else {
+        chain.iter().map(|c| c.as_slice()).collect()
+    };
+    let certs_total_len: usize = certs.iter().map(|c| 4 + c.len()).sum();
 
     let mut signed_data = Vec::new();
     let digest_entry_size = 4 + 4 + digest_bytes.len() as u32;
@@ -887,9 +873,11 @@ pub(super) fn build_apk_v3_signature_block(
     write_u32_le(&mut signed_data, digest_bytes.len() as u32)?;
     signed_data.write_all(digest_bytes)?;
 
-    write_u32_le(&mut signed_data, (cert_der.len() + 4) as u32)?;
-    write_u32_le(&mut signed_data, cert_der.len() as u32)?;
-    signed_data.write_all(cert_der)?;
+    write_u32_le(&mut signed_data, certs_total_len as u32)?;
+    for cert_der in certs {
+        write_u32_le(&mut signed_data, cert_der.len() as u32)?;
+        signed_data.write_all(cert_der)?;
+    }
 
     write_u32_le(&mut signed_data, min_sdk)?;
     write_u32_le(&mut signed_data, max_sdk)?;

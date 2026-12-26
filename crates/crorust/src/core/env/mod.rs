@@ -1,11 +1,12 @@
 mod cargo_wiring;
-mod sdk_locator;
+pub(crate) mod sdk_locator;
 
 use super::args::{BuildMode, CargoPipelineArguments, ProjectBuildArguments};
+use super::plan::{BuildPlan, ResolvedProject, SigningMaterial};
 use super::target::{PackageFormat, SessionBuildTarget, TargetArch, TargetPlatform};
 use crate::cargo::CargoWorkspaceSession;
 use crate::config::ManifestConfig;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 pub use crorust_common::sanitize_path;
@@ -28,27 +29,28 @@ pub fn resolve_ndk_sysroot(path: &Path) -> PathBuf {
     dunce::simplified(path).to_path_buf()
 }
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AndroidSdkRoot(pub PathBuf);
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AndroidNdkRoot(pub PathBuf);
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct AppleSdkSysroot(pub PathBuf);
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct WindowsSdkDirectory(pub PathBuf);
 
 pub struct SessionExecutionContext {
+    pub(crate) project: ResolvedProject,
+    pub(crate) plan: BuildPlan,
     pub(crate) build_target: SessionBuildTarget,
     pub(crate) build_dir: PathBuf,
     pub(crate) cache_dir: PathBuf,
-    pub(crate) cargo: CargoWorkspaceSession,
-    pub(crate) config: ManifestConfig,
-    pub(crate) name: String,
-    pub(crate) icon: Option<PathBuf>,
-
     pub(crate) verbose: bool,
     pub(crate) offline: bool,
     pub(crate) skip_artifact_verification: bool,
@@ -72,84 +74,17 @@ impl SessionExecutionContext {
 
     pub fn new_with_mode(args: ProjectBuildArguments, mode: BuildMode) -> Result<Self> {
         let verbose = args.verbose;
-        let cli_offline = args.cargo.offline;
         let skip_artifact_verification = args.cargo.skip_artifact_verification;
-        let mut cargo = args.cargo.clone().cargo()?;
-        let package = cargo
-            .package_manifest_data()
-            .package
-            .as_ref()
-            .context("Cargo.toml is missing a [package] section")?;
-
-        let mut config = if let Some(ws_root) = cargo.workspace_root_path() {
-            let ws_cargo = ws_root.join("Cargo.toml");
-            let mut ws_config = ManifestConfig::parse_project(ws_root, &ws_cargo)?;
-            let pkg_root = cargo.package_root_path();
-            if pkg_root != ws_root {
-                let pkg_cargo = pkg_root.join("Cargo.toml");
-                let pkg_config = ManifestConfig::parse_project(pkg_root, &pkg_cargo)?;
-                ws_config.merge(pkg_config);
-            }
-            ws_config
-        } else {
-            let pkg_root = cargo.package_root_path();
-            let pkg_cargo = pkg_root.join("Cargo.toml");
-            ManifestConfig::parse_project(pkg_root, &pkg_cargo)?
-        };
-
-        let offline = cli_offline || config.toolchain.is_offline_enforced();
-
-        let project_root = cargo
-            .workspace_root_path()
-            .unwrap_or_else(|| cargo.package_root_path());
-
-        let cache_dir = Self::resolve_cache_dir(project_root, &config, &args.cargo);
-        std::fs::create_dir_all(&cache_dir).ok();
-
-        let build_dir = cargo.target_directory().join("crorust");
-
-        // Resolve target platform/environment (including iOS Device vs Simulator) before
-        // harmonizing manifest defaults so Info.plist and PackagingStamp reflect the true target.
-        let build_target = args.build_target.build_target_with_mode_and_cache(
-            &config,
-            mode,
-            Some(&cache_dir),
-            offline,
-        )?;
-        let custom_lib_name = cargo
-            .package_manifest_data()
-            .lib
-            .as_ref()
-            .and_then(|l| l.name.as_deref());
-        config.harmonize_with_cargo_package_for_target(
-            package,
-            custom_lib_name,
-            cargo.workspace_manifest_data(),
-            build_target.optimization_profile(),
-            build_target.target_apple_env(),
-            cargo.package_root_path(),
-            cargo.workspace_root_path(),
-        )?;
-        let icon = config
-            .app_icon(build_target.target_platform())
-            .map(|icon| cargo.package_root_path().join(icon));
-
-        let name = if build_target.target_platform() == TargetPlatform::Android {
-            package.name.clone()
-        } else {
-            cargo.selected_bin().unwrap_or(&package.name).to_string()
-        };
-
-        cargo.set_offline(offline);
+        let (project, build_target, cache_dir, offline) = ResolvedProject::from_args(&args, mode)?;
+        let build_dir = project.target_dir.join("crorust");
+        let plan = BuildPlan::from_resolved(&project, &build_target, cache_dir.clone(), offline);
 
         Ok(Self {
+            project,
+            plan,
             build_target,
             build_dir,
             cache_dir,
-            cargo,
-            config,
-            name,
-            icon,
             verbose,
             offline,
             skip_artifact_verification,
@@ -160,13 +95,13 @@ impl SessionExecutionContext {
 
     pub(crate) fn host_sdk_discovery_enabled(&self) -> bool {
         #[cfg(test)]
-        {
-            !self.disable_host_sdk_discovery
+        if self.disable_host_sdk_discovery {
+            return false;
         }
-        #[cfg(not(test))]
-        {
-            true
-        }
+        !matches!(
+            std::env::var("CRORUST_DISABLE_HOST_SDK_DISCOVERY").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        )
     }
 
     #[cfg(test)]
@@ -262,19 +197,39 @@ impl SessionExecutionContext {
     }
 
     pub fn app_name(&self) -> &str {
-        &self.name
+        &self.project.app_name
     }
 
     pub fn package_name(&self) -> &str {
-        self.cargo.package_identifier()
+        self.project.cargo.package_identifier()
     }
 
     pub fn bin_name(&self) -> Option<&str> {
-        self.cargo.selected_bin()
+        self.project.cargo.selected_bin()
     }
 
     pub fn build_target(&self) -> &SessionBuildTarget {
         &self.build_target
+    }
+
+    pub fn build_plan(&self) -> BuildPlan {
+        self.plan.clone()
+    }
+
+    pub fn signing_material(&self) -> SigningMaterial {
+        SigningMaterial::from_build_target(&self.build_target)
+    }
+
+    pub fn has_bin(&self) -> bool {
+        self.project.has_bin
+    }
+
+    pub fn has_lib(&self) -> bool {
+        self.project.has_lib
+    }
+
+    pub fn has_cdylib(&self) -> bool {
+        self.project.has_cdylib
     }
 
     pub fn is_verbose(&self) -> bool {
@@ -282,7 +237,7 @@ impl SessionExecutionContext {
     }
 
     pub fn is_offline(&self) -> bool {
-        self.offline || self.config.toolchain.is_offline_enforced()
+        self.offline || self.project.config.toolchain.is_offline_enforced()
     }
 
     pub fn skip_artifact_verification(&self) -> bool {
@@ -290,7 +245,7 @@ impl SessionExecutionContext {
     }
 
     pub fn project_root_dir(&self) -> &Path {
-        self.cargo.package_root_path()
+        self.project.cargo.package_root_path()
     }
 
     pub fn build_directory(&self) -> &Path {
@@ -314,7 +269,7 @@ impl SessionExecutionContext {
     }
 
     pub fn host_triple(&self) -> &'static str {
-        self.cargo.host_triple()
+        self.project.cargo.host_triple()
     }
 
     pub fn optimization_directory(&self) -> PathBuf {
@@ -327,26 +282,39 @@ impl SessionExecutionContext {
             .join(self.build_target().target_platform().to_string())
     }
 
+    /// Per-app directory where Cargo `build.rs` scripts (`wry`, `tauri`) emit Android Kotlin sources.
+    pub fn android_generated_kotlin_root(&self) -> PathBuf {
+        self.target_platform_dir()
+            .join("generated_kotlin")
+            .join(self.app_name().replace('-', "_"))
+    }
+
+    /// Ordered Android Kotlin/Java source roots for both standalone `kotlinc` and Gradle fallback.
+    pub fn android_kotlin_source_dirs(&self) -> Vec<PathBuf> {
+        let gen_root = self.android_generated_kotlin_root();
+        vec![
+            self.cargo_session().package_root_path().join("kotlin"),
+            gen_root.join("wry"),
+            gen_root.join("tauri"),
+        ]
+    }
+
     pub fn target_arch_dir(&self, arch: TargetArch) -> PathBuf {
         self.target_platform_dir().join(arch.to_string())
     }
 
     pub fn output_path(&self) -> PathBuf {
-        let fmt = self.build_target().package_format();
-        let target_platform = self.build_target().target_platform();
-        let base_destination = if fmt.allows_multiarch_payload() {
-            self.target_platform_dir()
-        } else if target_platform == TargetPlatform::Web {
-            crate::packaging::web::resolve_web_dist_dir(
-                &self.manifest_config().web,
-                self.project_root_dir(),
-            )
-        } else if let Some(active_spec) = self.build_target().iter_compile_targets().next() {
-            self.target_arch_dir(active_spec.target_arch())
-        } else {
-            self.target_platform_dir()
-        };
-        base_destination.join(format!("{}.{}", self.app_name(), fmt.file_extension()))
+        crate::packaging::deliverable::plan_deliverables(&self.project, self.build_target())
+            .into_iter()
+            .next()
+            .map(|d| d.path)
+            .unwrap_or_else(|| {
+                self.target_platform_dir().join(format!(
+                    "{}.{}",
+                    self.app_name(),
+                    self.build_target().package_format().file_extension()
+                ))
+            })
     }
 
     pub fn executable_path(&self) -> PathBuf {
@@ -357,30 +325,41 @@ impl SessionExecutionContext {
         ) {
             (PackageFormat::Appdir, _) => package_output.join("AppRun"),
             (PackageFormat::Appbundle | PackageFormat::Dmg, TargetPlatform::Macos) => {
+                let bundle_name = crate::packaging::apple::resolved_macos_bundle_name_from_config(
+                    self.manifest_config(),
+                    self.app_name(),
+                );
+                let exe_name = self
+                    .manifest_config()
+                    .macos_platform_config()
+                    .info
+                    .executable_name
+                    .as_deref()
+                    .unwrap_or_else(|| self.app_name());
                 let app_bundle = if self.build_target().package_format() == PackageFormat::Dmg {
                     package_output
                         .parent()
                         .unwrap_or_else(|| Path::new("."))
-                        .join(format!("{}.app", self.app_name()))
+                        .join(format!("{bundle_name}.app"))
                 } else {
                     package_output
                 };
-                app_bundle.join(format!("Contents/MacOS/{}", self.app_name()))
+                app_bundle.join(format!("Contents/MacOS/{exe_name}"))
             }
             _ => package_output,
         }
     }
 
     pub fn app_icon_path(&self) -> Option<&Path> {
-        self.icon.as_deref()
+        self.project.icon.as_deref()
     }
 
     pub fn cargo_session(&self) -> &CargoWorkspaceSession {
-        &self.cargo
+        &self.project.cargo
     }
 
     pub fn manifest_config(&self) -> &ManifestConfig {
-        &self.config
+        &self.project.config
     }
 
     pub fn android_compile_sdk_version(&self) -> u32 {

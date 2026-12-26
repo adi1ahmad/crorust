@@ -4,6 +4,42 @@ All notable changes to `crorust` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.0.4] - 2026-12-27
+
+### Added
+- **Declarative Template Registry & 5 New 6-Platform Starters**: Added `TemplateRegistry` backed by per-template `template.toml` descriptors, `crorust template list`, and five new 6-platform starter templates (`bevy`, `slint`, `gpui`, `iced`, `dioxus`) alongside `minimal` and `showcase` (`crorust.ruxt`).
+- **Android WebView (`wry`/`tauri`) & Network Security Helpers**: Added `android.activity.type = "wry" | "tauri"` with automatic AndroidX dependencies and `WRY_ANDROID_*`/`TAURI_ANDROID_*` Kotlin bridge wiring, `uses_cleartext_traffic` manifest support, and `ios.info.NSAppTransportSecurity` local-networking helper.
+- **Linux Host `-dev` Diagnostics & LLVM `musl` Support**: Added `linux_sys_deps` scanning of `Cargo.lock` for missing Linux `-dev`/`-devel` host packages (`crorust i --fix --system` and `build` hints), plus LLVM-driven `*-unknown-linux-musl` compilation.
+- **Cryptographic Verification CLI & PKI `TrustPolicy` (`ADR-0003`)**: Added `crorust verify` and authenticity verifiers across APK/AAB, Mach-O/DMG/IPA/CloudKit tickets, MSIX, and AppImage (OpenPGP v4), backed by canonical `TrustPolicy`, `#[must_use] VerificationReport`, `TrustStatus::combine`, backtracking X.509 DFS with root self-signature verification, and strict RFC 3161 TSA validation at `genTime`.
+- **Multi-Arch Packaging, Entitlements & Diagnostics**: Added multi-arch `-a` Linux and Windows packaging, typed `[macos.entitlements]` and iOS `entitlements` (overlaying `.mobileprovision` defaults), iOS Simulator LLDB debugging, `doctor` alias for `crorust i`, `--json` output, and pure `--dry-run --json` planning.
+- **Published `crorust-path-policy` Crate (`ADR-0005`, `ADR-0009`)**: Extracted and published the zero-dependency path-containment and wire-header crate providing `ContainedRoot`, cross-host path sanitization, virtual-symlink loop detection, and shared ELF64/SquashFS header parsing.
+- **Fuzzing, Property Testing & Benchmarks**: Added standalone `fuzz/` package (`cargo-fuzz` targets), `proptest` suites, Criterion benchmarks, and `#[global_allocator]` peak-heap `memory_bounds` tests.
+- **CroRust Agent Skills & Discoverability**: Added the `.agents/skills/*` suite (`crorust`, `crorust-release-signing`, `crorust-workspace-dev`) with `verify-agent-skills.py`, `crorust.com` static companion pages for all 7 templates, `llms.txt`/`llms-full.txt`, `sitemap.xml`, and `verify-seo.py`.
+- **ADRs & Automated Doc/Invariant Guards (`ADR-0008`)**: Documented `ADR-0001` through `ADR-0011` and added `scripts/sync-docs.py`, `scripts/verify-doc-links.py`, and `scripts/verify-workspace-invariants.py`.
+
+### Changed
+- **Pure Planning & Canonical Packager Architecture (`ADR-0001`, `ADR-0002`, `ADR-0004`)**: Inverted build startup to `ResolvedProject -> BuildPlan -> SessionExecutionContext`, promoted `crorust_common::BuildWarning` and `PackageOutputDescriptor`, wired `PackagingRequest`/`Deliverable` across all 6 packagers, consolidated canonical `assemble_*_package` engines inside Tier-2 format crates (including Android AAR/XML/9-patch assembly and Windows TOML vs. `AppxManifest` XML separation), and unified toolchain discovery into `ToolManager` + `ToolchainManager` with 4-tier SDK precedence.
+- **Public API & Compile-Time Purity Guardrails (`ADR-0006`, `ADR-0007`, `ADR-0010`)**: Gated internal modules and `cli` behind `unstable-internals`, enforced child-process-only Cargo `[env]` synthesis, enabled `#![forbid(unsafe_code)]` and Tier-2 print/env purity checks, and enforced Stage-Before-Freeze, Prune-On-Sync, and Verify-Before-Stamp pipeline ordering.
+- **Android NDK Default Upgraded**: Updated default Android NDK from `r26d` to `r30` (`30.0.16248370`).
+- **Windows MSVC Cross-Compilation Flags**: Routed `-imsvc` and `-vfsoverlay` through `CL` for `clang-cl` while keeping `CFLAGS` driver-neutral and sending `-isystem`/`-ivfsoverlay` to `BINDGEN_EXTRA_CLANG_ARGS`.
+- **Icon Upscaling Relaxation**: `RasterResizer` now allows square icons `< 512px` with a structured warning while still rejecting `0x0` and non-square icons.
+- **Streaming & Parallel Packaging Performance**: Added streaming/Rayon-batched Mach-O and CodeResources hashing, parallel UDZO DMG compression, single-pass Android `ResourceTreeIr` and Web precompression, lock-free `.mvn-part` Maven batch downloads (preventing `EMFILE`), and `crorust-runtime-stub` `[profile.stub-release]` optimizations.
+- **Dependency & Lockfile Deduplication**: Upgraded workspace `sha1`/`sha2` (`digest 0.11`), `toml 1.2`, `which 8.0`, and `pem-rfc7468`, and narrowed `crorust-common` default features across format crates.
+- **3-Tier Resilient CI & Supply-Chain Checks (`ADR-0011`)**: Compressed macOS CI into unified `macos-ci` with graceful shared-VM timeouts and fail-closed `ci_summary_gate.py`, expanded smoke testing to all 7 templates, audited all 9 lockfiles with `cargo-audit`, and added `cargo-deny` and SLSA release provenance.
+
+### Fixed
+- **Vendor Wire-Format Compliance**: Emitted PKCS#7 v1 (`SignedData.version = 1`) for MSIX Authenticode (fixing Windows `0x80092009`) and `Z_FULL_FLUSH` 64 KiB Deflate blocks (fixing `0x8007000B`), verified real Apple `.pkg` XAR `<signature style="RSA">` + CMS + Software Update EKU chains, and enforced Apple slot-0 CMS binding.
+- **Corrupted Host NDK & Executable Validation**: Added `is_usable_executable` and `is_healthy_android_ndk` checks so corrupted 0-byte preinstalled host tools (such as `llvm-ar` on `macos-15` runners) are skipped instead of breaking downstream linking.
+- **Cross-Host Symlinks, Temp Staging & Windows Portability**: Replaced `tempfile` `make_in().keep()` with `getrandom`-backed `unique_temp_path` + `TempPathGuard` + `atomic_replace_file`, added virtual symlink loop detection and versioned `.framework` verification for unprivileged Windows copy-fallback trees, and fixed `crorust-mvn` `DownloadError` downcasting.
+- **Android ARSC Parse Budget Scaling**: Scaled `AndroidChunk` parse memory budget linearly (`16 * total_len`, clamped to `64 KiB..=256 MiB`) so API 35/36 `android.jar` sparse resource tables parse cleanly while small crafted inputs remain tightly bounded.
+
+### Security
+- **Type-Safe Containment & Bounds Hardening**: Added `ContainedRoot`, `walk_contained_files`, cross-host `\`/drive/NUL archive path rejection, unified multi-pass deferred symlink materialization, `ParseBudget`, `ExtractionLimitTracker`, and dimension-first `decode_image_bounded` to prevent path traversal, symlink escapes, and offset-aliasing OOMs.
+- **Fail-Closed Download Verification**: Enforced SHA-256 verification across all toolchain and SDK download paths (with pinned fallback URLs and Apple `.sucatalog` XAR CMS verification against the pinned Apple Software Update CA).
+- **Three-Wave Audit Remediation**: Remediated 223 security, architecture, and durability findings across all 9 workspace crates.
+
 ## [0.0.3] - 2026-12-21
 
 ### Breaking Changes

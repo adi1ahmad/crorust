@@ -5,12 +5,18 @@ members = [
 ]
 default-members = ["crates/crorust"]
 exclude = [
+    "fuzz",
+    "templates/bevy",
     "templates/crorust.ruxt",
+    "templates/dioxus",
+    "templates/gpui",
+    "templates/iced",
     "templates/minimal",
+    "templates/slint",
 ]
 
 [workspace.package]
-version = "0.0.3"
+version = "0.0.4"
 edition = "2021"
 rust-version = "1.90"
 authors = ["Adil Ahmad <adilahmad@tuta.io>"]
@@ -19,13 +25,22 @@ homepage = "https://crorust.com"
 documentation = "https://docs.rs/crorust"
 license = "AGPL-3.0-only"
 
+[workspace.lints.rust]
+# Kept at "allow" so `cargo clippy --all-targets -- -D warnings` passes on test/bench targets and pre-existing pub items.
+missing_docs = "allow"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
 [workspace.dependencies]
-crorust-android = { version = "0.0.3", path = "crates/crorust-android" }
-crorust-apple = { version = "0.0.3", path = "crates/crorust-apple" }
-crorust-common = { version = "0.0.3", path = "crates/crorust-common", default-features = false }
-crorust-linux = { version = "0.0.3", path = "crates/crorust-linux" }
-crorust-mvn = { version = "0.0.3", path = "crates/crorust-mvn" }
-crorust-windows = { version = "0.0.3", path = "crates/crorust-windows" }
+crorust-android = { version = "0.0.4", path = "crates/crorust-android" }
+crorust-apple = { version = "0.0.4", path = "crates/crorust-apple" }
+crorust-common = { version = "0.0.4", path = "crates/crorust-common", default-features = false }
+crorust-linux = { version = "0.0.4", path = "crates/crorust-linux" }
+crorust-mvn = { version = "0.0.4", path = "crates/crorust-mvn" }
+crorust-path-policy = { version = "0.0.4", path = "crates/crorust-path-policy" }
+crorust-windows = { version = "0.0.4", path = "crates/crorust-windows" }
 
 # General Utilities
 anyhow = "1.0"
@@ -42,15 +57,17 @@ dunce = "1.0"
 fd-lock = "4.0"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 glob = "0.3"
+getrandom = "0.4"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 indicatif = "0.17"
 libc = "0.2"
-log = "0.4"
 log-panics = "2.1.0"
-p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
-pem = "3.0"
+p384 = { version = "0.14", features = ["ecdsa", "pkcs8"] }
+criterion = { version = "0.5", default-features = false }
+pem-rfc7468 = { version = "1", features = ["alloc"] }
 plist = "1.3.1"
+proptest = "1"
 pubgrub = "0.2.1"
 quick-xml = { version = "0.42", features = ["serialize"] }
 rasn = "0.30"
@@ -63,22 +80,22 @@ rustls = { version = "0.23.48", default-features = false, features = ["ring", "s
 serde = { version = "1.0", features = ["derive", "rc"] }
 
 serde_json = "1.0"
-sha1 = "0.10"
-sha2 = { version = "0.10", features = ["oid"] }
-shlex = "1"
+sha1 = "0.11"
+sha2 = "0.11"
+shlex = "2"
 tar = "0.4"
 tempfile = "3"
-toml = "0.8.20"
+toml = "1.2"
 tracing = "0.1"
 tracing-log = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
 unicode-normalization = "0.1"
 walkdir = "2"
-which = "4.4"
+which = "8.0"
 xz2 = "0.1.7"
 zeroize = { version = "1.8", features = ["derive", "serde"] }
 zip = { version = "9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-zstd = "0.12.1"
+zstd = "0.14"
 
 # ── Profile Optimizations ────────────────────────────────────────────────────
 # Optimized for high-throughput release builds in CI without symbol or core contention.
@@ -87,5 +104,13 @@ opt-level = 3
 debug = false
 strip = true
 codegen-units = 16
+
+[profile.stub-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
 
 

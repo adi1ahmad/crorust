@@ -11,8 +11,12 @@ homepage.workspace = true
 license.workspace = true
 readme = "README.md"
 
+[lints]
+workspace = true
+
 [dependencies]
 backhand = { workspace = true, default-features = false, features = ["gzip"] }
+crorust-path-policy.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

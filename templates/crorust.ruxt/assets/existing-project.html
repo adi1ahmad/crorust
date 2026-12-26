@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Add crorust to an Existing Rust Project — Cross-Compile, Debug &amp; Sign</title>
+  <link rel="canonical" href="https://crorust.com/existing-project.html" />
+  <meta name="description" content="Drop one manifest.toml next to your existing Cargo.toml to cross-compile, run on devices, debug with LLDB, and sign Android, iOS, macOS, Windows, Linux, and Web packages." />
+  <meta name="robots" content="index, follow" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://crorust.com/existing-project.html" />
+  <meta property="og:title" content="Add crorust to an Existing Rust Project" />
+  <meta property="og:description" content="Zero framework lock-in: add manifest.toml to your existing Cargo crate, preview with --dry-run --json, debug via LLDB, and verify signed packages." />
+  <meta property="og:image" content="https://crorust.com/assets/og-card.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://crorust.com/assets/og-card.png" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "HowTo",
+    "name": "Add crorust to an existing Rust project",
+    "description": "Use crorust to cross-compile, deploy, debug, sign, and verify an existing Cargo project without rewriting app code.",
+    "step": [
+      {
+        "@type": "HowToStep",
+        "name": "Install crorust",
+        "text": "Install the CLI from crates.io with cargo install crorust."
+      },
+      {
+        "@type": "HowToStep",
+        "name": "Add manifest.toml",
+        "text": "Create a manifest.toml (or [package.metadata.crorust] in Cargo.toml) declaring package name, version, icon, and target IDs."
+      },
+      {
+        "@type": "HowToStep",
+        "name": "Audit and stage target toolchains",
+        "text": "Run crorust i to inspect your host and crorust i --fix --platform android to stage only the SDKs you need."
+      },
+      {
+        "@type": "HowToStep",
+        "name": "Dry-run, test on hardware, and debug",
+        "text": "Preview with crorust build -p android --dry-run --json, list hardware via crorust devices, and run or debug via crorust run / crorust debug."
+      },
+      {
+        "@type": "HowToStep",
+        "name": "Build and verify signed release packages",
+        "text": "Build with crorust build -p android --release --pem release.pem and verify signatures via crorust verify <artifact> --json."
+      }
+    ]
+  }
+  </script>
+  <style>
+    body { max-width: 820px; margin: 0 auto; padding: 32px 20px; background: #121214; color: #e6edf3; font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    a { color: #58a6ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, pre { background: #1c1e24; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; }
+    code { padding: 2px 6px; }
+    pre { padding: 14px; overflow-x: auto; border: 1px solid #30363d; }
+    nav { font-size: 14px; margin-bottom: 24px; color: #8b949e; }
+    footer { margin-top: 36px; padding-top: 16px; border-top: 1px solid #30363d; font-size: 14px; color: #8b949e; }
+  </style>
+</head>
+<body>
+  <nav><a href="/">crorust.com</a> · <a href="/templates/">Templates</a> · <strong>Existing Projects</strong> · <a href="/platforms.html">Platforms</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust">GitHub</a></nav>
+  <main>
+    <h1>Add crorust to an Existing Rust Project</h1>
+    <p>You do not need a starter template or a specific UI crate to use <code>crorust</code>. Keep your existing <code>Cargo.toml</code>, workspace layout, and dependencies untouched.</p>
+    <ul>
+      <li><strong>Zero framework lock-in:</strong> Works with egui, Bevy, Slint, GPUI, Iced, Dioxus, winit, or plain CLI/engine binaries.</li>
+      <li><strong>Safe to inspect first:</strong> <code>crorust build --dry-run --json</code> prints the full <code>BuildPlan</code> and deliverables without compiling or writing to disk.</li>
+      <li><strong>No host environment mutations:</strong> Synthesizes <code>RUSTFLAGS</code>/<code>CFLAGS</code> per child process and verifies downloaded SDKs with streaming SHA-256.</li>
+    </ul>
+
+    <h2>Step 1 — Add a Minimal <code>manifest.toml</code></h2>
+    <p>Place <code>manifest.toml</code> at your project root (or put the same keys under <code>[package.metadata.crorust]</code> in <code>Cargo.toml</code>):</p>
+    <pre><code>package = "my_app"
+name = "My App"
+version = "0.1.0"
+version_code = 1
+icon = "assets/icon.png"
+
+[android]
+package_id = "com.example.myapp"
+
+[apple]
+bundle_id = "com.example.myapp"</code></pre>
+
+    <h2>Step 2 — Audit &amp; Stage Only the SDKs You Need</h2>
+    <pre><code>cargo install crorust
+crorust i
+crorust i --fix --platform android</code></pre>
+
+    <h2>Step 3 — Dry-Run, Deploy to Devices &amp; Debug</h2>
+    <pre><code>crorust build -p android --dry-run --json
+crorust devices
+crorust run -p android
+crorust debug -p android</code></pre>
+
+    <h2>Step 4 — Build &amp; Verify Signed Release Artifacts</h2>
+    <pre><code>crorust build -p android --release --pem release.pem
+crorust verify target/crorust/android/arm64/my_app.apk --json</code></pre>
+
+    <h2>Deep Guides</h2>
+    <ul>
+      <li><a href="https://github.com/adi1ahmad/crorust/blob/main/docs/configuration-guide.md">Configuration Reference (<code>manifest.toml</code>)</a></li>
+      <li><a href="https://github.com/adi1ahmad/crorust/blob/main/docs/devices-and-debugging.md">Devices &amp; LLDB Remote Debugging</a></li>
+      <li><a href="https://github.com/adi1ahmad/crorust/blob/main/docs/signing-and-release.md">Production Signing, Notarization &amp; Verification</a></li>
+      <li><a href="https://github.com/adi1ahmad/crorust/blob/main/docs/cache-and-ci.md">Cache Scoping &amp; CI/CD Pipelines</a></li>
+    </ul>
+  </main>
+  <footer>
+    Starting from scratch? <a href="/templates/">Browse all 7 starter templates</a> · <a href="/platforms.html">View platform &amp; signing matrix</a>
+  </footer>
+</body>
+</html>

@@ -345,3 +345,40 @@ sdk_version = "10.0.22621.0"
         "resolve_windows_sdk must resolve the versioned subdirectory containing crt"
     );
 }
+
+#[test]
+fn test_ios_simulator_prefetch_does_not_request_developer_disk_image() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let root = dunce::canonicalize(dir.path())?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"ios-sim-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    fs::write(root.join("src/main.rs"), "fn main() {}")?;
+
+    let cache_dir = root.join("cache");
+    let sim_sdk = cache_dir.join("sysroots").join("iPhoneSimulator.sdk");
+    fs::create_dir_all(sim_sdk.join("usr/lib"))?;
+    fs::write(sim_sdk.join(".complete"), b"ok")?;
+
+    let args = ProjectBuildArguments::try_parse_from([
+        "crorust",
+        "--platform",
+        "ios",
+        "--arch",
+        "arm64",
+        "--simulator",
+        "--offline",
+        "--cache-dir",
+        cache_dir.to_str().unwrap(),
+        "--manifest-path",
+        root.join("Cargo.toml").to_str().unwrap(),
+    ])?;
+
+    let env = SessionExecutionContext::new(args)?;
+    let fetcher = crorust::toolchain::SdkToolchainFetcher::new(&env)?;
+    // Succeeds offline with only iPhoneSimulator.sdk seeded — proving developer_disk_image is NOT requested.
+    fetcher.prefetch_platform_sdks(crorust::TargetPlatform::Ios)?;
+    Ok(())
+}

@@ -231,6 +231,9 @@ exist relative to the current working directory). Explicit CLI flags override th
 #### Verify the rotation
 
 ```bash
+# Built-in pure-Rust verification (cross-platform, supports pinned SHA-256 & JSON output)
+crorust verify rotated.apk --pin-sha256 <CERT_SHA256> --json
+
 # Full verification: v2, v3, and v3.1 (when present) plus certificate details
 apksigner verify --verbose --print-certs app.apk
 
@@ -363,7 +366,12 @@ the PEM already includes the intermediate certificates, they are used as supplie
 ### 3.5 Apple verification
 
 ```bash
-# Verify a signed app bundle and a signed DMG
+# Built-in pure-Rust verification (works on Linux, macOS, and Windows)
+crorust verify MyApp.app --pin-sha256 <CERT_SHA256> --json
+crorust verify MyApp.dmg --trust-roots apple-roots.pem --json
+crorust verify MyApp.ipa --pin-sha256 <CERT_SHA256> --json
+
+# Verify a signed app bundle and a signed DMG (native macOS tools)
 /usr/bin/codesign --verify --deep --strict --verbose=4 MyApp.app
 /usr/bin/codesign --verify --strict --verbose=4 MyApp.dmg
 
@@ -435,6 +443,12 @@ if the first is transiently unreachable.
 
 ### 4.3 Verify Authenticode and the timestamp
 
+```bash
+# Built-in pure-Rust verification (works on Linux, macOS, and Windows)
+crorust verify MyApp.msix --pin-sha256 <CERT_SHA256> --json
+crorust verify MyApp.msix --trust-roots enterprise-roots.pem --json
+```
+
 ```powershell
 $sig = Get-AuthenticodeSignature .\MyApp.msix
 $sig.Status
@@ -446,7 +460,7 @@ $sig.TimeStamperCertificate.Subject   # populated only when an RFC 3161 timestam
 # Structured verification (status, signer, and timestamp certificate presence)
 signtool verify /pa /v MyApp.msix
 
-# Repository helper used by Tier 4.5 CI
+# Repository helper used by Tier 3 CI
 .\scripts\verify-containers\verify_msix.ps1 -MsixPath .\MyApp.msix -RequireTimestamp
 ```
 
@@ -487,11 +501,15 @@ For Linux, `--release` defaults to the `.AppImage` container. AppImage signing i
 signs the AppImage in place after the SquashFS payload has been assembled. The release guard does not block an
 unsigned AppImage, so always pass a signing identity when producing a distributable artifact.
 
-### 5.3 Independent verification with GNU `gpg`
+### 5.3 Independent verification with `crorust verify` and GNU `gpg`
 
-The repository helper performs the complete verification, including the zeroed-section digest computation:
+Verify the embedded OpenPGP v4 signature directly on any host with `crorust verify`, or use the repository helper with GNU `gpg`:
 
 ```bash
+# Built-in pure-Rust verification against an armored public key
+crorust verify MyApp.AppImage --pgp-key release-pubkey.asc --json
+
+# Full container + GNU gpg verification helper
 bash scripts/verify-containers/verify_appimage.sh --expect-signed MyApp.AppImage
 ```
 

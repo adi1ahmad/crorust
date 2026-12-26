@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![allow(missing_docs)]
+
 //! # crorust: Universal Cross-Compilation & Packaging Orchestrator
 //!
 //! [![Crates.io](https://img.shields.io/crates/v/crorust.svg)](https://crates.io/crates/crorust)
@@ -9,11 +12,23 @@
 //! and device deployment pipeline for multi-platform Rust applications.
 //!
 //! ## Official Ecosystem Links
-//! - **Website & Interactive Guide:** <https://crorust.com>
+//! - **Website & Interactive Showcase:** <https://crorust.com>
+//! - **Starter Templates Hub:** <https://crorust.com/templates/>
+//! - **Existing Rust Projects Guide:** <https://crorust.com/existing-project.html>
+//! - **LLM Quick Index:** <https://crorust.com/llms.txt>
 //! - **Crates.io Package:** <https://crates.io/crates/crorust>
-//! - **API Documentation (v0.0.3):** <https://docs.rs/crorust/latest/crorust/>
-//! - **Canonical API Docs:** <https://docs.rs/crorust>
+//! - **API Documentation:** <https://docs.rs/crorust/latest/crorust/>
 //! - **GitHub Repository:** <https://github.com/adi1ahmad/crorust>
+//!
+//! ## Starter Templates (All 6 Platforms)
+//! See [`docs::templates`] or <https://crorust.com/templates/>:
+//! - **`minimal`** *(default, embedded)*: `egui` / `eframe` `0.36.2` + `wgpu` (stable)
+//! - **`bevy`**: Bevy `0.20` + `wgpu` + `GameActivity` (stable)
+//! - **`slint`**: Slint `1.19` + `FemtoVG` (stable)
+//! - **`gpui`**: Zed GPUI `0.3.0` + `gpui_renderer_wgpu` (nightly)
+//! - **`iced`**: Iced `0.14` + `iced_wgpu` (stable)
+//! - **`dioxus`**: Dioxus `0.7.10` + `wry` / WebView (stable)
+//! - **`showcase`**: `crorust.ruxt` (`egui` `0.36.2` + `wgpu`, nightly, `MIT OR Apache-2.0`)
 //!
 //! ```mermaid
 //! flowchart LR
@@ -26,45 +41,103 @@
 //! ```
 //!
 //! ## Core Subsystems
-//! - [`cargo`]: Environment synthesis (`RUSTFLAGS`, `CFLAGS`), linker wiring, and compiler driving.
-//! - [`commands`]: Implementations of all subcommands (`build`, `run`, `deploy`, `debug`, `i`, `devices`, `cert`, `cache`).
-//! - [`core`]: Contracts, argument types, target models, and path sanitization.
-//! - [`devices`]: Device bridge controllers for Android (ADB), Apple (`libimobiledevice`, `simctl`), and local hosts.
-//! - [`toolchain`]: Unified toolchain facade for catalog discovery, streaming SHA-256 verification, cross-process `fd-lock` provisioning, and LLVM/sysroot wiring.
-//! - [`packaging`]: Dispatch layer invoking format bundlers (`crorust-android`, `crorust-apple`, `crorust-windows`, `crorust-linux`).
-//! - [`task`]: Terminal progress bars and spinners powered by `indicatif`.
+//! - `cargo`: Environment synthesis (`RUSTFLAGS`, `CFLAGS`), linker wiring, and compiler driving.
+//! - `commands`: Implementations of all 11 subcommands (`build`, `run`, `deploy`, `debug`, `verify`, `i`, `devices`, `template`, `cert`, `cache`, `completions`).
+//! - `core`: Contracts, argument types, target models, and path sanitization.
+//! - `devices`: Device bridge controllers for Android (ADB), Apple (`libimobiledevice`, `simctl`), and local hosts.
+//! - `toolchain`: Unified toolchain facade for catalog discovery, streaming SHA-256 verification, cross-process `fd-lock` provisioning, and LLVM/sysroot wiring.
+//! - `packaging`: Dispatch layer invoking format bundlers (`crorust-android`, `crorust-apple`, `crorust-windows`, `crorust-linux`).
+//! - `task`: Terminal progress bars and spinners powered by `indicatif`.
 //! - [`docs`]: Comprehensive architectural guides and operational manuals.
 
-pub mod android;
-pub mod apple_notary;
-pub mod cargo;
-pub mod cli;
-pub mod commands;
-pub mod config;
-pub mod core;
-pub mod devices;
+macro_rules! internal_mod {
+    ($name:ident) => {
+        #[cfg(feature = "unstable-internals")]
+        pub mod $name;
+        #[cfg(not(feature = "unstable-internals"))]
+        pub(crate) mod $name;
+    };
+}
+
+internal_mod!(android);
+internal_mod!(apple_notary);
+internal_mod!(cargo);
+internal_mod!(cli);
+internal_mod!(commands);
+internal_mod!(config);
+internal_mod!(core);
+internal_mod!(devices);
 pub mod docs;
 pub(crate) mod download;
-pub mod packaging;
-pub mod packaging_cache;
-pub mod task;
-pub mod toolchain;
+internal_mod!(packaging);
+internal_mod!(packaging_cache);
+internal_mod!(task);
+internal_mod!(toolchain);
 
-pub use cargo::{
-    CargoCompilationEnvironment, CargoWorkspaceSession, CompilationArtifact, CompilationCrateKind,
+// Stable ADR-0006 public orchestration surface (available without `unstable-internals`).
+#[cfg(feature = "unstable-internals")]
+pub use crate::cli::TemplateCommands;
+pub use crate::commands::build::{build, build_with_services};
+#[cfg(feature = "unstable-internals")]
+pub use crate::commands::cache::CacheSubcommand;
+#[cfg(feature = "unstable-internals")]
+pub use crate::commands::cert::CertSubcommand;
+#[cfg(feature = "unstable-internals")]
+pub use crate::commands::devices::DevicesArgs;
+#[cfg(feature = "unstable-internals")]
+pub use crate::commands::i::IArgs;
+#[cfg(feature = "unstable-internals")]
+pub use crate::commands::template::TemplateVariant;
+#[cfg(feature = "unstable-internals")]
+pub use crate::commands::verify::VerifyArgs;
+
+/// Narrow CLI entrypoint for the `crorust` binary target (ADR-0006).
+pub fn run_cli() -> anyhow::Result<()> {
+    use clap::Parser;
+    cli::CliArguments::parse().run()
+}
+pub use crate::config::ManifestConfig;
+pub use crate::core::args::{
+    BuildMode, CargoPipelineArguments, PlatformTargetArguments, ProjectBuildArguments, ResolveMode,
 };
-pub use commands::i::{run_system_i_check, IArgs, SystemIEngine};
-pub use core::args::{
-    BuildMode, CargoPipelineArguments, PlatformTargetArguments, ProjectBuildArguments,
+pub use crate::core::env::SessionExecutionContext;
+pub use crate::core::plan::{BuildPlan, ResolvedProject};
+pub use crate::core::services::BuildServices;
+pub use crate::core::target::{
+    PackageFormat, SessionBuildTarget, TargetArch, TargetCompilationUnit, TargetOpt, TargetPlatform,
 };
-pub use core::env::{
-    resolve_ndk_sysroot, sanitize_path, AndroidNdkRoot, AndroidSdkRoot, AppleSdkSysroot,
-    SessionExecutionContext, WindowsSdkDirectory,
+pub use crate::packaging::{
+    plan_deliverables, BuildWarning, Deliverable, DeliverableKind, PackagingReport,
+    PlannedDeliverable,
 };
-pub use core::target::{
-    AppStore, AppleTargetEnv, LinuxLibcVariant, PackageFormat, SessionBuildTarget, TargetArch,
-    TargetCompilationUnit, TargetOpt, TargetPlatform,
-};
-pub use devices::{AndroidDebugBridgeController, DeviceBackend, TargetDevice};
-pub use task::{CliTaskReporter, ProgressIndicator};
-pub use toolchain::{ToolManager, ToolchainManager};
+pub use crorust_common::{TrustPolicy, VerificationReport};
+
+macro_rules! internal_reexports {
+    ($vis:vis) => {
+        #[allow(unused_imports)]
+        $vis use crate::cargo::{
+            CargoCompilationEnvironment, CargoWorkspaceSession, CompilationArtifact,
+            CompilationCrateKind,
+        };
+        #[allow(unused_imports)]
+        $vis use crate::commands::i::{run_system_i_check, SystemIEngine};
+        #[allow(unused_imports)]
+        $vis use crate::core::env::{
+            resolve_ndk_sysroot, sanitize_path, AndroidNdkRoot, AndroidSdkRoot, AppleSdkSysroot,
+            WindowsSdkDirectory,
+        };
+        #[allow(unused_imports)]
+        $vis use crate::core::target::{AppStore, AppleTargetEnv, LinuxLibcVariant};
+        #[allow(unused_imports)]
+        $vis use crate::devices::{AndroidDebugBridgeController, DeviceBackend, TargetDevice};
+        #[allow(unused_imports)]
+        $vis use crate::task::{CliTaskReporter, ProgressIndicator};
+        #[allow(unused_imports)]
+        $vis use crate::toolchain::{ToolManager, ToolchainManager};
+    };
+}
+
+#[cfg(feature = "unstable-internals")]
+internal_reexports!(pub);
+#[cfg(not(feature = "unstable-internals"))]
+internal_reexports!(pub(crate));

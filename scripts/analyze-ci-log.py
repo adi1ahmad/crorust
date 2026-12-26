@@ -23,6 +23,12 @@ TS = re.compile(r"^\ufeff?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z ?(.*)$")
 
 # (regex on the cleaned failure window, category, advice). First match wins.
 DIAGNOSES = [
+    (r"The job was not acquired by Runner|no runner matching the specified labels|Waiting for a runner to pick up this job",
+     "Runner unavailable (capacity shortage)",
+     "GitHub Actions could not allocate a hosted runner (common during macOS runner shortages). Set repo variable MACOS_RUNNER=disabled or MACOS_RUNNER=macos-26 until capacity recovers."),
+    (r"No space left on device|ENOSPC",
+     "Disk full (ENOSPC)",
+     "The runner ran out of workspace disk space. Prune intermediate target directories or raw download archives between phases."),
     (r"The operation was canceled|The run was canceled|exceeded the maximum execution time",
      "Cancelled / timeout",
      "Usually `timeout-minutes` was reached or the run was superseded. Check job duration against the limit; a cold cache is the common reason for slow builds."),
@@ -97,10 +103,13 @@ class Job:
     def status(self):
         if self.err_idx is None:
             return "success"
-        text = " ".join(self.err_msgs)
-        if re.search(r"canceled|cancelled", text, re.I):
-            return "cancelled"
-        return "failure"
+        cancel_rx = re.compile(r"The operation was canceled|The run was canceled|canceled|cancelled", re.I)
+        real_failure_rx = re.compile(r"Process completed with exit code [1-9]\d*|error\[E\d+\]|panicked at", re.I)
+        if any(real_failure_rx.search(m) for m in self.err_msgs):
+            return "failure"
+        if any(not cancel_rx.search(m) for m in self.err_msgs):
+            return "failure"
+        return "cancelled"
 
     def failing_step(self):
         if self.err_idx is None:
@@ -205,7 +214,7 @@ def fmt_dur(s):
 
 
 def tier_of(name):
-    m = re.match(r"(Tier \d+)", name)
+    m = re.match(r"(Tier \d+(?:-\d+|\.\d+)?)", name)
     return m.group(1) if m else "Other"
 
 

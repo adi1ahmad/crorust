@@ -1,0 +1,49 @@
+// SELF-TEST SCREEN: Replace AppWindow contents when building your own application.
+import { Button } from "std-widgets.slint";
+
+export component AppWindow inherits Window {
+    title: "Slint Starter";
+    in-out property <int> counter: 0;
+    in-out property <string> typed: "";
+    in-out property <string> pointer: "none";
+    callback increment();
+
+    TouchArea {
+        moved => {
+            root.pointer = "\{Math.round(self.mouse-x / 1px)}, \{Math.round(self.mouse-y / 1px)}";
+        }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+        padding: 16px;
+
+        Image {
+            source: @image-url("../assets/icon.png");
+            height: 64px;
+        }
+
+        Text {
+            text: "Count: \{root.counter}";
+            horizontal-alignment: center;
+        }
+
+        Button {
+            text: "Increment";
+            clicked => { root.increment(); }
+        }
+
+        TextInput {
+            text <=> root.typed;
+        }
+
+        Text {
+            text: "You typed: \{root.typed}";
+        }
+
+        Text {
+            text: "Last pointer: \{root.pointer}";
+        }
+    }
+}

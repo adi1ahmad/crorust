@@ -74,7 +74,7 @@ fn test_offline_i_reports_ready_when_cache_is_complete() {
     stage_tool("tools", "r8", "9.5.26");
     stage_tool("tools", "kotlinc", "2.1.0");
     stage_tool("tools", "platform-tools", "35.0.0");
-    stage_tool("tools", "ndk", "26.3.11579264");
+    stage_tool("tools", "ndk", "30.0.16248370");
     stage_tool("tools", "desugar_jdk_libs", "2.1.4");
     stage_tool("tools", "desugar_jdk_libs_configuration", "2.1.4");
 
@@ -90,4 +90,91 @@ fn test_offline_i_reports_ready_when_cache_is_complete() {
         .unwrap();
 
     assert!(is_ready, "Fully staged cache must report 100% READY");
+}
+
+#[test]
+fn test_qual01_i_offline_json_stdout_is_pure_json() {
+    let temp = TempDir::new().expect("Failed to create tempdir");
+    let empty_cache = temp.path().join("empty-cache");
+    let project_dir = temp.path().join("proj");
+    fs::create_dir_all(project_dir.join("src")).unwrap();
+    fs::write(
+        project_dir.join("Cargo.toml"),
+        "[package]\nname = \"json-purity-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(project_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+    // `crorust i --offline --json` must emit 100% pure JSON on stdout with zero preceding human banners
+    // (both when tools are missing and when cached). Isolate XDG_CACHE_HOME so the empty cache fails
+    // offline readiness deterministically and exercises the early-return JSON path.
+    let isolated_home = temp.path().join("isolated-cache-home");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_crorust"))
+        .env("XDG_CACHE_HOME", &isolated_home)
+        .args([
+            "i",
+            "--offline",
+            "--json",
+            "--cache-dir",
+            empty_cache.to_str().unwrap(),
+            "--project",
+            project_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("Failed to execute crorust binary");
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!("`crorust i --offline --json` stdout must be pure JSON, parse error: {e}\nstdout:\n{stdout_str}")
+    });
+    assert!(
+        parsed
+            .get("offline_ready")
+            .and_then(|v| v.as_bool())
+            .is_some(),
+        "JSON payload must include boolean offline_ready field: {parsed}"
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        parsed.get("offline_ready").and_then(|v| v.as_bool()),
+        Some(false),
+        "isolated empty cache must report offline_ready=false"
+    );
+
+    // Also verify `crorust build --dry-run --json` emits pure JSON and does not create `--cache-dir`.
+    let dry_run_cache = temp.path().join("never-created-dry-run-cache");
+    let dry_run = std::process::Command::new(env!("CARGO_BIN_EXE_crorust"))
+        .args([
+            "build",
+            "--dry-run",
+            "--json",
+            "-p",
+            "web",
+            "--manifest-path",
+            project_dir.join("Cargo.toml").to_str().unwrap(),
+            "--cache-dir",
+            dry_run_cache.to_str().unwrap(),
+        ])
+        .output()
+        .expect("Failed to execute crorust build --dry-run --json");
+    assert!(
+        dry_run.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let plan_json: serde_json::Value =
+        serde_json::from_slice(&dry_run.stdout).unwrap_or_else(|e| {
+            panic!(
+                "`crorust build --dry-run --json` stdout must be pure JSON, parse error: {e}\nstdout:\n{}",
+                String::from_utf8_lossy(&dry_run.stdout)
+            )
+        });
+    assert_eq!(
+        plan_json.get("package_name").and_then(|v| v.as_str()),
+        Some("json-purity-demo")
+    );
+    assert!(
+        !dry_run_cache.exists(),
+        "crorust build --dry-run must never create --cache-dir on disk"
+    );
 }

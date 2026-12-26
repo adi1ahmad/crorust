@@ -179,14 +179,14 @@ pub struct PlatformTargetArguments {
     #[clap(long, short = 'p', help_heading = "Target Platform & Architecture")]
     pub platform: Option<TargetPlatform>,
 
-    /// Target architecture: arm64, x64
+    /// Target architecture(s): arm64, x64 (repeatable for multi-arch builds)
     #[clap(
         long,
         short = 'a',
         requires = "platform",
         help_heading = "Target Platform & Architecture"
     )]
-    pub arch: Option<TargetArch>,
+    pub arch: Vec<TargetArch>,
 
     /// Target Apple iOS Simulator runtime instead of physical device
     #[clap(long, help_heading = "Target Platform & Architecture")]
@@ -303,6 +303,38 @@ pub enum BuildMode {
     Debug,
 }
 
+/// Controls whether argument/project resolution may perform side effects such as probing
+/// connected USB/simulator devices or auto-provisioning `platform-tools`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolveMode {
+    /// Zero-side-effect resolution (used by `--dry-run`): never invokes `adb`, `idevice_id`,
+    /// or `simctl`, never downloads tools, and never creates cache directories.
+    Pure,
+    /// Live execution resolution: may probe connected devices and provision `platform-tools`.
+    Live,
+}
+
+fn infer_platform_from_device_spec(spec: &str) -> Result<Option<TargetPlatform>> {
+    let trimmed = spec.trim();
+    match trimmed {
+        "host" => Ok(Some(TargetPlatform::detect_host()?)),
+        "android" => Ok(Some(TargetPlatform::Android)),
+        "ios" => Ok(Some(TargetPlatform::Ios)),
+        _ => {
+            if let Some((prefix, _)) = trimmed.split_once(':') {
+                match prefix {
+                    "adb" | "android" => Ok(Some(TargetPlatform::Android)),
+                    "imd" | "ios" | "apple" | "sim" | "simulator" => Ok(Some(TargetPlatform::Ios)),
+                    "host" => Ok(Some(TargetPlatform::detect_host()?)),
+                    other => anyhow::bail!("Unknown device backend protocol '{other}'"),
+                }
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 impl PlatformTargetArguments {
     pub fn opt(&self) -> TargetOpt {
         self.opt_for_mode(BuildMode::Build)
@@ -354,7 +386,8 @@ impl PlatformTargetArguments {
             return Ok(Some(IdentityKeypair::load_from_pem_file(pem_path)?));
         }
         if let Ok(pem_env_content) = std::env::var("CRORUST_PEM") {
-            return Ok(Some(IdentityKeypair::new(&pem_env_content)?));
+            let secret = zeroize::Zeroizing::new(pem_env_content);
+            return Ok(Some(IdentityKeypair::new(&secret)?));
         }
         Ok(None)
     }
@@ -364,12 +397,48 @@ impl PlatformTargetArguments {
         mode: BuildMode,
         store: Option<AppStore>,
         cache_dir: Option<&Path>,
+        project_root: Option<&Path>,
         offline: bool,
+        resolve_mode: ResolveMode,
     ) -> Result<Option<TargetDevice>> {
-        let project_root = crate::commands::cache::detect_project_root(None);
+        if resolve_mode == ResolveMode::Pure {
+            if let Some(dev_spec) = self.device.as_deref() {
+                if let (Some(expected_platform), Some(inferred_platform)) =
+                    (self.platform, infer_platform_from_device_spec(dev_spec)?)
+                {
+                    anyhow::ensure!(
+                        inferred_platform == expected_platform,
+                        "Specified device `{dev_spec}` targets {inferred_platform}, which conflicts with `--platform {expected_platform}`"
+                    );
+                }
+                let trimmed = dev_spec.trim();
+                if trimmed == "host" || trimmed.starts_with("host:") {
+                    return Ok(Some(TargetDevice::local_host_device()));
+                }
+                return Ok(None);
+            }
+            if self.first_device {
+                return Ok(None);
+            }
+            return match mode {
+                BuildMode::Build if self.platform.is_none() && store.is_none() => {
+                    Ok(Some(TargetDevice::local_host_device()))
+                }
+                _ => Ok(None),
+            };
+        }
+
+        let detected_root;
+        let effective_project_root = match project_root {
+            Some(root) => Some(root),
+            None => {
+                detected_root = crate::commands::cache::detect_project_root(None);
+                detected_root.as_deref()
+            }
+        };
         let cache_roots = crate::toolchain::host_discovery::ordered_cache_roots(
             cache_dir,
-            project_root.as_deref(),
+            effective_project_root,
             None,
         );
         let provision_root = match mode {
@@ -447,6 +516,11 @@ impl PlatformTargetArguments {
         if let Some(connected_dev) = device {
             return connected_dev.platform();
         }
+        if let Some(dev_spec) = self.device.as_deref() {
+            if let Some(inferred) = infer_platform_from_device_spec(dev_spec)? {
+                return Ok(inferred);
+            }
+        }
         TargetPlatform::detect_host()
     }
 
@@ -456,8 +530,14 @@ impl PlatformTargetArguments {
         store: Option<AppStore>,
         device: Option<&TargetDevice>,
     ) -> Result<Vec<TargetArch>> {
-        if let Some(explicit_arch) = self.arch {
-            return Ok(vec![explicit_arch]);
+        if !self.arch.is_empty() {
+            let mut deduped = Vec::new();
+            for &arch in &self.arch {
+                if !deduped.contains(&arch) {
+                    deduped.push(arch);
+                }
+            }
+            return Ok(deduped);
         }
         if platform == TargetPlatform::Web {
             return Ok(vec![TargetArch::X64]);
@@ -535,12 +615,15 @@ impl PlatformTargetArguments {
         let is_sim_device = matches!(
             device,
             Some(d) if matches!(d.backend, crate::devices::DeviceBackend::Simulator(_))
-        );
+        ) || self.device.as_deref().is_some_and(|s| {
+            let trimmed = s.trim();
+            trimmed.starts_with("sim:") || trimmed.starts_with("simulator:")
+        });
         let manifest_sim = config.ios_platform_config().simulator.unwrap_or(false);
         if self.simulator
             || (platform == TargetPlatform::Ios && manifest_sim)
             || is_sim_device
-            || (platform == TargetPlatform::Ios && self.arch == Some(TargetArch::X64))
+            || (platform == TargetPlatform::Ios && self.arch.contains(&TargetArch::X64))
         {
             Some(AppleTargetEnv::Simulator)
         } else if platform == TargetPlatform::Ios {
@@ -584,15 +667,51 @@ impl PlatformTargetArguments {
         cache_dir: Option<&Path>,
         offline: bool,
     ) -> Result<SessionBuildTarget> {
+        self.build_target_with_options(config, mode, cache_dir, None, offline, ResolveMode::Live)
+    }
+
+    pub fn build_target_with_options(
+        self,
+        config: &ManifestConfig,
+        mode: BuildMode,
+        cache_dir: Option<&Path>,
+        project_root: Option<&Path>,
+        offline: bool,
+        resolve_mode: ResolveMode,
+    ) -> Result<SessionBuildTarget> {
         let opt = self.opt_for_mode(mode);
         let store = self.store;
         let signer = self.resolve_signing_key()?;
-        let device = self.resolve_target_device(mode, store, cache_dir, offline)?;
+        let device = self.resolve_target_device(
+            mode,
+            store,
+            cache_dir,
+            project_root,
+            offline,
+            resolve_mode,
+        )?;
         let platform = self.resolve_deployment_platform(store, device.as_ref())?;
         let archs = self.resolve_target_architectures(platform, store, device.as_ref())?;
+        anyhow::ensure!(
+            archs.len() <= 1 || mode == BuildMode::Build,
+            "Multiple target architectures ({}) are only supported with `crorust build`.",
+            archs.iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         let apple_env = self.resolve_apple_environment(platform, device.as_ref(), config);
         let format = self.resolve_packaging_container(config, platform, opt, store, apple_env);
         validate_target_plan(platform, format, store, apple_env, &archs)?;
+        if platform == TargetPlatform::Linux
+            && format == PackageFormat::Appimage
+            && config.linux_platform_config().compression
+                == Some(crorust_linux::SquashfsCompression::Xz)
+        {
+            anyhow::bail!(
+                "SquashFS XZ compression (`[linux] compression = \"xz\"`) is not supported by the pure-Rust FUSE-free AppImage runtime; use `\"gzip\"` (the default)."
+            );
+        }
         let android_gradle = self.gradle || config.android_platform_config().use_gradle();
         let provisioning_profile = self.resolve_apple_profile()?;
         let linux_libc = self.resolve_linux_standard_library(platform, config);
@@ -811,7 +930,7 @@ mod tests {
         let macos_store_args = PlatformTargetArguments {
             platform: Some(TargetPlatform::Macos),
             store: Some(AppStore::Apple),
-            arch: Some(TargetArch::Arm64),
+            arch: vec![TargetArch::Arm64],
             ..Default::default()
         };
         let macos_target = macos_store_args.build_target_with_mode(&config, BuildMode::Build)?;
@@ -969,5 +1088,30 @@ mod tests {
                 "error for {platform}/{format}/store={store:?} should mention `{expected_fragment}`: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn test_cli_parses_multi_arch_linux_flags_and_rejects_xz() {
+        let cli = <crate::cli::CliArguments as clap::Parser>::try_parse_from([
+            "crorust", "build", "-p", "linux", "--format", "appimage", "-a", "x64", "-a", "arm64",
+        ])
+        .expect("multi-arch -a x64 -a arm64 must parse");
+        let crate::cli::CliSubcommand::Build { args, .. } = cli.selected_command else {
+            panic!("expected Build");
+        };
+        assert_eq!(args.build_target.arch, vec![TargetArch::X64, TargetArch::Arm64]);
+
+        let cfg = ManifestConfig {
+            linux: crate::config::LinuxPlatformConfig {
+                compression: Some(crorust_linux::SquashfsCompression::Xz),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = args
+            .build_target
+            .build_target_with_mode_and_cache(&cfg, BuildMode::Build, None, true)
+            .expect_err("SquashfsCompression::Xz must be rejected pre-build");
+        assert!(err.to_string().contains("XZ compression"));
     }
 }

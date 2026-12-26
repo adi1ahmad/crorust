@@ -65,6 +65,12 @@ pub struct CargoWorkspaceConfig {
     pub config: CargoTomlConfig,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CargoEnvEntry {
+    pub value: String,
+    pub force: bool,
+}
+
 impl CargoWorkspaceConfig {
     pub fn config_file_in_dir(dir: &Path) -> Option<PathBuf> {
         let base = dir.join(".cargo");
@@ -89,14 +95,6 @@ impl CargoWorkspaceConfig {
             return Some(legacy);
         }
         None
-    }
-
-    pub fn new(workspace: PathBuf) -> Result<Self> {
-        let manifest = Self::config_file_in_dir(&workspace)
-            .unwrap_or_else(|| workspace.join(".cargo/config.toml"));
-        let mut config = CargoTomlConfig::deserialize_cargo_toml(manifest)?;
-        config.anchor_to_dir(&workspace);
-        Ok(Self { config, workspace })
     }
 
     pub fn locate_workspace_cargo_config(workspace: impl AsRef<Path>) -> Result<Option<Self>> {
@@ -169,19 +167,18 @@ impl CargoWorkspaceConfig {
         }
     }
 
-    pub fn apply_cargo_environment_overrides(&self) -> Result<()> {
-        if let Some(table) = &self.config.env {
-            for (var_name, spec) in table {
-                if !matches!(spec, CargoEnvVarSpec::Value { force: true, .. })
-                    && std::env::var_os(var_name).is_some()
-                {
-                    continue;
-                }
-                let resolved = spec.resolve_variable_expression(&self.workspace)?;
-                std::env::set_var(var_name, resolved.as_ref());
+    pub fn resolve_cargo_environment_overrides(&self) -> Result<BTreeMap<String, CargoEnvEntry>> {
+        let mut out = BTreeMap::new();
+        if let Some(env_table) = &self.config.env {
+            for (var_name, spec) in env_table {
+                let value = spec
+                    .resolve_variable_expression(&self.workspace)?
+                    .into_owned();
+                let force = matches!(spec, CargoEnvVarSpec::Value { force: true, .. });
+                out.insert(var_name.clone(), CargoEnvEntry { value, force });
             }
         }
-        Ok(())
+        Ok(out)
     }
 }
 
@@ -283,19 +280,24 @@ CRORUST_TEST_FORCED = { value = "forced_val", force = true }
             workspace: PathBuf::from("/mock/ws"),
         };
 
-        std::env::set_var("CRORUST_TEST_REGULAR", "process_existing");
-        std::env::set_var("CRORUST_TEST_FORCED", "process_existing");
-
-        localized
-            .apply_cargo_environment_overrides()
-            .expect("env vars set");
+        let resolved = localized
+            .resolve_cargo_environment_overrides()
+            .expect("env vars resolved");
 
         assert_eq!(
-            std::env::var("CRORUST_TEST_REGULAR").unwrap(),
-            "process_existing"
+            resolved.get("CRORUST_TEST_REGULAR"),
+            Some(&CargoEnvEntry {
+                value: "initial_val".to_string(),
+                force: false,
+            })
         );
-
-        assert_eq!(std::env::var("CRORUST_TEST_FORCED").unwrap(), "forced_val");
+        assert_eq!(
+            resolved.get("CRORUST_TEST_FORCED"),
+            Some(&CargoEnvEntry {
+                value: "forced_val".to_string(),
+                force: true,
+            })
+        );
     }
 
     #[test]

@@ -79,3 +79,13 @@ Android Archive (`.aar`) packages are ZIP archives containing:
 - `jni/<abi>/`: Native shared libraries (`.so`).
 
 [`ParallelAarUnpacker`](https://github.com/adi1ahmad/crorust/blob/main/crates/crorust-mvn/src/extract.rs) distributes extraction across CPU cores using Rayon, staging `.jar` files into the compilation classpath and `.so` libraries into the native linker search paths.
+
+---
+
+## 5. Module Layout
+
+- `model/`: `coordinate.rs` (`MavenCoordinates`, `SemverVersion`), `dependency.rs` (`DependencyRequirement` + Gradle `rejects`), `pom.rs`, `gradle_module.rs` (`GradleModuleMetadata`, `GradleVersionConstraint`).
+- `interval/`: `lexer.rs` & `parser.rs` (Maven intervals and Gradle exclusive `]` / `[` bounds).
+- `solver/`: `report.rs` (`format_resolution_conflict<P: Package + Display>`).
+- `registry/`: `cache.rs` (`PersistentMavenCache`), `metadata.rs`, `client/` (`mod.rs`, `pom_resolver.rs`, `provider.rs` `ExclusionAwareProvider`, `transport.rs` atomic `.mvn-part` staging, `checksum.rs`).
+- `extract.rs` & `lockfile.rs`: parallel AAR unpacking and topological lockfile materialization.

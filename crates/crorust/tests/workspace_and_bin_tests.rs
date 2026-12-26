@@ -643,3 +643,358 @@ fn test_project_flag_conflicts_with_manifest_path() {
         "--project and --manifest-path must be mutually exclusive"
     );
 }
+
+#[test]
+fn test_resolved_project_and_build_plan_do_not_mutate_filesystem() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let root = dunce::canonicalize(dir.path())?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"pure-plan-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    fs::write(root.join("src/main.rs"), "fn main() {}")?;
+
+    let non_existent_cache = root.join("never-created-cache");
+    assert!(!non_existent_cache.exists());
+
+    let args = crorust::ProjectBuildArguments::try_parse_from([
+        "crorust",
+        "--platform",
+        "linux",
+        "--arch",
+        "x64",
+        "--manifest-path",
+        root.join("Cargo.toml").to_str().unwrap(),
+        "--cache-dir",
+        non_existent_cache.to_str().unwrap(),
+    ])?;
+
+    let (resolved, build_target, cache_dir, offline) =
+        crorust::ResolvedProject::from_args(&args, crorust::BuildMode::Build)?;
+    let plan = crorust::BuildPlan::from_resolved(&resolved, &build_target, cache_dir, offline);
+
+    assert_eq!(plan.package_name, "pure-plan-app");
+    assert!(
+        !non_existent_cache.exists(),
+        "ResolvedProject::from_args + BuildPlan::from_resolved must not create cache_dir on disk"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_arch01_pure_plan_skips_device_probe_and_cache_creation() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let root = dunce::canonicalize(dir.path())?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"pure-device-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    fs::write(root.join("src/main.rs"), "fn main() {}")?;
+
+    // 1. `--device adb:fake-serial` in pure mode must not probe `adb` or create `--cache-dir`.
+    let cache_a = root.join("never-created-cache-device");
+    let args_device = crorust::ProjectBuildArguments::try_parse_from([
+        "crorust",
+        "--device",
+        "adb:fake-serial-1234",
+        "--manifest-path",
+        root.join("Cargo.toml").to_str().unwrap(),
+        "--cache-dir",
+        cache_a.to_str().unwrap(),
+    ])?;
+    let (resolved_a, target_a, cache_dir_a, offline_a) =
+        crorust::ResolvedProject::from_args_pure(&args_device, crorust::BuildMode::Build)?;
+    let plan_a = crorust::BuildPlan::from_resolved(&resolved_a, &target_a, cache_dir_a, offline_a);
+    assert_eq!(plan_a.platform, TargetPlatform::Android);
+    assert!(
+        !cache_a.exists(),
+        "from_args_pure with --device must not create cache_dir on disk"
+    );
+
+    // 2. `-1` (`--first-device`) in pure mode must not probe hardware or create `--cache-dir`.
+    let cache_b = root.join("never-created-cache-first");
+    let args_first = crorust::ProjectBuildArguments::try_parse_from([
+        "crorust",
+        "-p",
+        "android",
+        "-1",
+        "--manifest-path",
+        root.join("Cargo.toml").to_str().unwrap(),
+        "--cache-dir",
+        cache_b.to_str().unwrap(),
+    ])?;
+    let (resolved_b, target_b, cache_dir_b, offline_b) =
+        crorust::ResolvedProject::from_args_pure(&args_first, crorust::BuildMode::Build)?;
+    let plan_b = crorust::BuildPlan::from_resolved(&resolved_b, &target_b, cache_dir_b, offline_b);
+    assert_eq!(plan_b.platform, TargetPlatform::Android);
+    assert!(
+        !cache_b.exists(),
+        "from_args_pure with -1 must not create cache_dir on disk"
+    );
+
+    // 3. Lazy ToolManager & BuildServices constructors must not create cache dirs eagerly.
+    let cache_c = root.join("never-created-cache-lazy");
+    let _mgr = crorust::toolchain::ToolManager::with_cache_dir(
+        cache_c.clone(),
+        "x86_64-unknown-linux-gnu",
+        None,
+        true,
+    )?;
+    assert!(
+        !cache_c.exists(),
+        "ToolManager::with_cache_dir must create subdirectories lazily"
+    );
+
+    let args_lazy = crorust::ProjectBuildArguments::try_parse_from([
+        "crorust",
+        "-p",
+        "linux",
+        "-a",
+        "x64",
+        "--manifest-path",
+        root.join("Cargo.toml").to_str().unwrap(),
+        "--cache-dir",
+        cache_c.to_str().unwrap(),
+    ])?;
+    let env = crorust::SessionExecutionContext::new(args_lazy)?;
+    let _services = crorust::BuildServices::new(&env)?;
+    assert!(
+        !cache_c.exists(),
+        "BuildServices::new must not create cache_dir eagerly on disk"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_arch02_pkg01_plan_deliverables_web_apple_and_multiarch() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let root = dunce::canonicalize(dir.path())?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"deliverable-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    fs::write(root.join("src/main.rs"), "fn main() {}")?;
+    fs::write(
+        root.join("manifest.toml"),
+        r#"
+[web]
+dist = "public/dist"
+
+[macos.info]
+CFBundleName = "CustomApp"
+
+[ios.info]
+CFBundleName = "CustomApp"
+"#,
+    )?;
+
+    let manifest_arg = root.join("Cargo.toml");
+    let manifest_str = manifest_arg.to_str().unwrap();
+
+    // 1. Web returns `<dist>` with WebBundle (never `<dist>/<app>.web`).
+    let web_args = crorust::ProjectBuildArguments::try_parse_from([
+        "crorust",
+        "-p",
+        "web",
+        "--manifest-path",
+        manifest_str,
+    ])?;
+    let (web_resolved, web_target, web_cache, web_offline) =
+        crorust::ResolvedProject::from_args_pure(&web_args, crorust::BuildMode::Build)?;
+    let web_deliverables = crorust::plan_deliverables(&web_resolved, &web_target);
+    assert_eq!(web_deliverables.len(), 1);
+    assert_eq!(web_deliverables[0].path, root.join("public/dist"));
+    assert_eq!(web_deliverables[0].format, crorust::PackageFormat::Web);
+    assert_eq!(
+        web_deliverables[0].kind,
+        crorust::DeliverableKind::WebBundle
+    );
+    assert!(web_deliverables[0].required);
+    let web_plan =
+        crorust::BuildPlan::from_resolved(&web_resolved, &web_target, web_cache, web_offline);
+    assert_eq!(web_plan.planned_outputs, vec![root.join("public/dist")]);
+
+    // 2. macOS `.app` vs `.dmg` uses `CustomApp.app`, with `required: false` on `.app` when building `.dmg`.
+    let mac_app_args = crorust::ProjectBuildArguments::try_parse_from([
+        "crorust",
+        "-p",
+        "macos",
+        "-a",
+        "arm64",
+        "--format",
+        "appbundle",
+        "--manifest-path",
+        manifest_str,
+    ])?;
+    let (mac_app_res, mac_app_tgt, _, _) =
+        crorust::ResolvedProject::from_args_pure(&mac_app_args, crorust::BuildMode::Build)?;
+    let mac_app_deliv = crorust::plan_deliverables(&mac_app_res, &mac_app_tgt);
+    assert_eq!(mac_app_deliv.len(), 1);
+    assert!(mac_app_deliv[0].path.ends_with("CustomApp.app"));
+    assert_eq!(mac_app_deliv[0].kind, crorust::DeliverableKind::AppBundle);
+    assert!(mac_app_deliv[0].required);
+
+    let mac_dmg_args = crorust::ProjectBuildArguments::try_parse_from([
+        "crorust",
+        "-p",
+        "macos",
+        "-a",
+        "arm64",
+        "--format",
+        "dmg",
+        "--manifest-path",
+        manifest_str,
+    ])?;
+    let (mac_dmg_res, mac_dmg_tgt, _, _) =
+        crorust::ResolvedProject::from_args_pure(&mac_dmg_args, crorust::BuildMode::Build)?;
+    let mac_dmg_deliv = crorust::plan_deliverables(&mac_dmg_res, &mac_dmg_tgt);
+    assert_eq!(mac_dmg_deliv.len(), 2);
+    assert!(mac_dmg_deliv[0].path.ends_with("deliverable-app.dmg"));
+    assert_eq!(mac_dmg_deliv[0].kind, crorust::DeliverableKind::DiskImage);
+    assert!(mac_dmg_deliv[0].required);
+    assert!(mac_dmg_deliv[1].path.ends_with("CustomApp.app"));
+    assert_eq!(mac_dmg_deliv[1].kind, crorust::DeliverableKind::AppBundle);
+    assert!(!mac_dmg_deliv[1].required);
+
+    let mac_dmg_env = crorust::SessionExecutionContext::new(mac_dmg_args)?;
+    assert!(mac_dmg_env.output_path().ends_with("deliverable-app.dmg"));
+    assert!(
+        mac_dmg_env
+            .executable_path()
+            .ends_with("CustomApp.app/Contents/MacOS/deliverable-app"),
+        "executable_path must honor custom bundle_name: {}",
+        mac_dmg_env.executable_path().display()
+    );
+
+    // 3. iOS `.ipa` uses `CustomApp.app` (`required: false`) alongside primary `.ipa` (`required: true`).
+    let ios_ipa_args = crorust::ProjectBuildArguments::try_parse_from([
+        "crorust",
+        "-p",
+        "ios",
+        "-a",
+        "arm64",
+        "--format",
+        "ipa",
+        "--manifest-path",
+        manifest_str,
+    ])?;
+    let (ios_ipa_res, ios_ipa_tgt, _, _) =
+        crorust::ResolvedProject::from_args_pure(&ios_ipa_args, crorust::BuildMode::Build)?;
+    let ios_ipa_deliv = crorust::plan_deliverables(&ios_ipa_res, &ios_ipa_tgt);
+    assert_eq!(ios_ipa_deliv.len(), 2);
+    assert!(ios_ipa_deliv[0].path.ends_with("deliverable-app.ipa"));
+    assert!(ios_ipa_deliv[0].required);
+    assert!(ios_ipa_deliv[1].path.ends_with("CustomApp.app"));
+    assert!(!ios_ipa_deliv[1].required);
+
+    // 4. Multi-arch `-a x64 -a arm64` emits 2 deliverables for Windows Exe and Linux AppImage.
+    let win_args = crorust::ProjectBuildArguments::try_parse_from([
+        "crorust",
+        "-p",
+        "windows",
+        "-a",
+        "x64",
+        "-a",
+        "arm64",
+        "--format",
+        "exe",
+        "--manifest-path",
+        manifest_str,
+    ])?;
+    let (win_res, win_tgt, _, _) =
+        crorust::ResolvedProject::from_args_pure(&win_args, crorust::BuildMode::Build)?;
+    let win_deliv = crorust::plan_deliverables(&win_res, &win_tgt);
+    assert_eq!(win_deliv.len(), 2);
+    assert!(win_deliv[0].path.ends_with("x64/deliverable-app.exe"));
+    assert!(win_deliv[1].path.ends_with("arm64/deliverable-app.exe"));
+    assert!(win_deliv
+        .iter()
+        .all(|d| d.kind == crorust::DeliverableKind::Executable && d.required));
+
+    let lin_args = crorust::ProjectBuildArguments::try_parse_from([
+        "crorust",
+        "-p",
+        "linux",
+        "-a",
+        "x64",
+        "-a",
+        "arm64",
+        "--format",
+        "appimage",
+        "--manifest-path",
+        manifest_str,
+    ])?;
+    let (lin_res, lin_tgt, _, _) =
+        crorust::ResolvedProject::from_args_pure(&lin_args, crorust::BuildMode::Build)?;
+    let lin_deliv = crorust::plan_deliverables(&lin_res, &lin_tgt);
+    assert_eq!(lin_deliv.len(), 2);
+    assert!(lin_deliv[0].path.ends_with("x64/deliverable-app.AppImage"));
+    assert!(lin_deliv[1]
+        .path
+        .ends_with("arm64/deliverable-app.AppImage"));
+    assert!(lin_deliv
+        .iter()
+        .all(|d| d.kind == crorust::DeliverableKind::PrimaryPackage && d.required));
+
+    Ok(())
+}
+
+#[test]
+fn test_qual02_autobins_false_ignores_unused_src_main_rs() -> anyhow::Result<()> {
+    let dir = tempdir()?;
+    let root = dunce::canonicalize(dir.path())?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        r#"
+[package]
+name = "lib-with-unused-main"
+version = "0.1.0"
+edition = "2021"
+autobins = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+"#,
+    )?;
+    fs::write(root.join("src/main.rs"), "fn main() {}")?;
+    fs::write(root.join("src/lib.rs"), "pub fn entry() {}")?;
+
+    let cargo = CargoWorkspaceSession::new(
+        None,
+        None,
+        vec![],
+        false,
+        Some(root.join("Cargo.toml")),
+        None,
+        true,
+    )?;
+    assert_eq!(
+        cargo.selected_bin(),
+        None,
+        "autobins = false must not auto-select src/main.rs"
+    );
+
+    let args = crorust::ProjectBuildArguments::try_parse_from([
+        "crorust",
+        "-p",
+        "linux",
+        "-a",
+        "x64",
+        "--manifest-path",
+        root.join("Cargo.toml").to_str().unwrap(),
+    ])?;
+    let (resolved, _, _, _) =
+        crorust::ResolvedProject::from_args_pure(&args, crorust::BuildMode::Build)?;
+    assert!(
+        !resolved.has_bin,
+        "ResolvedProject::resolve_with_cargo must set has_bin == false when autobins = false"
+    );
+    assert!(resolved.has_lib);
+    assert!(resolved.has_cdylib);
+    Ok(())
+}

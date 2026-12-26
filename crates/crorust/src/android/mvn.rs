@@ -32,6 +32,8 @@ pub struct ResolvedArtifacts {
     pub manifest_files: Vec<PathBuf>,
 
     pub r_txt_files: Vec<(String, PathBuf)>,
+
+    pub warnings: Vec<crorust_common::BuildWarning>,
 }
 
 pub struct AndroidMvnResolver<'a> {
@@ -122,10 +124,6 @@ impl<'a> AndroidMvnResolver<'a> {
         Ok(root_deps)
     }
 
-    pub fn resolve_and_unpack(&self, config: &AndroidPlatformConfig) -> Result<ResolvedArtifacts> {
-        self.resolve_and_unpack_with_kotlin(config, false)
-    }
-
     /// Resolves and unpacks Maven dependencies, injecting the pinned `kotlin-stdlib` root
     /// dependency whenever Kotlin sources are present even if `config.dependencies` is empty.
     pub fn resolve_and_unpack_with_kotlin(
@@ -144,30 +142,70 @@ impl<'a> AndroidMvnResolver<'a> {
         let mut maven = RepositoryClient::new(self.maven_cache_dir.clone(), download_mgr)?
             .with_offline(env.is_offline());
 
-        maven.add_repository(GOOGLE_MAVEN);
-        maven.add_repository(MAVEN_CENTRAL);
-
-        for repo in &config.repositories {
-            match repo {
-                RepositoryEntry::Standard { standard } => match standard.as_str() {
-                    "google" => maven.add_repository(GOOGLE_MAVEN),
-                    "mavenCentral" => maven.add_repository(MAVEN_CENTRAL),
-                    "gradlePluginPortal" => maven.add_repository(crorust_mvn::GRADLE_PLUGIN_PORTAL),
-                    unknown => {
-                        tracing::warn!(
-                            "Unrecognized standard repository `{unknown}` in android.repositories; ignoring"
-                        );
-                    }
-                },
-                RepositoryEntry::Maven {
-                    maven: url,
-                    username_env,
-                    password_env,
-                } => {
-                    if let (Some(u_var), Some(p_var)) = (username_env, password_env) {
-                        let user = std::env::var(u_var).unwrap_or_default();
-                        let pass = std::env::var(p_var).unwrap_or_default();
-                        if !user.is_empty() || !pass.is_empty() {
+        if config.repositories.is_empty() {
+            maven.add_repository(GOOGLE_MAVEN);
+            maven.add_repository(MAVEN_CENTRAL);
+        } else {
+            let mut has_google = false;
+            let mut has_central = false;
+            for repo in &config.repositories {
+                match repo {
+                    RepositoryEntry::Standard { standard } => match standard.as_str() {
+                        "google" => {
+                            has_google = true;
+                            maven.add_repository(GOOGLE_MAVEN);
+                        }
+                        "mavenCentral" => {
+                            has_central = true;
+                            maven.add_repository(MAVEN_CENTRAL);
+                        }
+                        "gradlePluginPortal" => {
+                            maven.add_repository(crorust_mvn::GRADLE_PLUGIN_PORTAL);
+                        }
+                        unknown => {
+                            tracing::warn!(
+                                "Unrecognized standard repository `{unknown}` in android.repositories; ignoring"
+                            );
+                        }
+                    },
+                    RepositoryEntry::Maven {
+                        maven: url,
+                        username_env,
+                        password_env,
+                    } => {
+                        if url.trim_end_matches('/') == GOOGLE_MAVEN.trim_end_matches('/') {
+                            has_google = true;
+                        }
+                        if url.trim_end_matches('/') == MAVEN_CENTRAL.trim_end_matches('/') {
+                            has_central = true;
+                        }
+                        if username_env.is_some() || password_env.is_some() {
+                            let u_var = username_env.as_deref().ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Maven repository `{url}` sets `password_env` without `username_env`"
+                                )
+                            })?;
+                            let p_var = password_env.as_deref().ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Maven repository `{url}` sets `username_env` without `password_env`"
+                                )
+                            })?;
+                            let user = std::env::var(u_var)
+                                .ok()
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "Maven repository `{url}` requires environment variable `{u_var}` for HTTP authentication, but it is unset or empty"
+                                    )
+                                })?;
+                            let pass = std::env::var(p_var)
+                                .ok()
+                                .filter(|s| !s.is_empty())
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "Maven repository `{url}` requires environment variable `{p_var}` for HTTP authentication, but it is unset or empty"
+                                    )
+                                })?;
                             maven.add_repository_with_auth(
                                 url.clone(),
                                 RepositoryHttpCredentials::Basic {
@@ -175,11 +213,17 @@ impl<'a> AndroidMvnResolver<'a> {
                                     password: zeroize::Zeroizing::new(pass),
                                 },
                             );
-                            continue;
+                        } else {
+                            maven.add_repository(url.clone());
                         }
                     }
-                    maven.add_repository(url.clone());
                 }
+            }
+            if !has_google {
+                maven.add_repository(GOOGLE_MAVEN);
+            }
+            if !has_central {
+                maven.add_repository(MAVEN_CENTRAL);
             }
         }
 
@@ -199,30 +243,38 @@ impl<'a> AndroidMvnResolver<'a> {
             &root_exclusion_keys,
         );
 
-        let resolved = if let Some(locked) = crorust_mvn::MavenLockfile::load(&lockfile_path)?
-            .filter(|l| l.root_fingerprint == fingerprint)
+        let (resolved, maven_warnings) = if let Some(locked) = crorust_mvn::MavenLockfile::load(&lockfile_path)?
+            .filter(|l| {
+                l.root_fingerprint == fingerprint
+                    && l.artifacts
+                        .iter()
+                        .all(|a| a.topo_order.is_some() && !a.sha256.is_empty())
+            })
         {
             tracing::info!(
                 "Using deterministic Maven lockfile ({} artifacts)",
                 locked.artifacts.len()
             );
-            maven
-                .materialize_locked(&locked)
-                .context("Failed materializing locked Android Maven dependencies")?
+            (
+                maven
+                    .materialize_locked(&locked)
+                    .context("Failed materializing locked Android Maven dependencies")?,
+                Vec::new(),
+            )
         } else {
             let root_deps = Self::build_root_dependencies(config)?;
             let root_pkg = MavenCoordinates::new("crorust.internal", "root-application");
             let root_ver = SemverVersion::from_str("1.0.0")?;
             maven.add_package(root_pkg.clone(), root_ver.clone(), root_deps)?;
-            let freshly_resolved = maven
-                .resolve_detailed(root_pkg, root_ver)
+            let output = maven
+                .resolve_detailed_with_warnings(root_pkg, root_ver)
                 .context("Failed to resolve Android Maven dependencies")?;
             let mut new_lock =
-                crorust_mvn::MavenLockfile::from_resolved(fingerprint, &freshly_resolved);
+                crorust_mvn::MavenLockfile::from_resolved(fingerprint, &output.artifacts);
             if let Err(err) = new_lock.save(&lockfile_path) {
                 tracing::warn!("Could not persist {}: {err}", lockfile_path.display());
             }
-            freshly_resolved
+            (output.artifacts, output.warnings)
         };
 
         let mut runtime_files = Vec::new();
@@ -233,14 +285,15 @@ impl<'a> AndroidMvnResolver<'a> {
                 if art.packaging == "jar" {
                     compile_only_jars.push(art.path);
                 } else if art.packaging == "aar" {
-                    compile_only_aars.push(art.path);
+                    compile_only_aars.push((art.path, art.sha256));
                 }
             } else {
-                runtime_files.push(art.path);
+                runtime_files.push((art.path, art.sha256));
             }
         }
 
-        let mut unpacked = self.unpack_artifacts(&runtime_files, &self.unpack_dir, true)?;
+        let mut unpacked =
+            self.unpack_artifacts_with_hashes(&runtime_files, &self.unpack_dir, true)?;
         if !compile_only_aars.is_empty() {
             let compile_only_dir = self
                 .unpack_dir
@@ -249,16 +302,29 @@ impl<'a> AndroidMvnResolver<'a> {
                 .join("unpacked_compile_only_aars");
             std::fs::create_dir_all(&compile_only_dir)?;
             let compile_only_unpacked =
-                self.unpack_artifacts(&compile_only_aars, &compile_only_dir, true)?;
+                self.unpack_artifacts_with_hashes(&compile_only_aars, &compile_only_dir, true)?;
             compile_only_jars.extend(compile_only_unpacked.classpath_jars);
         }
         unpacked.compile_only_jars = compile_only_jars;
+        unpacked.warnings = maven_warnings;
         Ok(unpacked)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn unpack_artifacts(
         &self,
         files: &[PathBuf],
+        dest_root: &Path,
+        prune_stale: bool,
+    ) -> Result<ResolvedArtifacts> {
+        let with_hashes: Vec<(PathBuf, Option<String>)> =
+            files.iter().cloned().map(|p| (p, None)).collect();
+        self.unpack_artifacts_with_hashes(&with_hashes, dest_root, prune_stale)
+    }
+
+    fn unpack_artifacts_with_hashes(
+        &self,
+        files: &[(PathBuf, Option<String>)],
         dest_root: &Path,
         prune_stale: bool,
     ) -> Result<ResolvedArtifacts> {
@@ -266,11 +332,11 @@ impl<'a> AndroidMvnResolver<'a> {
         let mut raw_jars = Vec::new();
         let mut aars_to_unpack = Vec::new();
         let mut aar_dest_folders: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut active_stems = HashSet::new();
+        let mut active_dirs: HashSet<std::ffi::OsString> = HashSet::new();
         // Preserve deterministic collision-filtered JARs across incremental builds.
-        active_stems.insert("_filtered_jars".to_string());
+        active_dirs.insert(std::ffi::OsString::from("_filtered_jars"));
 
-        for file in files {
+        for (file, known_sha256) in files {
             let file_name = file
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -280,9 +346,17 @@ impl<'a> AndroidMvnResolver<'a> {
                 raw_jars.push(file.clone());
             } else if file_name.ends_with(".aar") {
                 let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("aar");
-                let path_hash = hex::encode(Sha256::digest(file.to_string_lossy().as_bytes()));
-                let unique_dir_name = format!("{stem}-{}", &path_hash[..8]);
-                active_stems.insert(unique_dir_name.clone());
+                let content_hash = if let Some(hash) = known_sha256.as_deref().filter(|h| h.len() >= 8) {
+                    hash.to_string()
+                } else {
+                    crorust_common::hash_file_streaming(file)
+                        .map(|(h, _)| h)
+                        .unwrap_or_else(|_| {
+                            hex::encode(Sha256::digest(file.to_string_lossy().as_bytes()))
+                        })
+                };
+                let unique_dir_name = format!("{stem}-{}", &content_hash[..8]);
+                active_dirs.insert(std::ffi::OsString::from(&unique_dir_name));
                 let dest_folder = dest_root.join(&unique_dir_name);
                 let complete_marker = dest_folder.join(".complete");
 
@@ -297,15 +371,26 @@ impl<'a> AndroidMvnResolver<'a> {
         }
 
         if prune_stale && dest_root.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(dest_root) {
-                for entry in entries.flatten() {
+            for entry in std::fs::read_dir(dest_root).with_context(|| {
+                format!(
+                    "Scanning `{}` to prune stale unpacked AARs",
+                    dest_root.display()
+                )
+            })? {
+                let entry = entry.with_context(|| {
+                    format!(
+                        "Failed iterating `{}` while pruning stale unpacked AARs",
+                        dest_root.display()
+                    )
+                })?;
+                if entry.file_type()?.is_dir() && !active_dirs.contains(&entry.file_name()) {
                     let path = entry.path();
-                    if path.is_dir() {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if !active_stems.contains(&name) {
-                            let _ = std::fs::remove_dir_all(&path);
-                        }
-                    }
+                    std::fs::remove_dir_all(&path).with_context(|| {
+                        format!(
+                            "Pruning stale unpacked AAR directory `{}`",
+                            path.display()
+                        )
+                    })?;
                 }
             }
         }
@@ -325,16 +410,27 @@ impl<'a> AndroidMvnResolver<'a> {
             }
 
             let libs_dir = dest_folder.join("libs");
-            if libs_dir.exists() && libs_dir.is_dir() {
-                if let Ok(entries) = std::fs::read_dir(&libs_dir) {
-                    let mut lib_jars: Vec<PathBuf> = entries
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "jar"))
-                        .collect();
-                    lib_jars.sort();
-                    candidate_jars.extend(lib_jars);
+            if libs_dir.is_dir() {
+                let mut lib_jars = Vec::new();
+                for entry in std::fs::read_dir(&libs_dir).with_context(|| {
+                    format!(
+                        "Failed reading AAR embedded libs directory `{}`",
+                        libs_dir.display()
+                    )
+                })? {
+                    let entry = entry.with_context(|| {
+                        format!(
+                            "Failed iterating AAR embedded libs directory `{}`",
+                            libs_dir.display()
+                        )
+                    })?;
+                    let path = entry.path();
+                    if path.is_file() && path.extension().is_some_and(|ext| ext == "jar") {
+                        lib_jars.push(path);
+                    }
                 }
+                lib_jars.sort();
+                candidate_jars.extend(lib_jars);
             }
 
             let jni_dir = dest_folder.join("jni");
@@ -406,7 +502,7 @@ impl<'a> AndroidMvnResolver<'a> {
             || upper.ends_with(".DSA")
     }
 
-    fn filter_and_register_jar(
+    pub fn filter_and_register_jar(
         jar_path: &Path,
         filtered_dir: &Path,
         seen_classes: &mut HashMap<String, ([u8; 32], String)>,
@@ -417,12 +513,13 @@ impl<'a> AndroidMvnResolver<'a> {
                 jar_path.display()
             )
         })?;
-        let mut archive = zip::ZipArchive::new(file).with_context(|| {
-            format!(
-                "Failed parsing Maven JAR `{}` as ZIP archive",
-                jar_path.display()
-            )
-        })?;
+        let mut archive = zip::ZipArchive::new(std::io::BufReader::with_capacity(64 * 1024, file))
+            .with_context(|| {
+                format!(
+                    "Failed parsing Maven JAR `{}` as ZIP archive",
+                    jar_path.display()
+                )
+            })?;
 
         let limits = crorust_common::ArchiveExtractionLimits::AAR_DEPENDENCY;
         anyhow::ensure!(
@@ -439,8 +536,13 @@ impl<'a> AndroidMvnResolver<'a> {
             .unwrap_or("unknown.jar")
             .to_string();
 
-        let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut kept_indices: BTreeMap<String, usize> = BTreeMap::new();
+        let mut tracked_hashes: HashMap<String, [u8; 32]> = HashMap::new();
+        let mut scratch = [0u8; 32 * 1024];
         let mut total_bytes: u64 = 0;
+        let mut has_services = false;
+
+        // Pass 1: stream entries through a single 32 KiB scratch buffer, hashing only tracked `.class` files.
         for i in 0..archive.len() {
             let entry = archive.by_index(i).with_context(|| {
                 format!(
@@ -469,25 +571,48 @@ impl<'a> AndroidMvnResolver<'a> {
                         )
                     })?;
 
+            let is_tracked = Self::is_tracked_class(&normalized_name);
+            let mut hasher = is_tracked.then(Sha256::new);
             let remaining = limits.max_total_bytes.saturating_sub(total_bytes);
             let cap = limits.max_entry_bytes.min(remaining);
-            let mut buf = Vec::new();
-            entry
-                .take(cap.saturating_add(1))
-                .read_to_end(&mut buf)
-                .with_context(|| {
+            let mut reader = entry.take(cap.saturating_add(1));
+            let mut entry_bytes: u64 = 0;
+            loop {
+                let n = reader.read(&mut scratch).with_context(|| {
                     format!(
                         "Failed reading `{normalized_name}` from Maven JAR `{}`",
                         jar_path.display()
                     )
                 })?;
-            anyhow::ensure!(
-                (buf.len() as u64) <= cap,
-                "Maven JAR `{}` entry `{normalized_name}` exceeds safety byte limit ({cap} bytes)",
-                jar_path.display()
-            );
-            total_bytes = total_bytes.saturating_add(buf.len() as u64);
-            entries.insert(normalized_name, buf);
+                if n == 0 {
+                    break;
+                }
+                entry_bytes = entry_bytes.saturating_add(n as u64);
+                anyhow::ensure!(
+                    entry_bytes <= cap,
+                    "Maven JAR `{}` entry `{normalized_name}` exceeds safety byte limit ({cap} bytes)",
+                    jar_path.display()
+                );
+                if let Some(h) = hasher.as_mut() {
+                    h.update(&scratch[..n]);
+                }
+            }
+            total_bytes = total_bytes.saturating_add(entry_bytes);
+
+            if normalized_name.starts_with("META-INF/services/")
+                && normalized_name.len() > "META-INF/services/".len()
+            {
+                has_services = true;
+            }
+
+            kept_indices.insert(normalized_name.clone(), i);
+            if let Some(h) = hasher {
+                let mut digest = [0u8; 32];
+                digest.copy_from_slice(&h.finalize());
+                tracked_hashes.insert(normalized_name, digest);
+            } else {
+                tracked_hashes.remove(&normalized_name);
+            }
         }
 
         let mut dropped_classes: HashSet<String> = HashSet::new();
@@ -495,20 +620,14 @@ impl<'a> AndroidMvnResolver<'a> {
         let mut colliding_count = 0usize;
         let mut diff_bytecode_count = 0usize;
         let mut first_prior_jar: Option<String> = None;
-        let mut has_services = false;
 
-        for (name, bytes) in &entries {
-            if name.starts_with("META-INF/services/") && name.len() > "META-INF/services/".len() {
-                has_services = true;
-            }
-            if !Self::is_tracked_class(name) {
+        for name in kept_indices.keys() {
+            let Some(hash) = tracked_hashes.get(name) else {
                 continue;
-            }
-            let mut hash = [0u8; 32];
-            hash.copy_from_slice(&Sha256::digest(bytes));
+            };
             if let Some((prev_hash, prev_jar)) = seen_classes.get(name) {
                 colliding_count += 1;
-                if prev_hash != &hash {
+                if prev_hash != hash {
                     diff_bytecode_count += 1;
                 }
                 if first_prior_jar.is_none() {
@@ -516,7 +635,7 @@ impl<'a> AndroidMvnResolver<'a> {
                 }
                 dropped_classes.insert(name.clone());
             } else {
-                new_classes.push((name.clone(), hash));
+                new_classes.push((name.clone(), *hash));
             }
         }
 
@@ -561,22 +680,48 @@ impl<'a> AndroidMvnResolver<'a> {
         let path_hash = hex::encode(Sha256::digest(jar_path.to_string_lossy().as_bytes()));
         let filtered_path = filtered_dir.join(format!("{stem}-{}.jar", &path_hash[..8]));
 
-        let out_file = File::create(&filtered_path)?;
-        let mut writer = zip::ZipWriter::new(out_file);
-        let deterministic_mtime = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0)
-            .expect("1980-01-01 00:00:00 is a valid DOS timestamp");
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated)
-            .last_modified_time(deterministic_mtime);
+        // Pass 2: stream non-colliding entries directly from source ZIP to filtered ZIP.
+        let tmp_path = crorust_common::unique_temp_path(filtered_dir, ".jar-filter.tmp");
+        let mut tmp_guard = crorust_common::TempPathGuard::new(tmp_path.clone());
+        {
+            let out_file = File::create(&tmp_path)?;
+            let buf_writer = std::io::BufWriter::with_capacity(64 * 1024, out_file);
+            let mut writer = zip::ZipWriter::new(buf_writer);
+            let deterministic_mtime = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0)
+                .expect("1980-01-01 00:00:00 is a valid DOS timestamp");
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .last_modified_time(deterministic_mtime);
 
-        for (name, bytes) in &entries {
-            if dropped_classes.contains(name) || Self::is_jar_signature_entry(name) {
-                continue;
+            for (name, idx) in &kept_indices {
+                if dropped_classes.contains(name) || Self::is_jar_signature_entry(name) {
+                    continue;
+                }
+                let mut entry = archive.by_index(*idx).with_context(|| {
+                    format!(
+                        "Failed re-reading `{name}` (entry #{idx}) from Maven JAR `{}`",
+                        jar_path.display()
+                    )
+                })?;
+                writer.start_file(name, opts)?;
+                loop {
+                    let n = entry.read(&mut scratch).with_context(|| {
+                        format!(
+                            "Failed streaming `{name}` from Maven JAR `{}`",
+                            jar_path.display()
+                        )
+                    })?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_all(&scratch[..n])?;
+                }
             }
-            writer.start_file(name, opts)?;
-            writer.write_all(bytes)?;
+            let mut buf_writer = writer.finish()?;
+            buf_writer.flush()?;
         }
-        writer.finish()?;
+        crorust_common::atomic_replace_file(&tmp_path, &filtered_path)?;
+        tmp_guard.disarm();
 
         for (name, hash) in new_classes {
             seen_classes.insert(name, (hash, jar_label.clone()));
@@ -662,20 +807,6 @@ impl<'a> AndroidMvnResolver<'a> {
                     ))
                 }
                 _ => {}
-            }
-        }
-
-        if let Some(start) = content.find("package=\"") {
-            let rest = &content[start + 9..];
-            if let Some(end) = rest.find('"') {
-                let val = rest[..end].to_string();
-                crate::android::compiler::validate_java_package_name(&val).with_context(|| {
-                    format!(
-                        "Invalid AAR Java package `{val}` in manifest `{}`",
-                        manifest_path.display()
-                    )
-                })?;
-                return Ok(val);
             }
         }
 
@@ -1083,6 +1214,47 @@ mod tests {
             message.contains("evil-package.aar"),
             "error must name the offending AAR, got: {message}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_unpack_artifacts_prunes_stale_aar_directories_and_preserves_filtered_jars() -> Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let unpack_dir = tmp.path().join("unpacked_aars");
+        let stale_jni = unpack_dir
+            .join("old-lib-12345678")
+            .join("jni")
+            .join("arm64-v8a");
+        std::fs::create_dir_all(&stale_jni)?;
+        std::fs::write(stale_jni.join("libold.so"), b"\x7fELF")?;
+
+        let filtered_jars = unpack_dir.join("_filtered_jars");
+        std::fs::create_dir_all(&filtered_jars)?;
+        std::fs::write(filtered_jars.join("keep.jar"), b"placeholder")?;
+
+        let new_aar = tmp.path().join("new-lib.aar");
+        write_zip_entries(
+            &new_aar,
+            &[
+                ("AndroidManifest.xml", br#"<manifest package="com.example.newlib"/>"#),
+                ("jni/arm64-v8a/libnew.so", b"\x7fELF"),
+            ],
+        )?;
+
+        let resolver = AndroidMvnResolver::new_for_test(unpack_dir.clone());
+        let artifacts = resolver.unpack_artifacts(&[new_aar], &unpack_dir, true)?;
+
+        assert!(
+            !unpack_dir.join("old-lib-12345678").exists(),
+            "stale unpacked AAR directory must be pruned on sync"
+        );
+        assert!(
+            filtered_jars.join("keep.jar").is_file(),
+            "_filtered_jars directory must be preserved across sync"
+        );
+        assert_eq!(artifacts.native_libs.len(), 1);
+        assert!(artifacts.native_libs[0].1.ends_with("libnew.so"));
         Ok(())
     }
 }

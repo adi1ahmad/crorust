@@ -1,8 +1,14 @@
 pub mod android;
 pub mod apple;
+pub mod deliverable;
 pub mod linux;
 pub mod web;
 pub mod windows;
+
+pub use deliverable::{
+    plan_deliverables, BuildWarning, CompiledArtifacts, Deliverable, DeliverableKind,
+    PackagingReport, PackagingRequest, PlannedDeliverable,
+};
 
 use crate::core::env::SessionExecutionContext;
 use crate::core::target::{PackageFormat, SessionBuildTarget, TargetOpt, TargetPlatform};
@@ -13,9 +19,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Enforces `AGENTS.md` Invariant 14: `--release` distribution artifacts that require
-/// cryptographic signing (`Apk`, `Aab`, `Msix`, `Ipa`, `Dmg`) must not silently fall back
-/// to the publicly committed `debug.pem`, unsigned DMGs, or ad-hoc IPAs unless the user
-/// explicitly opts in via the CLI-only `--allow-debug-signing` flag.
+/// cryptographic signing (`Apk`, `Aab`, `Msix`, `Ipa`, `Dmg`) must not
+/// silently fall back to the publicly committed `debug.pem`, unsigned DMGs, or ad-hoc
+/// bundles unless the user explicitly opts in via the CLI-only `--allow-debug-signing` flag.
 pub fn enforce_release_signing_policy(target: &SessionBuildTarget) -> Result<()> {
     if target.optimization_profile() != TargetOpt::Release || target.allow_debug_signing() {
         return Ok(());
@@ -23,6 +29,15 @@ pub fn enforce_release_signing_policy(target: &SessionBuildTarget) -> Result<()>
 
     let format = target.package_format();
     let has_signer = target.target_signer().is_some();
+
+    if let Some(signer) = target.target_signer() {
+        anyhow::ensure!(
+            !crorust_common::is_default_debug_cert_der(signer.leaf_certificate_der()),
+            "Refusing to sign a `--release` {format} with the publicly committed built-in debug certificate.\n\
+             Provide a production signing key via `--pem <PATH>` or `CRORUST_PEM`.\n\
+             For local testing or unsigned CI smoke builds, pass `--allow-debug-signing`."
+        );
+    }
 
     match format {
         PackageFormat::Apk | PackageFormat::Aab => {
@@ -64,9 +79,9 @@ pub fn enforce_release_signing_policy(target: &SessionBuildTarget) -> Result<()>
                  For local testing or unsigned CI smoke builds, pass `--allow-debug-signing`."
             );
         }
-        PackageFormat::Appbundle
-        | PackageFormat::Appdir
+        PackageFormat::Appdir
         | PackageFormat::Appimage
+        | PackageFormat::Appbundle
         | PackageFormat::Exe
         | PackageFormat::Web => {}
     }
@@ -77,9 +92,19 @@ pub fn enforce_release_signing_policy(target: &SessionBuildTarget) -> Result<()>
 /// Builds a canonical byte payload covering the merged `ManifestConfig` plus all
 /// packaging-relevant CLI target options so `PackagingStamp` invalidates whenever
 /// workspace-level config or CLI flags change.
+#[cfg(test)]
 pub(crate) fn compute_packaging_config_bytes(
     config: &crate::config::ManifestConfig,
     target: &SessionBuildTarget,
+) -> Vec<u8> {
+    compute_packaging_config_bytes_with_root(config, target, None, None)
+}
+
+pub(crate) fn compute_packaging_config_bytes_with_root(
+    config: &crate::config::ManifestConfig,
+    target: &SessionBuildTarget,
+    project_root: Option<&Path>,
+    app_name: Option<&str>,
 ) -> Vec<u8> {
     let mut hasher = Sha256::new();
 
@@ -122,16 +147,42 @@ pub(crate) fn compute_packaging_config_bytes(
         },
     );
 
+    feed_str("crorust_pkg_version", env!("CARGO_PKG_VERSION"));
+    if let Some(name) = app_name {
+        feed_str("app_name", name);
+    }
+    if let Ok(sde) = std::env::var("SOURCE_DATE_EPOCH") {
+        feed_str("source_date_epoch", &sde);
+    }
+
     if let Some(signer) = target.target_signer() {
-        let cert_digest = hex::encode(Sha256::digest(signer.leaf_certificate_der()));
-        feed_str("signer_cert_sha256", &cert_digest);
+        let mut chain_hasher = Sha256::new();
+        for der in signer.certificate_chain_der() {
+            chain_hasher.update((der.len() as u64).to_le_bytes());
+            chain_hasher.update(der);
+        }
+        let cert_digest = hex::encode(chain_hasher.finalize());
+        feed_str("signer_cert_chain_sha256", &cert_digest);
     }
     if let Some(profile) = target.apple_provisioning_profile() {
         let profile_digest = hex::encode(Sha256::digest(profile));
         feed_str("provisioning_profile_sha256", &profile_digest);
     }
+    let resolve_rel = |p: &Path| -> PathBuf {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else if let Some(root) = project_root {
+            root.join(p)
+        } else {
+            p.to_path_buf()
+        }
+    };
     if let Some(api_key) = target.apple_api_key() {
-        feed_str("api_key", &api_key.to_string_lossy());
+        let resolved = resolve_rel(api_key);
+        let digest = crorust_common::hash_file_streaming(&resolved)
+            .map(|(h, _)| h)
+            .unwrap_or_else(|_| api_key.to_string_lossy().into_owned());
+        feed_str("api_key", &digest);
     }
     if let Some(tsa) = target.windows_timestamp_url() {
         feed_str("timestamp_url", tsa);
@@ -145,14 +196,16 @@ pub(crate) fn compute_packaging_config_bytes(
         },
     );
     if let Some(lineage) = target.android_lineage_path() {
-        let digest = std::fs::read(lineage)
-            .map(|b| hex::encode(Sha256::digest(&b)))
+        let resolved = resolve_rel(lineage);
+        let digest = crorust_common::hash_file_streaming(&resolved)
+            .map(|(h, _)| h)
             .unwrap_or_else(|_| lineage.to_string_lossy().into_owned());
         feed_str("android_lineage", &digest);
     }
     if let Some(legacy) = target.android_legacy_v2_signer_path() {
-        let digest = std::fs::read(legacy)
-            .map(|b| hex::encode(Sha256::digest(&b)))
+        let resolved = resolve_rel(legacy);
+        let digest = crorust_common::hash_file_streaming(&resolved)
+            .map(|(h, _)| h)
             .unwrap_or_else(|_| legacy.to_string_lossy().into_owned());
         feed_str("android_legacy_v2_signer", &digest);
     }
@@ -166,10 +219,21 @@ pub(crate) fn compute_packaging_config_bytes(
     if let Some(min_sdk) = target.android_rotation_min_sdk() {
         feed_str("android_rotation_min_sdk", &min_sdk.to_string());
     }
+    if target.target_platform() == TargetPlatform::Linux {
+        feed_str(
+            "linux_preserve_squashfs",
+            if std::env::var_os("CRORUST_PRESERVE_SQUASHFS").is_some() {
+                "1"
+            } else {
+                "0"
+            },
+        );
+    }
 
     hasher.finalize().to_vec()
 }
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct PackagingContext {
     pub project_name: String,
@@ -193,11 +257,15 @@ impl PackagingContext {
         compiled_binaries: Vec<PathBuf>,
         compiled_cdylibs: Vec<PathBuf>,
     ) -> Self {
-        let has_lib = env.project_root_dir().join("src").join("lib.rs").exists();
-        let has_cdylib = env.cargo_session().package_manifest_data().has_cdylib();
+        let has_lib = env.has_lib();
+        let has_cdylib = env.has_cdylib();
 
-        let config_bytes =
-            compute_packaging_config_bytes(env.manifest_config(), env.build_target());
+        let config_bytes = compute_packaging_config_bytes_with_root(
+            env.manifest_config(),
+            env.build_target(),
+            Some(env.project_root_dir()),
+            Some(env.app_name()),
+        );
 
         Self {
             project_name: env.app_name().to_string(),
@@ -217,6 +285,7 @@ impl PackagingContext {
     }
 }
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub struct PackagingOutput {
     pub primary_artifact: PathBuf,
@@ -224,6 +293,8 @@ pub struct PackagingOutput {
     pub auxiliary_artifacts: Vec<PathBuf>,
 
     pub verified: bool,
+
+    pub report: PackagingReport,
 }
 
 impl PackagingOutput {
@@ -232,6 +303,7 @@ impl PackagingOutput {
             primary_artifact,
             auxiliary_artifacts: Vec::new(),
             verified: false,
+            report: PackagingReport::new(),
         }
     }
 
@@ -240,6 +312,17 @@ impl PackagingOutput {
         self
     }
 
+    pub fn with_report(mut self, report: PackagingReport) -> Self {
+        self.report = report;
+        self
+    }
+
+    pub fn with_deliverable(mut self, deliverable: Deliverable) -> Self {
+        self.report.push_deliverable(deliverable);
+        self
+    }
+
+    #[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
     pub fn set_verified(mut self, verified: bool) -> Self {
         self.verified = verified;
         self
@@ -247,6 +330,7 @@ impl PackagingOutput {
 }
 
 pub trait PlatformPackager: Send + Sync {
+    #[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
     fn name(&self) -> &'static str;
 
     fn target_platform(&self) -> TargetPlatform;
@@ -264,6 +348,17 @@ pub trait PlatformPackager: Send + Sync {
         decision: IncrementalDecision,
         stamp: PackagingStamp,
     ) -> Result<PackagingOutput>;
+
+    fn package_with_request(
+        &self,
+        env: &SessionExecutionContext,
+        ctx: &PackagingContext,
+        decision: IncrementalDecision,
+        stamp: PackagingStamp,
+        _request: Option<&PackagingRequest<'_>>,
+    ) -> Result<PackagingOutput> {
+        self.package(env, ctx, decision, stamp)
+    }
 
     /// Verifies every deliverable produced by [`PlatformPackager::package`]: the primary
     /// artifact and each auxiliary artifact (for example a `.dmg`/`.ipa` accompanying an
@@ -395,14 +490,33 @@ mod tests {
             android_rotation_min_sdk: None,
             allow_debug_signing: false,
         };
-        SessionExecutionContext {
-            build_target,
-            build_dir: project_root.join("target").join("crorust"),
-            cache_dir: project_root.join(".cache").join("crorust"),
+        let cache_dir = project_root.join(".cache").join("crorust");
+        let build_dir = project_root.join("target").join("crorust");
+        let project = crate::core::plan::ResolvedProject {
             cargo,
             config: crate::config::ManifestConfig::default(),
-            name: app_name.to_string(),
+            package_name: app_name.to_string(),
+            app_name: app_name.to_string(),
+            workspace_root: Some(project_root.to_path_buf()),
+            package_root: project_root.to_path_buf(),
+            target_dir: project_root.join("target"),
+            has_bin: true,
+            has_lib: false,
+            has_cdylib: false,
             icon: None,
+        };
+        let plan = crate::core::plan::BuildPlan::from_resolved(
+            &project,
+            &build_target,
+            cache_dir.clone(),
+            true,
+        );
+        SessionExecutionContext {
+            project,
+            plan,
+            build_target,
+            build_dir,
+            cache_dir,
             verbose: false,
             offline: true,
             skip_artifact_verification,
@@ -523,10 +637,10 @@ mod tests {
             );
         }
 
-        // IPA also requires a provisioning profile even when a signer is provided.
+        // IPA also requires a provisioning profile even when a non-debug signer is provided.
         let mut ipa_target =
             make_test_target(TargetPlatform::Ios, PackageFormat::Ipa, TargetOpt::Release);
-        ipa_target.signer = Some(crorust_common::IdentityKeypair::debug_identity().clone());
+        ipa_target.signer = Some(crorust_common::IdentityKeypair::test_ecdsa_p256_identity());
         assert!(
             enforce_release_signing_policy(&ipa_target).is_err(),
             "release IPA without provisioning profile must fail"
@@ -534,11 +648,13 @@ mod tests {
         ipa_target.provisioning_profile = Some(b"dummy-profile".to_vec());
         assert!(enforce_release_signing_policy(&ipa_target).is_ok());
 
-        // Unsigned formats on Release (AppImage, Exe, Appbundle, Web) remain allowed.
+        // Unsigned formats on Release (Appdir, Appimage, Appbundle, Exe, Web) remain allowed.
         for (platform, format) in [
+            (TargetPlatform::Linux, PackageFormat::Appdir),
             (TargetPlatform::Linux, PackageFormat::Appimage),
-            (TargetPlatform::Windows, PackageFormat::Exe),
             (TargetPlatform::Macos, PackageFormat::Appbundle),
+            (TargetPlatform::Ios, PackageFormat::Appbundle),
+            (TargetPlatform::Windows, PackageFormat::Exe),
             (TargetPlatform::Web, PackageFormat::Web),
         ] {
             let target = make_test_target(platform, format, TargetOpt::Release);
@@ -629,5 +745,100 @@ mod tests {
             after_manifest,
             compute_packaging_config_bytes(&cfg1, &target_rel)
         );
+    }
+
+    #[test]
+    fn test_enforce_release_signing_policy_rejects_debug_cert_and_allows_unsigned_appbundle_appimage() {
+        let appbundle = make_test_target(
+            TargetPlatform::Macos,
+            PackageFormat::Appbundle,
+            TargetOpt::Release,
+        );
+        assert!(enforce_release_signing_policy(&appbundle).is_ok());
+
+        let ios_sim_appbundle = make_test_target(
+            TargetPlatform::Ios,
+            PackageFormat::Appbundle,
+            TargetOpt::Release,
+        );
+        assert!(enforce_release_signing_policy(&ios_sim_appbundle).is_ok());
+
+        let appimage = make_test_target(
+            TargetPlatform::Linux,
+            PackageFormat::Appimage,
+            TargetOpt::Release,
+        );
+        assert!(enforce_release_signing_policy(&appimage).is_ok());
+
+        // Passing DEFAULT_DEBUG_PEM explicitly via --pem must still be rejected in --release.
+        let mut apk_with_debug =
+            make_test_target(TargetPlatform::Android, PackageFormat::Apk, TargetOpt::Release);
+        apk_with_debug.signer = Some(crorust_common::IdentityKeypair::debug_identity().clone());
+        let err = enforce_release_signing_policy(&apk_with_debug)
+            .expect_err("DEFAULT_DEBUG_PEM must be rejected in --release");
+        assert!(err.to_string().contains("built-in debug certificate"));
+
+        // Passing DEFAULT_DEBUG_PEM explicitly on Appimage in --release is also rejected unless opted in.
+        let mut appimage_with_debug = make_test_target(
+            TargetPlatform::Linux,
+            PackageFormat::Appimage,
+            TargetOpt::Release,
+        );
+        appimage_with_debug.signer = Some(crorust_common::IdentityKeypair::debug_identity().clone());
+        assert!(enforce_release_signing_policy(&appimage_with_debug).is_err());
+
+        // Explicit --allow-debug-signing permits it.
+        apk_with_debug.allow_debug_signing = true;
+        assert!(enforce_release_signing_policy(&apk_with_debug).is_ok());
+        appimage_with_debug.allow_debug_signing = true;
+        assert!(enforce_release_signing_policy(&appimage_with_debug).is_ok());
+    }
+
+    #[test]
+    fn test_compute_packaging_config_bytes_invalidates_on_android_signing_flags_and_lineage() {
+        let temp = tempfile::tempdir().unwrap();
+        let lineage_path = temp.path().join("signing.lineage");
+        std::fs::write(&lineage_path, b"lineage-v1").unwrap();
+
+        let cfg = crate::config::ManifestConfig::default();
+        let mut target = make_test_target(
+            TargetPlatform::Android,
+            PackageFormat::Apk,
+            TargetOpt::Release,
+        );
+        target.android_lineage_path = Some(lineage_path.clone());
+
+        let base = compute_packaging_config_bytes_with_root(&cfg, &target, Some(temp.path()), None);
+
+        // Mutating --android-signing-scheme invalidates the stamp.
+        let mut scheme_target = target.clone();
+        scheme_target.android_signing_scheme =
+            Some(crate::config::AndroidSigningSchemeConfig::V3Only);
+        assert_ne!(
+            base,
+            compute_packaging_config_bytes_with_root(&cfg, &scheme_target, Some(temp.path()), None)
+        );
+
+        // Mutating --android-rsa-pss invalidates the stamp.
+        let mut pss_target = target.clone();
+        pss_target.android_rsa_pss = true;
+        assert_ne!(
+            base,
+            compute_packaging_config_bytes_with_root(&cfg, &pss_target, Some(temp.path()), None)
+        );
+
+        // Mutating --android-rotation-min-sdk invalidates the stamp.
+        let mut rot_target = target.clone();
+        rot_target.android_rotation_min_sdk = Some(33);
+        assert_ne!(
+            base,
+            compute_packaging_config_bytes_with_root(&cfg, &rot_target, Some(temp.path()), None)
+        );
+
+        // Mutating lineage file contents on disk invalidates the stamp.
+        std::fs::write(&lineage_path, b"lineage-v2").unwrap();
+        let after_lineage =
+            compute_packaging_config_bytes_with_root(&cfg, &target, Some(temp.path()), None);
+        assert_ne!(base, after_lineage);
     }
 }

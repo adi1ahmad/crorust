@@ -1,12 +1,12 @@
-name: "Tier 4.5: Verify Windows MSIX (single host)"
-description: "Verifies Windows MSIX staged by one Tier 4 host using MakeAppx and Authenticode, plus optional RFC 3161 timestamped MSIX signing."
+name: "Tier 3: Verify Windows MSIX (single host)"
+description: "Verifies Windows MSIX staged by one Tier 2 host using MakeAppx and Authenticode, plus optional RFC 3161 timestamped MSIX signing."
 
 inputs:
   host_slug:
     description: "Host slug suffix of staged artifacts (linux-x64, macos-arm64, windows-x64)"
     required: true
   run_timestamp_check:
-    description: "Whether to also build and verify an RFC 3161 timestamped MSIX using the Tier 2 Windows CLI ('true' or 'false')"
+    description: "Whether to also build and verify an RFC 3161 timestamped MSIX using the Tier 1 Windows CLI ('true' or 'false')"
     required: false
     default: "false"
 
@@ -44,7 +44,7 @@ runs:
           Add-Content $env:GITHUB_PATH "C:\Program Files\LLVM\bin"
         }
 
-    - name: Download Tier 2 Windows CLI (signed artifact generation)
+    - name: Download Tier 1 Windows CLI (signed artifact generation)
       if: inputs.run_timestamp_check == 'true'
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
       with:

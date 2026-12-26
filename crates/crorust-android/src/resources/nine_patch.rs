@@ -24,13 +24,23 @@ pub fn crunch_nine_patch_png(png_bytes: &[u8]) -> Result<Vec<u8>> {
         return Ok(png_bytes.to_vec());
     }
 
+    let (hdr_w, hdr_h) = image::ImageReader::new(Cursor::new(png_bytes))
+        .with_guessed_format()
+        .context("Guessing 9-patch PNG format")?
+        .into_dimensions()
+        .context("Reading 9-patch PNG header dimensions")?;
+    ensure!(
+        (3..=4096).contains(&hdr_w) && (3..=4096).contains(&hdr_h),
+        "9-patch PNG dimensions {hdr_w}x{hdr_h} outside safe bounds (3..=4096)"
+    );
+
     let img = image::load_from_memory(png_bytes)
         .context("Failed decoding .9.png RGBA image")?
         .to_rgba8();
     let (w, h) = img.dimensions();
     ensure!(
-        w >= 3 && h >= 3,
-        "Uncompiled .9.png dimensions ({w}x{h}) must be at least 3x3"
+        (3..=4096).contains(&w) && (3..=4096).contains(&h),
+        "Uncompiled .9.png dimensions ({w}x{h}) outside safe bounds (3..=4096)"
     );
 
     let content_w = (w - 2) as i32;
@@ -48,6 +58,12 @@ pub fn crunch_nine_patch_png(png_bytes: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         !y_divs.is_empty(),
         "Invalid .9.png: no vertical stretch region marked on left 1px border"
+    );
+    ensure!(
+        x_divs.len() <= 255 && y_divs.len() <= 255,
+        "Invalid .9.png: stretch division count ({}x{}) exceeds u8::MAX (255)",
+        x_divs.len(),
+        y_divs.len()
     );
 
     // 3. Bottom row (y = h-1, x in 1..w-1): black content padding & red optical bounds
@@ -76,7 +92,12 @@ pub fn crunch_nine_patch_png(png_bytes: &[u8]) -> Result<Vec<u8>> {
     // 5. Compute region colors strictly over non-empty interior intervals
     let x_bounds = build_non_empty_bounds(&x_divs, content_w);
     let y_bounds = build_non_empty_bounds(&y_divs, content_h);
-    let mut colors = Vec::with_capacity(x_bounds.len() * y_bounds.len());
+    let region_count = x_bounds.len().saturating_mul(y_bounds.len());
+    ensure!(
+        region_count <= 255,
+        "Invalid .9.png: region color count ({region_count}) exceeds u8::MAX (255)"
+    );
+    let mut colors = Vec::with_capacity(region_count);
     for &(y0, y1) in &y_bounds {
         for &(x0, x1) in &x_bounds {
             colors.push(compute_region_color(&img, x0 + 1, y0 + 1, x1 + 1, y1 + 1));
@@ -144,7 +165,11 @@ where
 {
     let pixels: Vec<bool> = range.map(|c| pixel_at(c) == OPAQUE_RED).collect();
     let leading = pixels.iter().take_while(|&&r| r).count() as i32;
-    let trailing = pixels.iter().rev().take_while(|&&r| r).count() as i32;
+    let trailing = if leading as usize == pixels.len() {
+        0
+    } else {
+        pixels.iter().rev().take_while(|&&r| r).count() as i32
+    };
     (leading, trailing)
 }
 
@@ -436,5 +461,38 @@ mod tests {
         assert_eq!(i32::from_le_bytes(nplb[4..8].try_into().unwrap()), 1);
         assert_eq!(i32::from_le_bytes(nplb[8..12].try_into().unwrap()), 2);
         assert_eq!(i32::from_le_bytes(nplb[12..16].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn test_nine_patch_rejects_oversized_png_header_before_decoding() {
+        // Minimal PNG signature + IHDR claiming 5000x5000 RGBA with no pixel data.
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&5000u32.to_be_bytes());
+        ihdr.extend_from_slice(&5000u32.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(6); // RGBA
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+
+        let mut png = Vec::new();
+        png.extend_from_slice(&PNG_SIGNATURE);
+        png.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&png_crc32(b"IHDR", &ihdr).to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(&png_crc32(b"IDAT", &[]).to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&png_crc32(b"IEND", &[]).to_be_bytes());
+
+        let err = crunch_nine_patch_png(&png)
+            .expect_err("5000x5000 PNG must fail header dimension guard before decoding");
+        assert!(
+            err.to_string().contains("outside safe bounds"),
+            "unexpected error: {err}"
+        );
     }
 }

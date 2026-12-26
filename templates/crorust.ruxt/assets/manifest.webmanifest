@@ -1,6 +1,7 @@
 {
-  "name": "crorust & ruxt — Multi-Platform Build Platform & GUI Framework",
+  "name": "crorust — Cross-Platform Rust Apps & Templates",
   "short_name": "crorust",
+  "description": "Cross-platform build, packaging, and signing CLI for Rust apps (Android, iOS, macOS, Windows, Linux, Web) with starter templates for egui, Bevy, Slint, GPUI, Iced, and Dioxus.",
   "start_url": "../index.html",
   "display": "standalone",
   "background_color": "#121214",
@@ -23,4 +24,3 @@
     }
   ]
 }
-

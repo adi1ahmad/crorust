@@ -1,13 +1,18 @@
-mod assemble;
+pub(crate) mod assemble;
 mod bytecode;
 mod native_libs;
 mod stamp;
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use assemble::resolve_apk_default_theme;
 pub(crate) use stamp::compute_android_bytecode_stamp;
 
-use super::{PackagingContext, PackagingOutput, PlatformPackager};
+use super::{
+    Deliverable, DeliverableKind, PackagingContext, PackagingOutput, PackagingReport,
+    PackagingRequest, PlatformPackager,
+};
 use crate::core::env::SessionExecutionContext;
+use crate::core::plan::SigningMaterial;
 use crate::core::target::{PackageFormat, TargetPlatform};
 use crate::packaging_cache::{IncrementalDecision, PackagingStamp};
 use anyhow::{ensure, Context, Result};
@@ -57,9 +62,9 @@ impl PlatformPackager for AndroidPackager {
             })
             .collect();
 
-        let lib_paths = stamp::collect_compiled_cdylib_paths(env, &ctx.cargo_dir);
         let unpacked_aars_dir = ctx.platform_dir.join("unpacked_aars");
-        let r_concat = stamp::collect_unpacked_r_symbols(&unpacked_aars_dir);
+        let lib_paths = stamp::collect_android_stamp_lib_paths(env, ctx, &unpacked_aars_dir)?;
+        let r_concat = stamp::collect_unpacked_r_symbols(&unpacked_aars_dir)?;
         let dex_stamp = stamp::compute_android_bytecode_stamp(env, &r_concat)?;
 
         let prev_stamp = PackagingStamp::load(&stamp_path);
@@ -88,47 +93,104 @@ impl PlatformPackager for AndroidPackager {
         decision: IncrementalDecision,
         stamp: PackagingStamp,
     ) -> Result<PackagingOutput> {
-        let out = ctx.platform_dir.join(format!(
-            "{}.{}",
-            env.app_name(),
-            env.build_target().package_format()
-        ));
+        self.package_with_request(env, ctx, decision, stamp, None)
+    }
+
+    fn package_with_request(
+        &self,
+        env: &SessionExecutionContext,
+        ctx: &PackagingContext,
+        decision: IncrementalDecision,
+        stamp: PackagingStamp,
+        request: Option<&PackagingRequest<'_>>,
+    ) -> Result<PackagingOutput> {
+        let format = env.build_target().package_format();
+        let out = ctx
+            .platform_dir
+            .join(format!("{}.{}", env.app_name(), format));
+        let signing_summary =
+            crate::core::plan::SigningPolicy::from_build_target(env.build_target()).mode;
+
+        if decision == IncrementalDecision::SkipAll {
+            tracing::debug!(
+                "Android package is up to date ({}); skipping repackaging",
+                out.display()
+            );
+            let mut report = PackagingReport::new();
+            report.push_deliverable(
+                Deliverable::try_from_path(out.clone(), DeliverableKind::PrimaryPackage, true)?
+                    .with_format(format)
+                    .with_signing_summary(signing_summary),
+            );
+            return Ok(PackagingOutput::single(out).with_report(report));
+        }
+
         ensure!(ctx.has_lib, "Android APKs/AABs require a library");
 
         let mut libraries = native_libs::collect_native_libraries(env, ctx)?;
 
+        let owned_signing;
+        let signing = match request {
+            Some(req) => req.signing,
+            None => {
+                owned_signing = SigningMaterial::from_build_target(env.build_target());
+                &owned_signing
+            }
+        };
+
         if env.build_target().is_android_gradle_enabled() {
-            assemble::assemble_via_gradle(env, ctx, libraries, &out)?;
-            return Ok(PackagingOutput::single(out));
+            assemble::assemble_via_gradle(env, ctx, libraries, &out, Some(signing))?;
+            let deliverable =
+                Deliverable::try_from_path(out.clone(), DeliverableKind::PrimaryPackage, true)?
+                    .with_format(format)
+                    .with_signing_summary(signing_summary);
+            return Ok(PackagingOutput::single(out).with_deliverable(deliverable));
         }
 
         let stamp_path = ctx.platform_dir.join(PackagingStamp::FILE_NAME);
+        let mut report = PackagingReport::new();
 
         match decision {
-            IncrementalDecision::SkipAll => {
-                tracing::debug!(
-                    "APK is up to date ({}); skipping repackaging",
-                    out.display()
-                );
-            }
+            IncrementalDecision::SkipAll => unreachable!("handled above"),
             IncrementalDecision::FastPathBinaryOnly => {
-                assemble::repackage_fast_path(env, &out, libraries, &stamp, &stamp_path)?;
+                let desc = assemble::repackage_fast_path(
+                    env,
+                    &out,
+                    libraries,
+                    signing,
+                    &stamp,
+                    &stamp_path,
+                )?;
+                report.push_descriptor(
+                    &desc,
+                    DeliverableKind::PrimaryPackage,
+                    true,
+                    Some(format),
+                    Some(signing_summary),
+                );
             }
             IncrementalDecision::FullRebuild => {
                 let bundle = bytecode::prepare_bytecode_and_resources(env, &mut libraries)?;
-                assemble::assemble_full_package(
+                let desc = assemble::assemble_full_package(
                     env,
                     ctx,
                     &out,
                     &libraries,
                     bundle,
+                    signing,
                     &stamp,
-                    &stamp_path,
                 )?;
+                report.push_descriptor(
+                    &desc,
+                    DeliverableKind::PrimaryPackage,
+                    true,
+                    Some(format),
+                    Some(signing_summary),
+                );
             }
         }
 
-        Ok(PackagingOutput::single(out))
+        Ok(PackagingOutput::single(out).with_report(report))
     }
 
     fn verify(&self, artifact: &Path) -> Result<()> {

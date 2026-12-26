@@ -1,11 +1,15 @@
 use crate::cargo::CompilationCrateKind;
 use crate::core::env::SessionExecutionContext;
+use crate::core::plan::BuildPlan;
+use crate::core::services::BuildServices;
 use crate::core::target::TargetPlatform;
-use crate::packaging::{PackagerRegistry, PackagingContext};
+use crate::packaging::{
+    CompiledArtifacts, PackagerRegistry, PackagingContext, PackagingReport, PackagingRequest,
+};
 use crate::packaging_cache::IncrementalDecision;
 use crate::task::ProgressIndicator;
-use crate::toolchain::SdkToolchainFetcher;
 use anyhow::Result;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VerificationAction {
@@ -31,7 +35,27 @@ fn verification_action(
 }
 
 pub fn build(env: &SessionExecutionContext) -> Result<()> {
+    let plan = env.build_plan();
+    let services = BuildServices::new(env)?;
+    let _report = build_with_services(env, &plan, &services)?;
+    Ok(())
+}
+
+pub fn build_with_services(
+    env: &SessionExecutionContext,
+    plan: &BuildPlan,
+    services: &BuildServices,
+) -> Result<PackagingReport> {
     crate::packaging::enforce_release_signing_policy(env.build_target())?;
+    if plan.platform == TargetPlatform::Linux
+        && plan.format == crate::core::target::PackageFormat::Appimage
+        && env.manifest_config().linux_platform_config().compression
+            == Some(crorust_linux::SquashfsCompression::Xz)
+    {
+        anyhow::bail!(
+            "SquashFS XZ compression (`[linux] compression = \"xz\"`) is not supported by the pure-Rust FUSE-free AppImage runtime; use `\"gzip\"` (the default)."
+        );
+    }
 
     let platform_dir = env.target_platform_dir();
     std::fs::create_dir_all(&platform_dir)?;
@@ -39,30 +63,26 @@ pub fn build(env: &SessionExecutionContext) -> Result<()> {
     let mut runner = ProgressIndicator::new(3, env.is_verbose());
 
     runner.begin_phase("Fetch precompiled artifacts");
-    let manager = SdkToolchainFetcher::new(env)?;
-    manager.prefetch_target_toolchains()?;
+    services.toolchain.ensure_platform_ready(env)?;
     runner.complete_verbose_phase();
 
     runner.begin_phase(format!("Build rust `{}`", env.app_name()));
-    let bin_platform = env.build_target().target_platform() != TargetPlatform::Android;
-    let has_bin = bin_platform
-        && (env.cargo_session().selected_bin().is_some()
-            || !env.cargo_session().package_manifest_data().bin.is_empty()
-            || env.project_root_dir().join("src").join("main.rs").is_file());
-    let has_lib = env.project_root_dir().join("src").join("lib.rs").exists()
-        || env.cargo_session().package_manifest_data().lib.is_some();
-    let has_cdylib = env.cargo_session().package_manifest_data().has_cdylib();
+    let has_bin = env.has_bin();
+    let has_lib = env.has_lib();
+    let has_cdylib = env.has_cdylib();
     let cargo_dir = env.build_directory().join("cargo");
 
     let mut compiled_binaries = Vec::new();
     let mut compiled_cdylibs = Vec::new();
+    let mut compiled_map: BTreeMap<crate::core::target::TargetCompilationUnit, CompiledArtifacts> =
+        BTreeMap::new();
 
-    let has_trunk = env.build_target().target_platform() == TargetPlatform::Web
+    let has_trunk = plan.platform == TargetPlatform::Web
         && crate::packaging::web::has_trunk_project(env.project_root_dir());
 
     if (has_bin || has_lib) && !has_trunk {
-        for target in env.build_target().iter_compile_targets() {
-            let mut cargo = env.prepare_cargo_compilation(target, &cargo_dir)?;
+        for &target in &plan.compilation_units {
+            let mut cargo = services.toolchain.cargo_env_for(env, target, &cargo_dir)?;
             if !has_bin || has_cdylib {
                 cargo.append_cargo_argument("--lib");
                 // Passing `--lib` alone suppresses binary compilation; if this crate also
@@ -71,49 +91,84 @@ pub fn build(env: &SessionExecutionContext) -> Result<()> {
                     cargo.append_cargo_argument("--bins");
                 }
             }
-            cargo.execute_compilation_task()?;
+            if let Err(err) = cargo.execute_compilation_task() {
+                if cfg!(target_os = "linux")
+                    && target.targets_current_host().unwrap_or(false)
+                    && target.target_linux_libc()
+                        != Some(crate::core::target::LinuxLibcVariant::Musl)
+                {
+                    let missing = crate::toolchain::linux_sys_deps::find_missing_host_deps(
+                        env.project_root_dir(),
+                    );
+                    let pm = crate::toolchain::linux_sys_deps::LinuxPackageManager::detect();
+                    let is_nix = std::path::Path::new("/etc/NIXOS").exists()
+                        || std::env::var_os("IN_NIX_SHELL").is_some();
+                    let lines = crate::toolchain::linux_sys_deps::format_missing_deps_hint(
+                        &missing, pm, is_nix,
+                    );
+                    if !lines.is_empty() {
+                        eprintln!();
+                        for line in lines {
+                            eprintln!("[hint] {line}");
+                        }
+                    }
+                }
+                return Err(err);
+            }
 
+            let mut unit_artifacts = CompiledArtifacts::default();
             if has_bin {
                 let bin =
                     env.resolve_cargo_artifact(&cargo_dir, target, CompilationCrateKind::Bin)?;
-                compiled_binaries.push(bin);
+                compiled_binaries.push(bin.clone());
+                unit_artifacts.binary = Some(bin);
             }
             if has_cdylib {
                 let lib =
                     env.resolve_cargo_artifact(&cargo_dir, target, CompilationCrateKind::Cdylib)?;
-                compiled_cdylibs.push(lib);
+                compiled_cdylibs.push(lib.clone());
+                unit_artifacts.cdylib = Some(lib);
             }
+            compiled_map.insert(target, unit_artifacts);
         }
         runner.complete_verbose_phase();
     } else if has_trunk {
         runner.complete_verbose_phase();
     }
 
-    runner.begin_phase(format!("Create {}", env.build_target().package_format()));
+    runner.begin_phase(format!("Create {}", plan.format));
+
+    let signing = env.signing_material();
+    let request = PackagingRequest {
+        compiled: compiled_map,
+        output_dir: &platform_dir,
+        signing: &signing,
+    };
 
     let ctx = PackagingContext::from_env(env, compiled_binaries, compiled_cdylibs);
     let registry = PackagerRegistry::standard();
-    let packager = registry.get(env.build_target().target_platform())?;
+    let packager = registry.get(plan.platform)?;
 
     let (decision, stamp) = packager.check_incremental(env, &ctx)?;
     let action = verification_action(decision, env.skip_artifact_verification());
-    if decision != IncrementalDecision::SkipAll {
-        let output = packager.package(env, &ctx, decision, stamp)?;
+    let report = if decision != IncrementalDecision::SkipAll {
+        let output = packager.package_with_request(env, &ctx, decision, stamp, Some(&request))?;
         if action == VerificationAction::VerifyFreshOutput {
             packager.verify_output(&output)?;
         }
+        output.report
     } else {
-        tracing::debug!(
-            "Packaging skipped: inputs unchanged ({})",
-            env.build_target().package_format()
-        );
+        tracing::debug!("Packaging skipped: inputs unchanged ({})", plan.format);
         if action == VerificationAction::VerifyCachedOutput {
             packager.verify_cached_outputs(env, &ctx)?;
         }
-    }
+        packager
+            .package_with_request(env, &ctx, IncrementalDecision::SkipAll, stamp, Some(&request))?
+            .report
+    };
 
     runner.complete_phase();
-    Ok(())
+    Ok(report)
 }
 
 #[cfg(test)]

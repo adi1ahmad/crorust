@@ -62,7 +62,7 @@ Add `crorust-common` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crorust-common = "0.0.3"
+crorust-common = "0.0.4"
 ```
 
 ### Streaming Checksum Example

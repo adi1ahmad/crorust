@@ -1,4 +1,10 @@
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+#![allow(missing_docs)]
+
 //! # crorust-common: Cross-Cutting Primitives & Systems Utilities
+//!
+//! Part of [crorust](https://crorust.com) · [crates.io](https://crates.io/crates/crorust-common) · [GitHub](https://github.com/adi1ahmad/crorust)
 //!
 //! Provides memory-alignment ZIP archiving, pure-Rust ELF inspection, Clang VFS overlay
 //! synthesis, and cryptographic identity generation.
@@ -7,7 +13,7 @@
 //! flowchart TB
 //!     subgraph Archives["Archive & Alignment"]
 //!         Align["AlignedArchiveSink<br/><i>Dynamic page-boundary padding</i>"]
-//!         Zip["BoundaryZipArchive<br/><i>Memory-mapped safe ZIP stream</i>"]
+//!         Zip["BoundaryZipArchive<br/><i>Streaming aligned ZIP archive</i>"]
 //!     end
 //!
 //!     subgraph Systems["Systems & Compiler Utilities"]
@@ -22,15 +28,18 @@
 //! ```
 //!
 //! ## Core Modules
-//! - [`archive_directory`]: Central directory search and EOCD record discovery.
-//! - [`boundary_archive`]: Alignment-aware ZIP sink injecting padding into extra fields.
-//! - [`elf_resolver`]: Pure-Rust ELF parser querying `DT_NEEDED` dynamic library tags.
-//! - [`fs`]: Filesystem utilities, case-fold caching, and Clang YAML VFS overlay emission.
-//! - [`identity_keypair`]: RSA PKCS#1 v1.5 signer and self-signed X.509 certificate generation.
+//! - `archive_directory`: Central directory search and EOCD record discovery.
+//! - `boundary_archive`: Page-aligned ZIP sink (`SimpleFileOptions::with_alignment`, `ZIP32_MAX_BYTES` guard) and bounded ZIP extraction (`ExtractionLimitTracker`).
+//! - [`crypto`]: Canonical DER/CMS signing & verification (`cms`, `pki`, `trust`, `tsa`, `identity_keypair`).
+//! - `elf_resolver`: Pure-Rust ELF parser querying `DT_NEEDED` dynamic library tags.
+//! - [`fs`]: Filesystem utilities, atomic temp-file replacement, case-fold caching, and Clang YAML VFS overlay emission.
+//! - `lock`: Advisory file locking (`fd-lock`) utilities.
 //! - [`path`]: Host and target executable path normalization.
-//! - [`raster_transform`]: Image resampling and canvas scaling.
+//! - [`process`]: Cross-platform subprocess command builder (`create_platform_command`).
+//! - `raster_transform`: Thread-safe Rayon-parallel image resampling and canvas scaling (`RasterResizer`).
 //! - [`mod@symlink`]: Cross-platform symlink creation with copy fallback for unprivileged Windows NTFS.
-//! - [`temp`]: RAII-guarded temporary path lifecycle manager.
+//! - `tar_archive`: Bounded TAR/Gzip/XZ/Zstd archive extraction.
+//! - [`temp`]: RAII-guarded temporary path lifecycle manager (`TempPathGuard`).
 //! - [`manual`]: In-depth architectural guide for shared CroRust primitives.
 //!
 //! Official Website: [crorust.com](https://crorust.com)
@@ -48,7 +57,7 @@ pub mod fs;
 #[cfg(feature = "crypto")]
 pub use crypto::identity_keypair;
 #[cfg(feature = "crypto")]
-pub use crypto::{cms, pki, tsa};
+pub use crypto::{cms, pki, trust, tsa};
 #[cfg(feature = "lock")]
 pub mod lock;
 pub mod manual {
@@ -57,8 +66,8 @@ pub mod manual {
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 mod readme_doctests {}
+pub mod parse_budget;
 pub mod path;
-pub mod portable;
 pub mod process;
 #[cfg(feature = "imaging")]
 pub mod raster_transform;
@@ -66,6 +75,16 @@ pub mod symlink;
 #[cfg(feature = "tar")]
 pub mod tar_archive;
 pub mod temp;
+pub mod tree_walk;
+
+/// Structured non-fatal warning emitted by any format packager or dependency resolver (ADR-0002).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "crypto", derive(serde::Serialize, serde::Deserialize))]
+pub struct BuildWarning {
+    pub code: String,
+    pub message: String,
+    pub remediation: Option<String>,
+}
 
 /// Canonical metadata describing a finalized distribution artifact emitted by any platform packager.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +92,23 @@ pub struct PackageOutputDescriptor {
     pub path: std::path::PathBuf,
     pub sha256: String,
     pub file_size_bytes: u64,
+    pub warnings: Vec<BuildWarning>,
+}
+
+impl PackageOutputDescriptor {
+    pub fn new(path: std::path::PathBuf, sha256: String, file_size_bytes: u64) -> Self {
+        Self {
+            path,
+            sha256,
+            file_size_bytes,
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn with_warnings(mut self, warnings: Vec<BuildWarning>) -> Self {
+        self.warnings = warnings;
+        self
+    }
 }
 
 #[cfg(feature = "archive")]
@@ -80,14 +116,24 @@ pub use archive_directory::{locate_central_directory_anchor, CentralDirectoryLoc
 #[cfg(feature = "archive")]
 pub use boundary_archive::{
     normalize_zip_entry_path, unpack_archive_stream, unpack_archive_stream_with_limits,
-    unpack_archive_stream_with_strip, unpack_single_entry_secure, AlignedArchiveSink,
-    ArchiveEntryOptions, ArchiveExtractionLimits, ArchiveSecurityError, BoundaryZipArchive,
-    EntryCompressionStrategy,
+    unpack_archive_stream_with_strip, unpack_single_entry_secure,
+    unpack_single_entry_to_file_secure, AlignedArchiveSink, ArchiveEntryOptions,
+    ArchiveExtractionLimits, ArchiveSecurityError, BoundaryZipArchive, EntryCompressionStrategy,
+    ExtractionLimitTracker,
 };
+pub use crorust_path_policy::ContainedRoot;
 #[cfg(feature = "crypto")]
 pub use crypto::identity_keypair::{
-    verify_rsa_pkcs1_sha256, IdentityKeypair, RawPublicKeyComponents, SigningKeyAlgorithm,
-    DEFAULT_DEBUG_PEM,
+    extract_x509_name_rdns, parse_rfc4514_dn_to_rdns, rdns_match_windows_publisher,
+    verify_cert_rsa_pkcs1_signature, verify_rsa_pkcs1_sha256, IdentityKeypair,
+    RawPublicKeyComponents, RsaPkcs1HashAlg, SigningKeyAlgorithm, DEFAULT_DEBUG_PEM,
+};
+#[cfg(feature = "crypto")]
+pub use crypto::trust::{
+    evaluate_x509_trust_policy, is_default_debug_cert_der, verify_x509_chain,
+    verify_x509_chain_with_ekus, TrustPolicy, TrustStatus, VerificationReport, VerifiedSigner,
+    VerifiedTimestamp, OID_EKU_APPLE_INSTALLER, OID_EKU_APPLE_SOFTWARE_UPDATE,
+    OID_EKU_CODE_SIGNING, OID_EKU_TIME_STAMPING,
 };
 #[cfg(feature = "elf")]
 pub use elf_resolver::{
@@ -95,23 +141,30 @@ pub use elf_resolver::{
     scan_directory_for_libraries, trace_dynamic_dependencies, DynamicLibraryResolution,
 };
 pub use fs::{
-    atomic_replace_file, case_fold_lookup, generate_clang_vfs_overlay, hash_file_streaming,
-    hash_file_streaming_zeroing_ranges, unique_temp_path, write_secret_file, CaseFoldCache,
+    atomic_replace_file, case_fold_lookup, create_file_nofollow, create_temp_file_nofollow,
+    generate_clang_vfs_overlay, hash_file_streaming, hash_file_streaming_zeroing_ranges,
+    unique_temp_path, write_secret_file, CaseFoldCache,
 };
 #[cfg(feature = "imaging")]
 pub use image::imageops::FilterType;
 #[cfg(feature = "lock")]
 pub use lock::with_file_lock;
+pub use parse_budget::ParseBudget;
 pub use path::{
     host_executable_name, is_path_contained, normalize_for_containment, platform_executable_name,
     sanitize_path,
 };
-pub use portable::assemble_portable;
 pub use process::create_platform_command;
 #[cfg(feature = "imaging")]
-pub use raster_transform::{RasterResizer, ResampleConfigurationBuilder, TransformConstraint};
-pub use symlink::{copy_dir_all, copy_symlink_entry, safe_symlink_or_copy, symlink};
+pub use raster_transform::{
+    decode_image_bounded, RasterResizer, ResampleConfigurationBuilder, TransformConstraint,
+    MAX_RASTER_SOURCE_DIM,
+};
+pub use symlink::{
+    copy_dir_all, copy_symlink_entry, safe_symlink_or_copy, symlink, SymlinkRollbackGuard,
+};
 pub use temp::TempPathGuard;
+pub use tree_walk::{walk_contained_files, ContainedFileEntry};
 
 #[cfg(feature = "archive")]
 pub use ::zip::read::ZipFile;

@@ -1,5 +1,7 @@
 //! # crorust-mvn: Pure-Rust Maven Dependency Resolution Engine
 //!
+//! Part of [crorust](https://crorust.com) · [crates.io](https://crates.io/crates/crorust-mvn) · [GitHub](https://github.com/adi1ahmad/crorust)
+//!
 //! Resolves Android and Java Maven dependencies using the PubGrub algorithm to download
 //! `.aar` and `.jar` libraries without requiring the JVM, Gradle, or Maven.
 //!
@@ -33,6 +35,9 @@
 //!
 //! Official Website: [crorust.com](https://crorust.com)
 
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 pub mod extract;
 pub mod interval;
 pub mod lockfile;
@@ -65,7 +70,7 @@ pub use model::{
 pub use registry::{
     CachedMetadataEntry, Download, DownloadBatchItem, DownloadError, ExpectedChecksum,
     MavenMetadataDocument, PersistentMavenCache, ReleaseTimeline, RemoteArtifactRepository,
-    RepositoryClient, RepositoryHttpCredentials, ResolvedArtifact, GOOGLE_MAVEN,
+    RepositoryClient, RepositoryHttpCredentials, ResolutionOutput, ResolvedArtifact, GOOGLE_MAVEN,
     GRADLE_PLUGIN_PORTAL, MAVEN_CENTRAL,
 };
 

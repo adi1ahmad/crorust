@@ -339,6 +339,21 @@ impl StringPoolBuilder {
     }
 
     pub fn parse_bounded(reader: &mut (impl Read + Seek), parent_end: u64) -> Result<Self> {
+        let start = reader.stream_position()?;
+        let total_len = parent_end.saturating_sub(start);
+        let max_bytes = usize::try_from(total_len)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(4)
+            .clamp(64 * 1024, 64 * 1024 * 1024);
+        let mut budget = crorust_common::ParseBudget::new(max_bytes, 64);
+        Self::parse_bounded_with_budget(reader, parent_end, &mut budget)
+    }
+
+    pub fn parse_bounded_with_budget(
+        reader: &mut (impl Read + Seek),
+        parent_end: u64,
+        budget: &mut crorust_common::ParseBudget,
+    ) -> Result<Self> {
         const MAX_INITIAL_CAPACITY: usize = 65_536;
 
         let chunk_base = reader.stream_position()?;
@@ -412,7 +427,6 @@ impl StringPoolBuilder {
             .context("StringPool strings_start overflow")?;
 
         let mut strings = Vec::with_capacity(initial_cap);
-        let mut index_cache = BTreeMap::new();
 
         for (i, offset) in offsets.into_iter().enumerate() {
             let str_pos = absolute_strings_start
@@ -428,7 +442,7 @@ impl StringPoolBuilder {
             } else {
                 read_utf16_string(reader, chunk_end)?
             };
-            index_cache.insert(s.clone(), i as u32);
+            budget.charge(s.len(), 24, "StringPool string")?;
             strings.push(s);
         }
 
@@ -438,6 +452,11 @@ impl StringPoolBuilder {
                 .checked_add(styles_start)
                 .context("StringPool styles_start overflow")?;
             for (i, offset) in style_offsets.into_iter().enumerate() {
+                budget.charge(
+                    0,
+                    std::mem::size_of::<Vec<StringPoolSpan>>(),
+                    "StringPool style entry",
+                )?;
                 let style_pos = absolute_styles_start
                     .checked_add(u64::from(offset))
                     .context("StringPool style offset overflow")?;
@@ -456,6 +475,11 @@ impl StringPoolBuilder {
                     ensure_chunk_remaining(reader, chunk_end, 8)?;
                     let first_char = reader.read_u32::<LittleEndian>()?;
                     let last_char = reader.read_u32::<LittleEndian>()?;
+                    budget.charge(
+                        std::mem::size_of::<StringPoolSpan>(),
+                        4,
+                        "StringPool style span",
+                    )?;
                     spans.push(StringPoolSpan {
                         name_index,
                         first_char,
@@ -472,7 +496,7 @@ impl StringPoolBuilder {
             strings,
             styles,
             resource_attr_cache: BTreeMap::new(),
-            general_index_cache: index_cache,
+            general_index_cache: BTreeMap::new(),
             resource_phase_closed: true,
             utf8: is_utf8,
         })
@@ -828,5 +852,64 @@ mod tests {
             "unexpected error: {err}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_string_pool_aliased_style_offsets_bomb_rejected_quickly() {
+        // Craft a compact StringPool with 10,000 aliased style_offsets all pointing to the same
+        // 50-span style record (would amplify to 500,000 spans / ~8 MB from ~40 KB without budget).
+        let string_count = 1u32;
+        let style_count = 10_000u32;
+        let header_size = 28u16;
+        let offsets_bytes = (string_count + style_count) * 4;
+        let strings_start = u32::from(header_size) + offsets_bytes;
+
+        // Single UTF-8 string "b": char_len=1, byte_len=1, 'b', '\0' (4 bytes, already 4-byte aligned)
+        let string_data: [u8; 4] = [1, 1, b'b', 0];
+        let styles_start = strings_start + string_data.len() as u32;
+
+        // One 50-span style entry + END sentinel + two trailing END sentinels
+        let mut style_data = Vec::new();
+        for _ in 0..50 {
+            style_data.extend_from_slice(&0u32.to_le_bytes());
+            style_data.extend_from_slice(&0u32.to_le_bytes());
+            style_data.extend_from_slice(&1u32.to_le_bytes());
+        }
+        style_data.extend_from_slice(&STYLE_SPAN_END.to_le_bytes());
+        style_data.extend_from_slice(&STYLE_SPAN_END.to_le_bytes());
+        style_data.extend_from_slice(&STYLE_SPAN_END.to_le_bytes());
+
+        let chunk_size = styles_start + style_data.len() as u32;
+        let mut buf = Vec::with_capacity(chunk_size as usize);
+        buf.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
+        buf.extend_from_slice(&header_size.to_le_bytes());
+        buf.extend_from_slice(&chunk_size.to_le_bytes());
+        buf.extend_from_slice(&string_count.to_le_bytes());
+        buf.extend_from_slice(&style_count.to_le_bytes());
+        buf.extend_from_slice(&UTF8_FLAG.to_le_bytes());
+        buf.extend_from_slice(&strings_start.to_le_bytes());
+        buf.extend_from_slice(&styles_start.to_le_bytes());
+        // 1 string offset = 0
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // 10,000 aliased style offsets all = 0
+        for _ in 0..style_count {
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+        buf.extend_from_slice(&string_data);
+        buf.extend_from_slice(&style_data);
+
+        let started = std::time::Instant::now();
+        let len = buf.len() as u64;
+        let err = StringPoolBuilder::parse_bounded(&mut Cursor::new(&buf), len)
+            .expect_err("aliased style_offsets bomb must be rejected by ParseBudget");
+        let elapsed = started.elapsed();
+        assert!(
+            err.to_string().contains("parse memory budget"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "rejection took too long: {elapsed:?}"
+        );
     }
 }

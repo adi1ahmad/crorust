@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::path::Path;
-use std::process::Command;
 
 #[derive(Clone, Debug)]
 pub struct AppleSimulator {
@@ -57,7 +56,7 @@ impl AppleSimulator {
             return Ok(vec![]);
         }
 
-        let output = Command::new("xcrun")
+        let output = crorust_common::create_platform_command("xcrun")
             .args(["simctl", "list", "devices", "-j"])
             .output()
             .context("Failed to run `xcrun simctl list devices -j`")?;
@@ -75,18 +74,37 @@ impl AppleSimulator {
 
     pub fn boot(&self) -> Result<()> {
         if self.state != "Booted" {
-            let status = Command::new("xcrun")
+            let output = crorust_common::create_platform_command("xcrun")
                 .args(["simctl", "boot", &self.udid])
-                .status()
+                .output()
                 .context("Failed to boot simulator")?;
-            anyhow::ensure!(status.success(), "Failed to boot simulator {}", self.udid);
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if !stderr.contains("Unable to boot device in current state: Booted") {
+                    anyhow::bail!(
+                        "Failed to boot simulator {}: {}",
+                        self.udid,
+                        stderr.trim()
+                    );
+                }
+            }
+            let status_output = crorust_common::create_platform_command("xcrun")
+                .args(["simctl", "bootstatus", &self.udid, "-b"])
+                .output()
+                .context("Failed waiting for simulator bootstatus")?;
+            anyhow::ensure!(
+                status_output.status.success(),
+                "Failed waiting for simulator {} to finish booting: {}",
+                self.udid,
+                String::from_utf8_lossy(&status_output.stderr).trim()
+            );
         }
         Ok(())
     }
 
     pub fn install(&self, app_bundle_path: &Path) -> Result<()> {
         self.boot()?;
-        let status = Command::new("xcrun")
+        let status = crorust_common::create_platform_command("xcrun")
             .args(["simctl", "install", &self.udid])
             .arg(app_bundle_path)
             .status()
@@ -101,13 +119,103 @@ impl AppleSimulator {
 
     pub fn launch(&self, bundle_id: &str, launch_args: &[String]) -> Result<()> {
         self.boot()?;
-        let mut cmd = Command::new("xcrun");
+        let mut cmd = crorust_common::create_platform_command("xcrun");
         cmd.args(["simctl", "launch", "--console-pty", &self.udid, bundle_id]);
         cmd.args(launch_args);
         let status = cmd.status().context("Failed to launch app on simulator")?;
         anyhow::ensure!(status.success(), "Failed to launch bundle {}", bundle_id);
         Ok(())
     }
+
+    fn terminate_app_best_effort(&self, bundle_id: &str) {
+        match crorust_common::create_platform_command("xcrun")
+            .args(["simctl", "terminate", &self.udid, bundle_id])
+            .output()
+        {
+            Ok(out) if !out.status.success() => {
+                tracing::warn!(
+                    udid = %self.udid,
+                    bundle_id = %bundle_id,
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "Failed terminating suspended simulator app after LLDB attach error"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    udid = %self.udid,
+                    bundle_id = %bundle_id,
+                    error = %err,
+                    "Failed invoking `xcrun simctl terminate` after LLDB attach error"
+                );
+            }
+            Ok(_) => {}
+        }
+    }
+
+    pub fn lldb(&self, app_bundle_path: &Path) -> Result<()> {
+        self.install(app_bundle_path)?;
+        let bundle_id = crorust_apple::extract_bundle_identifier_from_package(app_bundle_path)?;
+
+        let output = crorust_common::create_platform_command("xcrun")
+            .args([
+                "simctl",
+                "launch",
+                "--wait-for-debugger",
+                &self.udid,
+                &bundle_id,
+            ])
+            .output()
+            .context("Failed to run `xcrun simctl launch --wait-for-debugger`")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "xcrun simctl launch --wait-for-debugger failed for {}: {}",
+            bundle_id,
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let pid = match parse_simctl_launch_pid(&stdout, &bundle_id) {
+            Ok(pid) => pid,
+            Err(err) => {
+                self.terminate_app_best_effort(&bundle_id);
+                return Err(err);
+            }
+        };
+
+        let status = match crorust_common::create_platform_command("xcrun")
+            .args(["lldb", "--attach-pid", &pid])
+            .status()
+            .context("Failed to spawn `xcrun lldb --attach-pid`")
+        {
+            Ok(status) => status,
+            Err(err) => {
+                self.terminate_app_best_effort(&bundle_id);
+                return Err(err);
+            }
+        };
+        if !status.success() {
+            self.terminate_app_best_effort(&bundle_id);
+            anyhow::bail!("xcrun lldb --attach-pid {} exited with {}", pid, status);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn parse_simctl_launch_pid(stdout: &str, bundle_id: &str) -> Result<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some((_, pid_part)) = trimmed.split_once(':') {
+            let pid = pid_part.trim();
+            if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
+                return Ok(pid.to_string());
+            }
+        }
+    }
+    anyhow::bail!(
+        "Failed to parse PID for '{}' from `xcrun simctl launch --wait-for-debugger` output: {:?}",
+        bundle_id,
+        stdout.trim()
+    )
 }
 
 /// Returns true only for iOS simulator runtimes (excluding watchOS, tvOS, and xrOS/visionOS).
@@ -148,6 +256,14 @@ mod tests {
         assert_eq!(sims.len(), 1);
         assert_eq!(sims[0].udid, "IOS-BOOTED-1");
         assert_eq!(sims[0].name, "iPhone 16 Pro");
+        Ok(())
+    }
+
+    #[test]
+    fn test_parse_simctl_launch_pid() -> Result<()> {
+        let pid = parse_simctl_launch_pid("com.example.app: 42195\n", "com.example.app")?;
+        assert_eq!(pid, "42195");
+        assert!(parse_simctl_launch_pid("unexpected output", "com.example.app").is_err());
         Ok(())
     }
 }

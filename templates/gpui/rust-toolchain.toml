@@ -1,0 +1,5 @@
+[toolchain]
+# Pinned to the same tested nightly as templates/crorust.ruxt/rust-toolchain.toml
+# and RUST_NIGHTLY in .github/workflows/ci.yml.
+channel = "nightly-2026-10-15"
+targets = ["wasm32-unknown-unknown"]

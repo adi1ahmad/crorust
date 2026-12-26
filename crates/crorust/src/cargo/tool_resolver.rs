@@ -210,6 +210,30 @@ pub fn default_shim_dir() -> PathBuf {
         .join("shims")
 }
 
+/// Returns `true` if `path` resolves to a non-empty regular file (and on Unix,
+/// has at least one executable permission bit set). Prevents corrupted 0-byte
+/// binaries (e.g. broken runner NDK `llvm-ar`) from being wired into Cargo/cc-rs,
+/// where POSIX `ENOEXEC` `/bin/sh` fallback silently exits 0 with empty archives.
+pub(crate) fn is_usable_executable(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    let has_exec_bit = {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    };
+    #[cfg(not(unix))]
+    let has_exec_bit = true;
+    meta.is_file() && meta.len() > 0 && has_exec_bit
+}
+
+fn which_usable_in(name: &str, path_var: &std::ffi::OsStr) -> Option<PathBuf> {
+    which::which_in_all(name, Some(path_var), ".")
+        .ok()?
+        .find(|cand| is_usable_executable(cand))
+}
+
 /// Resolves `spec` using the real process environment and `PATH`.
 pub fn resolve(spec: &ToolSpec, extra_dirs: &[PathBuf], shim_dir: &Path) -> Result<PathBuf> {
     resolve_with(
@@ -248,7 +272,7 @@ pub fn locate_readonly_with(
 
     if let Some(v) = env_override {
         let p = PathBuf::from(&v);
-        if p.is_file() {
+        if is_usable_executable(&p) {
             return Some(LocatedTool {
                 path: dunce::simplified(&p).to_path_buf(),
                 source: ToolSource::EnvOverride {
@@ -275,7 +299,7 @@ pub fn locate_readonly_with(
 
     if let Some(p) = path_var.as_deref() {
         for &name in &names {
-            if let Ok(found) = which::which_in(name, Some(p), ".") {
+            if let Some(found) = which_usable_in(name, p) {
                 return Some(LocatedTool {
                     path: dunce::simplified(&found).to_path_buf(),
                     source: ToolSource::SystemPath,
@@ -312,8 +336,15 @@ pub fn resolve_with(
 ) -> Result<PathBuf> {
     if let Some(v) = env_override {
         let p = PathBuf::from(&v);
-        if p.is_file() {
+        if is_usable_executable(&p) {
             return Ok(p);
+        }
+        if p.is_file() {
+            bail!(
+                "{} is set to `{}` but that file is empty (0 bytes) or not executable",
+                spec.env_override,
+                p.display()
+            );
         }
         bail!(
             "{} is set to `{}` but that file does not exist",
@@ -380,12 +411,12 @@ fn lookup_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
         #[cfg(windows)]
         if !name.to_ascii_lowercase().ends_with(".exe") {
             let with_exe = dir.join(format!("{name}.exe"));
-            if with_exe.is_file() {
+            if is_usable_executable(&with_exe) {
                 return Some(with_exe);
             }
         }
         let direct = dir.join(name);
-        if direct.is_file() {
+        if is_usable_executable(&direct) {
             return Some(direct);
         }
     }
@@ -401,7 +432,7 @@ fn lookup(
         return Some(found);
     }
     if let Some(p) = path_var {
-        if let Ok(found) = which::which_in(name, Some(p), ".") {
+        if let Some(found) = which_usable_in(name, p) {
             return Some(found);
         }
     }
@@ -430,7 +461,7 @@ fn find_primary(
     // 2. System PATH
     if let Some(p) = path_var {
         for &name in &names {
-            if let Ok(found) = which::which_in(name, Some(p), ".") {
+            if let Some(found) = which_usable_in(name, p) {
                 return Some(found);
             }
         }
@@ -449,33 +480,59 @@ fn find_primary(
     None
 }
 
-#[cfg(unix)]
 fn make_shim(src: &Path, name: &str, shim_dir: &Path) -> Result<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
     std::fs::create_dir_all(shim_dir)?;
-    let link = shim_dir.join(name);
+    let host_name = crorust_common::host_executable_name(name);
+    let link = shim_dir.join(&host_name);
+    let sidecar = shim_dir.join(format!(".{host_name}.shim-src"));
+
     if std::fs::read_link(&link).ok().as_deref() == Some(src) {
         return Ok(link);
     }
 
-    // Create a unique temporary symlink in the same directory and atomically rename it into
-    // place so concurrent builds never observe a missing shim (ENOENT) or collide with EEXIST.
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_link = shim_dir.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp_link);
-    std::os::unix::fs::symlink(src, &tmp_link)?;
-    if let Err(err) = std::fs::rename(&tmp_link, &link) {
+    let expected_stamp = {
+        let meta = std::fs::metadata(src)?;
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{}\n{}\n{}", src.display(), meta.len(), mtime_secs)
+    };
+
+    if link.is_file() && std::fs::read_to_string(&sidecar).ok().as_deref() == Some(&expected_stamp)
+    {
+        return Ok(link);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_link = shim_dir.join(format!(".{host_name}.tmp.{}.{seq}", std::process::id()));
         let _ = std::fs::remove_file(&tmp_link);
-        return Err(err.into());
+        std::os::unix::fs::symlink(src, &tmp_link)?;
+        if let Err(err) = std::fs::rename(&tmp_link, &link) {
+            let _ = std::fs::remove_file(&tmp_link);
+            return Err(err.into());
+        }
+        let _ = std::fs::remove_file(&sidecar);
+    }
+    #[cfg(not(unix))]
+    {
+        if link.exists() || link.is_symlink() {
+            let _ = std::fs::remove_file(&link);
+        }
+        crorust_common::safe_symlink_or_copy(src, &link)?;
+        if std::fs::read_link(&link).is_err() {
+            let _ = std::fs::write(&sidecar, expected_stamp);
+        } else {
+            let _ = std::fs::remove_file(&sidecar);
+        }
     }
     Ok(link)
-}
-
-#[cfg(not(unix))]
-fn make_shim(_src: &Path, name: &str, _shim_dir: &Path) -> Result<PathBuf> {
-    bail!("`{name}` was not found and symlink shims are not supported on this host")
 }
 
 #[cfg(all(test, unix))]
@@ -717,9 +774,84 @@ mod tests {
         #[cfg(not(windows))]
         let expected = extra.join("clang");
 
-        std::fs::write(&expected, b"stub").unwrap();
+        std::fs::write(&expected, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&expected, std::fs::Permissions::from_mode(0o755)).unwrap();
         let found = lookup_in_dirs("clang", std::slice::from_ref(&extra));
         assert_eq!(found, Some(expected));
+    }
+
+    #[test]
+    fn test_ndk01_skips_zero_byte_and_non_executable_tools_in_extra_dirs_and_path() {
+        let t = tempfile::tempdir().unwrap();
+        let broken_dir = t.path().join("broken_ndk_bin");
+        let nonexec_dir = t.path().join("nonexec_bin");
+        let healthy_dir = t.path().join("healthy_ndk_bin");
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        std::fs::create_dir_all(&nonexec_dir).unwrap();
+        std::fs::create_dir_all(&healthy_dir).unwrap();
+
+        // 0-byte executable (reproduces CI Run 51939767630 macos-15 NDK 27.3 `llvm-ar`)
+        let zero_ar = broken_dir.join("llvm-ar");
+        std::fs::write(&zero_ar, b"").unwrap();
+        std::fs::set_permissions(&zero_ar, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!is_usable_executable(&zero_ar));
+
+        // Non-empty but non-executable file (0o644)
+        let nonexec_ar = nonexec_dir.join("llvm-ar");
+        std::fs::write(&nonexec_ar, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&nonexec_ar, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_usable_executable(&nonexec_ar));
+
+        // Healthy executable
+        let healthy_ar = fake_tool(&healthy_dir, "llvm-ar");
+        assert!(is_usable_executable(&healthy_ar));
+
+        // 1. extra_dirs skips broken & non-executable and resolves healthy_ar
+        let got_extra = resolve_with(
+            &LLVM_AR,
+            None,
+            None,
+            &[broken_dir.clone(), nonexec_dir.clone(), healthy_dir.clone()],
+            false,
+            &t.path().join("shims"),
+        )
+        .unwrap();
+        assert_eq!(got_extra, healthy_ar);
+
+        // 2. PATH with broken earlier than healthy skips broken via which_in_all
+        let joined_path =
+            std::env::join_paths([&broken_dir, &nonexec_dir, &healthy_dir]).unwrap();
+        let got_path = resolve_with(
+            &LLVM_AR,
+            None,
+            Some(joined_path.clone()),
+            &[],
+            false,
+            &t.path().join("shims"),
+        )
+        .unwrap();
+        assert_eq!(got_path, healthy_ar);
+
+        let located = locate_readonly_with(&LLVM_AR, None, Some(joined_path), &[], false)
+            .expect("locate_readonly_with must find healthy llvm-ar later on PATH");
+        assert_eq!(located.path, healthy_ar);
+
+        // 3. Explicit env_override pointing to 0-byte file must fail with explicit diagnostic
+        let err = resolve_with(
+            &LLVM_AR,
+            Some(zero_ar.into_os_string()),
+            None,
+            &[],
+            false,
+            &t.path().join("shims"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("CRORUST_LLVM_AR") && err.contains("empty (0 bytes) or not executable"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

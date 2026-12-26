@@ -1,6 +1,6 @@
 [package]
 name = "crorust-android"
-description = "Pure-Rust library for creating, compiling resources, and signing Android APK and AAB packages for CroRust."
+description = "Pure-Rust Android APK/AAB packager: AXML/ProtoXML, ARSC compiler, 16KB mmap alignment, and APK v2/v3/v3.1 signing without Gradle or aapt2."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,12 +17,14 @@ categories = ["development-tools::build-utils", "encoding"]
 all-features = true
 rustdoc-args = ["--html-in-header", "docs/mermaid-header.html"]
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
 byteorder.workspace = true
-crorust-common = { workspace = true, default-features = true }
-hex.workspace = true
+crorust-common = { workspace = true, default-features = false, features = ["archive", "crypto", "imaging"] }
 image = { workspace = true, features = ["png"] }
 quick-xml.workspace = true
 rasn.workspace = true
@@ -34,7 +36,11 @@ tracing.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
+hex.workspace = true
 tempfile.workspace = true
 toml.workspace = true
-tracing-log.workspace = true
-tracing-subscriber.workspace = true
+
+[[bench]]
+name = "android_res_perf"
+harness = false

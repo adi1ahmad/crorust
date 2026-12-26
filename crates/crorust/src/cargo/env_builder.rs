@@ -1,6 +1,8 @@
+use super::config::CargoEnvEntry;
 use super::tool_resolver;
 use crate::{task, TargetCompilationUnit, TargetOpt, TargetPlatform};
 use anyhow::Result;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -10,10 +12,14 @@ pub struct CargoCompilationEnvironment {
     pub(super) target_triple: Option<&'static str>,
     pub(super) c_compiler_flags: String,
     pub(super) cxx_compiler_flags: String,
+    pub(super) msvc_cl_flags: String,
+    pub(super) bindgen_extra_flags: String,
     pub(super) rust_compiler_flags: Vec<String>,
     pub(super) shim_dir: PathBuf,
     pub(super) output_dir: PathBuf,
     pub(super) extra_path_dirs: Vec<PathBuf>,
+    pub(super) cargo_config_env: BTreeMap<String, CargoEnvEntry>,
+    pub(super) synthesized_keys: HashSet<String>,
 }
 
 impl CargoCompilationEnvironment {
@@ -77,11 +83,20 @@ impl CargoCompilationEnvironment {
             target_triple,
             c_compiler_flags: String::new(),
             cxx_compiler_flags: String::new(),
+            msvc_cl_flags: String::new(),
+            bindgen_extra_flags: String::new(),
             rust_compiler_flags: Vec::new(),
             shim_dir: tool_resolver::default_shim_dir(),
             output_dir: output_dir.to_path_buf(),
             extra_path_dirs: Vec::new(),
+            cargo_config_env: BTreeMap::new(),
+            synthesized_keys: HashSet::new(),
         })
+    }
+
+    pub fn with_cargo_config_env(mut self, env: &BTreeMap<String, CargoEnvEntry>) -> Self {
+        self.cargo_config_env = env.clone();
+        self
     }
 
     pub fn with_shim_dir(mut self, shim_dir: PathBuf) -> Self {
@@ -104,6 +119,26 @@ impl CargoCompilationEnvironment {
         if let Some(parent) = tool_path.parent() {
             if !parent.as_os_str().is_empty() {
                 self.prepend_path_dir(parent.to_path_buf());
+            }
+        }
+        if let Ok(target) = std::fs::read_link(tool_path) {
+            if let Some(tp) = target.parent() {
+                if !tp.as_os_str().is_empty() {
+                    self.prepend_path_dir(tp.to_path_buf());
+                }
+            }
+        } else if let Some(file_name) = tool_path.file_name().and_then(|n| n.to_str()) {
+            if let Some(parent) = tool_path.parent() {
+                let sidecar = parent.join(format!(".{file_name}.shim-src"));
+                if let Ok(contents) = std::fs::read_to_string(&sidecar) {
+                    if let Some(src_line) = contents.lines().next() {
+                        if let Some(sp) = Path::new(src_line).parent() {
+                            if !sp.as_os_str().is_empty() {
+                                self.prepend_path_dir(sp.to_path_buf());
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -205,8 +240,10 @@ impl CargoCompilationEnvironment {
                 normalized_triple.to_uppercase(),
                 variable_suffix
             );
+            self.synthesized_keys.insert(key.clone());
             self.execution_command.env(key, value);
         } else {
+            self.synthesized_keys.insert(variable_suffix.to_string());
             self.execution_command.env(variable_suffix, value);
         }
     }
@@ -215,8 +252,11 @@ impl CargoCompilationEnvironment {
         if let Some(triple) = self.target_triple {
             let normalized_triple = triple.replace('-', "_");
             let key = format!("BINDGEN_EXTRA_CLANG_ARGS_{normalized_triple}");
+            self.synthesized_keys.insert(key.clone());
             self.execution_command.env(key, args_payload);
         } else {
+            self.synthesized_keys
+                .insert("BINDGEN_EXTRA_CLANG_ARGS".to_string());
             self.execution_command
                 .env("BINDGEN_EXTRA_CLANG_ARGS", args_payload);
         }
@@ -224,9 +264,11 @@ impl CargoCompilationEnvironment {
 
     pub fn export_triple_environment(&mut self, prefix: &str, value: &str) {
         if let Some(triple) = self.target_triple {
-            self.execution_command
-                .env(format!("{prefix}_{triple}"), value);
+            let key = format!("{prefix}_{triple}");
+            self.synthesized_keys.insert(key.clone());
+            self.execution_command.env(key, value);
         } else {
+            self.synthesized_keys.insert(prefix.to_string());
             self.execution_command.env(prefix, value);
         }
     }
@@ -271,11 +313,6 @@ impl CargoCompilationEnvironment {
         self.append_c_compiler_flag(&format!("-I{clean}"));
     }
 
-    pub fn append_msvc_include_dir(&mut self, inc_path: &Path) {
-        let clean = crate::sanitize_path(inc_path);
-        self.append_c_compiler_flag(&format!("-imsvc{clean}"));
-    }
-
     pub fn configure_sysroot_path(&mut self, sysroot_path: &Path) {
         let clean = crate::sanitize_path(sysroot_path);
         let flag = format!("--sysroot={clean}");
@@ -287,6 +324,21 @@ impl CargoCompilationEnvironment {
         let quoted = quote_c_flag_if_needed(compiler_flag);
         self.c_compiler_flags.push_str(&quoted);
         self.c_compiler_flags.push(' ');
+    }
+
+    /// Appends a flag intended for `clang-cl` via the `CL` environment variable,
+    /// keeping `CFLAGS` free of MSVC-only flags when GNU-driver `clang` is invoked directly.
+    pub fn append_msvc_cl_flag(&mut self, compiler_flag: &str) {
+        let quoted = quote_c_flag_if_needed(compiler_flag);
+        self.msvc_cl_flags.push_str(&quoted);
+        self.msvc_cl_flags.push(' ');
+    }
+
+    /// Appends a GNU-driver flag for `bindgen` (`BINDGEN_EXTRA_CLANG_ARGS`).
+    pub fn append_bindgen_clang_flag(&mut self, compiler_flag: &str) {
+        let quoted = quote_c_flag_if_needed(compiler_flag);
+        self.bindgen_extra_flags.push_str(&quoted);
+        self.bindgen_extra_flags.push(' ');
     }
 
     pub fn append_cxx_compiler_flag(&mut self, compiler_flag: &str) {
@@ -303,20 +355,81 @@ impl CargoCompilationEnvironment {
         self.execution_command.arg(cli_argument);
     }
 
+    /// Sets an environment variable on the Cargo subprocess (e.g. `ANDROID_HOME`, `JAVA_HOME`,
+    /// `SDKROOT`) and records it in `synthesized_keys` so non-forced `.cargo/config.toml` `[env]`
+    /// entries cannot clobber synthesized toolchain values.
+    pub fn set_env_var<K: AsRef<std::ffi::OsStr>, V: AsRef<std::ffi::OsStr>>(
+        &mut self,
+        key: K,
+        value: V,
+    ) -> &mut Self {
+        self.synthesized_keys
+            .insert(key.as_ref().to_string_lossy().into_owned());
+        self.execution_command.env(key, value);
+        self
+    }
+
+    /// Reads the effective existing value of `key` taking `.cargo/config.toml` `[env]`
+    /// `force = true` entries, ambient process environment, and non-forced `[env]` fallback
+    /// into account in Cargo's exact precedence order.
+    fn resolve_existing_env(&self, key: &str) -> Option<String> {
+        if let Some(entry) = self.cargo_config_env.get(key) {
+            if entry.force {
+                return Some(entry.value.clone());
+            }
+        }
+        if let Ok(val) = std::env::var(key) {
+            return Some(val);
+        }
+        self.cargo_config_env
+            .get(key)
+            .map(|entry| entry.value.clone())
+    }
+
     pub fn build_encoded_rustflags(&self) -> String {
         let mut combined: Vec<String> = Vec::new();
-        if let Ok(existing) = std::env::var("CARGO_ENCODED_RUSTFLAGS") {
-            if !existing.is_empty() {
-                combined.extend(existing.split('\x1f').map(String::from));
-            }
-        } else if let Ok(existing) = std::env::var("RUSTFLAGS") {
+        if let Some(existing) = self
+            .resolve_existing_env("CARGO_ENCODED_RUSTFLAGS")
+            .filter(|s| !s.is_empty())
+        {
+            combined.extend(existing.split('\x1f').map(String::from));
+        } else if let Some(existing) = self
+            .resolve_existing_env("RUSTFLAGS")
+            .filter(|s| !s.is_empty())
+        {
             combined.extend(existing.split_whitespace().map(String::from));
         }
         combined.extend(self.rust_compiler_flags.iter().cloned());
         combined.join("\x1f")
     }
 
-    pub fn execute_compilation_task(mut self) -> Result<()> {
+    /// Appends `addition` to any pre-existing value of `key` (from process env or
+    /// `.cargo/config.toml` `[env]`) and exports it only when `addition` is non-empty.
+    fn append_and_export_env_if_non_empty(&mut self, key: &str, addition: &str) {
+        let trimmed = addition.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let combined = match self.resolve_existing_env(key) {
+            Some(existing) if !existing.trim().is_empty() => {
+                format!("{} {trimmed}", existing.trim_end())
+            }
+            _ => trimmed.to_string(),
+        };
+        self.execution_command.env(key, combined);
+    }
+
+    /// Materializes Cargo `[env]`, PATH, `CARGO_ENCODED_RUSTFLAGS`, `CFLAGS`/`CXXFLAGS`, `CL`,
+    /// and `BINDGEN_EXTRA_CLANG_ARGS` onto the underlying Cargo `Command` before execution.
+    pub fn finalize_environment(&mut self) -> Result<()> {
+        for (key, entry) in &self.cargo_config_env {
+            if !entry.force
+                && (self.synthesized_keys.contains(key) || std::env::var_os(key).is_some())
+            {
+                continue;
+            }
+            self.execution_command.env(key, &entry.value);
+        }
         if !self.extra_path_dirs.is_empty() {
             let mut synth = crate::toolchain::env::EnvSynthesizer::new();
             for dir in &self.extra_path_dirs {
@@ -330,12 +443,38 @@ impl CargoCompilationEnvironment {
                 .env("CARGO_ENCODED_RUSTFLAGS", &encoded_rustflags);
             self.execution_command.env_remove("RUSTFLAGS");
         }
-        self.export_bindgen_clang_environment(&self.c_compiler_flags.clone());
-        self.export_triple_environment("CFLAGS", &self.c_compiler_flags.clone());
-        self.export_triple_environment(
-            "CXXFLAGS",
-            &format!("{}{}", self.c_compiler_flags, self.cxx_compiler_flags),
-        );
+        let bindgen_args = if self.bindgen_extra_flags.is_empty() {
+            self.c_compiler_flags.clone()
+        } else {
+            format!("{}{}", self.c_compiler_flags, self.bindgen_extra_flags)
+        };
+        let bindgen_key = match self.target_triple {
+            Some(triple) => format!("BINDGEN_EXTRA_CLANG_ARGS_{}", triple.replace('-', "_")),
+            None => "BINDGEN_EXTRA_CLANG_ARGS".to_string(),
+        };
+        self.append_and_export_env_if_non_empty(&bindgen_key, &bindgen_args);
+
+        let cflags_key = match self.target_triple {
+            Some(triple) => format!("CFLAGS_{triple}"),
+            None => "CFLAGS".to_string(),
+        };
+        let cflags_val = self.c_compiler_flags.clone();
+        self.append_and_export_env_if_non_empty(&cflags_key, &cflags_val);
+
+        let cxxflags_key = match self.target_triple {
+            Some(triple) => format!("CXXFLAGS_{triple}"),
+            None => "CXXFLAGS".to_string(),
+        };
+        let cxxflags_val = format!("{}{}", self.c_compiler_flags, self.cxx_compiler_flags);
+        self.append_and_export_env_if_non_empty(&cxxflags_key, &cxxflags_val);
+
+        let cl_val = self.msvc_cl_flags.clone();
+        self.append_and_export_env_if_non_empty("CL", &cl_val);
+        Ok(())
+    }
+
+    pub fn execute_compilation_task(mut self) -> Result<()> {
+        self.finalize_environment()?;
         task::run(&mut self.execution_command)?;
         Ok(())
     }
@@ -355,7 +494,7 @@ impl CargoCompilationEnvironment {
         &self.cxx_compiler_flags
     }
 
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn command_envs_for_test(&self) -> Vec<(String, Option<String>)> {
         self.execution_command
             .get_envs()
@@ -504,6 +643,47 @@ mod tests {
             !envs.iter().any(|(k, _)| k == "LINKER"),
             "must not export bare LINKER (Cargo ignores it): {envs:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn finalize_environment_does_not_clobber_empty_cflags_and_reads_cargo_config_rustflags() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let target =
+            TargetCompilationUnit::new(TargetPlatform::Linux, TargetArch::X64, TargetOpt::Debug);
+        let mut env = CargoCompilationEnvironment::new(
+            target,
+            &[],
+            false,
+            tmp.path(),
+            tmp.path(),
+            true,
+            None,
+            None,
+        )?;
+        env.cargo_config_env.insert(
+            "RUSTFLAGS".to_string(),
+            CargoEnvEntry {
+                value: "-Copt-level=2".to_string(),
+                force: true,
+            },
+        );
+        env.append_linker_arg("-Wl,-z,origin");
+        env.finalize_environment()?;
+
+        let envs: std::collections::HashMap<String, Option<String>> =
+            env.command_envs_for_test().into_iter().collect();
+        // Empty C/C++ flags must not emit blank CFLAGS/CXXFLAGS/BINDGEN_EXTRA_CLANG_ARGS.
+        assert!(!envs.contains_key("CFLAGS") && !envs.contains_key("CFLAGS_x86_64-unknown-linux-gnu"));
+        let rustflags = envs
+            .get("CARGO_ENCODED_RUSTFLAGS")
+            .and_then(|v| v.as_deref())
+            .expect("CARGO_ENCODED_RUSTFLAGS must be set");
+        assert!(
+            rustflags.contains("-Copt-level=2"),
+            "missing cargo_config RUSTFLAGS: {rustflags}"
+        );
+        assert!(rustflags.contains("-Clink-arg=-Wl,-z,origin"));
         Ok(())
     }
 }

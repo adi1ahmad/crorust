@@ -44,6 +44,19 @@ class AnalyzerTests(unittest.TestCase):
         self.assertEqual(e["category"], "Cancelled / timeout")
         self.assertEqual(e["failing_step"], "Build")
 
+    def test_runner_starvation_is_diagnosed_distinctly_from_build_timeout(self):
+        jobs = parse([
+            line(
+                "Tier 1: Tests (macos-15)",
+                "Set up job",
+                10,
+                "##[error]The job was not acquired by Runner of type hosted even after multiple attempts",
+            ),
+        ])
+        e = analyze.build(jobs, 10)[0]
+        self.assertEqual(e["status"], "failure")
+        self.assertEqual(e["category"], "Runner unavailable (capacity shortage)")
+
     def test_cc_rs_missing_tool_names_the_tool(self):
         jobs = parse([
             line("Tier 4: X", "UNKNOWN STEP", 1, "##[group]Run ./bin/crorust build"),
@@ -76,6 +89,39 @@ class AnalyzerTests(unittest.TestCase):
     def test_failed_test_names_are_collected(self):
         jobs = parse([line("Tier 1: A", "Test", 1, "test foo::bar ... FAILED")])
         self.assertEqual(analyze.build(jobs, 5)[0]["failed_tests"], ["foo::bar"])
+
+    def test_unified_macos_ci_phase_failure_names_exact_step_not_starvation(self):
+        jobs = parse([
+            line("Tier 1-3: Unified macOS CI (macos-15)", "Phase 4.3 — Dogfood (macos -> android-arm64)", 10, "error: linker failed"),
+            line("Tier 1-3: Unified macOS CI (macos-15)", "Phase 4.3 — Dogfood (macos -> android-arm64)", 11, "##[error]Process completed with exit code 1."),
+        ])
+        e = analyze.build(jobs, 5)[0]
+        self.assertEqual(e["status"], "failure")
+        self.assertEqual(e["failing_step"], "Phase 4.3 — Dogfood (macos -> android-arm64)")
+        self.assertNotEqual(e["category"], "Runner unavailable (capacity shortage)")
+
+    def test_disk_full_enospc_is_diagnosed(self):
+        jobs = parse([
+            line("Tier 1-3: Unified macOS CI (macos-15)", "Phase 4.5 — Dogfood (macos -> linux-x64)", 10, "failed to write: No space left on device (os error 28)"),
+            line("Tier 1-3: Unified macOS CI (macos-15)", "Phase 4.5 — Dogfood (macos -> linux-x64)", 11, "##[error]Process completed with exit code 101."),
+        ])
+        e = analyze.build(jobs, 5)[0]
+        self.assertEqual(e["category"], "Disk full (ENOSPC)")
+
+    def test_tier_of_preserves_range_and_dotted_tiers(self):
+        self.assertEqual(analyze.tier_of("Tier 1-3: Unified macOS CI (macos-15)"), "Tier 1-3")
+        self.assertEqual(analyze.tier_of("Tier 2.5: Custom Check"), "Tier 2.5")
+        self.assertEqual(analyze.tier_of("Tier 1: Tests"), "Tier 1")
+
+    def test_step_failure_followed_by_cancellation_reports_failure(self):
+        jobs = parse([
+            line("Tier 1-3: Unified macOS CI (macos-15)", "Phase 4.3 — Dogfood (macos -> android-arm64)", 10, "error: linker failed"),
+            line("Tier 1-3: Unified macOS CI (macos-15)", "Phase 4.3 — Dogfood (macos -> android-arm64)", 11, "##[error]Process completed with exit code 1."),
+            line("Tier 1-3: Unified macOS CI (macos-15)", "Post Run", 12, "##[error]The operation was canceled."),
+        ])
+        e = analyze.build(jobs, 5)[0]
+        self.assertEqual(e["tier"], "Tier 1-3")
+        self.assertEqual(e["status"], "failure")
 
 
 if __name__ == "__main__":

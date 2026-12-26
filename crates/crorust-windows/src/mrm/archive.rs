@@ -1,5 +1,6 @@
 use anyhow::{ensure, Context, Result};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use crorust_common::ParseBudget;
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
@@ -293,7 +294,10 @@ impl MrmPriPackage {
         let mut magic = [0u8; 8];
         cur.read_exact(&mut magic)?;
         ensure!(
-            &magic == MRM_MAGIC_HEADER || &magic == b"mrm_pri0",
+            matches!(
+                &magic,
+                b"mrm_pri0" | b"mrm_pri1" | b"mrm_pri2" | b"mrm_pri3"
+            ),
             "Invalid MRM PRI header magic: {:?}",
             magic
         );
@@ -345,6 +349,7 @@ impl MrmPriPackage {
 
         // Read Section TOC
         let mut sections: BTreeMap<[u8; 16], &[u8]> = BTreeMap::new();
+        let mut section_ranges: Vec<(usize, usize)> = Vec::with_capacity(section_count as usize);
         cur.seek(SeekFrom::Start(toc_offset as u64))?;
         for _ in 0..section_count {
             let mut sec_id = [0u8; 16];
@@ -354,6 +359,10 @@ impl MrmPriPackage {
             let _qual = cur.read_u32::<LittleEndian>()?;
             let rel_off = cur.read_u32::<LittleEndian>()?;
             let sec_len = cur.read_u32::<LittleEndian>()?;
+            ensure!(
+                rel_off % 8 == 0 && sec_len % 8 == 0,
+                "MRM PRI section offset ({rel_off}) and length ({sec_len}) must be 8-byte aligned"
+            );
 
             let start = (section_data_offset as usize)
                 .checked_add(rel_off as usize)
@@ -365,6 +374,7 @@ impl MrmPriPackage {
                 end <= trailer_pos && sec_len >= SECTION_HEADER_SIZE + 8,
                 "MRM PRI section bounds out of range"
             );
+            section_ranges.push((start, end));
 
             let sec_slice = raw
                 .get(start..end)
@@ -407,7 +417,59 @@ impl MrmPriPackage {
             );
         }
 
+        section_ranges.sort_unstable_by_key(|&(s, _)| s);
+        for w in section_ranges.windows(2) {
+            ensure!(
+                w[0].1 <= w[1].0,
+                "MRM PRI TOC sections overlap ({}..{} and {}..{})",
+                w[0].0,
+                w[0].1,
+                w[1].0,
+                w[1].1
+            );
+        }
+
+        // Validate [mrm_pridescex] header and section counts/indices.
+        let desc_bytes = *sections
+            .get(SECTION_PRI_DESCRIPTOR)
+            .context("MRM PRI missing [mrm_pridescex] section")?;
+        ensure!(
+            desc_bytes.len() >= 20,
+            "MRM PRI [mrm_pridescex] section too short"
+        );
+        {
+            let mut pcur = Cursor::new(desc_bytes);
+            let _pri_flags = pcur.read_u16::<LittleEndian>()?;
+            let _included_file_list_count = pcur.read_u16::<LittleEndian>()?;
+            let num_schemas = pcur.read_u16::<LittleEndian>()?;
+            let num_decision_infos = pcur.read_u16::<LittleEndian>()?;
+            let num_resource_maps = pcur.read_u16::<LittleEndian>()?;
+            let num_referenced_files = pcur.read_u16::<LittleEndian>()?;
+            let schema_idx = pcur.read_u16::<LittleEndian>()?;
+            let decn_idx = pcur.read_u16::<LittleEndian>()?;
+            let rmap_idx = pcur.read_u16::<LittleEndian>()?;
+            let data_idx = pcur.read_u16::<LittleEndian>()?;
+            ensure!(
+                num_schemas <= section_count
+                    && num_decision_infos <= section_count
+                    && num_resource_maps <= section_count
+                    && num_referenced_files <= section_count,
+                "MRM PRI [mrm_pridescex] section counts exceed total section_count ({section_count})"
+            );
+            ensure!(
+                schema_idx < section_count
+                    && decn_idx < section_count
+                    && rmap_idx < section_count
+                    && data_idx < section_count,
+                "MRM PRI [mrm_pridescex] section index out of bounds"
+            );
+        }
+
         // Parse [mrm_hschemaex]
+        const MAX_PRI_PATH_UTF16_UNITS: usize = 4096;
+        let max_decoded_bytes = (raw.len().saturating_mul(4)).min(MAX_PRI_BYTES as usize);
+        let mut budget = ParseBudget::new(max_decoded_bytes, 16);
+
         let hs_bytes = *sections
             .get(SECTION_HSCHEMA)
             .context("MRM PRI missing [mrm_hschemaex] section")?;
@@ -416,6 +478,10 @@ impl MrmPriPackage {
         let _hs_min = hcur.read_u16::<LittleEndian>()?;
         let pkg_len = hcur.read_u32::<LittleEndian>()? as usize;
         let res_count = hcur.read_u32::<LittleEndian>()? as usize;
+        ensure!(
+            pkg_len <= MAX_PRI_PATH_UTF16_UNITS,
+            "MRM PRI package identity length ({pkg_len} UTF-16 units) exceeds maximum ({MAX_PRI_PATH_UTF16_UNITS})"
+        );
         let pkg_bytes = pkg_len
             .checked_add(1)
             .and_then(|v| v.checked_mul(2))
@@ -424,7 +490,7 @@ impl MrmPriPackage {
             pkg_bytes <= hs_bytes.len().saturating_sub(hcur.position() as usize),
             "MRM PRI package identity length exceeds section bounds"
         );
-        let mut pkg_u16 = Vec::with_capacity(pkg_len.min(4096));
+        let mut pkg_u16 = Vec::with_capacity(pkg_len);
         for _ in 0..pkg_len {
             pkg_u16.push(hcur.read_u16::<LittleEndian>()?);
         }
@@ -441,6 +507,10 @@ impl MrmPriPackage {
         let mut res_names = Vec::with_capacity(res_count.min(4096));
         for _ in 0..res_count {
             let nlen = hcur.read_u16::<LittleEndian>()? as usize;
+            ensure!(
+                nlen <= MAX_PRI_PATH_UTF16_UNITS,
+                "MRM PRI resource name length ({nlen} UTF-16 units) exceeds maximum ({MAX_PRI_PATH_UTF16_UNITS})"
+            );
             let name_bytes = nlen
                 .checked_add(1)
                 .and_then(|v| v.checked_mul(2))
@@ -449,7 +519,7 @@ impl MrmPriPackage {
                 name_bytes <= hs_bytes.len().saturating_sub(hcur.position() as usize),
                 "MRM PRI resource name length exceeds section bounds"
             );
-            let mut u16buf = Vec::with_capacity(nlen.min(1024));
+            let mut u16buf = Vec::with_capacity(nlen);
             for _ in 0..nlen {
                 u16buf.push(hcur.read_u16::<LittleEndian>()?);
             }
@@ -505,6 +575,10 @@ impl MrmPriPackage {
                 len % 2 == 0,
                 "MRM PRI dataitem UTF-16LE slice has odd byte length ({len})"
             );
+            ensure!(
+                len <= MAX_PRI_PATH_UTF16_UNITS * 2,
+                "MRM PRI dataitem UTF-16LE slice ({len} bytes) exceeds maximum path length"
+            );
             let start = blob_base
                 .checked_add(off)
                 .context("MRM dataitem offset overflow")?;
@@ -515,14 +589,24 @@ impl MrmPriPackage {
                 .get(start..end)
                 .context("MRM dataitem slice out of bounds")?;
             let mut u16s = Vec::with_capacity((len / 2).min(4096));
+            let mut saw_nul = false;
             for chunk in slice.as_chunks::<2>().0 {
                 let cu = u16::from_le_bytes(*chunk);
                 if cu == 0 {
+                    saw_nul = true;
                     break;
                 }
                 u16s.push(cu);
             }
-            decoded_paths.push(String::from_utf16(&u16s)?);
+            ensure!(
+                saw_nul,
+                "MRM PRI [mrm_dataitem] string missing trailing UTF-16LE NUL"
+            );
+            let decoded = String::from_utf16(&u16s)?;
+            budget
+                .charge(decoded.len(), 24, "PRI data item")
+                .context("MRM PRI decoded dataitem memory exceeds amplification cap")?;
+            decoded_paths.push(decoded);
         }
 
         // Parse [mrm_res_map2_]
@@ -560,6 +644,9 @@ impl MrmPriPackage {
                     .get(data_idx)
                     .context("MRM PRI dataitem index out of bounds")?
                     .clone();
+                budget
+                    .charge(target_relative_path.len(), 32, "PRI candidate")
+                    .context("MRM PRI decoded candidate memory exceeds amplification cap")?;
                 variants.push(AssetVariantRecord {
                     qualifier_scale,
                     target_relative_path,
@@ -569,7 +656,13 @@ impl MrmPriPackage {
                 .get(item_idx)
                 .context("MRM PRI resource name index out of bounds")?
                 .clone();
-            resources.insert(res_name, variants);
+            budget
+                .charge(res_name.len(), 24, "PRI resource key")
+                .context("MRM PRI decoded resource memory exceeds amplification cap")?;
+            ensure!(
+                resources.insert(res_name, variants).is_none(),
+                "Duplicate MRM PRI resource key in [mrm_res_map2_]"
+            );
         }
 
         Ok(Self {
@@ -598,9 +691,14 @@ impl MrmPriPackageBuilder {
         variants: &[(u32, String)],
     ) {
         let normalized_scope = scope.replace('\\', "/");
-        let trimmed_scope = normalized_scope
-            .strip_prefix("Files/")
-            .unwrap_or(&normalized_scope);
+        let trimmed = normalized_scope.trim_matches('/');
+        let trimmed_scope = if trimmed.eq_ignore_ascii_case("Files") {
+            ""
+        } else if trimmed.len() > 6 && trimmed[..6].eq_ignore_ascii_case("Files/") {
+            &trimmed[6..]
+        } else {
+            trimmed
+        };
         let key = if trimmed_scope.is_empty() {
             format!("Files/{item_name}")
         } else {
@@ -608,10 +706,15 @@ impl MrmPriPackageBuilder {
         };
         let list = self.file.resources.entry(key).or_default();
         for (scale, target_path) in variants {
-            list.push(AssetVariantRecord {
-                qualifier_scale: *scale,
-                target_relative_path: target_path.clone(),
-            });
+            if !list
+                .iter()
+                .any(|r| r.qualifier_scale == *scale && r.target_relative_path == *target_path)
+            {
+                list.push(AssetVariantRecord {
+                    qualifier_scale: *scale,
+                    target_relative_path: target_path.clone(),
+                });
+            }
         }
     }
 

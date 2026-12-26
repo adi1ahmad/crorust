@@ -206,6 +206,10 @@ fn encode_utf16_name(name: &str, context_label: &str) -> Result<Vec<u16>> {
         !name.is_empty(),
         "HFSX entry name cannot be empty ({context_label})"
     );
+    anyhow::ensure!(
+        !name.contains(':') && !name.contains('\0'),
+        "HFSX entry name `{name}` contains forbidden ':' or NUL character ({context_label})"
+    );
     let normalized = apple_nfd(name);
     let units: Vec<u16> = normalized.encode_utf16().collect();
     anyhow::ensure!(
@@ -217,13 +221,15 @@ fn encode_utf16_name(name: &str, context_label: &str) -> Result<Vec<u16>> {
 }
 
 /// Default deterministic Unix timestamp (`2020-01-01T00:00:00Z`) for HFSX catalog entries
-/// when `SOURCE_DATE_EPOCH` is not set.
+/// when no explicit timestamp is supplied by the caller.
 const DEFAULT_HFS_UNIX_EPOCH: u64 = 1_577_836_800;
 
-fn current_hfs_timestamp() -> u32 {
-    let unix_secs = std::env::var("SOURCE_DATE_EPOCH")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+/// Converts an optional UNIX epoch timestamp (seconds since `1970-01-01T00:00:00Z`, e.g. from
+/// `SOURCE_DATE_EPOCH`) into an HFS+ timestamp (seconds since `1904-01-01T00:00:00Z`).
+/// When `None`, defaults to [`DEFAULT_HFS_UNIX_EPOCH`] for deterministic, reproducible DMGs.
+pub(crate) fn resolve_hfs_timestamp(unix_epoch_secs: Option<u32>) -> u32 {
+    let unix_secs = unix_epoch_secs
+        .map(u64::from)
         .unwrap_or(DEFAULT_HFS_UNIX_EPOCH);
     let hfs_secs = unix_secs.saturating_add(HFS_EPOCH_OFFSET);
     u32::try_from(hfs_secs).unwrap_or(u32::MAX)
@@ -256,23 +262,14 @@ fn detect_file_mode(path: &Path, metadata: &std::fs::Metadata) -> u16 {
 
 #[cfg(not(unix))]
 fn is_macho_or_script(path: &Path) -> bool {
+    if crate::codesign::macho::is_macho_file(path) {
+        return true;
+    }
     let Ok(mut f) = File::open(path) else {
         return false;
     };
-    let mut magic = [0u8; 4];
-    let Ok(n) = f.read(&mut magic) else {
-        return false;
-    };
-    if n >= 2 && &magic[..2] == b"#!" {
-        return true;
-    }
-    if n == 4 {
-        let be = u32::from_be_bytes(magic);
-        let le = u32::from_le_bytes(magic);
-        return matches!(be, 0xcafe_babe | 0xcafe_babf | 0xfeed_face | 0xfeed_facf)
-            || matches!(le, 0xfeed_face | 0xfeed_facf);
-    }
-    false
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && &magic == b"#!"
 }
 
 fn detect_dir_mode(metadata: &std::fs::Metadata) -> u16 {
@@ -807,6 +804,7 @@ pub(crate) fn build_hfsx_volume_to_tempfile(
     app_dir: &Path,
     volume_name: &str,
     include_applications_symlink: bool,
+    hfs_timestamp: Option<u32>,
 ) -> Result<HfsxVolumeImage> {
     anyhow::ensure!(
         app_dir.is_dir(),
@@ -825,7 +823,7 @@ pub(crate) fn build_hfsx_volume_to_tempfile(
         })?;
 
     let root_utf16 = encode_utf16_name(volume_name, "volume name")?;
-    let timestamp = current_hfs_timestamp();
+    let timestamp = resolve_hfs_timestamp(hfs_timestamp);
 
     let mut folders: Vec<DiscoveredFolder> = vec![DiscoveredFolder {
         cnid: K_HFS_ROOT_FOLDER_ID,
@@ -1336,7 +1334,7 @@ mod tests {
             std::os::unix::fs::symlink("MacOS/Demo", app.join("Contents/LinkToDemo"))?;
         }
 
-        let mut img = build_hfsx_volume_to_tempfile(&app, "Demo", true)?;
+        let mut img = build_hfsx_volume_to_tempfile(&app, "Demo", true, None)?;
         let mut vol_bytes = Vec::new();
         img.file.read_to_end(&mut vol_bytes)?;
         assert_eq!(vol_bytes.len() as u64, img.total_bytes);
@@ -1448,7 +1446,7 @@ mod tests {
             std::fs::write(res.join(name), format!("payload-{i}"))?;
         }
 
-        let mut img = build_hfsx_volume_to_tempfile(&app, "ManyFiles", false)?;
+        let mut img = build_hfsx_volume_to_tempfile(&app, "ManyFiles", false, None)?;
         let mut vol_bytes = Vec::new();
         img.file.read_to_end(&mut vol_bytes)?;
 
@@ -1481,7 +1479,7 @@ mod tests {
         // Only assert if the host filesystem is case-sensitive (e.g. Linux).
         if !lower_path.exists() {
             std::fs::write(&lower_path, b"b")?;
-            let err = build_hfsx_volume_to_tempfile(&app, "Collide", false)
+            let err = build_hfsx_volume_to_tempfile(&app, "Collide", false, None)
                 .err()
                 .expect("ASCII case collision must return an error");
             assert!(
@@ -1501,7 +1499,7 @@ mod tests {
         // On Unix, a symlink target may contain literal backslashes; HFSX must normalize them to '/'.
         std::os::unix::fs::symlink(r"Versions\Current\Foo", app.join("Foo"))?;
 
-        let mut img = build_hfsx_volume_to_tempfile(&app, "SymlinkNorm", false)?;
+        let mut img = build_hfsx_volume_to_tempfile(&app, "SymlinkNorm", false, None)?;
         let mut vol_bytes = Vec::new();
         img.file.read_to_end(&mut vol_bytes)?;
 
@@ -1546,7 +1544,7 @@ mod tests {
 
         // Write NFC filename 'Café.txt' and verify B-tree stores NFD 'Cafe\u{0301}.txt'.
         std::fs::write(app.join("Caf\u{00E9}.txt"), b"nfc")?;
-        let mut img = build_hfsx_volume_to_tempfile(&app, "NfdTest", false)?;
+        let mut img = build_hfsx_volume_to_tempfile(&app, "NfdTest", false, None)?;
         let mut vol_bytes = Vec::new();
         img.file.read_to_end(&mut vol_bytes)?;
 
@@ -1564,7 +1562,7 @@ mod tests {
         let nfd_path = app.join("Cafe\u{0301}.txt");
         if !nfd_path.exists() {
             std::fs::write(&nfd_path, b"nfd")?;
-            let err = build_hfsx_volume_to_tempfile(&app, "NfdTest", false)
+            let err = build_hfsx_volume_to_tempfile(&app, "NfdTest", false, None)
                 .err()
                 .expect("NFC + NFD sibling files must trigger an HFSX NFD collision error");
             assert!(
@@ -1590,13 +1588,31 @@ mod tests {
             Ok(bytes)
         };
 
-        let first = read_all(build_hfsx_volume_to_tempfile(&app, "Repro", false)?)?;
+        let first = read_all(build_hfsx_volume_to_tempfile(&app, "Repro", false, None)?)?;
         // Different wall-clock time must not change HFS+ catalog timestamps.
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        let second = read_all(build_hfsx_volume_to_tempfile(&app, "Repro", false)?)?;
+        let second = read_all(build_hfsx_volume_to_tempfile(&app, "Repro", false, None)?)?;
         assert_eq!(
             first, second,
             "HFSX images from identical app trees must be byte-identical"
+        );
+
+        // Explicit UNIX epoch timestamp must propagate into the HFS+ volume header createDate.
+        let custom_unix = 1_700_000_000u32;
+        let custom = read_all(build_hfsx_volume_to_tempfile(
+            &app,
+            "Repro",
+            false,
+            Some(custom_unix),
+        )?)?;
+        assert_ne!(
+            first, custom,
+            "Explicit timestamp must change HFSX volume bytes"
+        );
+        let vh_create_date = read_u32_be(&custom[1024..1536], 16);
+        assert_eq!(
+            vh_create_date,
+            u32::try_from(u64::from(custom_unix) + HFS_EPOCH_OFFSET).unwrap()
         );
         Ok(())
     }

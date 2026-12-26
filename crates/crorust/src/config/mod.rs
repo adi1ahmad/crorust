@@ -4,15 +4,18 @@ mod merge;
 mod platforms;
 mod toolchain;
 
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use android::{
     AndroidActivityConfig, AndroidDebugIdentityConfig, AndroidGameActivityConfig,
     AndroidPlatformConfig, AndroidSdkLevels, AndroidSigningConfig, AndroidSigningSchemeConfig,
     GradleConfig, RepositoryEntry, DEFAULT_ANDROID_COMPILE_SDK, DEFAULT_ANDROID_MIN_SDK,
     DEFAULT_ANDROID_TARGET_SDK,
 };
+#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use platforms::{
     ContainerEntryAlignment, IosPlatformConfig, LinuxLibcVariant, LinuxPlatformConfig,
-    MacosPlatformConfig, PackagingAssetMapping, SquashfsBackend, SquashfsCompression,
+    MacosEntitlementsConfig, MacosPlatformConfig, PackagingAssetMapping, SquashfsBackend,
+    SquashfsCompression,
     StorageCompressionMode, WebPlatformConfig, WindowsPlatformConfig,
 };
 pub use toolchain::{
@@ -78,6 +81,15 @@ pub struct ManifestConfig {
 
     #[serde(default)]
     pub web: WebPlatformConfig,
+
+    #[serde(default)]
+    pub webview: WebviewConfig,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebviewConfig {
+    pub local_networking: Option<bool>,
 }
 
 impl ManifestConfig {
@@ -217,6 +229,10 @@ impl ManifestConfig {
 
     pub fn web_platform_config(&self) -> &WebPlatformConfig {
         &self.web
+    }
+
+    pub fn webview(&self) -> &WebviewConfig {
+        &self.webview
     }
 }
 

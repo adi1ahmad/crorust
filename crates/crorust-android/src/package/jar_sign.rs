@@ -1,9 +1,11 @@
+use crate::package::authenticity::evaluate_x509_trust_policy;
 use anyhow::{bail, Context, Result};
 use base64::prelude::*;
 use crorust_common::crypto::cms::{
-    strip_der_tlv_header, verify_cms_signed_data_returning_signer, CmsContentMode,
+    split_der_tlv, strip_der_tlv_header, verify_cms_signed_data_detailed, CmsContentMode,
     CmsSignedDataBuilder, RsaCmsSigOidMode,
 };
+use crorust_common::crypto::{TrustPolicy, VerificationReport};
 use crorust_common::identity_keypair::{IdentityKeypair, SigningKeyAlgorithm};
 use crorust_common::{atomic_replace_file, ArchiveEntryOptions, BoundaryZipArchive};
 use rasn_pkix::Certificate;
@@ -51,6 +53,7 @@ pub struct JarVerificationResult {
     pub x_android_apk_signed: Vec<u32>,
     pub certificate: Certificate,
     pub certificate_der: Vec<u8>,
+    pub certificate_chain_der: Vec<Vec<u8>>,
 }
 
 /// Returns the JAR signature block filename (`META-INF/CERT.RSA` or `META-INF/CERT.EC`)
@@ -83,9 +86,10 @@ pub fn jar_signature_block_spec(signer: &IdentityKeypair) -> (&'static str, Sign
 /// `META-INF/androidx.core_core.version` or `META-INF/services/*`) returns `false`
 /// so it remains protected by `MANIFEST.MF`.
 pub fn is_jar_signature_file(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("META-INF/") else {
+    if name.len() <= 9 || !name[..9].eq_ignore_ascii_case("META-INF/") {
         return false;
-    };
+    }
+    let rest = &name[9..];
     if rest.contains('/') {
         return false;
     }
@@ -100,62 +104,16 @@ pub fn is_jar_signature_file(name: &str) -> bool {
 
 /// Scans the raw ZIP Central Directory directly so duplicate entry names are caught
 /// even though `zip::ZipArchive` deduplicates its internal name map on load.
-fn reject_duplicate_zip_cd_entries(zip_path: &Path) -> Result<()> {
-    let mut file = std::fs::File::open(zip_path)
-        .with_context(|| format!("Failed opening archive `{}`", zip_path.display()))?;
-    let file_len = file.metadata()?.len();
-    anyhow::ensure!(
-        file_len >= 22,
-        "Invalid ZIP archive: file too small ({file_len} bytes)"
-    );
-    let tail_len = file_len.min(65_535 + 22) as usize;
-    file.seek(SeekFrom::End(-(tail_len as i64)))?;
-    let mut tail = vec![0u8; tail_len];
-    file.read_exact(&mut tail)?;
-
-    let eocd_rel = (0..=tail.len().saturating_sub(22))
-        .rev()
-        .find(|&pos| {
-            &tail[pos..pos + 4] == b"PK\x05\x06" && {
-                let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
-                pos + 22 + comment_len == tail.len()
-            }
-        })
-        .context("Invalid ZIP archive: missing End of Central Directory record")?;
-
-    let mut cd_size = u64::from(u32::from_le_bytes([
-        tail[eocd_rel + 12],
-        tail[eocd_rel + 13],
-        tail[eocd_rel + 14],
-        tail[eocd_rel + 15],
-    ]));
-    let mut cd_offset = u64::from(u32::from_le_bytes([
-        tail[eocd_rel + 16],
-        tail[eocd_rel + 17],
-        tail[eocd_rel + 18],
-        tail[eocd_rel + 19],
-    ]));
-
-    if (cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF) && eocd_rel >= 20 {
-        let loc = eocd_rel - 20;
-        if &tail[loc..loc + 4] == b"PK\x06\x07" {
-            let z64_off = u64::from_le_bytes(tail[loc + 8..loc + 16].try_into().unwrap());
-            file.seek(SeekFrom::Start(z64_off))?;
-            let mut z64 = [0u8; 56];
-            file.read_exact(&mut z64)?;
-            anyhow::ensure!(&z64[0..4] == b"PK\x06\x06", "Invalid ZIP64 EOCD signature");
-            cd_size = u64::from_le_bytes(z64[40..48].try_into().unwrap());
-            cd_offset = u64::from_le_bytes(z64[48..56].try_into().unwrap());
-        }
-    }
-
+pub(crate) fn reject_duplicate_zip_cd_entries<R: Read + Seek>(file: &mut R) -> Result<()> {
+    let zip_loc = crorust_common::CentralDirectoryLocator::new(file)?;
+    let cd_offset = zip_loc.cd_start;
     let cd_end = cd_offset
-        .checked_add(cd_size)
-        .filter(|&end| end <= file_len)
-        .context("ZIP Central Directory range exceeds file size")?;
+        .checked_add(zip_loc.cd_size)
+        .context("ZIP Central Directory range overflow")?;
 
     file.seek(SeekFrom::Start(cd_offset))?;
     let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut seen_meta_inf_upper: HashSet<String> = HashSet::new();
     let mut pos = cd_offset;
     let mut hdr = [0u8; 46];
     while pos < cd_end {
@@ -186,6 +144,14 @@ fn reject_duplicate_zip_cd_entries(zip_path: &Path) -> Result<()> {
             let display = String::from_utf8_lossy(&name_bytes);
             bail!("Duplicate ZIP entry `{display}` rejected");
         }
+        if let Ok(name_str) = std::str::from_utf8(&name_bytes) {
+            if name_str.len() >= 9 && name_str[..9].eq_ignore_ascii_case("META-INF/") {
+                let upper = name_str.to_ascii_uppercase();
+                if !seen_meta_inf_upper.insert(upper) {
+                    bail!("Case-colliding META-INF ZIP entry `{name_str}` rejected");
+                }
+            }
+        }
         let skip = extra_len + comment_len;
         if skip > 0 {
             file.seek(SeekFrom::Current(skip as i64))?;
@@ -196,18 +162,77 @@ fn reject_duplicate_zip_cd_entries(zip_path: &Path) -> Result<()> {
     Ok(())
 }
 
+const MAX_JAR_SIG_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_bounded_zip_entry<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    idx: usize,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>> {
+    let entry = archive.by_index(idx)?;
+    let mut buf = Vec::new();
+    let mut limited = entry.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    anyhow::ensure!(
+        (buf.len() as u64) <= max_bytes,
+        "JAR signature metadata entry `{label}` exceeds maximum allowed size ({max_bytes} bytes)"
+    );
+    Ok(buf)
+}
+
+fn copy_bounded_and_hash(
+    reader: &mut impl Read,
+    tracker: &mut crorust_common::ExtractionLimitTracker,
+    label: &str,
+) -> Result<[u8; 32]> {
+    let cap = tracker
+        .remaining_entry_cap(label)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut limited = reader.take(cap.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut written: u64 = 0;
+    loop {
+        let n = limited.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        written = written.saturating_add(n as u64);
+        anyhow::ensure!(
+            written <= cap,
+            "JAR entry `{label}` exceeded extraction byte limit ({cap} bytes)"
+        );
+        hasher.update(&buf[..n]);
+    }
+    tracker
+        .record_bytes(written, label)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize());
+    Ok(out)
+}
+
 /// Computes SHA-256 digests for all non-signature file entries in an existing ZIP archive.
 pub fn compute_zip_entry_digests(zip_path: &Path) -> Result<BTreeMap<String, [u8; 32]>> {
-    reject_duplicate_zip_cd_entries(zip_path)?;
-    let file = std::fs::File::open(zip_path).with_context(|| {
+    let mut file = std::fs::File::open(zip_path).with_context(|| {
         format!(
             "Failed opening archive for JAR digest: {}",
             zip_path.display()
         )
     })?;
+    reject_duplicate_zip_cd_entries(&mut file)?;
+    file.seek(SeekFrom::Start(0))?;
+
     let mut archive = zip::ZipArchive::new(file)?;
     let mut digests = BTreeMap::new();
     let mut seen_names = HashSet::with_capacity(archive.len());
+    let mut tracker = crorust_common::ExtractionLimitTracker::new(
+        crorust_common::ArchiveExtractionLimits::DEFAULT,
+    );
+    tracker
+        .check_entry_count(archive.len(), "JAR archive")
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
@@ -219,10 +244,10 @@ pub fn compute_zip_entry_digests(zip_path: &Path) -> Result<BTreeMap<String, [u8
         if entry.is_dir() || is_jar_signature_file(&name) {
             continue;
         }
-        let mut hasher = Sha256::new();
-        std::io::copy(&mut entry, &mut hasher)?;
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&hasher.finalize());
+        tracker
+            .record_entry(&name)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let out = copy_bounded_and_hash(&mut entry, &mut tracker, &name)?;
         digests.insert(name, out);
     }
 
@@ -296,27 +321,10 @@ pub fn generate_jar_signature_from_digests(
     ])
 }
 
-/// Rewrites an existing APK archive with fresh v1 JAR signature files (`META-INF/MANIFEST.MF`,
-/// `META-INF/CERT.SF` with `X-Android-APK-Signed: 2, 3`, and `META-INF/CERT.{RSA,EC}`) while
-/// stripping stale JAR signature entries and preserving 4-byte / 16 KiB page alignments.
-pub fn inject_v1_jar_signature(
-    apk_path: &Path,
-    signer: &IdentityKeypair,
-    compress: bool,
-) -> Result<()> {
-    inject_v1_jar_signature_with_options(
-        apk_path,
-        signer,
-        compress,
-        &JarSignOptions::apk_v1_with_v2_and_v3(),
-    )
-}
-
 /// Rewrites an existing APK archive with fresh v1 JAR signature files using explicit `JarSignOptions`.
 pub fn inject_v1_jar_signature_with_options(
     apk_path: &Path,
     signer: &IdentityKeypair,
-    _compress: bool,
     opts: &JarSignOptions,
 ) -> Result<()> {
     let digests = compute_zip_entry_digests(apk_path)?;
@@ -332,24 +340,31 @@ pub fn inject_v1_jar_signature_with_options(
         let src_file = std::fs::File::open(apk_path).with_context(|| {
             format!("Failed opening APK `{}` for v1 signing", apk_path.display())
         })?;
-        let mut archive = zip::ZipArchive::new(src_file)?;
-        let mut new_zip = BoundaryZipArchive::new(&staging_path)?;
+        let mut archive = zip::ZipArchive::new(src_file)
+            .with_context(|| format!("Failed parsing APK `{}` as ZIP", apk_path.display()))?;
+        let mut new_zip = BoundaryZipArchive::new(&staging_path)
+            .with_context(|| format!("Failed creating staged APK `{}`", staging_path.display()))?;
 
         for i in 0..archive.len() {
-            let (name, is_stored, is_dir) = {
+            let (name, is_stored, is_dir, data_start) = {
                 let entry = archive.by_index_raw(i)?;
                 (
                     entry.name()?.into_owned(),
                     entry.compression() == zip::CompressionMethod::Stored,
                     entry.is_dir(),
+                    entry.data_start(),
                 )
             };
             if is_dir || is_jar_signature_file(&name) {
                 continue;
             }
             if is_stored {
-                let align = if name.starts_with("lib/") && name.ends_with(".so") {
+                let align = if (name.starts_with("lib/") && name.ends_with(".so"))
+                    || data_start.is_some_and(|off| off % 16384 == 0)
+                {
                     16384
+                } else if data_start.is_some_and(|off| off % 4096 == 0) {
+                    4096
                 } else {
                     4
                 };
@@ -376,6 +391,90 @@ pub fn inject_v1_jar_signature_with_options(
     staging_guard.disarm();
 
     Ok(())
+}
+
+/// Strips any stale v1 JAR signature entries (`META-INF/MANIFEST.MF`, `*.SF`, `*.RSA`,
+/// `*.DSA`, `*.EC`, `SIG-*`) from an APK when re-signing without v1 (`!should_sign_v1()`).
+/// Returns `Ok(true)` if the archive was rewritten, or `Ok(false)` if no stale entries existed.
+pub(crate) fn strip_v1_jar_signature_files(apk_path: &Path) -> Result<bool> {
+    let has_v1 = {
+        let src_file = std::fs::File::open(apk_path).with_context(|| {
+            format!(
+                "Failed opening APK `{}` to check for stale v1 signatures",
+                apk_path.display()
+            )
+        })?;
+        let archive = zip::ZipArchive::new(src_file)
+            .with_context(|| format!("Failed parsing APK `{}` as ZIP", apk_path.display()))?;
+        let found = archive
+            .file_names()
+            .any(|name| name.is_ok_and(|n| is_jar_signature_file(&n)));
+        found
+    };
+    if !has_v1 {
+        return Ok(false);
+    }
+
+    let parent_dir = apk_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut staging_guard = crorust_common::TempPathGuard::new(crorust_common::unique_temp_path(
+        parent_dir,
+        ".apk-v1strip",
+    ));
+    let staging_path = staging_guard.path().to_path_buf();
+    let write_res = (|| -> Result<()> {
+        let src_file = std::fs::File::open(apk_path).with_context(|| {
+            format!(
+                "Failed opening APK `{}` for v1 stripping",
+                apk_path.display()
+            )
+        })?;
+        let mut archive = zip::ZipArchive::new(src_file)
+            .with_context(|| format!("Failed parsing APK `{}` as ZIP", apk_path.display()))?;
+        let mut new_zip = BoundaryZipArchive::new(&staging_path)
+            .with_context(|| format!("Failed creating staged APK `{}`", staging_path.display()))?;
+
+        for i in 0..archive.len() {
+            let (name, is_stored, is_dir, data_start) = {
+                let entry = archive.by_index_raw(i)?;
+                (
+                    entry.name()?.into_owned(),
+                    entry.compression() == zip::CompressionMethod::Stored,
+                    entry.is_dir(),
+                    entry.data_start(),
+                )
+            };
+            if is_dir || is_jar_signature_file(&name) {
+                continue;
+            }
+            if is_stored {
+                let align = if (name.starts_with("lib/") && name.ends_with(".so"))
+                    || data_start.is_some_and(|off| off % 16384 == 0)
+                {
+                    16384
+                } else if data_start.is_some_and(|off| off % 4096 == 0) {
+                    4096
+                } else {
+                    4
+                };
+                let mut entry = archive.by_index(i)?;
+                new_zip.start_file(Path::new(&name), ArchiveEntryOptions::Aligned(align))?;
+                std::io::copy(&mut entry, &mut new_zip)?;
+            } else {
+                let entry = archive.by_index_raw(i)?;
+                new_zip.add_zip_file(entry)?;
+            }
+        }
+        new_zip.finalize_archive()?;
+        Ok(())
+    })();
+
+    write_res?;
+
+    atomic_replace_file(&staging_path, apk_path)
+        .context("Failed replacing APK after stripping stale v1 JAR signatures")?;
+    staging_guard.disarm();
+
+    Ok(true)
 }
 
 /// Builds a detached RFC 5652 CMS / PKCS#7 `SignedData` signature block for `META-INF/CERT.{RSA,EC}`
@@ -406,9 +505,19 @@ pub fn verify_jar_pkcs7_and_cert(
     cert_sig_bytes: &[u8],
     cert_sf_bytes: &[u8],
 ) -> Result<(Certificate, Vec<u8>)> {
-    let (certificate, certificate_der) =
-        verify_cms_signed_data_returning_signer(cert_sig_bytes, Some(cert_sf_bytes))
-            .context("CMS SignedData verification failed for JAR signature block")?;
+    let (certificate, certificate_der, _chain) =
+        verify_jar_pkcs7_and_chain(cert_sig_bytes, cert_sf_bytes)?;
+    Ok((certificate, certificate_der))
+}
+
+pub(crate) fn verify_jar_pkcs7_and_chain(
+    cert_sig_bytes: &[u8],
+    cert_sf_bytes: &[u8],
+) -> Result<(Certificate, Vec<u8>, Vec<Vec<u8>>)> {
+    let detailed = verify_cms_signed_data_detailed(cert_sig_bytes, Some(cert_sf_bytes), false)
+        .context("CMS SignedData verification failed for JAR signature block")?;
+    let certificate = rasn::der::decode::<Certificate>(&detailed.cert_der)
+        .map_err(|e| anyhow::anyhow!("Failed decoding matched JAR signer certificate: {e}"))?;
 
     // Inspect the DER SignedData envelope to confirm the signature block is genuinely detached
     // (PKCS#7 JAR signatures must omit eContent). The matched signer certificate itself is
@@ -436,41 +545,67 @@ pub fn verify_jar_pkcs7_and_cert(
         "JAR signature block must be a detached PKCS#7 signature (eContent must be omitted)"
     );
 
-    Ok((certificate, certificate_der))
-}
-
-fn split_der_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
-    anyhow::ensure!(input.len() >= 2, "Truncated ASN.1 DER TLV");
-    let first_len = input[1];
-    let (header_len, value_len) = if first_len < 0x80 {
-        (2usize, first_len as usize)
-    } else {
-        let num_octets = (first_len & 0x7F) as usize;
-        anyhow::ensure!(
-            num_octets > 0 && num_octets <= 4 && input.len() >= 2 + num_octets,
-            "Invalid ASN.1 DER definite length"
-        );
-        let mut len = 0usize;
-        for &b in &input[2..2 + num_octets] {
-            len = (len << 8) | (b as usize);
+    // Order chain as [matched_leaf_der, intermediates...].
+    let mut ordered_chain = Vec::with_capacity(detailed.chain_der.len().max(1));
+    ordered_chain.push(detailed.cert_der.clone());
+    for cert_der in detailed.chain_der {
+        if cert_der != detailed.cert_der {
+            ordered_chain.push(cert_der);
         }
-        (2 + num_octets, len)
-    };
-    let total = header_len
-        .checked_add(value_len)
-        .context("ASN.1 DER TLV length overflow")?;
-    anyhow::ensure!(total <= input.len(), "ASN.1 DER TLV exceeds input buffer");
-    Ok((&input[..total], &input[total..]))
+    }
+
+    Ok((certificate, detailed.cert_der, ordered_chain))
 }
 
-/// Verifies the v1 JAR signature (`META-INF/MANIFEST.MF`, `META-INF/CERT.SF`, and
-/// `META-INF/CERT.{RSA,EC,DSA}`) of an APK or AAB archive: CMS signature, `CERT.SF`
-/// manifest digest, and every non-signature ZIP entry's SHA-256 digest.
+/// Verifies the v1 JAR signature (`META-INF/MANIFEST.MF`, `META-INF/<ALIAS>.SF`, and
+/// `META-INF/<ALIAS>.{RSA,EC,DSA}`) of an APK or AAB archive: all CMS signatures, every
+/// `.SF` manifest digest, and every non-signature ZIP entry's SHA-256 digest.
 pub fn verify_jar_signature_archive(zip_path: &Path) -> Result<JarVerificationResult> {
-    reject_duplicate_zip_cd_entries(zip_path)?;
+    let mut results = verify_jar_signature_archive_all(zip_path)?;
+    Ok(results.remove(0))
+}
+
+/// Verifies a JAR/AAB archive's v1 signatures and evaluates all verified signer certificates
+/// against `policy`.
+pub fn verify_jar_authenticity(
+    zip_path: &Path,
+    policy: &TrustPolicy,
+) -> Result<VerificationReport> {
+    let results = verify_jar_signature_archive_all(zip_path)?;
+    let chains: Vec<Vec<Vec<u8>>> = results
+        .into_iter()
+        .map(|r| r.certificate_chain_der)
+        .collect();
+    evaluate_x509_trust_policy(zip_path, &chains, policy)
+}
+
+/// Verifies a JAR/AAB archive's v1 signatures from any seekable reader against `policy`.
+pub fn verify_jar_authenticity_reader<R: Read + Seek>(
+    reader: R,
+    policy: &TrustPolicy,
+) -> Result<VerificationReport> {
+    let results = verify_jar_signature_archive_all_reader(reader)?;
+    let chains: Vec<Vec<Vec<u8>>> = results
+        .into_iter()
+        .map(|r| r.certificate_chain_der)
+        .collect();
+    evaluate_x509_trust_policy(Path::new("<reader>"), &chains, policy)
+}
+
+pub(crate) fn verify_jar_signature_archive_all(
+    zip_path: &Path,
+) -> Result<Vec<JarVerificationResult>> {
     let file = std::fs::File::open(zip_path)
         .with_context(|| format!("Failed opening archive `{}`", zip_path.display()))?;
-    let mut archive = zip::ZipArchive::new(file)?;
+    verify_jar_signature_archive_all_reader(file)
+}
+
+pub(crate) fn verify_jar_signature_archive_all_reader<R: Read + Seek>(
+    mut reader: R,
+) -> Result<Vec<JarVerificationResult>> {
+    reject_duplicate_zip_cd_entries(&mut reader)?;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut archive = zip::ZipArchive::new(reader)?;
 
     // Single-pass central directory scan before skipping signature files so duplicate
     // entries (including shadowed META-INF/MANIFEST.MF or *.SF/*.RSA) are always rejected.
@@ -492,108 +627,121 @@ pub fn verify_jar_signature_archive(zip_path: &Path) -> Result<JarVerificationRe
         .map(|(i, _)| *i)
         .context("Missing META-INF/MANIFEST.MF")?;
 
-    // Locate any top-level META-INF/<ALIAS>.SF and pair it with its matching
-    // META-INF/<ALIAS>.{RSA,EC,DSA} signature block.
-    let mut matched_pair: Option<(usize, usize, String)> = None;
-    for &(sf_idx, ref name) in &entries {
+    // Locate all top-level META-INF/<ALIAS>.SF and META-INF/<ALIAS>.{RSA,EC,DSA} entries
+    // and ensure every signature file is paired (no orphaned .SF or .RSA/.EC/.DSA files).
+    let mut sf_entries: Vec<(usize, String, String)> = Vec::new();
+    let mut seen_sf_aliases: HashSet<String> = HashSet::new();
+    let mut sig_entries: Vec<(usize, String, String)> = Vec::new();
+
+    for &(idx, ref name) in &entries {
         if name.len() <= 9 || !name[..9].eq_ignore_ascii_case("META-INF/") {
             continue;
         }
         let rest = &name[9..];
-        if rest.contains('/')
-            || rest.len() <= 3
-            || !rest[rest.len() - 3..].eq_ignore_ascii_case(".SF")
-        {
+        if rest.contains('/') {
             continue;
         }
-        let alias = &rest[..rest.len() - 3];
-        if let Some(&(sig_idx, _)) = entries.iter().find(|(_, cand)| {
-            if cand.len() <= 9 || !cand[..9].eq_ignore_ascii_case("META-INF/") {
-                return false;
-            }
-            let crest = &cand[9..];
-            if crest.contains('/') {
-                return false;
-            }
-            let Some((c_alias, c_ext)) = crest.rsplit_once('.') else {
-                return false;
-            };
-            c_alias.eq_ignore_ascii_case(alias)
+        if rest.len() > 3 && rest[rest.len() - 3..].eq_ignore_ascii_case(".SF") {
+            let alias = &rest[..rest.len() - 3];
+            anyhow::ensure!(
+                seen_sf_aliases.insert(alias.to_ascii_uppercase()),
+                "Duplicate JAR signature file alias `{alias}` (`{name}`)"
+            );
+            sf_entries.push((idx, alias.to_string(), name.clone()));
+        } else if let Some((c_alias, c_ext)) = rest.rsplit_once('.') {
+            if !c_alias.is_empty()
                 && (c_ext.eq_ignore_ascii_case("RSA")
                     || c_ext.eq_ignore_ascii_case("EC")
                     || c_ext.eq_ignore_ascii_case("DSA"))
-        }) {
-            matched_pair = Some((sf_idx, sig_idx, alias.to_string()));
-            break;
+            {
+                sig_entries.push((idx, c_alias.to_string(), name.clone()));
+            }
         }
     }
 
-    let Some((sf_idx, sig_idx, alias)) = matched_pair else {
-        bail!(
-            "Missing paired JAR signature files (expected META-INF/<ALIAS>.SF with matching .RSA, .EC, or .DSA)"
+    for (_, sf_alias, sf_name) in &sf_entries {
+        let has_sig = sig_entries
+            .iter()
+            .any(|(_, sig_alias, _)| sig_alias.eq_ignore_ascii_case(sf_alias));
+        anyhow::ensure!(
+            has_sig,
+            "Orphaned JAR signature file `{sf_name}` without matching .RSA, .EC, or .DSA block"
         );
-    };
+    }
 
-    let mut manifest_mf_bytes = Vec::new();
-    archive
-        .by_index(manifest_idx)?
-        .read_to_end(&mut manifest_mf_bytes)?;
+    let mut pairs: Vec<(usize, usize, String)> = Vec::with_capacity(sig_entries.len());
+    for (sig_idx, sig_alias, sig_name) in &sig_entries {
+        let (sf_idx, _, _) = sf_entries
+            .iter()
+            .find(|(_, sf_alias, _)| sf_alias.eq_ignore_ascii_case(sig_alias))
+            .with_context(|| {
+                format!("Orphaned JAR signature block `{sig_name}` without matching .SF file")
+            })?;
+        pairs.push((*sf_idx, *sig_idx, sig_alias.clone()));
+    }
 
-    let mut cert_sf_bytes = Vec::new();
-    archive.by_index(sf_idx)?.read_to_end(&mut cert_sf_bytes)?;
-
-    let mut cert_sig_bytes = Vec::new();
-    archive
-        .by_index(sig_idx)?
-        .read_to_end(&mut cert_sig_bytes)?;
-
-    let (certificate, certificate_der) =
-        verify_jar_pkcs7_and_cert(&cert_sig_bytes, &cert_sf_bytes)?;
-
-    let cert_sf_str = std::str::from_utf8(&cert_sf_bytes)
-        .with_context(|| format!("META-INF/{alias}.SF is not valid UTF-8"))?;
-    let manifest_mf_str =
-        std::str::from_utf8(&manifest_mf_bytes).context("MANIFEST.MF is not valid UTF-8")?;
-
-    let sf_sections = parse_jar_sections(cert_sf_str);
-    let sf_main = sf_sections
-        .first()
-        .with_context(|| format!("META-INF/{alias}.SF is missing main attributes section"))?;
-
-    let expected_mf_b64 = BASE64_STANDARD.encode(Sha256::digest(&manifest_mf_bytes));
-    let actual_mf_b64 = sf_main
-        .get("SHA-256-Digest-Manifest")
-        .with_context(|| format!("META-INF/{alias}.SF missing SHA-256-Digest-Manifest"))?;
     anyhow::ensure!(
-        actual_mf_b64 == &expected_mf_b64,
-        "META-INF/{alias}.SF SHA-256-Digest-Manifest mismatch"
+        !pairs.is_empty(),
+        "Missing paired JAR signature files (expected META-INF/<ALIAS>.SF with matching .RSA, .EC, or .DSA)"
     );
 
-    let x_android_apk_signed = sf_main
-        .get("X-Android-APK-Signed")
-        .map(|raw| {
-            raw.split(',')
-                .filter_map(|part| part.trim().parse::<u32>().ok())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let manifest_mf_bytes = read_bounded_zip_entry(
+        &mut archive,
+        manifest_idx,
+        MAX_JAR_SIG_METADATA_BYTES,
+        "META-INF/MANIFEST.MF",
+    )?;
 
-    let mf_sections = parse_jar_sections(manifest_mf_str);
+    let manifest_mf_str =
+        std::str::from_utf8(&manifest_mf_bytes).context("MANIFEST.MF is not valid UTF-8")?;
+    let expected_mf_b64 = BASE64_STANDARD.encode(Sha256::digest(&manifest_mf_bytes));
+
+    let raw_mf_sections = split_raw_jar_sections(manifest_mf_str);
+    let mf_sections = parse_jar_sections(manifest_mf_str)?;
+    let expected_main_attrs_b64 = raw_mf_sections
+        .first()
+        .map(|raw| BASE64_STANDARD.encode(Sha256::digest(raw.as_bytes())));
     let mut mf_digests: BTreeMap<String, String> = BTreeMap::new();
+    let mut mf_section_digests: BTreeMap<String, String> = BTreeMap::new();
     let mut seen_mf_names: HashSet<String> = HashSet::new();
-    for sec in mf_sections.iter().skip(1) {
-        if let Some(name) = sec.get("Name") {
+    for (idx, sec) in mf_sections.iter().enumerate().skip(1) {
+        if let Some(name) = sec.get("name") {
             anyhow::ensure!(
                 seen_mf_names.insert(name.clone()),
                 "Duplicate Name section `{name}` in META-INF/MANIFEST.MF"
             );
-            if let Some(digest) = sec.get("SHA-256-Digest") {
-                mf_digests.insert(name.clone(), digest.clone());
+            if let Some(digest) = sec.get("sha-256-digest") {
+                mf_digests.insert(name.clone(), digest.trim().to_string());
+            }
+            if let Some(raw_sec) = raw_mf_sections.get(idx) {
+                let sec_digest = BASE64_STANDARD.encode(Sha256::digest(raw_sec.as_bytes()));
+                mf_section_digests.insert(name.clone(), sec_digest);
             }
         }
     }
 
-    let zip_digests = compute_zip_entry_digests(zip_path)?;
+    let mut tracker = crorust_common::ExtractionLimitTracker::new(
+        crorust_common::ArchiveExtractionLimits::DEFAULT,
+    );
+    tracker
+        .check_entry_count(entries.len(), "JAR archive")
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut zip_digests: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    for &(idx, ref name) in &entries {
+        let mut entry = archive.by_index(idx)?;
+        if entry.is_dir() || is_jar_signature_file(name) {
+            continue;
+        }
+        tracker
+            .record_entry(name)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let out = copy_bounded_and_hash(&mut entry, &mut tracker, name)?;
+        zip_digests.insert(name.clone(), out);
+    }
+    anyhow::ensure!(
+        mf_digests.len() == zip_digests.len(),
+        "MANIFEST.MF contains extra entries not present in archive"
+    );
     for (entry_name, sha256_bytes) in &zip_digests {
         let expected_b64 = BASE64_STANDARD.encode(sha256_bytes);
         let listed = mf_digests.get(entry_name).with_context(|| {
@@ -605,44 +753,178 @@ pub fn verify_jar_signature_archive(zip_path: &Path) -> Result<JarVerificationRe
         );
     }
 
-    Ok(JarVerificationResult {
-        x_android_apk_signed,
-        certificate,
-        certificate_der,
-    })
+    let mut results = Vec::with_capacity(pairs.len());
+    for (sf_idx, sig_idx, alias) in pairs {
+        let sf_label = format!("META-INF/{alias}.SF");
+        let cert_sf_bytes =
+            read_bounded_zip_entry(&mut archive, sf_idx, MAX_JAR_SIG_METADATA_BYTES, &sf_label)?;
+
+        let sig_label = format!("META-INF/{alias}.RSA/.EC/.DSA");
+        let cert_sig_bytes = read_bounded_zip_entry(
+            &mut archive,
+            sig_idx,
+            MAX_JAR_SIG_METADATA_BYTES,
+            &sig_label,
+        )?;
+
+        let (certificate, certificate_der, certificate_chain_der) =
+            verify_jar_pkcs7_and_chain(&cert_sig_bytes, &cert_sf_bytes)?;
+
+        let cert_sf_str = std::str::from_utf8(&cert_sf_bytes)
+            .with_context(|| format!("META-INF/{alias}.SF is not valid UTF-8"))?;
+
+        let sf_sections = parse_jar_sections(cert_sf_str)?;
+        let sf_main = sf_sections
+            .first()
+            .with_context(|| format!("META-INF/{alias}.SF is missing main attributes section"))?;
+
+        let actual_mf_b64 = sf_main
+            .get("sha-256-digest-manifest")
+            .with_context(|| format!("META-INF/{alias}.SF missing SHA-256-Digest-Manifest"))?;
+        anyhow::ensure!(
+            actual_mf_b64.trim() == expected_mf_b64,
+            "META-INF/{alias}.SF SHA-256-Digest-Manifest mismatch"
+        );
+        if let Some(actual_main_b64) = sf_main.get("sha-256-digest-manifest-main-attributes") {
+            let expected_main = expected_main_attrs_b64.as_deref().unwrap_or("");
+            anyhow::ensure!(
+                actual_main_b64.trim() == expected_main,
+                "META-INF/{alias}.SF SHA-256-Digest-Manifest-Main-Attributes mismatch"
+            );
+        }
+        let mut sf_verified_entries: HashSet<String> = HashSet::new();
+        for sec in sf_sections.iter().skip(1) {
+            if let Some(name) = sec.get("name") {
+                let sf_entry_digest = sec.get("sha-256-digest").with_context(|| {
+                    format!("META-INF/{alias}.SF entry `{name}` is missing SHA-256-Digest")
+                })?;
+                let expected_sec = mf_section_digests.get(name).with_context(|| {
+                    format!("META-INF/{alias}.SF references `{name}` missing from MANIFEST.MF")
+                })?;
+                anyhow::ensure!(
+                    sf_entry_digest.trim() == expected_sec,
+                    "META-INF/{alias}.SF per-entry SHA-256-Digest mismatch for `{name}`"
+                );
+                anyhow::ensure!(
+                    sf_verified_entries.insert(name.clone()),
+                    "META-INF/{alias}.SF contains duplicate entry `{name}`"
+                );
+            }
+        }
+        for name in mf_section_digests.keys() {
+            anyhow::ensure!(
+                sf_verified_entries.contains(name),
+                "META-INF/{alias}.SF is missing digest entry for `{name}`"
+            );
+        }
+
+        let x_android_apk_signed = sf_main
+            .get("x-android-apk-signed")
+            .map(|raw| {
+                raw.split(',')
+                    .filter_map(|part| part.trim().parse::<u32>().ok())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        results.push(JarVerificationResult {
+            x_android_apk_signed,
+            certificate,
+            certificate_der,
+            certificate_chain_der,
+        });
+    }
+
+    Ok(results)
 }
 
-/// Parses unfolded JAR manifest / signature sections separated by blank lines.
-fn parse_jar_sections(content: &str) -> Vec<BTreeMap<String, String>> {
-    let normalized = content.replace("\r\n", "\n");
+fn jar_line_ending_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.starts_with(b"\r\n") {
+        Some(2)
+    } else if bytes.starts_with(b"\n") || bytes.starts_with(b"\r") {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Splits a JAR manifest or signature file into raw non-empty sections, preserving each
+/// section's exact trailing blank line across `\r\n`, `\n`, and bare `\r` line endings
+/// so SHA-256 digests stay 1-to-1 with [`parse_jar_sections`].
+fn split_raw_jar_sections(content: &str) -> Vec<&str> {
+    let mut sections = Vec::new();
+    let bytes = content.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(le1) = jar_line_ending_len(&bytes[i..]) {
+            if i == start {
+                start += le1;
+                i += le1;
+                continue;
+            }
+            if let Some(le2) = jar_line_ending_len(&bytes[i + le1..]) {
+                let end = i + le1 + le2;
+                let slice = &content[start..end];
+                if !slice.trim().is_empty() {
+                    sections.push(slice);
+                }
+                start = end;
+                i = end;
+                continue;
+            }
+            i += le1;
+        } else {
+            i += 1;
+        }
+    }
+    if start < content.len() {
+        let tail = &content[start..];
+        if !tail.trim().is_empty() {
+            sections.push(tail);
+        }
+    }
+    sections
+}
+
+/// Parses unfolded JAR manifest / signature sections using [`split_raw_jar_sections`] so section
+/// indices align 1-to-1 across `\r\n`, `\n`, and bare `\r` line endings.
+fn parse_jar_sections(content: &str) -> Result<Vec<BTreeMap<String, String>>> {
     let mut sections = Vec::new();
 
-    for raw_section in normalized.split("\n\n") {
-        let trimmed = raw_section.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    for raw_section in split_raw_jar_sections(content) {
+        let normalized = raw_section.replace("\r\n", "\n").replace('\r', "\n");
         let mut unfolded: Vec<String> = Vec::new();
-        for line in trimmed.lines() {
+        for line in normalized.split('\n') {
+            if line.is_empty() {
+                continue;
+            }
             if let Some(cont) = line.strip_prefix(' ') {
-                if let Some(last) = unfolded.last_mut() {
-                    last.push_str(cont);
-                }
+                let last = unfolded
+                    .last_mut()
+                    .context("Invalid JAR manifest: continuation line without header")?;
+                last.push_str(cont);
             } else {
                 unfolded.push(line.to_string());
             }
         }
         let mut map = BTreeMap::new();
         for line in unfolded {
-            if let Some((k, v)) = line.split_once(':') {
-                map.insert(k.trim().to_string(), v.trim().to_string());
-            }
+            let (k, v) = line
+                .split_once(':')
+                .with_context(|| format!("Invalid JAR manifest header line `{line}`"))?;
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.strip_prefix(' ').unwrap_or(v).to_string();
+            anyhow::ensure!(
+                map.insert(key.clone(), val).is_none(),
+                "Duplicate JAR manifest header `{key}` in section"
+            );
         }
         if !map.is_empty() {
             sections.push(map);
         }
     }
-    sections
+    Ok(sections)
 }
 
 /// Formats a JAR manifest header (`<key>: <value>\r\n`), wrapping lines at <= 72 UTF-8 bytes
@@ -1000,6 +1282,293 @@ mod tests {
             "unexpected error: {err}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_jar_verifies_all_signers_and_rejects_orphans() -> Result<()> {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir()?;
+        let payload = b"dex-payload-bytes";
+        let mut digests = BTreeMap::new();
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&Sha256::digest(payload));
+        digests.insert("classes.dex".to_string(), h);
+
+        let key1 = IdentityKeypair::debug_identity().clone();
+        let key2 = IdentityKeypair::test_ecdsa_p256_identity();
+        let files1 = generate_jar_signature_from_digests(
+            &digests,
+            Some(&key1),
+            &JarSignOptions::aab_v1_only(),
+        )?;
+        let files2 = generate_jar_signature_from_digests(
+            &digests,
+            Some(&key2),
+            &JarSignOptions::aab_v1_only(),
+        )?;
+
+        // 1. Two valid signer pairs must both verify cleanly.
+        let dual_jar = tmp.path().join("dual.jar");
+        {
+            let f = std::fs::File::create(&dual_jar)?;
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("classes.dex", opts)?;
+            w.write_all(payload)?;
+            w.start_file("META-INF/MANIFEST.MF", opts)?;
+            w.write_all(&files1[0].1)?;
+            w.start_file("META-INF/CERT.SF", opts)?;
+            w.write_all(&files1[1].1)?;
+            w.start_file("META-INF/CERT.RSA", opts)?;
+            w.write_all(&files1[2].1)?;
+            w.start_file("META-INF/SECOND.SF", opts)?;
+            w.write_all(&files2[1].1)?;
+            w.start_file("META-INF/SECOND.EC", opts)?;
+            w.write_all(&files2[2].1)?;
+            w.finish()?;
+        }
+        verify_jar_signature_archive(&dual_jar)?;
+
+        // 2. Tampering the second signer's signature block must fail even when the first is valid.
+        let bad_second_jar = tmp.path().join("bad_second.jar");
+        {
+            let mut tampered_ec = files2[2].1.clone();
+            let last = tampered_ec.len() - 1;
+            tampered_ec[last] ^= 0xFF;
+            let f = std::fs::File::create(&bad_second_jar)?;
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("classes.dex", opts)?;
+            w.write_all(payload)?;
+            w.start_file("META-INF/MANIFEST.MF", opts)?;
+            w.write_all(&files1[0].1)?;
+            w.start_file("META-INF/CERT.SF", opts)?;
+            w.write_all(&files1[1].1)?;
+            w.start_file("META-INF/CERT.RSA", opts)?;
+            w.write_all(&files1[2].1)?;
+            w.start_file("META-INF/SECOND.SF", opts)?;
+            w.write_all(&files2[1].1)?;
+            w.start_file("META-INF/SECOND.EC", opts)?;
+            w.write_all(&tampered_ec)?;
+            w.finish()?;
+        }
+        assert!(
+            verify_jar_signature_archive(&bad_second_jar).is_err(),
+            "tampered second signer must be rejected"
+        );
+
+        // 3. Orphaned .SF file must be rejected.
+        let orphan_sf_jar = tmp.path().join("orphan_sf.jar");
+        {
+            let f = std::fs::File::create(&orphan_sf_jar)?;
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("classes.dex", opts)?;
+            w.write_all(payload)?;
+            w.start_file("META-INF/MANIFEST.MF", opts)?;
+            w.write_all(&files1[0].1)?;
+            w.start_file("META-INF/CERT.SF", opts)?;
+            w.write_all(&files1[1].1)?;
+            w.start_file("META-INF/CERT.RSA", opts)?;
+            w.write_all(&files1[2].1)?;
+            w.start_file("META-INF/ORPHAN.SF", opts)?;
+            w.write_all(&files2[1].1)?;
+            w.finish()?;
+        }
+        let err = verify_jar_signature_archive(&orphan_sf_jar)
+            .expect_err("orphaned .SF file must be rejected");
+        assert!(
+            err.to_string().contains("Orphaned"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Orphaned .RSA file must be rejected.
+        let orphan_rsa_jar = tmp.path().join("orphan_rsa.jar");
+        {
+            let f = std::fs::File::create(&orphan_rsa_jar)?;
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("classes.dex", opts)?;
+            w.write_all(payload)?;
+            w.start_file("META-INF/MANIFEST.MF", opts)?;
+            w.write_all(&files1[0].1)?;
+            w.start_file("META-INF/CERT.SF", opts)?;
+            w.write_all(&files1[1].1)?;
+            w.start_file("META-INF/CERT.RSA", opts)?;
+            w.write_all(&files1[2].1)?;
+            w.start_file("META-INF/ORPHAN.RSA", opts)?;
+            w.write_all(&files2[2].1)?;
+            w.finish()?;
+        }
+        let err = verify_jar_signature_archive(&orphan_rsa_jar)
+            .expect_err("orphaned .RSA file must be rejected");
+        assert!(
+            err.to_string().contains("Orphaned"),
+            "unexpected error: {err}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_verify_jar_authenticity_pinned_fingerprints() -> Result<()> {
+        use crorust_common::crypto::TrustStatus;
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir()?;
+        let payload = b"aab-entry-bytes";
+        let mut digests = BTreeMap::new();
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&Sha256::digest(payload));
+        digests.insert("base/manifest/AndroidManifest.xml".to_string(), h);
+
+        let signer = IdentityKeypair::test_ecdsa_p256_identity();
+        let fp = hex::encode(Sha256::digest(signer.leaf_certificate_der()));
+        let sig_files = generate_jar_signature_from_digests(
+            &digests,
+            Some(&signer),
+            &JarSignOptions::aab_v1_only(),
+        )?;
+
+        let aab_path = tmp.path().join("test.aab");
+        {
+            let f = std::fs::File::create(&aab_path)?;
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("base/manifest/AndroidManifest.xml", opts)?;
+            w.write_all(payload)?;
+            for (name, bytes) in &sig_files {
+                w.start_file(name, opts)?;
+                w.write_all(bytes)?;
+            }
+            w.finish()?;
+        }
+
+        let ok_report =
+            verify_jar_authenticity(&aab_path, &TrustPolicy::PinnedFingerprints(vec![fp]))?;
+        assert!(ok_report.verified_integrity);
+        assert_eq!(ok_report.trust_status, TrustStatus::Trusted);
+
+        let bad_report = verify_jar_authenticity(
+            &aab_path,
+            &TrustPolicy::PinnedFingerprints(vec!["ff".repeat(32)]),
+        )?;
+        assert!(bad_report.verified_integrity);
+        assert_eq!(bad_report.trust_status, TrustStatus::Untrusted);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_lowercase_x_android_apk_signed_header_enforced() -> Result<()> {
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir()?;
+        let payload = b"dex-bytes";
+        let mut digests = BTreeMap::new();
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&Sha256::digest(payload));
+        digests.insert("classes.dex".to_string(), h);
+
+        let signer = IdentityKeypair::test_ecdsa_p256_identity();
+        let mut sig_files = generate_jar_signature_from_digests(
+            &digests,
+            Some(&signer),
+            &JarSignOptions::apk_v1_with_v2(),
+        )?;
+
+        // Rewrite CERT.SF header key to lowercase and re-sign with CMS.
+        let sf_idx = sig_files
+            .iter()
+            .position(|(n, _)| n == "META-INF/CERT.SF")
+            .unwrap();
+        let orig_sf = String::from_utf8(sig_files[sf_idx].1.clone())?;
+        let lower_sf = orig_sf.replace("X-Android-APK-Signed:", "x-android-apk-signed:");
+        sig_files[sf_idx].1 = lower_sf.as_bytes().to_vec();
+
+        let (block_name, _) = jar_signature_block_spec(&signer);
+        let new_cms = build_jar_pkcs7(&signer, lower_sf.as_bytes())?;
+        let sig_idx = sig_files.iter().position(|(n, _)| n == block_name).unwrap();
+        sig_files[sig_idx].1 = new_cms;
+
+        let jar_path = tmp.path().join("lowercase_header.apk");
+        {
+            let f = std::fs::File::create(&jar_path)?;
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("classes.dex", opts)?;
+            w.write_all(payload)?;
+            for (name, bytes) in &sig_files {
+                w.start_file(name, opts)?;
+                w.write_all(bytes)?;
+            }
+            w.finish()?;
+        }
+
+        let res = verify_jar_signature_archive(&jar_path)?;
+        assert_eq!(res.x_android_apk_signed, vec![2]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_jar_sections_handle_bare_cr_and_reject_missing_sf_entry() -> Result<()> {
+        use std::io::Write;
+
+        // 1. Bare `\r` line endings keep `split_raw_jar_sections` and `parse_jar_sections` 1-to-1.
+        let cr_mf = "Manifest-Version: 1.0\r\rName: classes.dex\rSHA-256-Digest: abc\r\r";
+        let raw = split_raw_jar_sections(cr_mf);
+        let parsed = parse_jar_sections(cr_mf)?;
+        assert_eq!(raw.len(), 2);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[1].get("name").map(String::as_str),
+            Some("classes.dex")
+        );
+
+        // 2. A `.SF` omitting an entry listed in `MANIFEST.MF` must be rejected even if the
+        //    overall `SHA-256-Digest-Manifest` matches.
+        let tmp = tempfile::tempdir()?;
+        let payload = b"dex-bytes";
+        let mut digests = BTreeMap::new();
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&Sha256::digest(payload));
+        digests.insert("classes.dex".to_string(), h);
+
+        let signer = IdentityKeypair::test_ecdsa_p256_identity();
+        let mut sig_files = generate_jar_signature_from_digests(
+            &digests,
+            Some(&signer),
+            &JarSignOptions::aab_v1_only(),
+        )?;
+        let mf_bytes = sig_files[0].1.clone();
+        let sf_main_only = format!(
+            "Signature-Version: 1.0\r\nCreated-By: 1.0 (test)\r\nSHA-256-Digest-Manifest: {}\r\n\r\n",
+            BASE64_STANDARD.encode(Sha256::digest(&mf_bytes))
+        );
+        sig_files[1].1 = sf_main_only.as_bytes().to_vec();
+        sig_files[2].1 = build_jar_pkcs7(&signer, &sig_files[1].1)?;
+
+        let jar_path = tmp.path().join("missing_sf_entry.jar");
+        {
+            let f = std::fs::File::create(&jar_path)?;
+            let mut w = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("classes.dex", opts)?;
+            w.write_all(payload)?;
+            for (name, bytes) in &sig_files {
+                w.start_file(name, opts)?;
+                w.write_all(bytes)?;
+            }
+            w.finish()?;
+        }
+        let err = verify_jar_signature_archive(&jar_path)
+            .expect_err("SF missing per-entry digest must be rejected");
+        assert!(
+            err.to_string().contains("missing digest entry"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 }

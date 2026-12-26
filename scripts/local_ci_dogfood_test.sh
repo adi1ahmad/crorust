@@ -4,6 +4,8 @@
 #
 # Faithfully mimics GitHub Actions CI (.github/workflows/ci.yml and
 # .github/actions/dogfood-build) on the local workstation host.
+# Note: Local --tier 1..4 CLI flags remain backward compatible (1=lint/tests,
+# 2=release CLI staging -> CI Tier 1; 3=template smoke, 4=dogfood -> CI Tier 2).
 # ==============================================================================
 set -euo pipefail
 
@@ -267,6 +269,9 @@ run_doctor() {
     check_single_tool "File Utility" "file" "true" || all_good=false
     check_single_tool "Unzip Archive Tool" "unzip" "true" || all_good=false
     check_single_tool "Trunk (Web Bundler)" "trunk" "false" || true
+    check_single_tool "cargo-deny (Supply-Chain Check)" "cargo-deny" "false" || true
+    check_single_tool "cargo-audit (RustSec Audit)" "cargo-audit" "false" || true
+    check_single_tool "actionlint (Workflow Linter)" "actionlint" "false" || true
     if [ "$HOST_OS" = "linux" ]; then
         check_single_tool "Xvfb Headless Display" "xvfb-run" "false" || true
     fi
@@ -347,11 +352,19 @@ fix_dependencies() {
         log_info "Trunk not found. Installing trunk for Web builds..."
         if [ "$HOST_OS" = "linux" ] && [ "$HOST_ARCH" = "x64" ]; then
             local trunk_url="https://github.com/trunk-rs/trunk/releases/download/v0.21.8/trunk-x86_64-unknown-linux-gnu.tar.gz"
-            local trunk_tar="/tmp/trunk.tar.gz"
+            local trunk_sha256="cd9fb2822c9f0ae111737500c179226cb080241ac55002c1db7344aa51a97fec"
+            local trunk_tmpdir
+            trunk_tmpdir="$(mktemp -d)"
+            local trunk_tar="${trunk_tmpdir}/trunk.tar.gz"
             curl -sSfL "$trunk_url" -o "$trunk_tar"
+            echo "${trunk_sha256}  ${trunk_tar}" | sha256sum -c - || {
+                rm -rf "$trunk_tmpdir"
+                log_error "SHA-256 verification failed for trunk v0.21.8 tarball"
+                return 1
+            }
             mkdir -p "$HOME/.cargo/bin"
             tar -xzf "$trunk_tar" -C "$HOME/.cargo/bin"
-            rm -f "$trunk_tar"
+            rm -rf "$trunk_tmpdir"
             log_pass "Trunk v0.21.8 installed into $HOME/.cargo/bin/trunk"
         else
             cargo install trunk --locked || true
@@ -509,6 +522,187 @@ run_tier1() {
 
     run_step "T1" "Verify committed template.tar.zst matches templates/minimal" \
         bash "${WORKSPACE_ROOT}/scripts/verify-template-archive.sh"
+
+    run_step "T1" "Verify documentation mirrors are in sync" \
+        bash "${WORKSPACE_ROOT}/scripts/verify-docs-sync.sh"
+
+    run_step "T1" "Verify local markdown links and anchors" \
+        python3 "${WORKSPACE_ROOT}/scripts/verify-doc-links.py"
+
+    run_step "T1" "Verify Agent Skills spec & CLI parity" \
+        python3 "${WORKSPACE_ROOT}/scripts/verify-agent-skills.py"
+
+    run_step "T1" "Run Agent Skills validator unit tests" \
+        python3 -m unittest "${WORKSPACE_ROOT}/scripts/tests/test_verify_agent_skills.py"
+
+    run_step "T1" "Verify AppImage runtime stubs" \
+        bash "${WORKSPACE_ROOT}/scripts/verify-appimage-runtimes.sh"
+
+    run_step "T1" "Verify workspace invariants" \
+        python3 "${WORKSPACE_ROOT}/scripts/verify-workspace-invariants.py"
+
+    run_step "T1" "Unit-test CI helper scripts (all 4 suites)" \
+        python3 -m unittest \
+            "${WORKSPACE_ROOT}/scripts/tests/test_analyze_ci_log.py" \
+            "${WORKSPACE_ROOT}/scripts/tests/test_ci_summary_gate.py" \
+            "${WORKSPACE_ROOT}/scripts/tests/test_ci_workflow_hygiene.py" \
+            "${WORKSPACE_ROOT}/scripts/tests/test_verify_agent_skills.py"
+
+    run_step "T1" "Validate GitHub Actions workflow YAML & action inputs" \
+        python3 - <<'PY'
+import glob, sys, yaml
+
+errors = []
+for path in sorted(glob.glob(".github/workflows/*.yml")):
+    with open(path, "r", encoding="utf-8") as f:
+        doc = yaml.safe_load(f)
+    jobs = (doc or {}).get("jobs", {})
+    for job_id, job in jobs.items():
+        for step in (job or {}).get("steps", []):
+            uses = (step or {}).get("uses", "")
+            if uses.startswith("EmbarkStudios/cargo-deny-action"):
+                args = str((step.get("with") or {}).get("arguments", ""))
+                if "check" in args.split():
+                    errors.append(f"{path} job '{job_id}': cargo-deny-action 'arguments' must not include 'check' (command defaults to 'check')")
+if errors:
+    for e in errors:
+        print(f"FAIL: {e}", file=sys.stderr)
+    sys.exit(1)
+print("OK: GitHub Actions workflow YAML & cargo-deny-action inputs validated")
+PY
+
+    if command -v actionlint >/dev/null 2>&1; then
+        run_step "T1" "Lint GitHub Actions workflows (actionlint)" \
+            actionlint "${WORKSPACE_ROOT}"/.github/workflows/*.yml
+    else
+        log_warn "actionlint not installed; skipping deep GitHub Actions expression lint."
+    fi
+
+    run_step "T1" "Verify RUST_NIGHTLY parity with templates/crorust.ruxt/rust-toolchain.toml" \
+        bash -c '
+            set -euo pipefail
+            PINNED="$(grep -E "^channel[[:space:]]*=" templates/crorust.ruxt/rust-toolchain.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"
+            for wf in .github/workflows/ci.yml .github/workflows/nightly-matrix.yml; do
+                WF_NIGHTLY="$(grep -E "^  RUST_NIGHTLY:" "$wf" | sed -E "s/.*RUST_NIGHTLY:[[:space:]]*([^[:space:]#]+).*/\1/")"
+                if [[ "$PINNED" != "$WF_NIGHTLY" ]]; then
+                    echo "FAIL: $wf RUST_NIGHTLY ($WF_NIGHTLY) != templates/crorust.ruxt/rust-toolchain.toml ($PINNED)" >&2
+                    exit 1
+                fi
+            done
+            echo "OK: RUST_NIGHTLY parity verified across ci.yml and nightly-matrix.yml ($PINNED)"
+        '
+
+    run_step "T1" "Verify crates.io package includes template.tar.zst and all 7 template manifests" \
+        bash -c '
+            set -euo pipefail
+            PKG_LIST="$(cargo package --list --allow-dirty -p crorust)"
+            echo "$PKG_LIST" | grep -qx "assets/template.tar.zst"
+            for id in bevy dioxus gpui iced minimal showcase slint; do
+                echo "$PKG_LIST" | grep -qx "assets/template_manifests/${id}.toml"
+            done
+        '
+
+    run_step "T1" "Verify Cargo.lock hygiene (zero EOL / forbidden crates)" \
+        python3 - <<'PY'
+import glob, sys, tomllib
+lockfiles = ["Cargo.lock", "fuzz/Cargo.lock", *sorted(glob.glob("templates/*/Cargo.lock"))]
+forbidden_names = {
+    "apple-codesign", "apple-dmg", "x509-certificate", "app-store-connect",
+    "fatfs", "gpt", "md5", "rsa",
+}
+forbidden_prefixes = ("aws-sdk-",)
+forbidden_major_minor = {
+    "reqwest": ("0.11.",),
+    "hyper": ("0.14.",),
+    "ring": ("0.16.",),
+    "rustls": ("0.20.", "0.21."),
+}
+total_pkgs = 0
+violations = []
+for lf in lockfiles:
+    with open(lf, "rb") as f:
+        lock = tomllib.load(f)
+    pkgs = [(p["name"], p["version"]) for p in lock.get("package", [])]
+    total_pkgs += len(pkgs)
+    for name, ver in pkgs:
+        if name in forbidden_names or name.startswith(forbidden_prefixes):
+            violations.append(f"{lf}: {name} {ver}")
+        for prefix in forbidden_major_minor.get(name, ()):
+            if ver.startswith(prefix):
+                violations.append(f"{lf}: {name} {ver}")
+if violations:
+    print("FAIL: Forbidden/EOL crates found in lockfiles:", file=sys.stderr)
+    for v in sorted(set(violations)):
+        print(f"  - {v}", file=sys.stderr)
+    sys.exit(1)
+print(f"OK: Lockfile hygiene verified ({len(lockfiles)} lockfiles, {total_pkgs} package entries, 0 violations)")
+PY
+
+    run_step "T1" "Verify workspace publish metadata (cargo publish --dry-run)" \
+        bash -c "set -euo pipefail; rm -rf '${WORKSPACE_ROOT}/.cache/target/publish-verify'; CARGO_TARGET_DIR='${WORKSPACE_ROOT}/.cache/target/publish-verify' cargo publish --workspace --dry-run --locked --allow-dirty"
+
+    run_step "T1" "Clippy --no-default-features (crorust, crorust-common, crorust-windows)" \
+        cargo clippy -p crorust -p crorust-common -p crorust-windows --no-default-features --locked -- -D warnings
+
+    run_step "T1" "Rustdoc --all-features (-D broken_intra_doc_links)" \
+        env RUSTDOCFLAGS="--html-in-header docs/mermaid-header.html -D warnings -D rustdoc::broken_intra_doc_links" \
+        cargo doc --workspace --no-deps --all-features --locked
+
+    run_step "T1" "Rustdoc --no-default-features (-D broken_intra_doc_links)" \
+        env RUSTDOCFLAGS="--html-in-header docs/mermaid-header.html -D warnings -D rustdoc::broken_intra_doc_links" \
+        cargo doc -p crorust --no-deps --no-default-features --locked
+
+    run_step "T1" "Check fuzz crate (fuzz/Cargo.toml)" \
+        cargo check --manifest-path "${WORKSPACE_ROOT}/fuzz/Cargo.toml" --locked
+
+    if command -v cargo-deny >/dev/null 2>&1; then
+        run_step "T1" "Supply-chain license & advisory check (cargo-deny)" \
+            cargo deny --all-features check
+    else
+        log_error "cargo-deny is required for Tier 1 CI parity. Install with: cargo install --locked cargo-deny"
+        return 1
+    fi
+
+    if command -v cargo-audit >/dev/null 2>&1; then
+        run_step "T1" "Security advisory audit (cargo-audit across all lockfiles)" \
+            bash -c '
+                set -euo pipefail
+                for lockfile in Cargo.lock fuzz/Cargo.lock templates/*/Cargo.lock; do
+                    extra_flags=()
+                    case "$lockfile" in
+                        # Upstream-pinned transitive advisories with no semver-compatible fix in dioxus 0.7 / iced 0.14 yet:
+                        templates/dioxus/Cargo.lock)
+                            extra_flags=(--ignore RUSTSEC-2024-0429 --ignore RUSTSEC-2026-0097 --ignore RUSTSEC-2026-0717)
+                            ;;
+                        templates/iced/Cargo.lock)
+                            extra_flags=(--ignore RUSTSEC-2026-0253)
+                            ;;
+                    esac
+                    cargo audit --deny unsound --deny yanked "${extra_flags[@]}" -f "$lockfile"
+                done
+            '
+    else
+        log_error "cargo-audit is required for Tier 1 CI parity. Install with: cargo install --locked cargo-audit"
+        return 1
+    fi
+
+    if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q "^1\.90"; then
+        run_step "T1" "MSRV 1.90 workspace check" \
+            cargo +1.90 check --workspace --all-targets --all-features --locked
+    else
+        log_warn "Rust 1.90 toolchain not installed; skipping MSRV 1.90 check (run 'rustup toolchain install 1.90')."
+    fi
+
+    if command -v nix >/dev/null 2>&1; then
+        run_step "T1" "Nix flake & legacy expression check" \
+            bash -c '
+                set -euo pipefail
+                nix flake check --no-build --all-systems
+                nix-instantiate --parse shell.nix default.nix nix/package.nix nix/wrapper.nix >/dev/null
+            '
+    else
+        log_warn "nix not installed; skipping Nix flake check."
+    fi
 }
 
 # ------------------------------------------------------------------------------
@@ -597,6 +791,39 @@ run_tier3() {
 
     run_step "T3" "Reference template self-check (template check)" \
         "$staged_bin" template check
+
+    # Smoke-test all remaining templates (matching scaffolding-smoke-test/action.yml)
+    for tmpl_toml in "${WORKSPACE_ROOT}"/templates/*/template.toml; do
+        [ -f "$tmpl_toml" ] || continue
+        local tmpl_id tmpl_tc
+        read -r tmpl_id tmpl_tc < <(python3 -c 'import sys, tomllib; t=tomllib.load(open(sys.argv[1],"rb"))["template"]; print(t["id"], t.get("rust_toolchain","stable"))' "$tmpl_toml")
+        tmpl_tc="${tmpl_tc%$'\r'}"
+        [ "$tmpl_id" = "minimal" ] && continue
+
+        run_step "T3" "Inspect template metadata (${tmpl_id})" \
+            "$staged_bin" template info --template "$tmpl_id"
+
+        local tmpl_app="${sandbox}/${tmpl_id}_smoke_app"
+        run_step "T3" "Scaffold & verify template (${tmpl_id})" \
+            bash -c "
+                set -euo pipefail
+                rm -rf '${tmpl_app}'
+                '${staged_bin}' template init '${tmpl_app}' --template '${tmpl_id}'
+                test ! -f '${tmpl_app}/template.toml'
+                grep -q 'name = \"${tmpl_id}-smoke-app\"' '${tmpl_app}/Cargo.toml'
+                grep -q 'package = \"${tmpl_id}-smoke-app\"' '${tmpl_app}/manifest.toml'
+            "
+
+        if [ "$tmpl_tc" = "stable" ]; then
+            run_step "T3" "Compile & self-check template (${tmpl_id})" \
+                bash -c "
+                    set -euo pipefail
+                    (cd '${tmpl_app}' && cargo check --locked)
+                    '${staged_bin}' template check --template '${tmpl_id}'
+                "
+        fi
+        rm -rf "$tmpl_app"
+    done
 }
 
 # ------------------------------------------------------------------------------
@@ -812,6 +1039,10 @@ run_tier4() {
             "$staged_bin" i --project templates/crorust.ruxt --cache-dir "$CACHE_DIR"
 
         # Build Leg
+        local extra_build_flags=()
+        if [ "$platform" = "android" ] || [ "$platform" = "windows" ] || [ "$platform" = "macos" ] || [ "$platform" = "ios" ]; then
+            extra_build_flags+=(--allow-debug-signing)
+        fi
         run_step "T4" "Build templates/crorust.ruxt (${platform}-${arch})" \
             "$staged_bin" build \
                 --project templates/crorust.ruxt \
@@ -819,11 +1050,37 @@ run_tier4() {
                 --arch "$arch" \
                 --cache-dir "$CACHE_DIR" \
                 --release \
+                "${extra_build_flags[@]}" \
                 --verbose
 
         # Deep Inspection
         run_step "T4" "Deep artifact inspection (${platform})" \
             verify_artifact "$platform" "$arch"
+
+        # Secondary distribution formats matching CI (Android AAB, Windows MSIX)
+        if [ "$platform" = "android" ]; then
+            run_step "T4" "Package secondary format (android-${arch} --format aab)" \
+                "$staged_bin" build \
+                    --project templates/crorust.ruxt \
+                    --platform "$platform" \
+                    --arch "$arch" \
+                    --format aab \
+                    --cache-dir "$CACHE_DIR" \
+                    --release \
+                    "${extra_build_flags[@]}" \
+                    --verbose
+        elif [ "$platform" = "windows" ]; then
+            run_step "T4" "Package secondary format (windows-${arch} --format msix)" \
+                "$staged_bin" build \
+                    --project templates/crorust.ruxt \
+                    --platform "$platform" \
+                    --arch "$arch" \
+                    --format msix \
+                    --cache-dir "$CACHE_DIR" \
+                    --release \
+                    "${extra_build_flags[@]}" \
+                    --verbose
+        fi
 
         # Optional Staging
         stage_dogfood_artifact "$platform" "$arch"

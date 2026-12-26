@@ -46,6 +46,11 @@ fn test_scaffold_generation_from_template() {
     let names = ProjectNames::new("sandbox_app").unwrap();
     ScaffoldEngine::new(&names, &project_dir).execute().unwrap();
 
+    assert!(
+        !project_dir.join("template.toml").exists(),
+        "template.toml must never leak into scaffolded project"
+    );
+
     let cargo_str = fs::read_to_string(project_dir.join("Cargo.toml")).unwrap();
     let cargo_val: toml::Value = toml::from_str(&cargo_str).expect("Cargo.toml must be valid TOML");
     assert_eq!(
@@ -209,5 +214,266 @@ fn test_crlf_line_ending_scaffold_substitution() {
         crlf_showcase.contains("name = \"crlf-app\""),
         "CRLF showcase Cargo.toml must substitute 'name = \"crlf-app\"', got:\n{}",
         crlf_showcase
+    );
+}
+
+fn collect_text_files(root: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in fs::read_dir(root).expect("read scaffolded dir").flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == ".cache" || name == "target" || name == ".git" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_text_files(&path, out);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn test_all_templates_scaffold_cleanly() {
+    use crorust::commands::template::TemplateRegistry;
+    use crorust::config::ManifestConfig;
+
+    let variants = [
+        TemplateVariant::Minimal,
+        TemplateVariant::Bevy,
+        TemplateVariant::Slint,
+        TemplateVariant::Gpui,
+        TemplateVariant::Iced,
+        TemplateVariant::Dioxus,
+    ];
+
+    for variant in variants {
+        let temp = tempdir().expect("create temp dir");
+        let dest = temp.path().join("smoke_test_app");
+
+        crorust::commands::template::init(dest.to_str().unwrap(), variant, true)
+            .unwrap_or_else(|e| panic!("init failed for {}: {e:#}", variant.display_name()));
+
+        assert!(
+            !dest.join("template.toml").exists(),
+            "template.toml leaked for {}",
+            variant.display_name()
+        );
+
+        let manifest_raw = fs::read_to_string(dest.join("manifest.toml")).unwrap();
+        let _: ManifestConfig = toml::from_str(&manifest_raw).unwrap_or_else(|e| {
+            panic!(
+                "manifest.toml failed deny_unknown_fields for {}: {e}",
+                variant.display_name()
+            )
+        });
+
+        let tokens = &TemplateRegistry::get(variant).manifest.tokens;
+        let forbidden = [
+            tokens.pkg_kebab.as_str(),
+            tokens.pkg_snake.as_str(),
+            tokens.app_type.as_str(),
+            tokens.package_id.as_str(),
+        ];
+
+        let mut files = Vec::new();
+        collect_text_files(&dest, &mut files);
+        for file in files {
+            if file.file_name().and_then(|n| n.to_str()) == Some("manifest.toml") {
+                continue; // Reference comments in minimal/manifest.toml intentionally mention examples
+            }
+            let Ok(content) = fs::read_to_string(&file) else {
+                continue;
+            };
+            for tok in forbidden {
+                assert!(
+                    !content.contains(tok),
+                    "Leftover token '{tok}' found in '{}' for template '{}'",
+                    file.display(),
+                    variant.display_name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "compiles full upstream framework from scratch; run with --ignored or in scaffolding-smoke-test CI"]
+fn test_bevy_clean_template_compiles() {
+    let temp = tempdir().expect("create temp dir");
+    let dest = temp.path().join("clean_bevy_app");
+    crorust::commands::template::init(dest.to_str().unwrap(), TemplateVariant::Bevy, true)
+        .expect("bevy init must succeed");
+
+    fs::remove_file(dest.join("src/demo.rs")).expect("remove demo.rs");
+    let lib_path = dest.join("src/lib.rs");
+    let lib_src = fs::read_to_string(&lib_path).unwrap();
+    let cleaned: String = lib_src
+        .lines()
+        .filter(|l| !l.contains("pub mod demo;") && !l.contains("demo::DemoPlugin"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&lib_path, cleaned).unwrap();
+
+    let status = std::process::Command::new("cargo")
+        .current_dir(&dest)
+        .args(["check", "--locked"])
+        .status()
+        .expect("run cargo check on cleaned bevy app");
+    assert!(status.success(), "cleaned bevy template must compile");
+}
+
+#[test]
+#[ignore = "compiles full upstream framework from scratch; run with --ignored or in scaffolding-smoke-test CI"]
+fn test_slint_clean_template_compiles() {
+    let temp = tempdir().expect("create temp dir");
+    let dest = temp.path().join("clean_slint_app");
+    crorust::commands::template::init(dest.to_str().unwrap(), TemplateVariant::Slint, true)
+        .expect("slint init must succeed");
+
+    fs::write(
+        dest.join("ui/app.slint"),
+        "export component AppWindow inherits Window {\n    title: \"Clean Slint App\";\n}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        dest.join("src/lib.rs"),
+        "slint::include_modules!();\npub struct CleanSlintApp;\nimpl CleanSlintApp {\n    pub fn run() {\n        let ui = AppWindow::new().unwrap();\n        ui.run().unwrap();\n    }\n}\n",
+    )
+    .unwrap();
+
+    let status = std::process::Command::new("cargo")
+        .current_dir(&dest)
+        .args(["check", "--locked"])
+        .status()
+        .expect("run cargo check on cleaned slint app");
+    assert!(status.success(), "cleaned slint template must compile");
+}
+
+#[test]
+#[ignore = "compiles full upstream framework from scratch; run with --ignored or in scaffolding-smoke-test CI"]
+fn test_gpui_clean_template_compiles() {
+    let temp = tempdir().expect("create temp dir");
+    let dest = temp.path().join("clean_gpui_app");
+    crorust::commands::template::init(dest.to_str().unwrap(), TemplateVariant::Gpui, true)
+        .expect("gpui init must succeed");
+
+    let status = std::process::Command::new("cargo")
+        .current_dir(&dest)
+        .args(["check", "--locked"])
+        .status()
+        .expect("run cargo check on scaffolded gpui app");
+    assert!(status.success(), "scaffolded gpui template must compile");
+}
+
+#[test]
+#[ignore = "compiles full upstream framework from scratch; run with --ignored or in scaffolding-smoke-test CI"]
+fn test_iced_clean_template_compiles() {
+    let temp = tempdir().expect("create temp dir");
+    let dest = temp.path().join("clean_iced_app");
+    crorust::commands::template::init(dest.to_str().unwrap(), TemplateVariant::Iced, true)
+        .expect("iced init must succeed");
+
+    let status = std::process::Command::new("cargo")
+        .current_dir(&dest)
+        .args(["check", "--locked"])
+        .status()
+        .expect("run cargo check on scaffolded iced app");
+    assert!(status.success(), "scaffolded iced template must compile");
+}
+
+#[test]
+#[ignore = "compiles full upstream framework from scratch; run with --ignored or in scaffolding-smoke-test CI"]
+fn test_dioxus_clean_template_compiles() {
+    let temp = tempdir().expect("create temp dir");
+    let dest = temp.path().join("clean_dioxus_app");
+    crorust::commands::template::init(dest.to_str().unwrap(), TemplateVariant::Dioxus, true)
+        .expect("dioxus init must succeed");
+
+    let manifest = fs::read_to_string(dest.join("manifest.toml")).unwrap();
+    assert!(
+        manifest.contains("name = \"dev.dioxus.main.MainActivity\""),
+        "Dioxus Android manifest must retain dev.dioxus.main.MainActivity"
+    );
+    assert!(dest
+        .join("kotlin/dev/dioxus/main/MainActivity.kt")
+        .is_file());
+
+    let status = std::process::Command::new("cargo")
+        .current_dir(&dest)
+        .args(["check", "--locked"])
+        .status()
+        .expect("run cargo check on scaffolded dioxus app");
+    assert!(status.success(), "scaffolded dioxus template must compile");
+}
+
+#[test]
+fn test_all_non_embedded_templates_are_packed_in_release_workflow() {
+    use crorust::commands::template::TemplateRegistry;
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let release_yml = fs::read_to_string(repo_root.join(".github/workflows/release.yml"))
+        .expect("read release.yml");
+    let workspace_toml =
+        fs::read_to_string(repo_root.join("Cargo.toml")).expect("read workspace Cargo.toml");
+
+    let uses_dynamic_discovery = release_yml.contains("discover_templates")
+        && release_yml.contains("fromJson(needs.verify-release-gate.outputs.template_matrix)");
+
+    for entry in TemplateRegistry::entries() {
+        let id = &entry.manifest.template.id;
+        assert!(
+            workspace_toml.contains(entry.in_tree_rel_dir),
+            "Root Cargo.toml [workspace].exclude must include '{}'",
+            entry.in_tree_rel_dir
+        );
+        if !entry.manifest.template.embedded && !uses_dynamic_discovery {
+            assert!(
+                release_yml.contains(&format!("id: {id}")),
+                "release.yml pack-templates matrix is missing non-embedded template '{id}'"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_scaffold_showcase_preserves_github_template_urls() {
+    let temp = tempdir().expect("create temp dir");
+    let project_dir = temp.path().join("myapp");
+
+    let names = ProjectNames::new("myapp").unwrap();
+    let showcase_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/crorust.ruxt");
+    ScaffoldEngine::new_with_variant(&names, &project_dir, TemplateVariant::Showcase)
+        .execute_from_dir(&showcase_dir)
+        .unwrap();
+
+    let manifest = fs::read_to_string(project_dir.join("manifest.toml")).unwrap();
+    assert!(
+        manifest.contains("package = \"com.example.myapp\""),
+        "Android package_id must be rewritten to com.example.myapp"
+    );
+
+    // Every GitHub URL referencing /templates/crorust.ruxt must remain intact.
+    let mut found_preserved_url = false;
+    for entry in walkdir::WalkDir::new(&project_dir) {
+        let entry = entry.unwrap();
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        assert!(
+            !content.contains("/templates/com.example.myapp"),
+            "GitHub template URL in {} must not be corrupted by package_id replacement",
+            entry.path().display()
+        );
+        if content.contains("/templates/crorust.ruxt") {
+            found_preserved_url = true;
+        }
+    }
+    assert!(
+        found_preserved_url,
+        "expected at least one preserved /templates/crorust.ruxt URL in scaffolded showcase"
     );
 }

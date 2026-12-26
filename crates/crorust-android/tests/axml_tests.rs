@@ -105,51 +105,62 @@ fn test_compile_xml_with_namespaces() {
     }
 }
 
-fn ruxt_template_path(rel: &str) -> std::path::PathBuf {
-    let base =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../templates/crorust.ruxt");
-    base.join(rel)
-}
-
 #[test]
 fn test_merge_real_androidx_core_manifest_and_compile() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let aar_manifest = tmp.path().join("AndroidManifest.xml");
+    std::fs::write(
+        &aar_manifest,
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="androidx.core">
+    <permission
+        android:name="${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION" />
+    <application>
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false" />
+    </application>
+</manifest>"#,
+    )
+    .expect("write aar manifest");
+
     let mut manifest = AndroidXmlManifestDescriptor {
         package: Some("crorust.ruxt".to_string()),
         ..Default::default()
     };
 
-    let path = ruxt_template_path(
-        ".cache/target/crorust/debug/android/unpacked_aars/androidx.core-core-1.19.1/AndroidManifest.xml",
-    );
-    if path.exists() {
-        crorust_android::manifest::merge_manifests(&mut manifest, &[path])
-            .expect("merge manifests");
-        for perm in &manifest.uses_permission {
-            let name = perm.name.as_ref().unwrap();
-            assert!(
-                !name.contains("${applicationId}"),
-                "Uses permission still contains raw macro: {}",
-                name
-            );
-            assert!(
-                !name.contains('$'),
-                "Uses permission contains invalid dollar char: {}",
-                name
-            );
-        }
-        let bytes = compile_manifest(&manifest).expect("compile_manifest succeeded");
-        assert!(!bytes.is_empty());
-        let mut cursor = Cursor::new(&bytes);
-        let chunk = AndroidChunk::parse(&mut cursor).expect("parsed AXML");
-        if let AndroidChunk::Xml(children) = chunk {
-            if let Some(AndroidChunk::StringPool(strings, _)) = children.first() {
-                for s in strings {
-                    assert!(
-                        !s.contains("${applicationId}"),
-                        "String pool contains unreplaced macro: {}",
-                        s
-                    );
-                }
+    crorust_android::manifest::merge_manifests(&mut manifest, &[aar_manifest])
+        .expect("merge manifests");
+    assert!(!manifest.uses_permission.is_empty());
+    for perm in &manifest.uses_permission {
+        let name = perm.name.as_ref().unwrap();
+        assert!(
+            !name.contains("${applicationId}"),
+            "Uses permission still contains raw macro: {}",
+            name
+        );
+        assert!(
+            !name.contains('$'),
+            "Uses permission contains invalid dollar char: {}",
+            name
+        );
+    }
+    let bytes = compile_manifest(&manifest).expect("compile_manifest succeeded");
+    assert!(!bytes.is_empty());
+    let mut cursor = Cursor::new(&bytes);
+    let chunk = AndroidChunk::parse(&mut cursor).expect("parsed AXML");
+    if let AndroidChunk::Xml(children) = chunk {
+        if let Some(AndroidChunk::StringPool(strings, _)) = children.first() {
+            for s in strings {
+                assert!(
+                    !s.contains("${applicationId}"),
+                    "String pool contains unreplaced macro: {}",
+                    s
+                );
             }
         }
     }
@@ -404,15 +415,15 @@ fn test_custom_permission_protection_level_typed_value() {
 
 #[test]
 fn test_ruxt_apk_manifest_protection_level() {
-    let apk_path = ruxt_template_path(".cache/target/crorust/debug/android/ruxt.apk");
-    if !apk_path.exists() {
-        return;
-    }
-    let file = std::fs::File::open(apk_path).expect("open apk");
-    let mut zip = zip::ZipArchive::new(file).expect("zip archive");
-    let mut manifest_entry = zip.by_name("AndroidManifest.xml").expect("manifest in zip");
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut manifest_entry, &mut bytes).expect("read manifest");
+    let mut manifest = AndroidXmlManifestDescriptor {
+        package: Some("crorust.ruxt".to_string()),
+        ..Default::default()
+    };
+    manifest.permission.push(AndroidCustomPermissionDescriptor {
+        name: Some("crorust.ruxt.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION".to_string()),
+        protection_level: Some("signature".to_string()),
+    });
+    let bytes = compile_manifest(&manifest).expect("compile manifest");
 
     let mut cursor = Cursor::new(&bytes);
     let chunk = AndroidChunk::parse(&mut cursor).expect("parse AXML root");
@@ -466,13 +477,10 @@ fn test_ruxt_apk_manifest_protection_level() {
 
 #[test]
 fn test_compile_manifest_with_android_jar() {
-    let jar_path =
-        ruxt_template_path(".cache/crorust/Android.sdk/platforms/android-35/android.jar");
-    if !jar_path.exists() {
-        return;
-    }
     let mut table = ResourceCatalogTable::default();
-    table.import_apk(&jar_path).expect("import android.jar");
+    let fw_arsc = crorust_android::resources::compile_resources("android", None, None, None)
+        .expect("compile framework arsc");
+    table.import_chunk(&fw_arsc);
 
     let mut manifest = AndroidXmlManifestDescriptor {
         package: Some("com.example.perms".to_string()),
@@ -541,17 +549,20 @@ fn test_compile_manifest_with_android_jar() {
 
 #[test]
 fn test_inspect_abc_vector_test() {
-    let apk_path = ruxt_template_path(".cache/target/crorust/debug/android/ruxt.apk");
-    if !apk_path.exists() {
-        return;
-    }
-    let file = std::fs::File::open(apk_path).expect("open apk");
-    let mut zip = zip::ZipArchive::new(file).expect("zip archive");
-    let mut entry = zip
-        .by_name("res/drawable/abc_vector_test.xml")
-        .expect("entry in zip");
+    let xml = r#"<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24.0"
+    android:viewportHeight="24.0">
+    <path
+        android:fillColor="@android:color/white"
+        android:pathData="M20,11L7.8,11l5.6,-5.6L12,4l-8,8l8,8l1.4,-1.4L7.8,13L20,13L20,11z"/>
+</vector>"#;
+    let table = ResourceCatalogTable::default();
+    let chunk = crorust_android::manifest::compile_xml_with_symbols(xml, &table, None)
+        .expect("compile vector xml");
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut entry, &mut bytes).expect("read");
+    chunk.write(&mut bytes).expect("write chunk");
 
     let mut cursor = Cursor::new(&bytes);
     let chunk = AndroidChunk::parse(&mut cursor).expect("parse AXML root");
@@ -593,34 +604,20 @@ fn test_inspect_abc_vector_test() {
 
 #[test]
 fn test_lookup_android_color_white() {
-    let jar_path =
-        ruxt_template_path(".cache/crorust/Android.sdk/platforms/android-35/android.jar");
-    if !jar_path.exists() {
-        return;
-    }
-    use crorust_android::resources::ResourceIdentifierReference;
-    let mut table = ResourceCatalogTable::default();
-    table.import_apk(&jar_path).expect("import android.jar");
-
-    let entry = table
-        .entry_by_ref(ResourceIdentifierReference::parse("@android:color/white").unwrap())
+    let id = crorust_android::resources::lookup_framework_resource("color", "white")
         .expect("find @android:color/white");
     assert_eq!(
-        u32::from(entry.id()),
-        0x0106_000b,
+        id, 0x0106_000b,
         "@android:color/white must resolve to 0x0106000b"
     );
 }
 
 #[test]
 fn test_compile_vector_drawable_color_white_reference() {
-    let jar_path =
-        ruxt_template_path(".cache/crorust/Android.sdk/platforms/android-35/android.jar");
-    if !jar_path.exists() {
-        return;
-    }
     let mut table = ResourceCatalogTable::default();
-    table.import_apk(&jar_path).expect("import android.jar");
+    let fw_arsc = crorust_android::resources::compile_resources("android", None, None, None)
+        .expect("compile framework arsc");
+    table.import_chunk(&fw_arsc);
 
     let xml = r#"<vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
@@ -1062,4 +1059,138 @@ fn test_aab_manifest_parity_compile_sdk_and_exported_none() {
     let res_text = String::from_utf8_lossy(&res_pb);
     assert!(res_text.contains("windowActionBar"));
     assert!(res_text.contains("Theme.AppCompat.NoActionBar"));
+}
+
+#[test]
+fn test_jar_v1_rejects_oversized_manifest_mf_without_oom() {
+    use std::io::Write;
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        w.start_file("META-INF/MANIFEST.MF", opts).unwrap();
+        // 17 MiB of zeros compresses to ~17 KiB; must be rejected at the 16 MiB metadata cap.
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..17 {
+            w.write_all(&chunk).unwrap();
+        }
+        w.start_file("META-INF/CERT.SF", opts).unwrap();
+        w.write_all(b"Signature-Version: 1.0\r\n\r\n").unwrap();
+        w.start_file("META-INF/CERT.RSA", opts).unwrap();
+        w.write_all(b"dummy").unwrap();
+        w.finish().unwrap();
+    }
+    buf.set_position(0);
+    let err = crorust_android::verify_jar_authenticity_reader(
+        buf,
+        &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+    )
+    .expect_err("oversized MANIFEST.MF must be rejected without OOM");
+    assert!(
+        format!("{err:#}").contains("exceeds maximum allowed size"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn test_aab_array_resolves_resource_refs_and_android_dimen() {
+    let mut fw_table = ResourceCatalogTable::default();
+    let mut fw_symbols = crorust_android::ResourceSymbols::new();
+    let mut fw_ir = crorust_android::ResourceTableIr::default();
+    fw_ir
+        .parse_values_xml_batch(&[(
+            "android".to_string(),
+            crorust_android::ResourceConfig::default(),
+            r#"<resources><dimen name="app_icon_size">48dp</dimen></resources>"#.to_string(),
+        )])
+        .unwrap();
+    fw_symbols.id_map.insert(
+        ("dimen".to_string(), "app_icon_size".to_string()),
+        0x0105_0000,
+    );
+    fw_symbols.table_ir = Some(fw_ir);
+    let fw_arsc = crorust_android::compile_resources("android", None, None, Some(&fw_symbols))
+        .expect("compile framework arsc");
+    fw_table.import_chunk(&fw_arsc);
+
+    let mut symbols = crorust_android::ResourceSymbols::new();
+    let mut ir = crorust_android::ResourceTableIr::default();
+    ir.parse_values_xml_batch(&[(
+        "com.example.arr".to_string(),
+        crorust_android::ResourceConfig::default(),
+        r#"<resources>
+            <color name="primary">#ff112233</color>
+            <array name="mixed_refs">
+                <item>@color/primary</item>
+                <item>@android:dimen/app_icon_size</item>
+            </array>
+        </resources>"#
+            .to_string(),
+    )])
+    .unwrap();
+    symbols
+        .id_map
+        .insert(("color".to_string(), "primary".to_string()), 0x7f01_0000);
+    symbols
+        .id_map
+        .insert(("array".to_string(), "mixed_refs".to_string()), 0x7f02_0000);
+    symbols.table_ir = Some(ir);
+
+    let manifest = AndroidXmlManifestDescriptor {
+        package: Some("com.example.arr".to_string()),
+        ..Default::default()
+    };
+    let res_pb = crorust_android::aab::proto::encode_resource_table_with_framework(
+        &manifest,
+        false,
+        Some(&symbols),
+        Some(&fw_table),
+    )
+    .expect("encode AAB resources.pb");
+    let pb_text = String::from_utf8_lossy(&res_pb);
+    assert!(
+        pb_text.contains("color/primary"),
+        "expected Reference.name `color/primary` in resources.pb"
+    );
+    assert!(
+        pb_text.contains("android:dimen/app_icon_size"),
+        "expected Reference.name `android:dimen/app_icon_size` in resources.pb"
+    );
+}
+
+#[test]
+fn test_android_application_merge_preserves_existing_activity_fields() {
+    use crorust_android::manifest::{
+        ActivityComponentDescriptor, AndroidApplicationDescriptor, AndroidIntentFilterDescriptor,
+    };
+    let mut base = AndroidApplicationDescriptor {
+        activities: vec![ActivityComponentDescriptor {
+            name: Some(".MainActivity".to_string()),
+            exported: Some(false),
+            intent_filters: vec![AndroidIntentFilterDescriptor {
+                actions: vec!["android.intent.action.MAIN".to_string()],
+                categories: vec!["android.intent.category.LAUNCHER".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let overlay = AndroidApplicationDescriptor {
+        activities: vec![ActivityComponentDescriptor {
+            name: Some(".MainActivity".to_string()),
+            exported: Some(true),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    base.merge(overlay);
+    assert_eq!(base.activities.len(), 1);
+    assert_eq!(base.activities[0].exported, Some(true));
+    assert_eq!(
+        base.activities[0].intent_filters.len(),
+        1,
+        "existing intent_filters must survive field-wise activity merge"
+    );
 }

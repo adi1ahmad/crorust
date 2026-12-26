@@ -1,0 +1,50 @@
+[package]
+name = "crorust-slint"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "crorust-slint-app"
+
+[lib]
+name = "crorust_slint"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "crorust-slint-app"
+path = "src/main.rs"
+
+[dependencies]
+slint = { version = "1.19", default-features = false, features = [
+    "compat-1-2",
+    "std",
+    "renderer-femtovg",
+] }
+log = "0.4"
+
+[target.'cfg(not(target_os = "android"))'.dependencies.slint]
+version = "1.19"
+default-features = false
+features = ["backend-winit"]
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
+env_logger = "0.11"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"
+
+[target.'cfg(target_os = "android")'.dependencies.slint]
+version = "1.19"
+default-features = false
+features = ["backend-android-activity-06"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1"
+wasm-bindgen = "0.2"
+
+[build-dependencies]
+slint-build = "1.19"
+
+[dev-dependencies]
+i-slint-backend-testing = "1.19"
+
+[workspace]

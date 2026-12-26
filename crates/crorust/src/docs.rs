@@ -46,3 +46,8 @@ pub mod cache_ci {
 pub mod signing_and_release {
     #![doc = include_str!("../docs/signing-and-release.md")]
 }
+
+/// Agent Skills (AI Coding Assistant Packages)
+pub mod agent_skills {
+    #![doc = include_str!("../docs/agent-skills.md")]
+}

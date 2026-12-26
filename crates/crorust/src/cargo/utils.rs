@@ -13,6 +13,10 @@ pub fn discover_rust_source_stems(dir: &Path) -> Result<Vec<String>> {
                 if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
                     names.push(stem.to_string());
                 }
+            } else if p.is_dir() && p.join("main.rs").is_file() {
+                if let Some(dir_name) = p.file_name().and_then(|s| s.to_str()) {
+                    names.push(dir_name.to_string());
+                }
             }
         }
     }
@@ -155,17 +159,25 @@ pub fn discover_available_binaries(
         }
     }
 
-    if let Some(pkg) = &manifest.package {
-        if package_root.join("src").join("main.rs").is_file() && !names.contains(&pkg.name) {
-            names.push(pkg.name.clone());
-        }
-    }
+    let autobins = manifest
+        .package
+        .as_ref()
+        .and_then(|p| p.autobins)
+        .unwrap_or(true);
 
-    let bin_subdir = package_root.join("src").join("bin");
-    if bin_subdir.is_dir() {
-        for file_stem in discover_rust_source_stems(&bin_subdir)? {
-            if !names.contains(&file_stem) {
-                names.push(file_stem);
+    if autobins {
+        if let Some(pkg) = &manifest.package {
+            if package_root.join("src").join("main.rs").is_file() && !names.contains(&pkg.name) {
+                names.push(pkg.name.clone());
+            }
+        }
+
+        let bin_subdir = package_root.join("src").join("bin");
+        if bin_subdir.is_dir() {
+            for file_stem in discover_rust_source_stems(&bin_subdir)? {
+                if !names.contains(&file_stem) {
+                    names.push(file_stem);
+                }
             }
         }
     }
@@ -173,31 +185,42 @@ pub fn discover_available_binaries(
     Ok(names)
 }
 
-pub fn locate_nearest_manifest(start_dir: &Path) -> Result<(PathBuf, CargoPackageManifest)> {
-    let canonical = canonicalize_safe_path(start_dir)?;
-    let found = canonical
-        .ancestors()
-        .map(|dir| dir.join("Cargo.toml"))
-        .find(|candidate| candidate.is_file())
-        .context("Could not find Cargo.toml in current directory or any parent directories")?;
-
-    let manifest = CargoPackageManifest::deserialize_from_toml_file(&found)?;
-    Ok((found, manifest))
-}
-
-pub fn locate_nearest_workspace_root(
+/// Locates both the nearest `Cargo.toml` and the nearest enclosing `[workspace]` root in a
+/// single ancestor traversal so each `Cargo.toml` along the path is read and parsed at most once.
+#[allow(clippy::type_complexity)]
+pub fn locate_manifest_and_workspace_root(
     start_dir: &Path,
-) -> Result<Option<(PathBuf, CargoPackageManifest)>> {
+) -> Result<(
+    (PathBuf, CargoPackageManifest),
+    Option<(PathBuf, CargoPackageManifest)>,
+)> {
     let canonical = canonicalize_safe_path(start_dir)?;
+    let mut nearest: Option<(PathBuf, CargoPackageManifest)> = None;
+    let mut workspace: Option<(PathBuf, CargoPackageManifest)> = None;
+
     for candidate in canonical.ancestors().map(|dir| dir.join("Cargo.toml")) {
-        if candidate.is_file() {
-            let manifest = CargoPackageManifest::deserialize_from_toml_file(&candidate)?;
-            if manifest.workspace.is_some() {
-                return Ok(Some((candidate, manifest)));
+        if !candidate.is_file() {
+            continue;
+        }
+        let manifest = CargoPackageManifest::deserialize_from_toml_file(&candidate)?;
+        let is_ws = manifest.workspace.is_some();
+        if nearest.is_none() {
+            if is_ws {
+                workspace = Some((candidate.clone(), manifest.clone()));
             }
+            nearest = Some((candidate, manifest));
+            if workspace.is_some() {
+                break;
+            }
+        } else if is_ws {
+            workspace = Some((candidate, manifest));
+            break;
         }
     }
-    Ok(None)
+
+    let nearest = nearest
+        .context("Could not find Cargo.toml in current directory or any parent directories")?;
+    Ok((nearest, workspace))
 }
 
 pub fn resolve_target_dir_name(config: Option<&CargoTomlConfig>) -> Result<String> {

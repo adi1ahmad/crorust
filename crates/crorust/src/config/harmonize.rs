@@ -79,6 +79,27 @@ impl ManifestConfig {
             }
         }
 
+        let is_webview = self.android.is_webview_activity();
+        if is_webview {
+            for default_dep in [
+                "androidx.webkit:webkit:1.13.0",
+                "androidx.appcompat:appcompat:1.7.1",
+                "androidx.core:core-ktx:1.15.0",
+            ] {
+                let target_ga = default_dep
+                    .rsplit_once(':')
+                    .map(|(ga, _)| ga)
+                    .unwrap_or(default_dep);
+                let already_present = self.android.dependencies.iter().any(|d| {
+                    let dep_ga = d.rsplit_once(':').map(|(ga, _)| ga).unwrap_or(d);
+                    dep_ga == target_ga
+                });
+                if !already_present {
+                    self.android.dependencies.push(default_dep.to_string());
+                }
+            }
+        }
+
         let pkg_version = match &manifest_package.version {
             WorkspaceInheritable::Value(v) => v.clone(),
             WorkspaceInheritable::Inherited { workspace: true } => {
@@ -120,6 +141,13 @@ impl ManifestConfig {
             .unwrap_or_else(|| manifest_package.name.clone());
         let effective_version = self.version.clone().unwrap_or_else(|| pkg_version.clone());
 
+        if opt == TargetOpt::Release && self.webview.local_networking == Some(true) {
+            tracing::warn!(
+                "webview.local_networking = true is enabled on a Release build; \
+                 this allows unencrypted loopback HTTP/WS traffic."
+            );
+        }
+
         self.harmonize_android_manifest(
             manifest_package,
             custom_lib_name,
@@ -133,6 +161,7 @@ impl ManifestConfig {
             manifest_package,
             &effective_display_name,
             &effective_version,
+            opt,
             apple_env,
         );
 
@@ -162,6 +191,11 @@ impl ManifestConfig {
         is_game: bool,
     ) {
         let configured_activity_name = self.android.activity.as_ref().and_then(|a| a.name.clone());
+        let is_webview = self.android.is_webview_activity();
+        let allow_local_networking = self
+            .webview
+            .local_networking
+            .unwrap_or(is_webview && opt == TargetOpt::Debug);
         let root_version_code = self.version_code;
         let root_package = self.package.clone();
         let sdk_levels = self.android.resolved_sdk_levels();
@@ -214,13 +248,27 @@ impl ManifestConfig {
 
         let app = &mut manifest.application;
         app.label.get_or_insert_with(|| display_name.to_string());
-        if is_game {
+        if is_game || is_webview {
             app.theme
                 .get_or_insert_with(|| "@style/Theme.AppCompat.NoActionBar".into());
         }
+        if allow_local_networking
+            && app.uses_cleartext_traffic.is_none()
+            && app.network_security_config.is_none()
+        {
+            app.network_security_config = Some("@xml/network_security_config".to_string());
+        }
+        if opt == TargetOpt::Release && app.uses_cleartext_traffic == Some(true) {
+            tracing::warn!(
+                "android.manifest.application.uses_cleartext_traffic = true is enabled on a Release build; \
+                 this allows unencrypted HTTP to all hosts."
+            );
+        }
         app.debuggable
             .get_or_insert_with(|| opt == TargetOpt::Debug);
-        app.has_code.get_or_insert(is_game);
+        if is_game || is_webview {
+            app.has_code.get_or_insert(true);
+        }
 
         if app.activities.is_empty() {
             app.activities.push(ActivityComponentDescriptor::default());
@@ -233,6 +281,11 @@ impl ManifestConfig {
                 configured_activity_name.unwrap_or_else(|| {
                     if is_game {
                         String::from("com.google.androidgamesdk.GameActivity")
+                    } else if is_webview {
+                        format!(
+                            "{}.MainActivity",
+                            manifest.package.as_deref().unwrap_or("app")
+                        )
                     } else {
                         String::from("android.app.NativeActivity")
                     }
@@ -269,6 +322,7 @@ impl ManifestConfig {
         pkg: &CargoPackageSection,
         display_name: &str,
         version: &str,
+        opt: TargetOpt,
         apple_env: Option<AppleTargetEnv>,
     ) {
         let is_simulator = apple_env == Some(AppleTargetEnv::Simulator);
@@ -279,7 +333,14 @@ impl ManifestConfig {
         };
 
         let min_ver = self.ios.minimum_os_version().to_string();
+        let allow_local_networking = self
+            .webview
+            .local_networking
+            .unwrap_or(opt == TargetOpt::Debug);
         let info = &mut self.ios.info;
+        if allow_local_networking {
+            info.ensure_local_networking_ats();
+        }
         if info.bundle_identifier.is_none() {
             info.bundle_identifier = Some(
                 self.ios
@@ -398,9 +459,9 @@ impl ManifestConfig {
         description: &str,
     ) {
         let default_identity_name = sanitize_msix_identity_name(
-            self.macos
-                .bundle_identifier
+            self.package
                 .as_deref()
+                .or(self.macos.bundle_identifier.as_deref())
                 .or(self.ios.bundle_identifier.as_deref())
                 .or(self.android.manifest.package.as_deref())
                 .unwrap_or(&pkg.name),
@@ -561,6 +622,7 @@ mod tests {
             version: WorkspaceInheritable::Value("1.2.3".to_string()),
             description: None,
             default_run: None,
+            autobins: None,
         }
     }
 
@@ -708,6 +770,99 @@ target_sdk_version = 34
             .find(|m| m.name.as_deref() == Some("android.app.lib_name"))
             .expect("android.app.lib_name meta-data must be populated");
         assert_eq!(lib_meta.value.as_deref(), Some("custom_native_core"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_harmonize_wry_and_tauri_activity_injects_androidx_deps_and_theme() -> Result<()> {
+        for kind in ["wry", "tauri"] {
+            let pkg = sample_package();
+            let mut cfg = ManifestConfig::default();
+            cfg.android.activity = Some(crate::config::AndroidActivityConfig {
+                activity_type: Some(kind.to_string()),
+                version: None,
+                name: Some("com.example.webview.MainActivity".to_string()),
+            });
+            cfg.harmonize_with_cargo_package_for_target(
+                &pkg,
+                None,
+                None,
+                TargetOpt::Debug,
+                None,
+                Path::new("."),
+                None,
+            )?;
+            assert!(cfg
+                .android
+                .dependencies
+                .iter()
+                .any(|d| d.starts_with("androidx.webkit:webkit")));
+            assert!(cfg
+                .android
+                .dependencies
+                .iter()
+                .any(|d| d.starts_with("androidx.appcompat:appcompat")));
+            assert!(cfg
+                .android
+                .dependencies
+                .iter()
+                .any(|d| d.starts_with("androidx.core:core-ktx")));
+            assert_eq!(
+                cfg.android.manifest.application.theme.as_deref(),
+                Some("@style/Theme.AppCompat.NoActionBar")
+            );
+            assert_eq!(cfg.android.manifest.application.has_code, Some(true));
+            assert_eq!(
+                cfg.android.manifest.application.uses_cleartext_traffic,
+                None,
+                "Debug webview builds should use loopback network_security_config instead of global uses_cleartext_traffic"
+            );
+            assert_eq!(
+                cfg.android
+                    .manifest
+                    .application
+                    .network_security_config
+                    .as_deref(),
+                Some("@xml/network_security_config")
+            );
+            assert!(cfg
+                .ios
+                .info
+                .custom_keys
+                .contains_key("NSAppTransportSecurity"));
+
+            let mut release_cfg = ManifestConfig::default();
+            release_cfg.android.activity = Some(crate::config::AndroidActivityConfig {
+                activity_type: Some(kind.to_string()),
+                version: None,
+                name: None,
+            });
+            release_cfg.harmonize_with_cargo_package_for_target(
+                &pkg,
+                None,
+                None,
+                TargetOpt::Release,
+                None,
+                Path::new("."),
+                None,
+            )?;
+            assert_eq!(
+                release_cfg
+                    .android
+                    .manifest
+                    .application
+                    .uses_cleartext_traffic,
+                None,
+                "Release builds must not auto-enable uses_cleartext_traffic"
+            );
+            assert_eq!(
+                release_cfg.android.manifest.application.activities[0]
+                    .name
+                    .as_deref(),
+                Some("com.example.my_demo_app.MainActivity"),
+                "wry/tauri without explicit name should default to <pkg>.MainActivity"
+            );
+        }
         Ok(())
     }
 }

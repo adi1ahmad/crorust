@@ -1,13 +1,19 @@
+mod common;
+
 use crorust_apple::bundle::pipeline::{assemble_darwin_package, DarwinPackageSpec};
 use crorust_apple::DarwinPropertyList;
 use image::{ImageBuffer, Rgba};
 use tempfile::tempdir;
 
+fn minimal_macho64() -> Vec<u8> {
+    common::build_minimal_macho64_binary(2)
+}
+
 #[test]
 fn test_assemble_darwin_package_macos_end_to_end() {
     let tmp = tempdir().expect("tempdir");
     let dummy_exe = tmp.path().join("my_app_bin");
-    std::fs::write(&dummy_exe, b"Mach-O 64-bit mock executable").expect("write exe");
+    std::fs::write(&dummy_exe, minimal_macho64()).expect("write exe");
 
     let icon_path = tmp.path().join("app_icon.png");
     let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
@@ -43,4 +49,10 @@ fn test_assemble_darwin_package_macos_end_to_end() {
         .path
         .join("Contents/Resources/AppIcon.icns")
         .is_file());
+    let report = crorust_apple::verify_bundle(
+        &descriptor.path,
+        &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+    )
+    .expect("verify assembled macOS bundle");
+    assert!(report.verified_integrity);
 }

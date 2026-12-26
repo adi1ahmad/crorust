@@ -1,5 +1,4 @@
-use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -64,28 +63,4 @@ pub fn host_executable_name(name: &str) -> String {
     platform_executable_name(name, cfg!(target_os = "windows"))
 }
 
-/// Strips Windows verbatim prefixes (`\\?\` and `\\?\UNC\`) for path
-/// containment comparisons so a long canonical path (`>= 260` chars, where
-/// `dunce::canonicalize` preserves `\\?\`) matches a short canonical root
-/// (where `dunce::canonicalize` stripped `\\?\`).
-///
-/// Only use the normalized path for prefix checks; keep the original path
-/// for filesystem I/O so long-path syscalls continue to work on Windows.
-pub fn normalize_for_containment(path: &Path) -> Cow<'_, Path> {
-    if let Some(s) = path.to_str() {
-        if let Some(unc_rest) = s.strip_prefix(r"\\?\UNC\") {
-            return Cow::Owned(PathBuf::from(format!(r"\\{unc_rest}")));
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return Cow::Borrowed(Path::new(rest));
-        }
-    }
-    Cow::Borrowed(path)
-}
-
-/// Returns `true` if `candidate` is equal to or strictly inside `root`,
-/// tolerating Windows `\\?\` / `\\?\UNC\` verbatim-prefix asymmetry between
-/// short (`< 260` chars) and long (`>= 260` chars) canonical paths.
-pub fn is_path_contained(candidate: &Path, root: &Path) -> bool {
-    normalize_for_containment(candidate).starts_with(normalize_for_containment(root))
-}
+pub use crorust_path_policy::{is_path_contained, normalize_for_containment};

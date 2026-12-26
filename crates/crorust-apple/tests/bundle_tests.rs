@@ -1,3 +1,5 @@
+mod common;
+
 use crorust_apple::bundle::director::AppBundleDirector;
 use crorust_apple::plist::DarwinPropertyList;
 use tempfile::tempdir;
@@ -39,6 +41,10 @@ fn test_darwin_property_list_ios_serialization() {
     assert!(xml_str.contains("<string>14.0</string>"));
 }
 
+fn minimal_macho64() -> Vec<u8> {
+    common::build_minimal_macho64_binary(2)
+}
+
 #[test]
 fn test_app_bundle_director_macos_structure() {
     let tmp = tempdir().expect("tempdir");
@@ -51,7 +57,7 @@ fn test_app_bundle_director_macos_structure() {
 
     let mut director = AppBundleDirector::new(tmp.path(), plist).expect("create director");
     let dummy_exe = tmp.path().join("director_exe");
-    std::fs::write(&dummy_exe, b"Mach-O mock").expect("write exe");
+    std::fs::write(&dummy_exe, minimal_macho64()).expect("write exe");
 
     director
         .stage_bundle_executable(&dummy_exe)
@@ -63,6 +69,12 @@ fn test_app_bundle_director_macos_structure() {
     assert!(bundle_root.join("Contents/MacOS/director_exe").is_file());
     assert!(bundle_root.join("Contents/Info.plist").is_file());
     assert!(bundle_root.join("Contents/PkgInfo").is_file());
+    let report = crorust_apple::verify_bundle(
+        &bundle_root,
+        &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+    )
+    .expect("verify macOS bundle");
+    assert!(report.verified_integrity);
 }
 
 #[test]
@@ -77,7 +89,7 @@ fn test_app_bundle_director_ios_structure() {
 
     let mut director = AppBundleDirector::new(tmp.path(), plist).expect("create ios director");
     let dummy_exe = tmp.path().join("ios_exe");
-    std::fs::write(&dummy_exe, b"Mach-O mock").expect("write exe");
+    std::fs::write(&dummy_exe, minimal_macho64()).expect("write exe");
 
     director
         .stage_bundle_executable(&dummy_exe)
@@ -92,4 +104,10 @@ fn test_app_bundle_director_ios_structure() {
         !bundle_root.join("Contents").exists(),
         "iOS bundles must have flat structure"
     );
+    let report = crorust_apple::verify_bundle(
+        &bundle_root,
+        &crorust_common::crypto::trust::TrustPolicy::IntegrityOnly,
+    )
+    .expect("verify iOS bundle");
+    assert!(report.verified_integrity);
 }

@@ -14,7 +14,7 @@ Example output:
 DEVICE ID                                     NAME                 PLATFORM / ARCH        DETAILS
 ---------------------------------------------------------------------------------------------------------
 host                                          Windows Host         windows (x64)          Microsoft Windows
-android:16ee50bc                              FP4                  android (arm64)        Android 15 (API 35)
+adb:16ee50bc                                  FP4                  android (arm64)        Android 15 (API 35)
 
 Device Discovery Backends:
   ✓ Android (ADB)     ready (managed cache: ...\platform-tools\35.0.0\adb.exe) — 1 device connected
@@ -116,7 +116,7 @@ sequenceDiagram
 
     Dev->>CLI: crorust debug --device adb:16ee50bc
     CLI->>Device: Build debug artifact and push lldb-server to /data/local/tmp
-    CLI->>Device: Start lldb-server platform --listen *:10086 --server
+    CLI->>Device: Start lldb-server platform --listen 127.0.0.1:10086 --server
     CLI->>Bridge: adb forward tcp:0 tcp:10086
     Bridge-->>CLI: Ephemeral localhost port
     CLI->>LLDB: Launch host LLDB with target symbols
@@ -129,7 +129,7 @@ sequenceDiagram
 ### Android Debugging Mechanics
 1. `crorust debug` first builds the debug artifacts. It resolves `lldb-server` from the staged Android NDK under `usr/lib/<android-ndk-triple>/lldb-server`.
 2. It pushes `lldb-server` to `/data/local/tmp/` with `adb push --sync`, then sets execute permissions (`chmod 755`).
-3. It launches `lldb-server platform --listen *:10086 --server` on the device, so the server listens on TCP port `10086` rather than a UNIX domain socket.
+3. It launches `lldb-server platform --listen 127.0.0.1:10086 --server` on the device, binding strictly to loopback TCP port `10086` rather than exposing an unauthenticated listener on all interfaces.
 4. After a short startup delay, it runs `adb forward tcp:0 tcp:10086`. Passing `tcp:0` makes ADB choose an ephemeral free host port, which is read back from ADB's output and mapped to device port `10086`.
 5. It starts host `lldb` with `platform select remote-android`, `platform connect connect://127.0.0.1:<ephemeral-port>`, and the unstripped target executable for symbols.
 6. When the session ends, `crorust` terminates the local ADB child, removes the port forward, and cleans up the remote `lldb-server` process.

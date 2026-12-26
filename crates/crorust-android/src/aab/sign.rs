@@ -34,7 +34,14 @@ pub fn generate_jar_signature(
                     )
                 })?;
                 let mut hasher = Sha256::new();
-                std::io::copy(&mut file, &mut hasher)?;
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = std::io::Read::read(&mut file, &mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
                 let mut out = [0u8; 32];
                 out.copy_from_slice(&hasher.finalize());
                 out

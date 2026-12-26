@@ -11,5 +11,7 @@ mod sdk_fetch;
 pub mod xwin;
 
 pub use atomic::extract_atomic;
-pub use http::{create_hardened_http_client, VerifiableDownload};
+#[cfg(test)]
+pub use http::create_hardened_http_client;
+pub use http::VerifiableDownload;
 pub use manager::ToolManager;

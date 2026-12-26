@@ -1,0 +1,35 @@
+[template]
+id = "dioxus"
+display_name = "Dioxus"
+category = "gui"
+tier = "full-6"
+summary = "Cross-platform reactive GUI starter built with Dioxus 0.7 across all 6 platforms"
+rust_toolchain = "stable"
+edition = "2021"
+platforms = ["linux", "macos", "windows", "android", "ios", "web"]
+embedded = false
+
+[template.entry_points]
+desktop = "bin"
+android = "cdylib"
+ios = "bin"
+web = "bin"
+
+[tokens]
+pkg_kebab = "crorust-dioxus"
+pkg_snake = "crorust_dioxus"
+bin_name = "crorust-dioxus-app"
+app_type = "DioxusApp"
+package_id = "com.example.dioxusapp"
+jni_path = "com/example/dioxusapp"
+jni_prefix = "Java_com_example_dioxusapp_"
+publisher_cn = "CN=Example"
+label = "Dioxus Starter"
+
+[[tokens.literal_replacements]]
+match = "Dioxus Starter"
+replace = "{title}"
+
+[scaffold]
+exclude = ["template.toml", "**/.gitkeep"]
+post_init_hints = []

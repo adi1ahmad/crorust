@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 pub const ANDROID_RES_NAMESPACE: &str = "http://schemas.android.com/apk/res/android";
 pub const AUTO_RES_NAMESPACE: &str = "http://schemas.android.com/apk/res-auto";
 pub const LEGACY_RES_NAMESPACE_PREFIX: &str = "http://schemas.android.com/apk/res/";
+pub(crate) const MAX_XML_ELEMENT_DEPTH: usize = 128;
 
 /// Returns `true` for app/library custom attribute namespaces: `res-auto` or legacy `apk/res/<pkg>`.
 pub fn is_app_res_namespace(uri: &str) -> bool {
@@ -48,6 +49,38 @@ impl XmlNamespace {
     pub fn uri(&self) -> &str {
         &self.uri
     }
+}
+
+/// Extracts `(ns_decls, raw_attrs)` from a `quick_xml` start element.
+/// `ns_decls` holds `(Some(prefix) | None, uri)`; `raw_attrs` holds `(Some(prefix) | None, local, value)`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn extract_xml_attr_events(
+    e: &quick_xml::events::BytesStart<'_>,
+) -> Result<(
+    Vec<(Option<String>, String)>,
+    Vec<(Option<String>, String, String)>,
+)> {
+    let mut ns_decls = Vec::new();
+    let mut raw_attrs = Vec::new();
+    for attr in e.attributes() {
+        let attr = attr?;
+        let key = attr.key.into_inner();
+        let val = attr
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
+            .into_owned();
+        if let Some(prefix) = key.strip_prefix("xmlns:") {
+            ns_decls.push((Some(prefix.to_string()), val));
+        } else if key == "xmlns" {
+            ns_decls.push((None, val));
+        } else {
+            let (prefix, local) = match key.split_once(':') {
+                Some((p, l)) => (Some(p.to_string()), l.to_string()),
+                None => (None, key.to_string()),
+            };
+            raw_attrs.push((prefix, local, val));
+        }
+    }
+    Ok((ns_decls, raw_attrs))
 }
 
 #[derive(Clone, Debug)]
@@ -123,11 +156,19 @@ impl XmlElement {
         loop {
             match reader.read_event_into(&mut buf)? {
                 Event::Start(ref e) => {
+                    anyhow::ensure!(
+                        stack.len() < MAX_XML_ELEMENT_DEPTH,
+                        "XML element nesting depth exceeded limit ({MAX_XML_ELEMENT_DEPTH})"
+                    );
                     let (elem, ns_frame) = Self::parse_start_event(e, &ns_stack, &resolve_ns)?;
                     ns_stack.push(ns_frame);
                     stack.push(elem);
                 }
                 Event::Empty(ref e) => {
+                    anyhow::ensure!(
+                        stack.len() < MAX_XML_ELEMENT_DEPTH,
+                        "XML element nesting depth exceeded limit ({MAX_XML_ELEMENT_DEPTH})"
+                    );
                     let (elem, _) = Self::parse_start_event(e, &ns_stack, &resolve_ns)?;
                     if let Some(parent) = stack.last_mut() {
                         parent.children.push(XmlChild::Element(elem));
@@ -198,49 +239,32 @@ impl XmlElement {
     where
         F: Fn(Option<&str>, &[Vec<XmlNamespace>]) -> Option<String>,
     {
-        let mut namespaces = Vec::new();
-        let mut raw_attrs = Vec::new();
+        let (ns_decls, raw_attrs) = extract_xml_attr_events(e)?;
+        let namespaces: Vec<XmlNamespace> = ns_decls
+            .into_iter()
+            .map(|(prefix, uri)| XmlNamespace { prefix, uri })
+            .collect();
 
-        for attr in e.attributes() {
-            let attr = attr?;
-            let key = attr.key.into_inner();
-            let val = attr
-                .normalized_value(quick_xml::XmlVersion::Implicit1_0)?
-                .into_owned();
-
-            if let Some(prefix) = key.strip_prefix("xmlns:") {
-                namespaces.push(XmlNamespace {
-                    prefix: Some(prefix.to_string()),
-                    uri: val,
-                });
-            } else if key == "xmlns" {
-                namespaces.push(XmlNamespace {
-                    prefix: None,
-                    uri: val,
-                });
-            } else {
-                let (prefix, local) = match key.split_once(':') {
-                    Some((p, l)) => (Some(p.to_string()), l.to_string()),
-                    None => (None, key.to_string()),
-                };
-                raw_attrs.push((prefix, local, val));
+        let resolve_with_current = |prefix: Option<&str>| -> Option<String> {
+            for ns in namespaces.iter().rev() {
+                if ns.prefix.as_deref() == prefix {
+                    return Some(ns.uri.clone());
+                }
             }
-        }
-
-        let mut active_ns = ns_stack.to_vec();
-        active_ns.push(namespaces.clone());
+            resolve_ns(prefix, ns_stack)
+        };
 
         let raw_tag = e.name().into_inner();
         let (tag_prefix, tag_local) = match raw_tag.split_once(':') {
             Some((p, l)) => (Some(p), l),
             None => (None, raw_tag),
         };
-        let tag_namespace = resolve_ns(tag_prefix, &active_ns);
+        let tag_namespace = resolve_with_current(tag_prefix);
 
         let mut attributes = Vec::with_capacity(raw_attrs.len());
         for (attr_prefix, name, value) in raw_attrs {
             let namespace = match attr_prefix.as_deref() {
-                Some(p) => resolve_ns(Some(p), &active_ns),
+                Some(p) => resolve_with_current(Some(p)),
                 None => None,
             };
             attributes.push(XmlAttribute {
@@ -267,7 +291,7 @@ impl XmlElement {
 pub fn compile_manifest(
     manifest: &super::manifest_dom::AndroidXmlManifestDescriptor,
 ) -> Result<Vec<u8>> {
-    let xml = quick_xml::se::to_string(manifest)?;
+    let xml = manifest.to_xml_string()?;
     let mut table = ResourceCatalogTable::default();
     let pkg = manifest.package.as_deref().unwrap_or("app");
     let icon_name = manifest
@@ -686,5 +710,22 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_xml_element_parse_rejects_excessive_nesting_depth() {
+        let mut xml = String::new();
+        for _ in 0..200 {
+            xml.push_str("<a xmlns:x=\"http://example.com/x\">");
+        }
+        for _ in 0..200 {
+            xml.push_str("</a>");
+        }
+        let err = XmlElement::parse(&xml)
+            .expect_err("200-level deeply nested XML must be rejected without stack overflow");
+        assert!(
+            err.to_string().contains("nesting depth"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -1,4 +1,4 @@
-use super::http::{create_hardened_http_client, VerifiableDownload};
+use super::http::VerifiableDownload;
 use super::ToolManager;
 use crate::{task, SessionExecutionContext};
 use anyhow::{Context, Result};
@@ -49,7 +49,9 @@ impl Download for SdkToolchainFetcher<'_> {
             self.ensure_online(remote_url, local_dest)?;
         }
         let verifier = VerifiableDownload::new(remote_url, None);
-        verifier.download_with_auth(&self.client, local_dest, auth)
+        verifier
+            .download_with_auth(&self.client, local_dest, auth)
+            .map_err(|err| map_download_err(remote_url, err))
     }
 
     fn download_quiet(
@@ -65,7 +67,9 @@ impl Download for SdkToolchainFetcher<'_> {
             self.ensure_online(remote_url, local_dest)?;
         }
         let verifier = VerifiableDownload::new_quiet(remote_url, None);
-        verifier.download_with_auth(&self.client, local_dest, auth)
+        verifier
+            .download_with_auth(&self.client, local_dest, auth)
+            .map_err(|err| map_download_err(remote_url, err))
     }
 
     fn download_batch(&self, items: &[crorust_mvn::DownloadBatchItem]) -> Result<()> {
@@ -86,12 +90,12 @@ impl Download for SdkToolchainFetcher<'_> {
             return Ok(());
         }
 
-        let is_interactive = std::io::stdout().is_terminal()
+        let is_interactive = std::io::stderr().is_terminal()
             && std::env::var("CI").is_err()
             && std::env::var("GITHUB_ACTIONS").is_err();
 
         let draw_target = if is_interactive {
-            ProgressDrawTarget::stdout()
+            ProgressDrawTarget::stderr()
         } else {
             ProgressDrawTarget::hidden()
         };
@@ -134,8 +138,9 @@ impl Download for SdkToolchainFetcher<'_> {
                     let verifier = VerifiableDownload::new_quiet(&item.url, expected_hex)
                         .with_chunk_callback(&chunk_callback);
 
-                    let res =
-                        verifier.download_with_auth(&self.client, &item.dest, item.auth.as_ref());
+                    let res = verifier
+                        .download_with_auth(&self.client, &item.dest, item.auth.as_ref())
+                        .map_err(|err| map_download_err(&item.url, err));
                     pb.inc(1);
                     res
                 })
@@ -157,6 +162,40 @@ impl Download for SdkToolchainFetcher<'_> {
 
         Ok(())
     }
+}
+
+fn map_download_err(url: &str, err: anyhow::Error) -> anyhow::Error {
+    if let Some(http_err) = err.downcast_ref::<crate::download::http::DownloadError>() {
+        match http_err {
+            crate::download::http::DownloadError::HttpStatus { status, .. } => {
+                let code = status.as_u16();
+                if code == 404 {
+                    return anyhow::Error::new(crorust_mvn::DownloadError::NotFound {
+                        url: url.to_string(),
+                    });
+                }
+                if code == 401 || code == 403 {
+                    return anyhow::Error::new(crorust_mvn::DownloadError::AuthFailed {
+                        url: url.to_string(),
+                        status: code,
+                    });
+                }
+            }
+            crate::download::http::DownloadError::ChecksumMismatch {
+                expected, actual, ..
+            } => {
+                return anyhow::Error::new(crorust_mvn::DownloadError::ChecksumMismatch {
+                    url: url.to_string(),
+                    expected: expected.clone(),
+                    actual: actual.clone(),
+                });
+            }
+        }
+    }
+    anyhow::Error::new(crorust_mvn::DownloadError::Transport {
+        url: url.to_string(),
+        detail: format!("{err:#}"),
+    })
 }
 
 impl<'a> Download for &'a SdkToolchainFetcher<'a> {
@@ -189,7 +228,11 @@ impl<'a> Download for &'a SdkToolchainFetcher<'a> {
 
 impl<'a> SdkToolchainFetcher<'a> {
     pub fn new(env: &'a SessionExecutionContext) -> Result<Self> {
-        let client = create_hardened_http_client()?;
+        let client = crate::core::services::BuildServices::shared_http_client()?;
+        Self::new_with_client(env, client)
+    }
+
+    pub fn new_with_client(env: &'a SessionExecutionContext, client: Client) -> Result<Self> {
         let tool_manager = ToolManager::new_with_client(env, client.clone())?;
         Ok(Self {
             client,

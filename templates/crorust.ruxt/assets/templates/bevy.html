@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bevy 0.20 Cross-Platform Starter Template — crorust</title>
+  <link rel="canonical" href="https://crorust.com/templates/bevy.html" />
+  <meta name="description" content="Scaffold a Bevy 0.20 2D/3D Rust app for Android, iOS, macOS, Windows, Linux, and Web with one command. Uses wgpu, GameActivity, and pure-Rust packaging." />
+  <meta name="robots" content="index, follow" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://crorust.com/templates/bevy.html" />
+  <meta property="og:title" content="Bevy 0.20 Cross-Platform Starter — crorust" />
+  <meta property="og:description" content="6-platform Bevy 0.20 starter with wgpu, Android GameActivity, and pure-Rust packaging on stable Rust." />
+  <meta property="og:image" content="https://crorust.com/assets/og-card.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://crorust.com/assets/og-card.png" />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "crorust Bevy 0.20 starter template",
+    "programmingLanguage": "Rust",
+    "codeRepository": "https://github.com/adi1ahmad/crorust/tree/main/templates/bevy",
+    "url": "https://crorust.com/templates/bevy.html",
+    "isPartOf": { "@id": "https://crorust.com/#website" }
+  }
+  </script>
+  <style>
+    body { max-width: 820px; margin: 0 auto; padding: 32px 20px; background: #121214; color: #e6edf3; font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    a { color: #58a6ff; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, pre { background: #1c1e24; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; }
+    code { padding: 2px 6px; }
+    pre { padding: 14px; overflow-x: auto; border: 1px solid #30363d; }
+    nav { font-size: 14px; margin-bottom: 24px; color: #8b949e; }
+    footer { margin-top: 36px; padding-top: 16px; border-top: 1px solid #30363d; font-size: 14px; color: #8b949e; }
+  </style>
+</head>
+<body>
+  <nav><a href="/">crorust.com</a> · <a href="/templates/">All Templates</a> · <a href="/existing-project.html">Existing Projects</a> · <a href="/platforms.html">Platforms</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust">GitHub</a></nav>
+  <main>
+    <h1>Bevy 0.20 Cross-Platform Starter</h1>
+    <p>A 6-platform Bevy starter targeting Android, iOS, macOS, Windows, Linux, and Web from a single Cargo project and <code>manifest.toml</code> on <strong>stable Rust</strong>.</p>
+
+    <h2>Quickstart</h2>
+    <pre><code>cargo install crorust
+crorust template init my_game --template bevy
+cd my_game
+crorust i --fix --platform android
+crorust run</code></pre>
+
+    <h2>What's Included</h2>
+    <ul>
+      <li>Bevy <code>0.20</code> with pure-Rust <code>wgpu</code> rendering</li>
+      <li>Android <code>GameActivity</code> entrypoint (<code>kotlin/MainActivity.kt</code>)</li>
+      <li>Trunk WebAssembly config (<code>Trunk.toml</code>, <code>index.html</code>)</li>
+      <li>On-device smoke screen and integration test scaffolding</li>
+      <li>Stable Rust toolchain, edition 2021</li>
+    </ul>
+
+    <h2>What Boilerplate This Replaces</h2>
+    <ul>
+      <li>Manual Android NDK, Gradle, and <code>GameActivity</code> AAR wiring (resolved via <code>crorust-mvn</code> and packaged by <code>crorust-android</code>)</li>
+      <li>iOS and macOS bundle assembly and Mach-O codesigning on non-macOS hosts</li>
+      <li>Windows MSIX and Linux AppImage release packaging scripts</li>
+    </ul>
+
+    <h2>Source &amp; Docs</h2>
+    <p><a href="https://github.com/adi1ahmad/crorust/tree/main/templates/bevy">Browse templates/bevy on GitHub</a> · <a href="https://github.com/adi1ahmad/crorust/blob/main/docs/template-guide.md">Template Guide</a> · <a href="/templates/">Compare all 7 templates</a></p>
+  </main>
+  <footer>
+    Already have a Bevy or Rust project? <a href="/existing-project.html">Add crorust without a template</a> · <a href="/platforms.html">View platform &amp; signing matrix</a>
+  </footer>
+</body>
+</html>

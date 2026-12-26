@@ -2,7 +2,7 @@
 //! Xcode `.xip` archives.
 
 use super::PkgSecurityError;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -11,35 +11,40 @@ use std::path::{Path, PathBuf};
 /// Xcode `.xip` archives. Parses 6-byte header (`magic[4] + header_size: u16 LE`) and
 /// field tags (`TYP1`, `PATP`, `LNKP`, `DATA`/`DATB`, `MOD1`/`MOD2`) while enforcing
 /// destination path containment.
-pub(crate) struct YaaExtractor;
+pub struct YaaExtractor;
 
 impl YaaExtractor {
-    pub(crate) fn extract(yaa_path: &Path, destination: &Path) -> Result<()> {
+    pub fn extract(yaa_path: &Path, destination: &Path) -> Result<()> {
+        let reader = std::io::BufReader::new(File::open(yaa_path)?);
+        Self::extract_reader(reader, destination)
+    }
+
+    pub fn extract_reader<R: Read>(mut reader: R, destination: &Path) -> Result<()> {
         let limits = crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE;
         std::fs::create_dir_all(destination)?;
         let canonical_dest = dunce::canonicalize(destination)?;
-        let mut reader = std::io::BufReader::new(File::open(yaa_path)?);
         let mut hdr_prefix = [0u8; 6];
         let mut pending_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut entry_count: usize = 0;
-        let mut total_extracted: u64 = 0;
+        let mut tracker = crorust_common::ExtractionLimitTracker::new(limits);
 
         loop {
-            match reader.read_exact(&mut hdr_prefix) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            let mut first = [0u8; 1];
+            match reader.read(&mut first) {
+                Ok(0) => break,
+                Ok(_) => {
+                    hdr_prefix[0] = first[0];
+                    reader
+                        .read_exact(&mut hdr_prefix[1..])
+                        .context("Truncated YAA header")?;
+                }
                 Err(e) => return Err(e.into()),
             }
             if &hdr_prefix[0..4] != b"YAA1" && &hdr_prefix[0..4] != b"AA01" {
-                break;
+                anyhow::bail!("Invalid YAA magic bytes: {:?}", &hdr_prefix[..4]);
             }
-            entry_count += 1;
-            if entry_count > limits.max_entries {
-                return Err(anyhow::Error::new(PkgSecurityError(format!(
-                    "YAA1 archive entry count exceeded limit {}",
-                    limits.max_entries
-                ))));
-            }
+            tracker
+                .record_entry("YAA1 archive")
+                .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
             let total_hdr_len = u16::from_le_bytes([hdr_prefix[4], hdr_prefix[5]]) as usize;
             if total_hdr_len < 6 {
                 bail!("Invalid Apple Archive header length: {total_hdr_len}");
@@ -180,7 +185,7 @@ impl YaaExtractor {
                         pos += 8;
                         data_blobs.push((key, blen));
                     }
-                    b'F' | b'G' | b'H' | b'I' | b'J' => {
+                    b'F'..=b'J' => {
                         let skip = match kind {
                             b'F' => 4,
                             b'G' => 8,
@@ -219,22 +224,31 @@ impl YaaExtractor {
                 }
             }
 
-            let sanitized_target = rel_path.as_deref().and_then(|raw| {
-                let clean = raw.trim_start_matches("./").trim_start_matches('/');
-                if clean.is_empty()
-                    || Path::new(clean)
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    return None;
+            let sanitized_target = match rel_path.as_deref() {
+                Some(raw_path) => {
+                    let clean = crorust_path_policy::sanitize_relative_path(Path::new(raw_path))
+                        .map_err(|e| {
+                            anyhow::Error::new(PkgSecurityError(format!(
+                                "Unsafe YAA path `{raw_path}`: {e}"
+                            )))
+                        })?;
+                    if clean.as_os_str().is_empty() {
+                        None
+                    } else {
+                        let full = canonical_dest.join(clean);
+                        if !crorust_common::boundary_archive::is_path_contained(
+                            &full,
+                            &canonical_dest,
+                        ) {
+                            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                                "Unsafe YAA path `{raw_path}`: escapes destination root"
+                            ))));
+                        }
+                        Some(full)
+                    }
                 }
-                let full = canonical_dest.join(clean);
-                if crorust_common::boundary_archive::is_path_contained(&full, &canonical_dest) {
-                    Some(full)
-                } else {
-                    None
-                }
-            });
+                None => None,
+            };
 
             if let Some(target_path) = sanitized_target {
                 match entry_type {
@@ -253,7 +267,7 @@ impl YaaExtractor {
                         }
                         std::fs::create_dir_all(&target_path)?;
                         for (_, blen) in data_blobs {
-                            std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                            skip_yaa_blob(&mut reader, blen, "YAA1 directory blob", &mut tracker)?;
                         }
                     }
                     b'F' => {
@@ -283,22 +297,16 @@ impl YaaExtractor {
                             }
                         }
                         {
-                            let mut out = File::create(&target_path)?;
+                            let mut out = crorust_common::fs::create_file_nofollow(&target_path)?;
                             let mut entry_written: u64 = 0;
                             for (blob_key, blen) in data_blobs {
                                 if blob_key == *b"DAT" {
-                                    let remaining_total = limits
-                                        .max_total_bytes
-                                        .checked_sub(total_extracted)
-                                        .ok_or_else(|| {
-                                            anyhow::Error::new(PkgSecurityError(format!(
-                                                "YAA1 archive total extracted bytes exceeded limit {}",
-                                                limits.max_total_bytes
-                                            )))
-                                        })?;
-                                    let remaining_entry =
-                                        limits.max_entry_bytes.saturating_sub(entry_written);
-                                    let effective_cap = remaining_entry.min(remaining_total);
+                                    let effective_cap = tracker
+                                        .remaining_entry_cap_with_written(
+                                            "YAA1 archive",
+                                            entry_written,
+                                        )
+                                        .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
                                     if blen > effective_cap {
                                         drop(out);
                                         let _ = std::fs::remove_file(&target_path);
@@ -309,14 +317,22 @@ impl YaaExtractor {
                                             effective_cap
                                         ))));
                                     }
-                                    let copied =
-                                        std::io::copy(&mut (&mut reader).take(blen), &mut out)?;
-                                    entry_written += copied;
-                                    total_extracted += copied;
+                                    super::copy_exact(
+                                        &mut reader,
+                                        &mut out,
+                                        blen,
+                                        &target_path.to_string_lossy(),
+                                    )?;
+                                    entry_written += blen;
+                                    tracker
+                                        .record_bytes(blen, "YAA1 archive")
+                                        .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
                                 } else {
-                                    std::io::copy(
-                                        &mut (&mut reader).take(blen),
-                                        &mut std::io::sink(),
+                                    skip_yaa_blob(
+                                        &mut reader,
+                                        blen,
+                                        "YAA1 metadata blob",
+                                        &mut tracker,
                                     )?;
                                 }
                             }
@@ -340,18 +356,18 @@ impl YaaExtractor {
                             pending_symlinks.push((target_path, PathBuf::from(lnk)));
                         }
                         for (_, blen) in data_blobs {
-                            std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                            skip_yaa_blob(&mut reader, blen, "YAA1 symlink blob", &mut tracker)?;
                         }
                     }
                     _ => {
                         for (_, blen) in data_blobs {
-                            std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                            skip_yaa_blob(&mut reader, blen, "YAA1 other blob", &mut tracker)?;
                         }
                     }
                 }
             } else {
                 for (_, blen) in data_blobs {
-                    std::io::copy(&mut (&mut reader).take(blen), &mut std::io::sink())?;
+                    skip_yaa_blob(&mut reader, blen, "YAA1 skipped entry blob", &mut tracker)?;
                 }
             }
         }
@@ -380,14 +396,56 @@ impl YaaExtractor {
                         &lnk_target,
                     )?;
                 if let Some(parent) = link_path.parent() {
+                    crorust_common::boundary_archive::ensure_no_symlink_ancestors(
+                        &canonical_dest,
+                        parent,
+                    )?;
                     std::fs::create_dir_all(parent)?;
                 }
+                if !resolved_src.exists() {
+                    next_remaining.push((link_path, lnk_target));
+                    continue;
+                }
+                // Try native OS symlink first (0 materialized bytes). Only measure and charge the
+                // extraction byte budget when falling back to copying on unprivileged NTFS/filesystems.
+                let native_ok = try_create_native_symlink(&lnk_target, &resolved_src, &link_path);
+                if native_ok {
+                    created_links.push((lnk_target, link_path));
+                    made_progress = true;
+                    continue;
+                }
+
+                if resolved_src.is_dir()
+                    && crorust_common::symlink::is_descendant_of_source(&resolved_src, &link_path)?
+                {
+                    return Err(anyhow::Error::new(PkgSecurityError(format!(
+                        "Refusing ancestor-into-descendant YAA1 symlink directory copy `{}` -> `{}`",
+                        resolved_src.display(),
+                        link_path.display()
+                    ))));
+                }
+                let remaining_budget = tracker
+                    .remaining_total_bytes("YAA symlink copy")
+                    .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
+                let copied = super::measure_copy_bytes_within_budget(
+                    &resolved_src,
+                    remaining_budget,
+                    "YAA symlink copy fallback",
+                )?;
                 match crorust_common::symlink::copy_symlink_entry(
                     &lnk_target,
                     &resolved_src,
                     &link_path,
                 ) {
                     Ok(()) => {
+                        let materialized_copy = std::fs::symlink_metadata(&link_path)
+                            .map(|m| !m.file_type().is_symlink())
+                            .unwrap_or(true);
+                        if materialized_copy {
+                            tracker
+                                .record_bytes(copied, "YAA symlink copy")
+                                .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
+                        }
                         created_links.push((lnk_target, link_path));
                         made_progress = true;
                     }
@@ -414,5 +472,55 @@ impl YaaExtractor {
         )?;
 
         Ok(())
+    }
+}
+
+fn skip_yaa_blob<R: Read>(
+    reader: &mut R,
+    blen: u64,
+    label: &str,
+    tracker: &mut crorust_common::ExtractionLimitTracker,
+) -> Result<()> {
+    if blen == 0 {
+        return Ok(());
+    }
+    tracker
+        .check_additional_total_bytes(blen, label)
+        .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
+    super::copy_exact(reader, &mut std::io::sink(), blen, label)?;
+    tracker
+        .record_bytes(blen, label)
+        .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
+    Ok(())
+}
+
+fn try_create_native_symlink(raw_target: &Path, resolved_src: &Path, link_path: &Path) -> bool {
+    if raw_target.as_os_str().is_empty() {
+        return false;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(link_path) {
+        if meta.file_type().is_dir() {
+            return false;
+        }
+        let _ = std::fs::remove_file(link_path);
+    }
+    #[cfg(unix)]
+    {
+        let _ = resolved_src;
+        std::os::unix::fs::symlink(raw_target, link_path).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        let win_target = PathBuf::from(raw_target.to_string_lossy().replace('/', "\\"));
+        if resolved_src.is_dir() {
+            std::os::windows::fs::symlink_dir(&win_target, link_path).is_ok()
+        } else {
+            std::os::windows::fs::symlink_file(&win_target, link_path).is_ok()
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = resolved_src;
+        false
     }
 }
