@@ -68,7 +68,7 @@ criterion = { version = "0.5", default-features = false }
 pem-rfc7468 = { version = "1", features = ["alloc"] }
 plist = "1.3.1"
 proptest = "1"
-pubgrub = "0.2.1"
+pubgrub = "0.4.0"
 quick-xml = { version = "0.42", features = ["serialize"] }
 rasn = "0.30"
 rasn-cms = "0.30"
