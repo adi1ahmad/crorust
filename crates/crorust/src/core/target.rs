@@ -376,6 +376,24 @@ impl TargetCompilationUnit {
         Ok(triple)
     }
 
+    /// Returns the Clang `--target=<triple>` value corresponding to this compilation unit.
+    ///
+    /// Rust uses `aarch64-apple-ios-sim` for arm64 iOS Simulator builds, whereas Clang expects
+    /// `arm64-apple-ios-simulator` (and `x86_64-apple-ios-simulator` for x86_64 simulator).
+    /// Environment variable keys (`CFLAGS_<triple>`, `BINDGEN_EXTRA_CLANG_ARGS_<triple>`) must
+    /// continue using [`Self::rust_target_triple`].
+    pub fn clang_target_triple(self) -> Result<&'static str> {
+        match (self.platform, self.arch, self.apple_env) {
+            (TargetPlatform::Ios, TargetArch::Arm64, Some(AppleTargetEnv::Simulator)) => {
+                Ok("arm64-apple-ios-simulator")
+            }
+            (TargetPlatform::Ios, TargetArch::X64, Some(AppleTargetEnv::Simulator)) => {
+                Ok("x86_64-apple-ios-simulator")
+            }
+            _ => self.rust_target_triple(),
+        }
+    }
+
     pub fn targets_current_host(self) -> Result<bool> {
         let match_os = self.target_platform() == TargetPlatform::detect_host()?;
         let match_cpu = self.target_arch() == TargetArch::detect_host()?;

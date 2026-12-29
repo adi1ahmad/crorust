@@ -194,6 +194,25 @@ impl CpioExtractor {
                 break;
             }
 
+            let file_type = meta.mode & 0o170000;
+            // Pre-validate raw entry structure before skipping documentation or Windows-illegal
+            // filenames (such as Perl manpages like `B::Xref.3pm`), because cross-host
+            // `crorust-path-policy` intentionally rejects any `[A-Za-z]:` segment prefix.
+            let prevalidated = Self::prevalidate_raw_cpio_path(&raw_name)?;
+            if !prevalidated.is_empty()
+                && (Self::is_skippable_sdk_entry(&prevalidated)
+                    || (cfg!(windows) && Self::has_invalid_windows_filename_chars(&prevalidated)))
+            {
+                Self::skip_entry_payload(
+                    &mut reader,
+                    meta.filesize,
+                    file_type,
+                    meta.pad_data,
+                    &mut tracker,
+                )?;
+                continue;
+            }
+
             let sanitized = crorust_path_policy::sanitize_relative_path(Path::new(&raw_name))
                 .map_err(|e| {
                     anyhow::Error::new(PkgSecurityError(format!(
@@ -214,22 +233,6 @@ impl CpioExtractor {
 
             let clean_unix = sanitized.to_string_lossy().replace('\\', "/");
             let clean = clean_unix.as_str();
-            let file_type = meta.mode & 0o170000;
-
-            // Prune unneeded documentation / manual pages that are never used by compilers or linkers
-            // and skip entries with Windows-illegal filename characters (such as Perl manpages with `::`).
-            if Self::is_skippable_sdk_entry(clean)
-                || (cfg!(windows) && Self::has_invalid_windows_filename_chars(clean))
-            {
-                Self::skip_entry_payload(
-                    &mut reader,
-                    meta.filesize,
-                    file_type,
-                    meta.pad_data,
-                    &mut tracker,
-                )?;
-                continue;
-            }
 
             let target_path = canonical_dest.join(&sanitized);
 
@@ -441,6 +444,41 @@ impl CpioExtractor {
         #[cfg(not(unix))]
         let _ = mode;
         Ok(())
+    }
+
+    /// Rejects structurally unsafe raw CPIO entry paths (NUL bytes, backslashes, `..` traversal,
+    /// and leading Windows drive prefixes such as `C:`) before checking skip rules, without
+    /// rejecting POSIX filenames like Perl manpages (`B::Xref.3pm`) inside nested directories.
+    fn prevalidate_raw_cpio_path(raw_name: &str) -> Result<String> {
+        if raw_name.contains('\0') || raw_name.contains('\\') {
+            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                "Unsafe CPIO entry path `{raw_name}`: contains NUL byte or backslash"
+            ))));
+        }
+
+        let mut segments = Vec::new();
+        for seg in raw_name.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                    "Unsafe CPIO entry path `{raw_name}`: parent directory traversal ('..') is prohibited"
+                ))));
+            }
+            segments.push(seg);
+        }
+
+        if let Some(first) = segments.first() {
+            let b = first.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                    "Unsafe CPIO entry path `{raw_name}`: Windows drive prefix is prohibited"
+                ))));
+            }
+        }
+
+        Ok(segments.join("/"))
     }
 
     /// Check if path belongs to SDK documentation or manual pages that are not needed for compiling or linking.
@@ -751,5 +789,106 @@ mod tests {
         assert_eq!(std::fs::read(tmp.path().join("a.txt"))?, b"hello hardlink");
         assert_eq!(std::fs::read(tmp.path().join("b.txt"))?, b"hello hardlink");
         Ok(())
+    }
+
+    #[test]
+    fn test_skips_perl_manpage_with_double_colon_and_charges_tracker() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let manpage_path = "./Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk/usr/share/man/man3/B::Xref.3pm";
+        let manpage_bytes = b"x".repeat(1024);
+
+        let mut cpio = Vec::new();
+        push_newc_entry(&mut cpio, 1, 0o100644, 1, manpage_path, &manpage_bytes);
+        push_newc_entry(&mut cpio, 2, 0o100644, 1, "usr/include/ok.h", b"// ok\n");
+        push_newc_entry(&mut cpio, 0, 0, 1, "TRAILER!!!", b"");
+
+        CpioExtractor::extract_with_limits_for_test(
+            std::io::Cursor::new(&cpio),
+            tmp.path(),
+            crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
+            false,
+        )?;
+        assert_eq!(
+            std::fs::read(tmp.path().join("usr/include/ok.h"))?,
+            b"// ok\n"
+        );
+        assert!(
+            !tmp.path()
+                .join("Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk/usr/share/man/man3/B::Xref.3pm")
+                .exists(),
+            "skipped manpage must not be extracted"
+        );
+
+        let tight_tmp = tempfile::tempdir()?;
+        let mut tight_limits = crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE;
+        tight_limits.max_total_bytes = 512;
+        let err = CpioExtractor::extract_with_limits_for_test(
+            std::io::Cursor::new(&cpio),
+            tight_tmp.path(),
+            tight_limits,
+            false,
+        )
+        .expect_err("skipped payload must still be charged against ExtractionLimitTracker");
+        assert!(
+            err.downcast_ref::<PkgSecurityError>().is_some(),
+            "expected PkgSecurityError, got: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_rejects_traversal_and_unsafe_chars_in_skippable_manpage_path() {
+        let cases = [
+            "./../Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk/usr/share/man/man3/B::Xref.3pm",
+            "./Library/usr/share/man/man3/B::Xref\0.3pm",
+            r".\Library\usr\share\man\man3\B::Xref.3pm",
+        ];
+
+        for bad_path in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cpio = Vec::new();
+            push_newc_entry(&mut cpio, 1, 0o100644, 1, bad_path, b"payload");
+            push_newc_entry(&mut cpio, 0, 0, 1, "TRAILER!!!", b"");
+
+            let err = CpioExtractor::extract_with_limits_for_test(
+                std::io::Cursor::new(cpio),
+                tmp.path(),
+                crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                err.downcast_ref::<PkgSecurityError>().is_some(),
+                "expected PkgSecurityError for `{bad_path}`, got: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rejects_windows_drive_prefix_even_under_man_or_normal_paths() {
+        let cases = [
+            "C:/Windows/System32/cmd.exe",
+            "C:evil.txt",
+            "C:/usr/share/man/man3/B::Xref.3pm",
+        ];
+
+        for bad_path in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cpio = Vec::new();
+            push_newc_entry(&mut cpio, 1, 0o100644, 1, bad_path, b"payload");
+            push_newc_entry(&mut cpio, 0, 0, 1, "TRAILER!!!", b"");
+
+            let err = CpioExtractor::extract_with_limits_for_test(
+                std::io::Cursor::new(cpio),
+                tmp.path(),
+                crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                err.downcast_ref::<PkgSecurityError>().is_some(),
+                "expected PkgSecurityError for `{bad_path}`, got: {err:#}"
+            );
+        }
     }
 }

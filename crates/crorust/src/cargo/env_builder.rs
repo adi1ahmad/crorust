@@ -13,6 +13,7 @@ pub struct CargoCompilationEnvironment {
     pub(super) c_compiler_flags: String,
     pub(super) cxx_compiler_flags: String,
     pub(super) msvc_cl_flags: String,
+    pub(super) msvc_include_dirs: Vec<String>,
     pub(super) bindgen_extra_flags: String,
     pub(super) rust_compiler_flags: Vec<String>,
     pub(super) shim_dir: PathBuf,
@@ -84,6 +85,7 @@ impl CargoCompilationEnvironment {
             c_compiler_flags: String::new(),
             cxx_compiler_flags: String::new(),
             msvc_cl_flags: String::new(),
+            msvc_include_dirs: Vec::new(),
             bindgen_extra_flags: String::new(),
             rust_compiler_flags: Vec::new(),
             shim_dir: tool_resolver::default_shim_dir(),
@@ -334,6 +336,15 @@ impl CargoCompilationEnvironment {
         self.msvc_cl_flags.push(' ');
     }
 
+    /// Registers a system include directory to export via the semicolon-separated `INCLUDE`
+    /// environment variable, which both `clang-cl` and GNU-driver `clang --target=*-pc-windows-msvc`
+    /// honor (while host Linux/macOS GNU-driver invocations ignore it).
+    pub fn append_msvc_include_dir(&mut self, dir: &str) {
+        if !self.msvc_include_dirs.iter().any(|existing| existing == dir) {
+            self.msvc_include_dirs.push(dir.to_string());
+        }
+    }
+
     /// Appends a GNU-driver flag for `bindgen` (`BINDGEN_EXTRA_CLANG_ARGS`).
     pub fn append_bindgen_clang_flag(&mut self, compiler_flag: &str) {
         let quoted = quote_c_flag_if_needed(compiler_flag);
@@ -419,6 +430,22 @@ impl CargoCompilationEnvironment {
         self.execution_command.env(key, combined);
     }
 
+    /// Exports a semicolon-separated path list (e.g. MSVC `INCLUDE`), prepending `dirs` ahead of
+    /// any pre-existing value so staged SDK headers take precedence.
+    fn append_and_export_semicolon_env_if_non_empty(&mut self, key: &str, dirs: &[String]) {
+        if dirs.is_empty() {
+            return;
+        }
+        let joined = dirs.join(";");
+        let combined = match self.resolve_existing_env(key) {
+            Some(existing) if !existing.trim().is_empty() => {
+                format!("{joined};{}", existing.trim_end_matches(';'))
+            }
+            _ => joined,
+        };
+        self.execution_command.env(key, combined);
+    }
+
     /// Materializes Cargo `[env]`, PATH, `CARGO_ENCODED_RUSTFLAGS`, `CFLAGS`/`CXXFLAGS`, `CL`,
     /// and `BINDGEN_EXTRA_CLANG_ARGS` onto the underlying Cargo `Command` before execution.
     pub fn finalize_environment(&mut self) -> Result<()> {
@@ -470,6 +497,9 @@ impl CargoCompilationEnvironment {
 
         let cl_val = self.msvc_cl_flags.clone();
         self.append_and_export_env_if_non_empty("CL", &cl_val);
+
+        let include_dirs = self.msvc_include_dirs.clone();
+        self.append_and_export_semicolon_env_if_non_empty("INCLUDE", &include_dirs);
         Ok(())
     }
 
