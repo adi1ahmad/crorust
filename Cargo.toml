@@ -51,7 +51,7 @@ byteorder = "1.4.3"
 cargo_metadata = "0.18"
 clap = { version = "4.0", features = ["derive"] }
 clap_complete = "4.0"
-console = "0.15"
+console = "0.16"
 dirs = "7.0"
 dunce = "1.0"
 fd-lock = "4.0"
