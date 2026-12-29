@@ -90,7 +90,7 @@ tracing = "0.1"
 tracing-log = "0.2.0"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt"] }
 unicode-normalization = "0.1"
-walkdir = "2"
+walkdir = "3"
 which = "8.0"
 xz2 = "0.1.7"
 zeroize = { version = "1.9.2", features = ["serde"] }
