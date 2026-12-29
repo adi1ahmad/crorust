@@ -18,7 +18,9 @@ static SHARED_S3_HTTP_CLIENT: OnceLock<std::result::Result<Client, String>> = On
 /// between concurrent builds.
 #[derive(Clone)]
 pub struct BuildServices {
+    /// Shared toolchain manager for provisioning SDKs and external build tools.
     pub toolchain: Arc<ToolchainManager>,
+    /// Hardened shared HTTP client used for downloads, metadata fetches, and TSA requests.
     pub http: Client,
 }
 

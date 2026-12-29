@@ -20,9 +20,9 @@ flowchart TB
     end
 
     subgraph Encoders["Format Encoders (Pure Rust)"]
-        AXML["axml_encoder.rs<br/><i>Two-namespace AXML & ProtoXML</i>"]
+        AXML["axml_encoder.rs & aab/proto/xml_proto.rs<br/><i>Two-namespace AXML & ProtoXML</i>"]
         ARSC["table_compiler.rs<br/><i>AAR values.xml, .9.png npTc & qualifiers</i>"]
-        Align["boundary_align.rs<br/><i>Calculates 4KB / 16KB page offsets</i>"]
+        Align["boundary_align.rs<br/><i>Verifies 4KB / 16KB page offsets</i>"]
         Merge["merger.rs<br/><i>Merges library manifests</i>"]
     end
 
@@ -83,7 +83,7 @@ The Android dynamic linker loads uncompressed native libraries (`.so`) directly 
 - **4096 bytes (4KB)**: ARMv7 and legacy 64-bit Android kernels.
 - **16384 bytes (16KB)**: Android 15+ kernels with 16KB page support. Aligning to 16KB satisfies both 4KB and 16KB page configurations.
 
-`crorust_common::AlignedArchiveSink` calculates the local file header length:
+`crorust_common::BoundaryZipArchive` (wrapping `AlignedArchiveSink`) calculates the local file header length:
 $$\text{Local Header Size} = 30 + \text{Length of Filename} + \text{Length of Extra Field}$$
 It configures `SimpleFileOptions::with_alignment(align)` to pad the ZIP local header extra field so uncompressed `.so` payloads start on exact page boundaries for zero-copy memory mapping.
 
@@ -116,7 +116,7 @@ Schemes v2 (`0x7109871a`), v3 (`0xf05368c0`), and v3.1 (`0x1b93ad61`, `POR_ATTR_
 ```
 
 ### Merkle Tree Hashing with Rayon
-To minimize signing latency on multi-gigabyte games or media applications, `crorust-android` splits Section 1, Section 3, and Section 4 into 1MB chunks. Parallel Rayon worker threads compute SHA-256 digests of each chunk concurrently. The leaf hashes are concatenated and hashed into a final root digest, which is signed by the developer's private key.
+To minimize signing latency on multi-gigabyte games or media applications, `crorust-android` splits Section 1, Section 3, and Section 4 into 1MB chunks. Parallel Rayon worker threads compute SHA-256 or SHA-512 digests of each chunk concurrently (per algorithm ID in `package/authenticity/merkle.rs`). The leaf hashes are concatenated and hashed into a final root digest, which is signed by the developer's private key.
 
 ---
 

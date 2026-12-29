@@ -63,7 +63,7 @@ pub use lockfile::{
 
 pub use interval::{
     parse_version_constraint, IntervalBoundEndpoint, IntervalLexer, IntervalParser, IntervalToken,
-    VersionConstraint,
+    VersionConstraint, VersionRange,
 };
 
 pub use model::{
@@ -78,8 +78,6 @@ pub use registry::{
     RepositoryClient, RepositoryHttpCredentials, ResolutionOutput, ResolvedArtifact, GOOGLE_MAVEN,
     GRADLE_PLUGIN_PORTAL, MAVEN_CENTRAL,
 };
-
-pub use solver::format_resolution_conflict;
 
 #[cfg(test)]
 mod tests {

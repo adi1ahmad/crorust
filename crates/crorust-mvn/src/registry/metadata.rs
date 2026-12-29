@@ -10,6 +10,16 @@ pub struct MavenMetadataDocument {
     pub versioning: ReleaseTimeline,
 }
 
+/// Returns `true` if `token` is a safe single-segment Maven filename token
+/// (ASCII alphanumeric, `.`, `_`, `-`, non-empty, and free of `..`).
+pub(crate) fn is_safe_maven_filename_token(token: &str) -> bool {
+    !token.is_empty()
+        && !token.contains("..")
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 impl MavenMetadataDocument {
     #[inline]
     pub fn latest(&self) -> &str {
@@ -51,7 +61,11 @@ impl MavenMetadataDocument {
                     && entry_cls == classifier
                     && !e.value.trim().is_empty()
             }) {
-                return Some(entry.value.trim().to_string());
+                let val = entry.value.trim();
+                if !is_safe_maven_filename_token(val) {
+                    return None;
+                }
+                return Some(val.to_string());
             }
         }
         if let Some(ref snap) = self.versioning.snapshot {
@@ -63,9 +77,15 @@ impl MavenMetadataDocument {
                 let ts = ts.trim();
                 let bn = bn.trim();
                 if !ts.is_empty() && !bn.is_empty() {
+                    if !is_safe_maven_filename_token(ts) || !is_safe_maven_filename_token(bn) {
+                        return None;
+                    }
                     let stem = base_snapshot_version
                         .strip_suffix("-SNAPSHOT")
                         .unwrap_or(base_snapshot_version);
+                    if !is_safe_maven_filename_token(stem) {
+                        return None;
+                    }
                     return Some(format!("{stem}-{ts}-{bn}"));
                 }
             }

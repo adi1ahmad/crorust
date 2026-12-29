@@ -48,8 +48,8 @@ Optional Markdown table to restore on dev.to:
 
 | Starter | Framework & Version | Renderer | Rust Channel | Template License | Best Fit |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `--template bevy` | Bevy `0.20` | `wgpu` (`GameActivity` on Android) | `stable` (`1.90+`) | `MIT-0` | 2D/3D games, scenes, interactive simulations |
-| `--template minimal` *(default)* | `egui` / `eframe` `0.36.2` | `wgpu` | `stable` (`1.90+`) | `MIT-0` | Fast utilities, editors, shader tools, dashboards |
+| `--template bevy` | Bevy `0.20` | `wgpu` (`GameActivity` on Android) | `stable` (`1.92+`) | `MIT-0` | 2D/3D games, scenes, interactive simulations |
+| `--template minimal` *(default)* | `egui` / `eframe` `0.36.2` | `wgpu` | `stable` (`1.92+`) | `MIT-0` | Fast utilities, editors, shader tools, dashboards |
 
 ---
 

@@ -136,6 +136,10 @@ pub trait ManifestDomVisitor {
         tag: &str,
         has_children: bool,
     ) -> std::result::Result<(), Self::Error>;
+
+    fn max_depth_exceeded(&mut self, _max_depth: usize) -> std::result::Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 pub struct NetworkSecurityConfig;
@@ -355,6 +359,10 @@ impl XmlWriterVisitor {
 
 impl ManifestDomVisitor for XmlWriterVisitor {
     type Error = anyhow::Error;
+
+    fn max_depth_exceeded(&mut self, max_depth: usize) -> Result<()> {
+        anyhow::bail!("Manifest XML nesting depth exceeds maximum ({max_depth})")
+    }
 
     fn start_element(
         &mut self,
@@ -975,7 +983,7 @@ fn visit_raw_xml_node<V: ManifestDomVisitor>(
     node: &RawXmlNode,
     visitor: &mut V,
 ) -> std::result::Result<(), V::Error> {
-    visit_raw_xml_node_with_ns(ns_uri, &[], node, visitor)
+    visit_raw_xml_node_with_ns(ns_uri, &[], node, visitor, 0)
 }
 
 fn visit_raw_xml_node_with_ns<V: ManifestDomVisitor>(
@@ -983,7 +991,11 @@ fn visit_raw_xml_node_with_ns<V: ManifestDomVisitor>(
     inherited_ns: &[(String, String)],
     node: &RawXmlNode,
     visitor: &mut V,
+    depth: usize,
 ) -> std::result::Result<(), V::Error> {
+    if depth > super::axml_encoder::MAX_XML_ELEMENT_DEPTH {
+        return visitor.max_depth_exceeded(super::axml_encoder::MAX_XML_ELEMENT_DEPTH);
+    }
     let mut scoped_ns: Vec<(String, String)> =
         Vec::with_capacity(inherited_ns.len() + node.namespaces.len());
     scoped_ns.extend_from_slice(inherited_ns);
@@ -1001,7 +1013,7 @@ fn visit_raw_xml_node_with_ns<V: ManifestDomVisitor>(
     let has_children = !node.children.is_empty();
     visitor.start_element(&node.tag, &ns_refs, &attrs, has_children)?;
     for child in &node.children {
-        visit_raw_xml_node_with_ns(ns_uri, &scoped_ns, child, visitor)?;
+        visit_raw_xml_node_with_ns(ns_uri, &scoped_ns, child, visitor, depth + 1)?;
     }
     visitor.end_element(&node.tag, has_children)
 }

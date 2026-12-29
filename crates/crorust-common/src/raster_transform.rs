@@ -83,12 +83,44 @@ impl RasterResizer {
             );
         }
 
-        let raw_bytes = std::fs::read(path).with_context(|| {
+        const MAX_ICON_SOURCE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+
+        let file = std::fs::File::open(path).with_context(|| {
+            format!(
+                "RasterResizer failed opening source asset `{}`",
+                path.display()
+            )
+        })?;
+        let meta = file.metadata().with_context(|| {
+            format!(
+                "RasterResizer failed inspecting source asset `{}`",
+                path.display()
+            )
+        })?;
+        anyhow::ensure!(
+            meta.len() <= MAX_ICON_SOURCE_BYTES,
+            "Image `{}` ({} bytes) exceeds maximum allowed size ({} bytes)",
+            path.display(),
+            meta.len(),
+            MAX_ICON_SOURCE_BYTES
+        );
+        let mut raw_bytes = Vec::with_capacity(meta.len().min(MAX_ICON_SOURCE_BYTES) as usize);
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(file, MAX_ICON_SOURCE_BYTES + 1),
+            &mut raw_bytes,
+        )
+        .with_context(|| {
             format!(
                 "RasterResizer failed reading source asset `{}`",
                 path.display()
             )
         })?;
+        anyhow::ensure!(
+            (raw_bytes.len() as u64) <= MAX_ICON_SOURCE_BYTES,
+            "Image `{}` grew past {} bytes while reading",
+            path.display(),
+            MAX_ICON_SOURCE_BYTES
+        );
         let source_hash = hex::encode(Sha256::digest(&raw_bytes));
 
         Ok(Self {
@@ -171,7 +203,7 @@ impl RasterResizer {
         )
     }
 
-    pub fn encode_optimized_png(&mut self) {
+    pub fn optimize(&mut self) {
         if !self.optimized {
             self.optimized = true;
             if let Some(img) = self.decoded_cache.get_mut() {
@@ -197,11 +229,7 @@ impl RasterResizer {
         Some(base.join(&self.source_hash).join(artifact_name))
     }
 
-    pub fn generate_resampled_variant<W: Write + Seek>(
-        &self,
-        writer: &mut W,
-        spec: TransformConstraint,
-    ) -> Result<()> {
+    pub fn write<W: Write + Seek>(&self, writer: &mut W, spec: TransformConstraint) -> Result<()> {
         if let Some(cached_target) = self.resolve_cache_artifact_path(spec) {
             if cached_target.is_file() {
                 if let Ok(bytes) = std::fs::read(&cached_target) {
@@ -270,23 +298,11 @@ impl RasterResizer {
         })
     }
 
-    pub fn render_to_buffer(&self, spec: TransformConstraint) -> Result<Vec<u8>> {
+    pub fn try_to_vec(&self, spec: TransformConstraint) -> Result<Vec<u8>> {
         let mut output = Vec::new();
         let mut cursor = Cursor::new(&mut output);
-        self.generate_resampled_variant(&mut cursor, spec)?;
+        self.write(&mut cursor, spec)?;
         Ok(output)
-    }
-
-    pub fn optimize(&mut self) {
-        self.encode_optimized_png();
-    }
-
-    pub fn write<W: Write + Seek>(&self, w: &mut W, opts: TransformConstraint) -> Result<()> {
-        self.generate_resampled_variant(w, opts)
-    }
-
-    pub fn try_to_vec(&self, opts: TransformConstraint) -> Result<Vec<u8>> {
-        self.render_to_buffer(opts)
     }
 
     /// Renders multiple icon constraints in parallel across Rayon worker threads.
@@ -299,11 +315,26 @@ impl RasterResizer {
         constraints
             .par_iter()
             .map(|&spec| {
-                let bytes = self.render_to_buffer(spec)?;
+                let bytes = self.try_to_vec(spec)?;
                 Ok((spec, bytes))
             })
             .collect()
     }
+}
+
+/// Encodes a transparent `width x height` RGBA PNG into memory.
+pub fn synthesize_transparent_png(width: u32, height: u32) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        width > 0 && height > 0,
+        "synthesize_transparent_png dimensions must be non-zero (received {width}x{height})"
+    );
+    let img = RgbaImage::new(width, height);
+    let mut out = Vec::new();
+    let mut cursor = Cursor::new(&mut out);
+    DynamicImage::ImageRgba8(img)
+        .write_to(&mut cursor, ImageFormat::Png)
+        .with_context(|| format!("Failed encoding {width}x{height} transparent PNG"))?;
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -326,22 +357,22 @@ impl ResampleConfigurationBuilder {
         }
     }
 
-    pub fn with_scale_factor(mut self, factor: f32) -> Self {
+    pub fn scale(mut self, factor: f32) -> Self {
         self.scaling_ratio = factor;
         self
     }
 
-    pub fn with_inset_padding(mut self, fraction: f32) -> Self {
+    pub fn padding(mut self, fraction: f32) -> Self {
         self.inset_fraction = fraction;
         self
     }
 
-    pub fn with_sampling_filter(mut self, filter: FilterType) -> Self {
+    pub fn filter(mut self, filter: FilterType) -> Self {
         self.sampling_filter = filter;
         self
     }
 
-    pub fn construct_constraint(self) -> TransformConstraint {
+    pub fn build(self) -> TransformConstraint {
         let outer_w = (self.base_width as f32 * self.scaling_ratio).round() as u32;
         let outer_h = (self.base_height as f32 * self.scaling_ratio).round() as u32;
         let square_dim = outer_w.min(outer_h);
@@ -355,22 +386,6 @@ impl ResampleConfigurationBuilder {
             filter: self.sampling_filter,
         }
     }
-
-    pub fn padding(self, fraction: f32) -> Self {
-        self.with_inset_padding(fraction)
-    }
-
-    pub fn scale(self, factor: f32) -> Self {
-        self.with_scale_factor(factor)
-    }
-
-    pub fn filter(self, filter: FilterType) -> Self {
-        self.with_sampling_filter(filter)
-    }
-
-    pub fn build(self) -> TransformConstraint {
-        self.construct_constraint()
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -382,17 +397,13 @@ pub struct TransformConstraint {
 }
 
 impl TransformConstraint {
-    pub fn square(dimension: u32) -> Self {
+    pub fn new(size: u32) -> Self {
         Self {
-            target_width: dimension,
-            target_height: dimension,
-            scaled_size: dimension,
+            target_width: size,
+            target_height: size,
+            scaled_size: size,
             filter: FilterType::Lanczos3,
         }
-    }
-
-    pub fn new(size: u32) -> Self {
-        Self::square(size)
     }
 
     pub fn with_filter(mut self, filter: FilterType) -> Self {
@@ -435,10 +446,10 @@ mod tests {
                 .with_cache_dir(&cache_dir),
         );
         let specs = vec![
-            TransformConstraint::square(48),
-            TransformConstraint::square(72),
-            TransformConstraint::square(96),
-            TransformConstraint::square(144),
+            TransformConstraint::new(48),
+            TransformConstraint::new(72),
+            TransformConstraint::new(96),
+            TransformConstraint::new(144),
         ];
 
         let handles: Vec<_> = (0..4)
@@ -480,7 +491,7 @@ mod tests {
             scaled_size: 32,
             filter: FilterType::Lanczos3,
         };
-        assert!(resizer.render_to_buffer(zero_spec).is_err());
+        assert!(resizer.try_to_vec(zero_spec).is_err());
         Ok(())
     }
 }

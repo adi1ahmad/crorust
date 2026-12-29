@@ -79,7 +79,7 @@ Spacing cadence: **1–2 weeks between waves** (`Wave 1 → Wave 2 → Wave 3 �
 >
 > Getting a Bevy project running on desktop is quick, but wiring up Android `cdylib` (`#[bevy_main]` + `GameActivity`), NDK linkers, Gradle, iOS bundles, and WebGL2 WASM takes a surprising amount of boilerplate.
 >
-> I put together a `MIT-0` (zero attribution) 6-platform Bevy `0.20` starter template on stable Rust (`1.90+`) wired to `crorust`'s standalone packaging pipeline:
+> I put together a `MIT-0` (zero attribution) 6-platform Bevy `0.20` starter template on stable Rust (`1.92+`) wired to `crorust`'s standalone packaging pipeline:
 >
 > ```sh
 > cargo install crorust

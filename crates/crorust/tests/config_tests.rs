@@ -224,6 +224,7 @@ min_sdk = 21
     assert_eq!(config.windows().sdk_version(), "10.0.22621.0");
     assert!(!config.toolchain().offline());
     assert_eq!(config.toolchain().mirror_url, None);
+    assert!(!config.toolchain().allow_mirror_fallback());
 }
 
 #[test]

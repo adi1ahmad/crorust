@@ -108,13 +108,11 @@ fn create_msix() -> anyhow::Result<()> {
 
     // For large assets, pass `WindowsPackageOptions::streaming_files` to stream directly
     // from disk in 64 KiB chunks without loading payloads into memory:
-    let _opts = crorust_windows::WindowsPackageOptions {
-        streaming_files: &[(
-            Path::new("assets/large.pak"),
-            "assets/large.pak".to_string(),
-        )],
-        ..Default::default()
-    };
+    let mut _opts = crorust_windows::WindowsPackageOptions::default();
+    _opts.streaming_files = &[(
+        Path::new("assets/large.pak"),
+        "assets/large.pak".to_string(),
+    )];
     Ok(())
 }
 ```

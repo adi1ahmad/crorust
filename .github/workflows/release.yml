@@ -66,11 +66,16 @@ jobs:
           fi
           echo "OK: Tag ${TAG_NAME} matches Cargo.toml (${WS_VER})"
 
-      - name: Verify AppImage runtimes & docs sync
+      - name: Verify AppImage runtimes, template archive, docs, skills & invariants
         run: |
           set -euo pipefail
           bash scripts/verify-appimage-runtimes.sh
           bash scripts/verify-docs-sync.sh
+          bash scripts/verify-template-archive.sh
+          python3 scripts/verify-doc-links.py
+          python3 scripts/verify-agent-skills.py
+          python3 scripts/verify-workspace-invariants.py
+          python3 scripts/verify-seo.py
 
       - name: Discover non-minimal templates for release packaging
         id: discover_templates

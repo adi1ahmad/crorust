@@ -19,14 +19,39 @@ mod signals {
     static CHILD_PID: AtomicI32 = AtomicI32::new(0);
     static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "emscripten"))]
     unsafe fn errno_ptr() -> *mut libc::c_int {
         libc::__errno_location()
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
     unsafe fn errno_ptr() -> *mut libc::c_int {
         libc::__error()
+    }
+
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        libc::__errno()
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "emscripten",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        std::ptr::null_mut()
     }
 
     pub fn set_child_pid(pid: u32) {
@@ -58,7 +83,8 @@ mod signals {
     }
 
     extern "C" fn forward_signal(sig: libc::c_int) {
-        let saved_errno = unsafe { *errno_ptr() };
+        let ep = unsafe { errno_ptr() };
+        let saved_errno = if !ep.is_null() { unsafe { *ep } } else { 0 };
         RECEIVED_SIGNAL.store(sig, Ordering::SeqCst);
         let pid = CHILD_PID.load(Ordering::SeqCst);
         if pid > 0 {
@@ -66,9 +92,56 @@ mod signals {
                 libc::kill(pid, sig);
             }
         }
-        unsafe {
-            *errno_ptr() = saved_errno;
+        if !ep.is_null() {
+            unsafe {
+                *ep = saved_errno;
+            }
         }
+    }
+
+    /// Waits for `child` to exit while keeping `SIGINT`/`SIGTERM`/`SIGHUP` unblocked so signals
+    /// are forwarded immediately, then blocks those signals around `clear_child_pid()` + reaping
+    /// so a late signal can never be sent to a recycled PID.
+    pub fn wait_and_clear_child(
+        child: &mut std::process::Child,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(not(target_os = "openbsd"))]
+        {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            loop {
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        child.id() as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
+        }
+
+        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut old_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut mask);
+            libc::sigaddset(&mut mask, libc::SIGINT);
+            libc::sigaddset(&mut mask, libc::SIGTERM);
+            libc::sigaddset(&mut mask, libc::SIGHUP);
+            libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut old_mask);
+        }
+        clear_child_pid();
+        let status = child.wait();
+        unsafe {
+            libc::sigprocmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+        }
+        status
     }
 
     pub fn install_handlers() {
@@ -234,7 +307,11 @@ fn run() -> Result<ExitStatus, Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = fs::symlink_metadata(&apprun_path) {
             if !meta.file_type().is_symlink() {
-                let _ = fs::set_permissions(&apprun_path, fs::Permissions::from_mode(0o755));
+                match fs::set_permissions(&apprun_path, fs::Permissions::from_mode(0o755)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
     }
@@ -276,10 +353,10 @@ fn run() -> Result<ExitStatus, Box<dyn std::error::Error>> {
         }
     }
 
-    let status = child.wait()?;
-
     #[cfg(unix)]
-    signals::clear_child_pid();
+    let status = signals::wait_and_clear_child(&mut child)?;
+    #[cfg(not(unix))]
+    let status = child.wait()?;
 
     Ok(status)
 }
@@ -405,7 +482,11 @@ fn write_extracted_file_with_limit<R: Read>(
         use std::os::unix::fs::PermissionsExt;
         // Strip SUID/SGID/sticky bits (0o7000) via fchmod on the open FD to prevent
         // privilege escalation and path-based TOCTOU races in /tmp/.mount_*.
-        let _ = out_file.set_permissions(fs::Permissions::from_mode(permissions & 0o0777));
+        match out_file.set_permissions(fs::Permissions::from_mode(permissions & 0o0777)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     #[cfg(not(unix))]
     {
@@ -595,7 +676,11 @@ fn extract_squashfs(
         let mut sorted_dirs: Vec<(PathBuf, u32)> = deferred_dir_perms.into_iter().collect();
         sorted_dirs.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
         for (dir_path, mode) in sorted_dirs {
-            let _ = fs::set_permissions(&dir_path, fs::Permissions::from_mode(mode & 0o0777));
+            match fs::set_permissions(&dir_path, fs::Permissions::from_mode(mode & 0o0777)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 
@@ -624,7 +709,13 @@ fn materialize_and_validate_symlinks(
     let mut virtual_links = std::collections::HashMap::with_capacity(pending_symlinks.len());
     for (link_path, target) in pending_symlinks {
         let key = crorust_path_policy::normalize_for_containment(link_path).into_owned();
-        virtual_links.insert(key, target.clone());
+        if virtual_links.insert(key, target.clone()).is_some() {
+            return Err(format!(
+                "Security violation: Duplicate symlink entry in SquashFS image at `{}`",
+                link_path.display()
+            )
+            .into());
+        }
     }
 
     // Pre-validate every symlink against the full virtual link graph before mutating the filesystem.
@@ -1188,6 +1279,27 @@ mod tests {
         assert!(
             sentinel.exists(),
             "pre-existing sentinel file must not be deleted when pre-validation fails"
+        );
+    }
+
+    #[test]
+    fn test_materialize_symlinks_rejects_duplicate_entries() {
+        let dir = create_exclusive_mount_dir().expect("temp dir");
+        let _guard = TempMountGuard(dir.clone());
+        let root = fs::canonicalize(&dir).expect("canonical root");
+        fs::write(root.join("a.txt"), b"a").expect("write a");
+        fs::write(root.join("b.txt"), b"b").expect("write b");
+
+        let dup = root.join("link");
+        let pending = vec![
+            (dup.clone(), PathBuf::from("a.txt")),
+            (dup.clone(), PathBuf::from("b.txt")),
+        ];
+        let err = materialize_and_validate_symlinks(&root, &pending)
+            .expect_err("duplicate symlink entries must be rejected");
+        assert!(
+            err.to_string().contains("Duplicate symlink"),
+            "unexpected error: {err}"
         );
     }
 }

@@ -316,10 +316,6 @@ pub struct AlignedArchiveSink<W: Write + Seek> {
 }
 
 impl AlignedArchiveSink<File> {
-    pub fn create_target(destination: &Path) -> Result<Self> {
-        Self::new_path(destination)
-    }
-
     pub fn new_path(destination: &Path) -> Result<Self> {
         let handle = File::create(destination).with_context(|| {
             format!(
@@ -932,7 +928,15 @@ fn materialize_deferred_symlinks_inner(
             link_path.clone()
         };
         let normalized_key = crorust_path_policy::normalize_for_containment(&key).into_owned();
-        virtual_links.insert(normalized_key, target.clone());
+        if virtual_links
+            .insert(normalized_key, target.clone())
+            .is_some()
+        {
+            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                "Duplicate symlink entry `{}` in {label}",
+                link_path.display()
+            ))));
+        }
     }
 
     // Pre-validate every deferred symlink before unlinking or modifying any file on disk.
@@ -949,15 +953,33 @@ fn materialize_deferred_symlinks_inner(
     let mut unresolved: Vec<(PathBuf, PathBuf)> = Vec::new();
 
     for (target_path, link_path) in pending_symlinks {
-        if let Ok(existing_meta) = std::fs::symlink_metadata(link_path) {
-            if existing_meta.file_type().is_dir() {
-                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                    "archive symlink '{}' conflicts with an already-extracted directory",
-                    link_path.display()
-                ))));
+        match std::fs::symlink_metadata(link_path) {
+            Ok(existing_meta) => {
+                if existing_meta.file_type().is_dir() {
+                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                        "archive symlink '{}' conflicts with an already-extracted directory",
+                        link_path.display()
+                    ))));
+                }
+                if let Err(err) = std::fs::remove_file(link_path) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        std::fs::remove_dir(link_path).with_context(|| {
+                            format!(
+                                "Failed removing existing file `{}` before creating symlink ({err})",
+                                link_path.display()
+                            )
+                        })?;
+                    }
+                }
             }
-            if std::fs::remove_file(link_path).is_err() {
-                let _ = std::fs::remove_dir(link_path);
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed inspecting existing path `{}` before creating symlink",
+                        link_path.display()
+                    )
+                });
             }
         }
 
@@ -1063,20 +1085,42 @@ fn materialize_deferred_symlinks_inner(
                     ))));
                 }
                 let remaining = tracker.remaining_total_bytes(label)?;
-                let copy_bytes = measure_copy_bytes_within_budget(canonical_root, &src, remaining)?;
+                let _copy_bytes =
+                    measure_copy_bytes_within_budget(canonical_root, &src, remaining)?;
                 if src.is_dir() {
-                    crate::symlink::copy_dir_all(&src, &link_path)?;
+                    copy_dir_all_with_budget(canonical_root, &src, &link_path, tracker, label)?;
                 } else {
-                    std::fs::copy(&src, &link_path).with_context(|| {
-                        format!(
-                            "Failed copying symlink target `{}` to `{}`",
-                            src.display(),
-                            link_path.display()
-                        )
-                    })?;
+                    let meta = std::fs::symlink_metadata(&src)
+                        .with_context(|| format!("Failed to stat `{}`", src.display()))?;
+                    let remaining_now = tracker.remaining_total_bytes(label)?;
+                    anyhow::ensure!(
+                        meta.len() <= remaining_now,
+                        ArchiveSecurityError(format!(
+                            "Archive link copy fallback for '{}' exceeds remaining byte budget ({remaining_now} bytes)",
+                            src.display()
+                        ))
+                    );
+                    let reader = std::fs::File::open(&src)
+                        .with_context(|| format!("Failed opening `{}`", src.display()))?;
+                    let mut writer = std::fs::File::create(&link_path)
+                        .with_context(|| format!("Failed creating `{}`", link_path.display()))?;
+                    let copied = std::io::copy(&mut reader.take(remaining_now + 1), &mut writer)
+                        .with_context(|| {
+                            format!(
+                                "Failed copying symlink target `{}` to `{}`",
+                                src.display(),
+                                link_path.display()
+                            )
+                        })?;
+                    if copied > remaining_now {
+                        return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                            "Archive link copy fallback for '{}' exceeded remaining byte budget ({remaining_now} bytes)",
+                            src.display()
+                        ))));
+                    }
+                    tracker.record_bytes(copied, label)?;
                 }
                 rollback.record(link_path.clone());
-                tracker.record_bytes(copy_bytes, label)?;
                 made_progress = true;
             } else {
                 next_unresolved.push((target_path, link_path));
@@ -1102,54 +1146,288 @@ fn materialize_deferred_symlinks_inner(
     Ok(())
 }
 
-/// Sums regular file sizes under `path` (following contained internal symlinks with a cycle
-/// guard), stopping early with `ArchiveSecurityError` if the accumulated size exceeds
-/// `remaining_budget`.
+/// Recursively copies `source` into `dest` while charging every copied file's
+/// bytes and entry count against `tracker` (prevents diamond-DAG copy bombs).
+pub fn copy_dir_all_with_budget(
+    canonical_root: &Path,
+    source: &Path,
+    dest: &Path,
+    tracker: &mut ExtractionLimitTracker,
+    label: &str,
+) -> Result<()> {
+    let mut active_sources = std::collections::HashSet::new();
+    let mut blocked_dests = std::collections::HashSet::new();
+    if let Ok(canon_dest) = dunce::canonicalize(dest) {
+        blocked_dests
+            .insert(crorust_path_policy::normalize_for_containment(&canon_dest).into_owned());
+    }
+    copy_dir_all_budgeted_inner(
+        canonical_root,
+        source,
+        dest,
+        tracker,
+        label,
+        &mut active_sources,
+        &mut blocked_dests,
+    )
+}
+
+fn copy_dir_all_budgeted_inner(
+    canonical_root: &Path,
+    source: &Path,
+    dest: &Path,
+    tracker: &mut ExtractionLimitTracker,
+    label: &str,
+    active_sources: &mut std::collections::HashSet<PathBuf>,
+    blocked_dests: &mut std::collections::HashSet<PathBuf>,
+) -> Result<()> {
+    let canon_source = dunce::canonicalize(source)
+        .with_context(|| format!("Failed canonicalizing `{}`", source.display()))?;
+    if !is_path_contained(&canon_source, canonical_root) {
+        return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+            "Symlink copy source `{}` escapes extraction root `{}`",
+            canon_source.display(),
+            canonical_root.display()
+        ))));
+    }
+    let norm_source = crorust_path_policy::normalize_for_containment(&canon_source).into_owned();
+    if blocked_dests.contains(&norm_source) {
+        return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+            "Destination-reentry cycle detected in {label} copy at `{}`",
+            source.display()
+        ))));
+    }
+    if !active_sources.insert(norm_source.clone()) {
+        return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+            "Cyclic directory traversal detected in {label} copy at `{}`",
+            source.display()
+        ))));
+    }
+
+    let result = (|| -> Result<()> {
+        if crate::symlink::is_descendant_of_source(source, dest)? {
+            return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                "Refusing ancestor-into-descendant {label} directory copy `{}` -> `{}`",
+                source.display(),
+                dest.display()
+            ))));
+        }
+
+        let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(source)
+            .with_context(|| format!("Failed reading directory `{}`", source.display()))?
+            .collect::<std::io::Result<Vec<_>>>()
+            .with_context(|| format!("Failed iterating directory `{}`", source.display()))?;
+
+        std::fs::create_dir_all(dest)
+            .with_context(|| format!("Failed creating directory `{}`", dest.display()))?;
+        if let Ok(canon_dest) = dunce::canonicalize(dest) {
+            blocked_dests
+                .insert(crorust_path_policy::normalize_for_containment(&canon_dest).into_owned());
+        }
+
+        for entry in entries {
+            let file_name = entry.file_name();
+            let src_child = source.join(&file_name);
+            let dst_child = dest.join(&file_name);
+            let file_type = entry.file_type().with_context(|| {
+                format!("Failed reading file type for `{}`", src_child.display())
+            })?;
+            tracker.record_entry(label)?;
+
+            if file_type.is_dir() {
+                copy_dir_all_budgeted_inner(
+                    canonical_root,
+                    &src_child,
+                    &dst_child,
+                    tracker,
+                    label,
+                    active_sources,
+                    blocked_dests,
+                )?;
+            } else if file_type.is_file() {
+                let meta = entry.metadata().with_context(|| {
+                    format!("Failed reading metadata for `{}`", src_child.display())
+                })?;
+                let remaining = tracker.remaining_total_bytes(label)?;
+                if meta.len() > remaining {
+                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                        "Archive link copy fallback for '{}' exceeds remaining byte budget ({remaining} bytes)",
+                        src_child.display()
+                    ))));
+                }
+                let reader = std::fs::File::open(&src_child)
+                    .with_context(|| format!("Failed opening `{}`", src_child.display()))?;
+                let mut writer = std::fs::File::create(&dst_child)
+                    .with_context(|| format!("Failed creating `{}`", dst_child.display()))?;
+                let copied = std::io::copy(&mut reader.take(remaining + 1), &mut writer)
+                    .with_context(|| {
+                        format!(
+                            "Failed copying `{}` to `{}`",
+                            src_child.display(),
+                            dst_child.display()
+                        )
+                    })?;
+                if copied > remaining {
+                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                        "Archive link copy fallback for '{}' exceeded remaining byte budget ({remaining} bytes)",
+                        src_child.display()
+                    ))));
+                }
+                tracker.record_bytes(copied, label)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(
+                        &dst_child,
+                        std::fs::Permissions::from_mode(meta.permissions().mode() & 0o0777),
+                    )
+                    .with_context(|| {
+                        format!("Failed setting permissions on `{}`", dst_child.display())
+                    })?;
+                }
+            } else if file_type.is_symlink() {
+                let raw_target = std::fs::read_link(&src_child).with_context(|| {
+                    format!(
+                        "Failed to read symlink target for `{}`",
+                        src_child.display()
+                    )
+                })?;
+                let resolved_src =
+                    validate_contained_symlink_target(canonical_root, &src_child, &raw_target)?;
+                if resolved_src.is_dir() {
+                    copy_dir_all_budgeted_inner(
+                        canonical_root,
+                        &resolved_src,
+                        &dst_child,
+                        tracker,
+                        label,
+                        active_sources,
+                        blocked_dests,
+                    )?;
+                } else {
+                    let meta = std::fs::symlink_metadata(&resolved_src).with_context(|| {
+                        format!("Failed reading metadata for `{}`", resolved_src.display())
+                    })?;
+                    let remaining = tracker.remaining_total_bytes(label)?;
+                    if meta.len() > remaining {
+                        return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                            "Archive link copy fallback for '{}' exceeds remaining byte budget ({remaining} bytes)",
+                            resolved_src.display()
+                        ))));
+                    }
+                    let reader = std::fs::File::open(&resolved_src)
+                        .with_context(|| format!("Failed opening `{}`", resolved_src.display()))?;
+                    let mut writer = std::fs::File::create(&dst_child)
+                        .with_context(|| format!("Failed creating `{}`", dst_child.display()))?;
+                    let copied = std::io::copy(&mut reader.take(remaining + 1), &mut writer)
+                        .with_context(|| {
+                            format!(
+                                "Failed copying symlink target `{}` to `{}`",
+                                resolved_src.display(),
+                                dst_child.display()
+                            )
+                        })?;
+                    if copied > remaining {
+                        return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                            "Archive link copy fallback for '{}' exceeded remaining byte budget ({remaining} bytes)",
+                            resolved_src.display()
+                        ))));
+                    }
+                    tracker.record_bytes(copied, label)?;
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    active_sources.remove(&norm_source);
+    result
+}
+
+/// Sums regular file sizes under `path` (following contained internal symlinks with an
+/// active-ancestor cycle guard so DAG expansions are measured faithfully), stopping early with
+/// `ArchiveSecurityError` if the accumulated size exceeds `remaining_budget`.
 pub(crate) fn measure_copy_bytes_within_budget(
     canonical_root: &Path,
     path: &Path,
     remaining_budget: u64,
 ) -> Result<u64> {
-    let mut total: u64 = 0;
-    let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
-
-    while let Some(current) = stack.pop() {
-        let meta = std::fs::symlink_metadata(&current)
+    fn dfs(
+        canonical_root: &Path,
+        current: &Path,
+        remaining_budget: u64,
+        total: &mut u64,
+        active_dirs: &mut std::collections::HashSet<PathBuf>,
+        root_label: &Path,
+    ) -> Result<()> {
+        let meta = std::fs::symlink_metadata(current)
             .with_context(|| format!("Failed to stat {}", current.display()))?;
         if meta.file_type().is_symlink() {
-            let target = std::fs::read_link(&current)
+            let target = std::fs::read_link(current)
                 .with_context(|| format!("Failed to read symlink {}", current.display()))?;
-            let resolved = validate_contained_symlink_target(canonical_root, &current, &target)?;
-            stack.push(resolved);
-            continue;
+            let resolved = validate_contained_symlink_target(canonical_root, current, &target)?;
+            return dfs(
+                canonical_root,
+                &resolved,
+                remaining_budget,
+                total,
+                active_dirs,
+                root_label,
+            );
         }
         if meta.file_type().is_file() {
-            total = total.checked_add(meta.len()).ok_or_else(|| {
+            *total = total.checked_add(meta.len()).ok_or_else(|| {
                 anyhow::Error::new(ArchiveSecurityError(
                     "Archive link copy fallback byte count overflow".into(),
                 ))
             })?;
-            if total > remaining_budget {
+            if *total > remaining_budget {
                 return Err(anyhow::Error::new(ArchiveSecurityError(format!(
                     "Archive link copy fallback for '{}' exceeds remaining byte budget ({remaining_budget} bytes)",
-                    path.display()
+                    root_label.display()
                 ))));
             }
-            continue;
+            return Ok(());
         }
         if meta.file_type().is_dir() {
-            let canon_dir = dunce::canonicalize(&current)?;
+            let canon_dir = dunce::canonicalize(current)?;
             let norm_dir = crorust_path_policy::normalize_for_containment(&canon_dir).into_owned();
-            if !visited_dirs.insert(norm_dir) {
-                continue;
+            if !active_dirs.insert(norm_dir.clone()) {
+                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                    "Cyclic directory symlink detected while measuring '{}'",
+                    current.display()
+                ))));
             }
-            for child in std::fs::read_dir(&current)? {
-                let child = child?;
-                stack.push(child.path());
-            }
+            let res = (|| -> Result<()> {
+                for child in std::fs::read_dir(current)? {
+                    let child = child?;
+                    dfs(
+                        canonical_root,
+                        &child.path(),
+                        remaining_budget,
+                        total,
+                        active_dirs,
+                        root_label,
+                    )?;
+                }
+                Ok(())
+            })();
+            active_dirs.remove(&norm_dir);
+            return res;
         }
+        Ok(())
     }
+
+    let mut total: u64 = 0;
+    let mut active_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    dfs(
+        canonical_root,
+        path,
+        remaining_budget,
+        &mut total,
+        &mut active_dirs,
+        path,
+    )?;
     Ok(total)
 }
 
@@ -1233,7 +1511,18 @@ fn validate_contained_symlink_target_with_virtual_links(
             )?
         }
     } else {
-        let canon = dunce::canonicalize(link_parent).unwrap_or_else(|_| link_parent.to_path_buf());
+        let canon = match dunce::canonicalize(link_parent) {
+            Ok(p) => p,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => link_parent.to_path_buf(),
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed canonicalizing link parent `{}`",
+                        link_parent.display()
+                    )
+                });
+            }
+        };
         if !is_path_contained(&canon, canonical_root) {
             return Err(anyhow::Error::new(ArchiveSecurityError(format!(
                 "link parent `{}` escapes extraction root `{}`",
@@ -1451,7 +1740,9 @@ impl BoundaryZipArchive {
             .metadata()
             .with_context(|| "Failed reading ZIP archive metadata for append")?
             .len();
-        let existing_entries = ZipArchive::new(&mut file).map(|a| a.len()).unwrap_or(0);
+        let existing_entries = ZipArchive::new(&mut file)
+            .with_context(|| "Failed reading existing ZIP directory entries for append")?
+            .len();
         file.seek(std::io::SeekFrom::Start(0))?;
         Ok(Self(AlignedArchiveSink {
             archive_writer: ZipWriter::new_append(file)?,
@@ -1472,15 +1763,6 @@ impl BoundaryZipArchive {
                 format!("Failed opening ZIP archive `{}` for append", path.display())
             })?;
         Self::append_file(handle)
-    }
-
-    pub fn add_file(
-        &mut self,
-        source: &Path,
-        dest: &Path,
-        opts: ArchiveEntryOptions,
-    ) -> Result<()> {
-        self.write_file_entry(source, dest, opts)
     }
 
     pub fn add_zip_file<R: Read>(&mut self, file: zip::read::ZipFile<'_, R>) -> Result<()> {
@@ -1559,10 +1841,6 @@ impl BoundaryZipArchive {
             opts,
             executable_relpaths,
         )
-    }
-
-    pub fn finish(self) -> Result<()> {
-        self.finalize_archive()
     }
 
     pub fn finalize_archive(self) -> Result<()> {
@@ -1787,7 +2065,7 @@ mod security_tests {
         std::fs::write(&so_src, vec![0x7f; 2048])?;
 
         let apk_path = dir.path().join("aligned.apk");
-        let mut sink = AlignedArchiveSink::create_target(&apk_path)?;
+        let mut sink = AlignedArchiveSink::new_path(&apk_path)?;
         sink.write_entry(
             "AndroidManifest.xml",
             b"small-unaligned-prefix",

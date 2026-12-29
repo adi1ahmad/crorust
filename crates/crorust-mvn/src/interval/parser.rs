@@ -1,9 +1,10 @@
 use crate::interval::constraint::{IntervalBoundEndpoint, VersionConstraint};
 use crate::interval::lexer::{IntervalLexer, IntervalToken};
+use crate::interval::range::VersionRange;
 use crate::model::coordinate::SemverVersion;
 use anyhow::Result;
-use pubgrub::range::Range as SRange;
-use pubgrub::version::Version as _;
+use pubgrub::Ranges;
+use std::ops::Bound;
 use std::str::FromStr;
 
 pub struct IntervalParser<I> {
@@ -129,43 +130,51 @@ impl<I: Iterator<Item = IntervalToken>> Iterator for IntervalParser<I> {
     }
 }
 
-pub fn parse_version_constraint(range_str: &str) -> Result<SRange<SemverVersion>> {
+pub fn parse_version_constraint(range_str: &str) -> Result<VersionRange> {
     let trimmed = range_str.trim();
     anyhow::ensure!(!trimmed.is_empty(), "Maven version range cannot be empty");
 
     let mut parser = IntervalParser::new(IntervalLexer::new(trimmed.chars()));
-    let mut range = SRange::none();
+    let mut range = Ranges::empty();
     let mut parsed_any = false;
 
     for partial_res in &mut parser {
         let partial_range = partial_res?;
         parsed_any = true;
         let srange = match partial_range {
-            VersionConstraint::Exact(version) => SRange::exact(SemverVersion::from_str(&version)?),
+            VersionConstraint::Exact(v) => Ranges::singleton(SemverVersion::from_str(&v)?),
             VersionConstraint::Lower(IntervalBoundEndpoint { version, inclusive }) => {
-                let mut version = SemverVersion::from_str(&version)?;
-                if inclusive {
-                    version = version.bump();
-                }
-                SRange::strictly_lower_than(version)
+                let v = SemverVersion::from_str(&version)?;
+                let upper = if inclusive {
+                    Bound::Included(v)
+                } else {
+                    Bound::Excluded(v)
+                };
+                Ranges::from_range_bounds((Bound::Unbounded, upper))
             }
             VersionConstraint::Greater(IntervalBoundEndpoint { version, inclusive }) => {
-                let mut version = SemverVersion::from_str(&version)?;
-                if !inclusive {
-                    version = version.bump();
-                }
-                SRange::higher_than(version)
+                let v = SemverVersion::from_str(&version)?;
+                let lower = if inclusive {
+                    Bound::Included(v)
+                } else {
+                    Bound::Excluded(v)
+                };
+                Ranges::from_range_bounds((lower, Bound::Unbounded))
             }
-            VersionConstraint::Between(lower_bound, upper_bound) => {
-                let mut lower_version = SemverVersion::from_str(&lower_bound.version)?;
-                if !lower_bound.inclusive {
-                    lower_version = lower_version.bump();
-                }
-                let mut upper_version = SemverVersion::from_str(&upper_bound.version)?;
-                if upper_bound.inclusive {
-                    upper_version = upper_version.bump();
-                }
-                SRange::between(lower_version, upper_version)
+            VersionConstraint::Between(lo, hi) => {
+                let lv = SemverVersion::from_str(&lo.version)?;
+                let hv = SemverVersion::from_str(&hi.version)?;
+                let lb = if lo.inclusive {
+                    Bound::Included(lv)
+                } else {
+                    Bound::Excluded(lv)
+                };
+                let hb = if hi.inclusive {
+                    Bound::Included(hv)
+                } else {
+                    Bound::Excluded(hv)
+                };
+                Ranges::from_range_bounds((lb, hb))
             }
         };
         range = range.union(&srange);
@@ -177,7 +186,7 @@ pub fn parse_version_constraint(range_str: &str) -> Result<SRange<SemverVersion>
         range_str
     );
 
-    Ok(range)
+    Ok(VersionRange(range))
 }
 
 #[cfg(test)]

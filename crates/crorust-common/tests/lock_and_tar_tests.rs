@@ -2,7 +2,7 @@ use crorust_common::boundary_archive::{
     ensure_no_symlink_ancestors, validate_contained_symlink_target, ArchiveExtractionLimits,
 };
 use crorust_common::tar_archive::{
-    for_each_safe_tar_entry, unpack_tar_archive_with_limits, ExtractionPolicy,
+    for_each_safe_tar_entry, unpack_tar_reader_with_limits, ExtractionPolicy,
 };
 use crorust_common::{with_file_lock, ArchiveSecurityError};
 use std::io::Cursor;
@@ -179,9 +179,8 @@ fn test_unpack_tar_archive_strict_no_links_rejects_symlink_and_hardlink() {
         ("hardlink", tar::EntryType::Link),
     ] {
         let tar_bytes = build_tar_with_link("link_entry", "target.txt", etype);
-        let mut archive = tar::Archive::new(Cursor::new(&tar_bytes));
-        let err = unpack_tar_archive_with_limits(
-            &mut archive,
+        let err = unpack_tar_reader_with_limits(
+            Cursor::new(&tar_bytes),
             &dir.path().join(label),
             0,
             ExtractionPolicy::strict_no_links(),

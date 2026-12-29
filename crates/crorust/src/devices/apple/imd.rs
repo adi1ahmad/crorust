@@ -425,7 +425,8 @@ impl AppleMobileDeviceBridge {
                 .unwrap_or_else(|| PathBuf::from("lldb"));
         let status = crorust_common::create_platform_command(&lldb_bin)
             .current_dir(work_dir)
-            .args(["-s", "crorust_lldb.cmd"])
+            .arg("-s")
+            .arg(&cmd_script_path)
             .status()
             .with_context(|| {
                 format!(

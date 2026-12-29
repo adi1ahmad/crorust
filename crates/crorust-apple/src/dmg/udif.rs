@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use flate2::write::ZlibEncoder;
-use flate2::Compression;
+use flate2::{Compression, Crc};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -23,57 +23,11 @@ pub(crate) const BLKX_TERM: u32 = 0xFFFF_FFFF;
 const SECTOR_SIZE: usize = 512;
 const CHUNK_SECTORS: usize = 2048; // 1 MiB per UDZO chunk
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut crc = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            crc = if (crc & 1) != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-            j += 1;
-        }
-        table[i] = crc;
-        i += 1;
-    }
-    table
-};
-
-/// Streaming IEEE 802.3 CRC32 hasher (polynomial `0xEDB88320`).
-#[derive(Clone, Debug)]
-pub(crate) struct Crc32Hasher {
-    state: u32,
-}
-
-impl Crc32Hasher {
-    pub(crate) fn new() -> Self {
-        Self { state: 0xFFFF_FFFF }
-    }
-
-    pub(crate) fn update(&mut self, bytes: &[u8]) {
-        let mut crc = self.state;
-        for &b in bytes {
-            let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-            crc = (crc >> 8) ^ CRC32_TABLE[idx];
-        }
-        self.state = crc;
-    }
-
-    pub(crate) fn finalize(self) -> u32 {
-        !self.state
-    }
-}
-
-/// Standard IEEE 802.3 CRC32 (polynomial `0xEDB88320`) used by GPT headers, GPT partition arrays,
-/// UDIF `mish` chunk tables, and `koly` v4 checksums.
+/// Standard IEEE 802.3 CRC32 (polynomial `0xEDB88320`) backed by `flate2::Crc` (`zlib-rs`).
 pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut h = Crc32Hasher::new();
-    h.update(bytes);
-    h.finalize()
+    let mut crc = Crc::new();
+    crc.update(bytes);
+    crc.sum()
 }
 
 /// 40-byte big-endian UDIF `BLKXChunkEntry`.
@@ -269,7 +223,7 @@ fn stream_partition_udzo<R: Read, W: Write>(
     reader: &mut R,
     out: &mut W,
     data_fork_offset: &mut u64,
-    data_fork_crc: &mut Crc32Hasher,
+    data_fork_crc: &mut Crc,
     id: i32,
     name: String,
     start_lba: u64,
@@ -284,7 +238,7 @@ fn stream_partition_udzo<R: Read, W: Write>(
     }
 
     let partition_data_offset = *data_fork_offset;
-    let mut part_crc = Crc32Hasher::new();
+    let mut part_crc = Crc::new();
     let mut chunks: Vec<BlkxChunkEntry> = Vec::new();
     let mut rel_sector = 0u64;
     let mut rel_comp_offset = 0u64;
@@ -393,7 +347,7 @@ fn stream_partition_udzo<R: Read, W: Write>(
         compressed_length: 0,
     });
 
-    let partition_crc32 = part_crc.finalize();
+    let partition_crc32 = part_crc.sum();
     let mish_bytes = serialize_mish_table(
         start_lba,
         sector_count,
@@ -469,7 +423,11 @@ fn build_udif_resource_fork_plist(partitions: &[BlkxPartitionDescriptor]) -> Res
 /// Memory usage stays bounded (~2 MiB) regardless of bundle size because both HFSX staging and
 /// zlib `blkx` compression stream in bounded chunks.
 #[cfg(test)]
-pub fn create_udzo_hfsx_dmg(app_dir: &Path, output_dmg: &Path, volume_name: &str) -> Result<()> {
+pub(crate) fn create_udzo_hfsx_dmg(
+    app_dir: &Path,
+    output_dmg: &Path,
+    volume_name: &str,
+) -> Result<()> {
     create_udzo_hfsx_dmg_with_options(app_dir, output_dmg, volume_name, &DmgOptions::default())
 }
 
@@ -544,7 +502,7 @@ pub fn create_udzo_hfsx_dmg_with_options(
         .with_context(|| format!("Failed creating temporary DMG at {}", tmp.display()))?;
     let mut out = BufWriter::with_capacity(128 * 1024, out_file);
     let mut data_fork_offset = 0u64;
-    let mut data_fork_crc = Crc32Hasher::new();
+    let mut data_fork_crc = Crc::new();
 
     let mut partitions = Vec::with_capacity(6);
 
@@ -615,14 +573,14 @@ pub fn create_udzo_hfsx_dmg_with_options(
     )?);
 
     let data_fork_len = data_fork_offset;
-    let data_fork_crc32 = data_fork_crc.finalize();
+    let data_fork_crc32 = data_fork_crc.sum();
 
     // `koly.mainChecksum` is the IEEE CRC32 over the concatenated big-endian `mish` checksums.
-    let mut main_crc = Crc32Hasher::new();
+    let mut main_crc = Crc::new();
     for part in &partitions {
         main_crc.update(&part.partition_crc32.to_be_bytes());
     }
-    let main_crc32 = main_crc.finalize();
+    let main_crc32 = main_crc.sum();
 
     let plist_xml = build_udif_resource_fork_plist(&partitions)?;
     let plist_offset = data_fork_len;
@@ -732,7 +690,7 @@ mod tests {
             .unwrap();
         assert_eq!(blkx.len(), 6);
 
-        let mut recomputed_main_crc = Crc32Hasher::new();
+        let mut recomputed_main_crc = Crc::new();
         let mut reconstructed_disk = Vec::with_capacity((total_sectors as usize) * SECTOR_SIZE);
 
         for entry in blkx {
@@ -786,7 +744,7 @@ mod tests {
             reconstructed_disk.extend_from_slice(&part_bytes);
         }
 
-        assert_eq!(recomputed_main_crc.finalize(), recorded_main_crc);
+        assert_eq!(recomputed_main_crc.sum(), recorded_main_crc);
         assert_eq!(reconstructed_disk.len(), (total_sectors as usize) * 512);
 
         // 3. Verify Protective MBR, Primary & Backup GPT, and HFSX volume header inside LBA 34.

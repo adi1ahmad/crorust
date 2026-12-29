@@ -21,7 +21,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = SigningCertificateLineage::from_disk_bytes(data);
     let _ = SigningCertificateLineage::from_por_attr_bytes(data);
 
-    let _ = verify_apk_signature_reader(Cursor::new(data), data.len() as u64);
+    let _ = verify_apk_signature_reader(Cursor::new(data));
     let _ = verify_apk_authenticity_reader(Cursor::new(data), &TrustPolicy::IntegrityOnly);
     let _ = verify_jar_authenticity_reader(Cursor::new(data), &TrustPolicy::IntegrityOnly);
 });

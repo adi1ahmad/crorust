@@ -412,7 +412,7 @@ fn prepare_upload_artifact(
                 artifact_path.display()
             )
         })?;
-        zip.finish()?;
+        zip.finalize_archive()?;
 
         let submission_name = format!("{base_name}.zip");
         Ok((Some(guard), tmp_zip, submission_name))

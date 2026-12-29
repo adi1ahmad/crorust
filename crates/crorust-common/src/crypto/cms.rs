@@ -18,6 +18,9 @@ pub const OID_SIGNING_TIME_ATTR: &[u32] = &[1, 2, 840, 113549, 1, 9, 5];
 
 const OID_SHA1: &[u32] = &[1, 3, 14, 3, 2, 26];
 const OID_RSA_ENCRYPTION: &[u32] = &[1, 2, 840, 113549, 1, 1, 1];
+const OID_EC_PUBLIC_KEY: &[u32] = &[1, 2, 840, 10045, 2, 1];
+const MAX_CMS_CERTS: usize = 64;
+const MAX_CMS_SIGNERS: usize = 16;
 const OID_SHA1_WITH_RSA: &[u32] = &[1, 2, 840, 113549, 1, 1, 5];
 const OID_SHA256_WITH_RSA: &[u32] = &[1, 2, 840, 113549, 1, 1, 11];
 const OID_SHA384_WITH_RSA: &[u32] = &[1, 2, 840, 113549, 1, 1, 12];
@@ -399,6 +402,10 @@ fn verify_cms_signed_data_inner(
                 while !cert_slice.is_empty() {
                     let (cert_tlv, c_next) = split_next_der_tlv(cert_slice)?;
                     cert_slice = c_next;
+                    anyhow::ensure!(
+                        certs.len() < MAX_CMS_CERTS,
+                        "CMS SignedData exceeds maximum certificate count ({MAX_CMS_CERTS})"
+                    );
                     if let Ok(parsed) = rasn::der::decode::<Certificate>(cert_tlv) {
                         certs.push((parsed, cert_tlv.to_vec()));
                     }
@@ -434,45 +441,63 @@ fn verify_cms_signed_data_inner(
         (None, None) => bail!("Detached CMS SignedData requires detached_data for verification"),
     };
 
-    let mut matched: Option<(Certificate, VerifiedCmsSigner)> = None;
+    // Precompute (issuer_der, serial_der) once per certificate to avoid O(S * C) re-encoding.
+    let cert_ids: Vec<(Vec<u8>, Vec<u8>)> = certs
+        .iter()
+        .map(|(cert, _)| {
+            let issuer = rasn::der::encode(&cert.tbs_certificate.issuer).unwrap_or_default();
+            let serial = rasn::der::encode(&cert.tbs_certificate.serial_number).unwrap_or_default();
+            (issuer, serial)
+        })
+        .collect();
+
+    let mut signer_tlvs = Vec::new();
     while !si_cursor.is_empty() {
         let (si_tlv, next) = split_next_der_tlv(si_cursor)?;
         si_cursor = next;
-        let outcome = verify_single_signer_info(
-            si_tlv,
-            &certs,
-            &signed_data_digest_algs,
-            &encap_oid,
-            digest_input,
-            allow_legacy_sha1,
-        )?;
-        if matched.is_none() {
-            let (cert, cert_der) = &certs[outcome.signer_index];
-            let mut chain_der: Vec<Vec<u8>> = Vec::with_capacity(certs.len());
-            chain_der.push(cert_der.clone());
-            for (idx, (_, der)) in certs.iter().enumerate() {
-                if idx != outcome.signer_index {
-                    chain_der.push(der.clone());
-                }
-            }
-            let subject_dn = format_x509_name_rfc4514(&cert.tbs_certificate.subject);
-            matched = Some((
-                cert.clone(),
-                VerifiedCmsSigner {
-                    cert_der: cert_der.clone(),
-                    chain_der,
-                    subject_dn,
-                    signing_time: outcome.signing_time,
-                    content_type_oid: encap_oid.clone(),
-                    signature_bytes: outcome.signature_bytes,
-                    timestamp_token_der: outcome.timestamp_token_der,
-                    signed_attrs_der: outcome.signed_attrs_der,
-                },
-            ));
+        anyhow::ensure!(
+            signer_tlvs.len() < MAX_CMS_SIGNERS,
+            "CMS SignedData exceeds maximum SignerInfo count ({MAX_CMS_SIGNERS})"
+        );
+        signer_tlvs.push(si_tlv);
+    }
+    anyhow::ensure!(
+        signer_tlvs.len() == 1,
+        "CMS SignedData with multiple SignerInfos ({}) is not supported by single-signer verifier",
+        signer_tlvs.len()
+    );
+
+    let outcome = verify_single_signer_info(
+        signer_tlvs[0],
+        &certs,
+        &cert_ids,
+        &signed_data_digest_algs,
+        &encap_oid,
+        digest_input,
+        allow_legacy_sha1,
+    )?;
+    let (cert, cert_der) = &certs[outcome.signer_index];
+    let mut chain_der: Vec<Vec<u8>> = Vec::with_capacity(certs.len());
+    chain_der.push(cert_der.clone());
+    for (idx, (_, der)) in certs.iter().enumerate() {
+        if idx != outcome.signer_index {
+            chain_der.push(der.clone());
         }
     }
-
-    matched.context("CMS SignedData has zero SignerInfos")
+    let subject_dn = format_x509_name_rfc4514(&cert.tbs_certificate.subject);
+    Ok((
+        cert.clone(),
+        VerifiedCmsSigner {
+            cert_der: cert_der.clone(),
+            chain_der,
+            subject_dn,
+            signing_time: outcome.signing_time,
+            content_type_oid: encap_oid,
+            signature_bytes: outcome.signature_bytes,
+            timestamp_token_der: outcome.timestamp_token_der,
+            signed_attrs_der: outcome.signed_attrs_der,
+        },
+    ))
 }
 
 struct SignerVerifyOutcome {
@@ -499,6 +524,7 @@ enum CmsVerifyAlgorithm {
 fn verify_single_signer_info(
     si_tlv: &[u8],
     certs: &[(Certificate, Vec<u8>)],
+    cert_ids: &[(Vec<u8>, Vec<u8>)],
     signed_data_digest_algs: &HashSet<Vec<u32>>,
     encap_oid: &[u32],
     digest_input: &[u8],
@@ -551,7 +577,7 @@ fn verify_single_signer_info(
     };
 
     // Locate the matching certificate via IssuerAndSerialNumber or SubjectKeyIdentifier.
-    let signer_index = find_signer_cert_index(sid_tlv, certs)
+    let signer_index = find_signer_cert_index(sid_tlv, certs, cert_ids)
         .context("No certificate in CMS SignedData matched SignerInfo.sid")?;
     let signer_cert = &certs[signer_index].0;
     let spki_der = rasn::der::encode(&signer_cert.tbs_certificate.subject_public_key_info)
@@ -604,6 +630,16 @@ fn verify_single_signer_info(
             IdentityKeypair::verify_with_algorithm(&spki_der, alg, msg, signature)?;
         }
         CmsVerifyAlgorithm::EcdsaCrossHash(kind) => {
+            let spki_alg_oid: &[u32] = signer_cert
+                .tbs_certificate
+                .subject_public_key_info
+                .algorithm
+                .algorithm
+                .as_ref();
+            anyhow::ensure!(
+                spki_alg_oid == OID_EC_PUBLIC_KEY,
+                "CMS ECDSA signer SPKI algorithm OID {spki_alg_oid:?} does not match id-ecPublicKey"
+            );
             let ring_alg: &'static dyn ring::signature::VerificationAlgorithm = match kind {
                 EcdsaCrossHashKind::P256Sha384 => &ring::signature::ECDSA_P256_SHA384_ASN1,
                 EcdsaCrossHashKind::P384Sha256 => &ring::signature::ECDSA_P384_SHA256_ASN1,
@@ -618,6 +654,16 @@ fn verify_single_signer_info(
                 .map_err(|_| anyhow::anyhow!("ECDSA CMS signature verification failed"))?;
         }
         CmsVerifyAlgorithm::LegacyRsaPkcs1v15Sha1 => {
+            let spki_alg_oid: &[u32] = signer_cert
+                .tbs_certificate
+                .subject_public_key_info
+                .algorithm
+                .algorithm
+                .as_ref();
+            anyhow::ensure!(
+                spki_alg_oid == OID_RSA_ENCRYPTION,
+                "CMS legacy RSA signer SPKI algorithm OID {spki_alg_oid:?} does not match rsaEncryption"
+            );
             let raw_pub = signer_cert
                 .tbs_certificate
                 .subject_public_key_info
@@ -642,7 +688,12 @@ fn verify_single_signer_info(
     })
 }
 
-fn cert_matches_signer_id(sid_tlv: &[u8], cert: &Certificate) -> bool {
+fn cert_matches_signer_id(
+    sid_tlv: &[u8],
+    cert: &Certificate,
+    cert_issuer: &[u8],
+    cert_serial: &[u8],
+) -> bool {
     match sid_tlv.first().copied() {
         // Choice 1: IssuerAndSerialNumber (SEQUENCE, tag 0x30)
         Some(0x30) => {
@@ -652,16 +703,16 @@ fn cert_matches_signer_id(sid_tlv: &[u8], cert: &Certificate) -> bool {
             let Ok((issuer_tlv, rest)) = split_next_der_tlv(ias_body) else {
                 return false;
             };
-            let Ok((serial_tlv, _)) = split_next_der_tlv(rest) else {
+            let Ok((serial_tlv, trailing)) = split_next_der_tlv(rest) else {
                 return false;
             };
-            let (Ok(cert_issuer), Ok(cert_serial)) = (
-                rasn::der::encode(&cert.tbs_certificate.issuer),
-                rasn::der::encode(&cert.tbs_certificate.serial_number),
-            ) else {
+            if !trailing.is_empty() {
                 return false;
-            };
-            cert_issuer.as_slice() == issuer_tlv && cert_serial.as_slice() == serial_tlv
+            }
+            !cert_issuer.is_empty()
+                && !cert_serial.is_empty()
+                && cert_issuer == issuer_tlv
+                && cert_serial == serial_tlv
         }
         // Choice 2: SubjectKeyIdentifier ([0] IMPLICIT OCTET STRING, tag 0x80)
         Some(0x80) => {
@@ -691,15 +742,24 @@ fn cert_matches_signer_id(sid_tlv: &[u8], cert: &Certificate) -> bool {
 
 #[cfg(test)]
 fn find_signer_cert<'a>(sid_tlv: &[u8], certs: &'a [Certificate]) -> Option<&'a Certificate> {
-    certs
-        .iter()
-        .find(|cert| cert_matches_signer_id(sid_tlv, cert))
+    certs.iter().find(|cert| {
+        let issuer = rasn::der::encode(&cert.tbs_certificate.issuer).unwrap_or_default();
+        let serial = rasn::der::encode(&cert.tbs_certificate.serial_number).unwrap_or_default();
+        cert_matches_signer_id(sid_tlv, cert, &issuer, &serial)
+    })
 }
 
-fn find_signer_cert_index(sid_tlv: &[u8], certs: &[(Certificate, Vec<u8>)]) -> Option<usize> {
+fn find_signer_cert_index(
+    sid_tlv: &[u8],
+    certs: &[(Certificate, Vec<u8>)],
+    cert_ids: &[(Vec<u8>, Vec<u8>)],
+) -> Option<usize> {
     certs
         .iter()
-        .position(|(cert, _)| cert_matches_signer_id(sid_tlv, cert))
+        .zip(cert_ids.iter())
+        .position(|((cert, _), (issuer, serial))| {
+            cert_matches_signer_id(sid_tlv, cert, issuer, serial)
+        })
 }
 
 /// Extracts all raw DER attribute value TLVs for `oid` from a `signedAttrs` TLV (`0xA0` or `0x31`).
@@ -881,6 +941,10 @@ fn extract_timestamp_token_from_unsigned_attrs(mut ua_body: &[u8]) -> Result<Opt
 }
 
 fn decode_alg_id_oid(alg_id_tlv: &[u8]) -> Result<Vec<u32>> {
+    anyhow::ensure!(
+        alg_id_tlv.first() == Some(&0x30),
+        "AlgorithmIdentifier must be a DER SEQUENCE (0x30)"
+    );
     let body = strip_der_tlv_header(alg_id_tlv)?;
     let (oid_tlv, _) = split_next_der_tlv(body)?;
     let oid = rasn::der::decode::<rasn::types::ObjectIdentifier>(oid_tlv)
@@ -1058,11 +1122,13 @@ pub fn encode_asn1_oid_der(arcs: &[u32]) -> Result<Vec<u8>> {
     encode_oid_der(arcs)
 }
 
-/// Splits the first ASN.1 DER TLV from `input`, returning `(tlv_slice, remaining_slice)`.
-pub fn split_der_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
+/// Decodes an ASN.1 DER TLV header `(tag, header_len, content_len)`.
+/// Rejects indefinite lengths (`0x80`), non-minimal long forms, and overflows.
+pub fn parse_der_tlv_header(input: &[u8]) -> Result<(u8, usize, usize)> {
     anyhow::ensure!(input.len() >= 2, "Truncated ASN.1 DER TLV");
+    let tag = input[0];
     anyhow::ensure!(
-        (input[0] & 0x1F) != 0x1F,
+        (tag & 0x1F) != 0x1F,
         "High-tag-number ASN.1 tags are unsupported"
     );
     let first_len = input[1];
@@ -1085,6 +1151,15 @@ pub fn split_der_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
         anyhow::ensure!(len >= 128, "Non-minimal DER long-form length (< 128)");
         (2 + num_octets, len)
     };
+    let _total = header_len
+        .checked_add(value_len)
+        .context("ASN.1 DER TLV length overflow")?;
+    Ok((tag, header_len, value_len))
+}
+
+/// Splits the first ASN.1 DER TLV from `input`, returning `(tlv_slice, remaining_slice)`.
+pub fn split_der_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
+    let (_tag, header_len, value_len) = parse_der_tlv_header(input)?;
     let total = header_len
         .checked_add(value_len)
         .context("ASN.1 DER TLV length overflow")?;
@@ -1096,31 +1171,7 @@ pub fn split_der_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
 /// Used by Windows Authenticode (`AttachedPkcs7RawAny`) to hash the inner `SpcIndirectDataContent`
 /// SEQUENCE value octets per Microsoft Authenticode PE/MSIX specification.
 pub fn strip_der_tlv_header(der: &[u8]) -> Result<&[u8]> {
-    anyhow::ensure!(der.len() >= 2, "DER TLV too short");
-    anyhow::ensure!(
-        (der[0] & 0x1F) != 0x1F,
-        "High-tag-number ASN.1 tags are unsupported"
-    );
-    let first_len = der[1];
-    let (header_len, value_len) = if first_len < 0x80 {
-        (2usize, first_len as usize)
-    } else {
-        let num_octets = (first_len & 0x7F) as usize;
-        anyhow::ensure!(
-            num_octets > 0 && num_octets <= 4 && der.len() >= 2 + num_octets,
-            "Invalid DER definite length encoding"
-        );
-        anyhow::ensure!(
-            der[2] != 0x00,
-            "Non-minimal DER length encoding (leading zero byte)"
-        );
-        let mut len = 0usize;
-        for &b in &der[2..2 + num_octets] {
-            len = (len << 8) | (b as usize);
-        }
-        anyhow::ensure!(len >= 128, "Non-minimal DER long-form length (< 128)");
-        (2 + num_octets, len)
-    };
+    let (_tag, header_len, value_len) = parse_der_tlv_header(der)?;
     let total_len = header_len
         .checked_add(value_len)
         .ok_or_else(|| anyhow::anyhow!("DER TLV length overflow ({header_len} + {value_len})"))?;

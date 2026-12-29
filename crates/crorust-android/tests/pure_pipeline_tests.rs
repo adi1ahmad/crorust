@@ -80,7 +80,7 @@ fn test_rayon_parallel_merkle_hashing_consistency() {
         b"Merkle tree parallel hashing consistency payload",
     )
     .expect("create file");
-    zip.finish().expect("finish zip");
+    zip.finalize_archive().expect("finish zip");
 
     let signer = IdentityKeypair::new(DEBUG_PEM).expect("load debug pem");
     sign_apk_file(&test_apk, Some(&signer)).expect("sign with parallel hasher");
@@ -155,7 +155,7 @@ fn test_apk_container_and_assemble_preserve_extra_dom_nodes_and_attrs() {
             &arsc_bytes,
         )
         .expect("write resources.arsc");
-        zip.finish().expect("finish android.jar");
+        zip.finalize_archive().expect("finish android.jar");
     }
     let container_apk = tmp.path().join("container_extra.apk");
     let mut container =

@@ -107,7 +107,7 @@ fn test_zip_create_file_end_to_end_roundtrip() {
         )
         .expect("failed to add aligned so");
 
-        zip.finish().expect("failed to finish zip");
+        zip.finalize_archive().expect("failed to finish zip");
     }
 
     let file = File::open(&zip_path).expect("failed to open archive");
@@ -149,7 +149,7 @@ fn test_unpack_archive_stream_with_strip() {
             b"TEXT_DATA",
         )
         .expect("create file");
-        zip.finish().expect("finish");
+        zip.finalize_archive().expect("finish");
     }
 
     unpack_archive_stream_with_strip(&zip_path, &extract_dir, 1).expect("unpack with strip 1");

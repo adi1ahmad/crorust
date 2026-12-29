@@ -65,24 +65,24 @@ impl MavenLockfile {
         sorted_exclusions.sort();
         let mut sorted_deps = dependencies.to_vec();
         sorted_deps.sort();
-        let mut sorted_repos = repositories.to_vec();
-        sorted_repos.sort();
 
         let mut hasher = Sha256::new();
-        hasher.update(b"kotlin:");
-        hasher.update(kotlin_version.as_bytes());
+        let feed = |h: &mut Sha256, tag: &[u8], val: &str| {
+            h.update(tag);
+            h.update((val.len() as u64).to_le_bytes());
+            h.update(val.as_bytes());
+        };
+        feed(&mut hasher, b"kotlin:", kotlin_version);
         for d in &sorted_deps {
-            hasher.update(b"\ndep:");
-            hasher.update(d.as_bytes());
+            feed(&mut hasher, b"dep:", d);
         }
-        for r in &sorted_repos {
-            hasher.update(b"\nrepo:");
-            hasher.update(r.as_bytes());
+        // Hash repositories in declared order so swapping mirror priority invalidates the lockfile.
+        for r in repositories {
+            feed(&mut hasher, b"repo:", r);
         }
         // Appended only when present so fingerprints of exclusion-free projects stay stable.
         for e in &sorted_exclusions {
-            hasher.update(b"\nexclude:");
-            hasher.update(e.as_bytes());
+            feed(&mut hasher, b"exclude:", e);
         }
         hex::encode(hasher.finalize())
     }

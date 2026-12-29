@@ -22,6 +22,7 @@ pub struct WindowsPackageSpec<'a> {
 }
 
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct WindowsPackageOptions<'a> {
     pub streaming_files: &'a [(&'a Path, String)],
     pub assets_dirs: &'a [&'a Path],
@@ -31,6 +32,7 @@ pub struct WindowsPackageOptions<'a> {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct UnifiedWindowsPackageSpec<'a> {
     pub manifest: &'a WindowsPackageManifestDocument,
     pub payload_files: &'a [WindowsPayloadEntry],
@@ -46,12 +48,43 @@ pub struct UnifiedWindowsPackageSpec<'a> {
     pub output_path: &'a Path,
 }
 
+impl<'a> UnifiedWindowsPackageSpec<'a> {
+    pub fn new(manifest: &'a WindowsPackageManifestDocument, output_path: &'a Path) -> Self {
+        Self {
+            manifest,
+            payload_files: &[],
+            streaming_files: &[],
+            assets_dirs: &[],
+            icon_path: None,
+            icon_cache_dir: None,
+            resource_index: None,
+            target_arch: None,
+            default_executable: None,
+            release_mode: true,
+            signing_identity: None,
+            output_path,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct WindowsRepackageSpec<'a> {
     pub msix_path: &'a Path,
     pub updated_binaries: &'a [(&'a Path, String)],
     pub signing_identity: Option<&'a IdentityKeypair>,
     pub compress: bool,
+}
+
+impl<'a> WindowsRepackageSpec<'a> {
+    pub fn new(msix_path: &'a Path, updated_binaries: &'a [(&'a Path, String)]) -> Self {
+        Self {
+            msix_path,
+            updated_binaries,
+            signing_identity: None,
+            compress: true,
+        }
+    }
 }
 
 pub use crorust_common::PackageOutputDescriptor;
@@ -86,7 +119,11 @@ pub fn assemble_windows_package_unified(
     spec: &UnifiedWindowsPackageSpec<'_>,
     tsa_client: Option<TsaTransportCallback<'_>>,
 ) -> Result<PackageOutputDescriptor> {
-    if let Some(parent) = spec.output_path.parent() {
+    if let Some(parent) = spec
+        .output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent).with_context(|| {
             format!(
                 "failed to create output parent directory {}",

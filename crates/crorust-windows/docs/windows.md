@@ -2,7 +2,7 @@
 
 ## 1. Overview & Architectural Role
 
-`crorust-windows` implements Windows Modern application packaging and cryptographic signing in pure Rust, removing dependencies on Microsoft Visual Studio, `MakeAppx.exe`, and `SignTool.exe`.
+`crorust-windows` implements Windows Modern application packaging (64 KiB `Z_FULL_FLUSH` block maps, `repackage_windows_binaries`) and cryptographic signing/verification (`verify_msix_*` with `TrustPolicy`) in pure Rust, removing dependencies on Microsoft Visual Studio, `MakeAppx.exe`, and `SignTool.exe`.
 
 ```mermaid
 flowchart TB
@@ -23,7 +23,7 @@ flowchart TB
         CT["[Content_Types].xml<br/><i>MIME type mappings</i>"]
         Manifest["AppxManifest.xml<br/><i>Package identity & capabilities</i>"]
         PRI["resources.pri<br/><i>Optional experimental MRM PRI</i>"]
-        Block["AppxBlockMap.xml<br/><i>64KB SHA-256 block hashing</i>"]
+        Block["AppxBlockMap.xml<br/><i>64 KiB SHA-256/SHA-384 Z_FULL_FLUSH blocks</i>"]
         Manifest & PRI & Exe --> Block
     end
 
@@ -65,11 +65,11 @@ MyApp.msix/
 └── my_app.exe                        # Windows PE/COFF executable
 ```
 
-### The 64KB Block Map (`AppxBlockMap.xml`)
+### The 64 KiB Block Map (`AppxBlockMap.xml`)
 Windows AppX Deployment Service does not re-download entire multi-gigabyte packages during updates. Instead, it inspects `AppxBlockMap.xml`:
-- Every file in the package is partitioned into contiguous 64KB (`65536` byte) blocks.
-- Each block is hashed using SHA-256.
-- During updates or streaming installs, the client requests only the modified 64KB blocks over HTTP range requests.
+- Every file in the package is partitioned into contiguous 64 KiB (`65536` byte) blocks compressed with `Z_FULL_FLUSH` via `deflate_blocks_full_flush*`.
+- Each block is hashed using SHA-256 or SHA-384 (`MsixDigestAlgorithm`).
+- During updates or streaming installs, the client requests only the modified 64 KiB blocks over HTTP range requests.
 
 ### Experimental MRM PRI (`resources.pri`)
 
@@ -93,6 +93,7 @@ Windows validates MSIX packages at install time. If `AppxSignature.p7x` is missi
 2. Wraps these digests inside an ASN.1 `SpcIndirectDataContent` structure.
 3. Signs the structure using RSA or ECDSA (`IdentityKeypair`) with canonical DER PKCS#7 v1.5 / CMS encoding, embedding the full intermediate CA certificate chain and optional RFC 3161 counter-signature timestamp (`szOID_RFC3161_counterSign` `1.3.6.1.4.1.311.3.3.1`, configured via `windows.timestamp_url`).
 4. Writes the signature as an uncompressed (`CompressionMethod::Stored`) ZIP entry named `AppxSignature.p7x`.
+5. `verify_msix_integrity*` and `verify_msix_authenticity*` verify ZIP64/block bounds, CRC32s, `AXPC`/`AXCD`/`AXCT`/`AXBM`/`AXCI` digests, RFC 3161 timestamps, and `Identity/@Publisher` DN equality (`format_windows_x500_dn_from_cert_der`) against a caller-supplied `TrustPolicy`.
 
 ---
 

@@ -12,8 +12,7 @@ use crate::model::dependency::{DependencyExclusion, DependencyRequirement, Depen
 use crate::model::pom::EffectivePom;
 use crate::registry::cache::PersistentMavenCache;
 use anyhow::{ensure, Context, Result};
-use provider::{insert_or_intersect_dep, ExclusionAwareProvider, SolverPackage};
-use pubgrub::solver::Dependencies;
+use provider::{ExclusionAwareProvider, SolverPackage};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -111,8 +110,7 @@ pub struct RepositoryClient<D: Download> {
     pub(super) root_exclusions: Vec<DependencyExclusion>,
     pub(super) active_repositories: Vec<RemoteArtifactRepository>,
     registered_urls: Vec<String>,
-    pub(super) pinned_dependencies:
-        HashMap<(MavenCoordinates, SemverVersion), Dependencies<MavenCoordinates, SemverVersion>>,
+    pub(super) pinned_keys: HashSet<(MavenCoordinates, SemverVersion)>,
     /// Structured root requirements (preserving scopes and exclusions for post-solve reachability).
     pub(super) pinned_requirements:
         HashMap<(MavenCoordinates, SemverVersion), Vec<DependencyRequirement>>,
@@ -148,7 +146,7 @@ impl<D: Download> RepositoryClient<D> {
             fetcher,
             active_repositories: Vec::new(),
             registered_urls: Vec::new(),
-            pinned_dependencies: HashMap::new(),
+            pinned_keys: HashSet::new(),
             pinned_requirements: HashMap::new(),
             repo_affinity: RwLock::new(HashMap::new()),
             artifact_repo: RwLock::new(HashMap::new()),
@@ -364,10 +362,6 @@ impl<D: Download> RepositoryClient<D> {
         version: SemverVersion,
         requirements: Vec<DependencyRequirement>,
     ) -> Result<()> {
-        let mut mapped_deps: pubgrub::solver::DependencyConstraints<
-            MavenCoordinates,
-            SemverVersion,
-        > = Default::default();
         let mut stored_reqs = Vec::with_capacity(requirements.len());
         for req in requirements {
             let scope = req.effective_scope();
@@ -381,14 +375,10 @@ impl<D: Download> RepositoryClient<D> {
             if coord == package {
                 continue;
             }
-            let range = req.range()?;
-            insert_or_intersect_dep(&mut mapped_deps, coord, range);
+            let _ = req.range()?;
             stored_reqs.push(req);
         }
-        self.pinned_dependencies.insert(
-            (package.clone(), version.clone()),
-            Dependencies::Known(mapped_deps),
-        );
+        self.pinned_keys.insert((package.clone(), version.clone()));
         self.pinned_requirements
             .insert((package, version), stored_reqs);
         Ok(())
@@ -424,7 +414,7 @@ impl<D: Download> RepositoryClient<D> {
             guard.clear();
         }
         let provider = ExclusionAwareProvider { client: self };
-        let raw_solution = pubgrub::solver::resolve(
+        let raw_solution = pubgrub::resolve(
             &provider,
             SolverPackage::Canonical(root_coordinate.clone()),
             target_version.clone(),
@@ -436,10 +426,7 @@ impl<D: Download> RepositoryClient<D> {
             )
         })?;
 
-        let mut solution: pubgrub::type_aliases::SelectedDependencies<
-            MavenCoordinates,
-            SemverVersion,
-        > = Default::default();
+        let mut solution: HashMap<MavenCoordinates, SemverVersion> = HashMap::new();
         for (pkg, ver) in raw_solution {
             match pkg {
                 SolverPackage::Canonical(coord) | SolverPackage::Excluded(coord, _) => {
@@ -461,10 +448,7 @@ impl<D: Download> RepositoryClient<D> {
             HashMap::new();
 
         for (coord, ver) in &solution {
-            if self
-                .pinned_dependencies
-                .contains_key(&(coord.clone(), ver.clone()))
-            {
+            if self.pinned_keys.contains(&(coord.clone(), ver.clone())) {
                 continue;
             }
             let Some((scope, classifiers)) = reachable_scopes.get(coord) else {
@@ -584,74 +568,80 @@ impl<D: Download> RepositoryClient<D> {
         // Tracks destinations downloaded and verified against the winning repository during
         // fallback so step 2b does not re-check them against a stale pre-fallback checksum.
         let mut fallback_verified_dests: HashSet<PathBuf> = HashSet::new();
+        let mut verified_sha256: HashMap<PathBuf, String> = HashMap::new();
         if !download_items.is_empty() {
             tracing::info!(
                 "Downloading {} missing Maven artifacts in parallel...",
                 download_items.len()
             );
-            if let Err(batch_err) = self.download_batch_locked(&download_items) {
-                if is_checksum_auth_or_offline_error(&batch_err) {
-                    for item in &download_items {
-                        if let Some(ref expected) = item.expected_checksum {
-                            if item.dest.is_file()
-                                && verify_file_digest(&item.dest, expected).is_err()
-                            {
-                                let _ = std::fs::remove_file(&item.dest);
+            match self.download_batch_locked(&download_items) {
+                Ok(batch_digests) => {
+                    verified_sha256.extend(batch_digests);
+                }
+                Err(batch_err) => {
+                    if is_checksum_auth_or_offline_error(&batch_err) {
+                        for item in &download_items {
+                            if let Some(ref expected) = item.expected_checksum {
+                                if item.dest.is_file()
+                                    && verify_file_digest(&item.dest, expected).is_err()
+                                {
+                                    warn_remove_file(&item.dest);
+                                }
                             }
                         }
+                        return Err(batch_err);
                     }
-                    return Err(batch_err);
-                }
-                tracing::warn!(
-                    "Batch download encountered an issue, falling back to individual artifact resolution: {batch_err}"
-                );
-                for (coord, ver) in &solution {
-                    if self
-                        .pinned_dependencies
-                        .contains_key(&(coord.clone(), ver.clone()))
-                    {
-                        continue;
-                    }
-                    let Some((_, classifiers)) = reachable_scopes.get(coord) else {
-                        continue;
-                    };
-                    let base_ref = RemoteArtifactRef::new(coord, ver);
-                    let eff_pom = match self.resolve_effective_pom(base_ref, 0) {
-                        Ok(eff) => eff,
-                        Err(err) if is_not_found_error(&err) => {
-                            Arc::new(crate::model::pom::EffectivePom {
-                                packaging: "jar".to_string(),
-                                ..Default::default()
-                            })
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    let packaging = crate::model::pom::artifact_extension_for_packaging(
-                        eff_pom.packaging.as_str(),
+                    tracing::warn!(
+                        "Batch download encountered an issue, falling back to individual artifact resolution: {batch_err}"
                     );
-                    if packaging != "pom" {
-                        for classifier in classifiers {
-                            let artifact_ref = base_ref.with_classifier(classifier.as_deref());
-                            let local_path =
-                                self.safe_cache_path(&artifact_ref.file_name(packaging))?;
-                            self.artifact(artifact_ref, packaging)?;
-                            // `self.artifact` already fetched and verified the winning repo's
-                            // sidecar checksum before committing `local_path` (including refreshed `-SNAPSHOT`s).
-                            fallback_verified_dests.insert(local_path);
-                            if let Some(winning_idx) = self.get_artifact_repository(coord, ver) {
-                                if let Some(repo) = self.active_repositories.get(winning_idx) {
-                                    let winning_url = self.resolve_artifact_url(
-                                        artifact_ref,
-                                        winning_idx,
-                                        repo,
-                                        packaging,
-                                    );
-                                    if let Some(entry) = resolved_artifacts.iter_mut().find(|a| {
-                                        &a.coordinate == coord
-                                            && &a.version == ver
-                                            && &a.classifier == classifier
-                                    }) {
-                                        entry.source_url = Some(winning_url);
+                    for (coord, ver) in &solution {
+                        if self.pinned_keys.contains(&(coord.clone(), ver.clone())) {
+                            continue;
+                        }
+                        let Some((_, classifiers)) = reachable_scopes.get(coord) else {
+                            continue;
+                        };
+                        let base_ref = RemoteArtifactRef::new(coord, ver);
+                        let eff_pom = match self.resolve_effective_pom(base_ref, 0) {
+                            Ok(eff) => eff,
+                            Err(err) if is_not_found_error(&err) => {
+                                Arc::new(crate::model::pom::EffectivePom {
+                                    packaging: "jar".to_string(),
+                                    ..Default::default()
+                                })
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        let packaging = crate::model::pom::artifact_extension_for_packaging(
+                            eff_pom.packaging.as_str(),
+                        );
+                        if packaging != "pom" {
+                            for classifier in classifiers {
+                                let artifact_ref = base_ref.with_classifier(classifier.as_deref());
+                                let local_path =
+                                    self.safe_cache_path(&artifact_ref.file_name(packaging))?;
+                                self.artifact(artifact_ref, packaging)?;
+                                // `self.artifact` already fetched and verified the winning repo's
+                                // sidecar checksum before committing `local_path` (including refreshed `-SNAPSHOT`s).
+                                fallback_verified_dests.insert(local_path);
+                                if let Some(winning_idx) = self.get_artifact_repository(coord, ver)
+                                {
+                                    if let Some(repo) = self.active_repositories.get(winning_idx) {
+                                        let winning_url = self.resolve_artifact_url(
+                                            artifact_ref,
+                                            winning_idx,
+                                            repo,
+                                            packaging,
+                                        );
+                                        if let Some(entry) =
+                                            resolved_artifacts.iter_mut().find(|a| {
+                                                &a.coordinate == coord
+                                                    && &a.version == ver
+                                                    && &a.classifier == classifier
+                                            })
+                                        {
+                                            entry.source_url = Some(winning_url);
+                                        }
                                     }
                                 }
                             }
@@ -661,25 +651,29 @@ impl<D: Download> RepositoryClient<D> {
             }
         }
 
-        // 2b. Verify expected sidecar checksums for batch-downloaded items and purge ALL corrupted
-        // items before returning.
+        // 2b. Verify expected sidecar checksums only for items whose digest was not already
+        // computed and verified inside `download_batch_locked`.
         let mut first_checksum_err: Option<anyhow::Error> = None;
-        let mut verified_sha256: HashMap<PathBuf, String> = HashMap::new();
         for item in &download_items {
-            if fallback_verified_dests.contains(&item.dest) {
+            if fallback_verified_dests.contains(&item.dest)
+                || verified_sha256.contains_key(&item.dest)
+            {
                 continue;
             }
             if let Some(ref expected) = item.expected_checksum {
-                if let Err(err) = verify_file_digest(&item.dest, expected) {
-                    let _ = std::fs::remove_file(&item.dest);
-                    if first_checksum_err.is_none() {
-                        first_checksum_err = Some(err.context(format!(
-                            "Checksum verification failed for downloaded Maven artifact `{}`",
-                            item.dest.display()
-                        )));
+                match checksum::hash_and_verify_file_single_pass(&item.dest, Some(expected)) {
+                    Ok(digest) => {
+                        verified_sha256.insert(item.dest.clone(), digest);
                     }
-                } else if let ExpectedChecksum::Sha256(hex) = expected {
-                    verified_sha256.insert(item.dest.clone(), hex.clone());
+                    Err(err) => {
+                        warn_remove_file(&item.dest);
+                        if first_checksum_err.is_none() {
+                            first_checksum_err = Some(err.context(format!(
+                                "Checksum verification failed for downloaded Maven artifact `{}`",
+                                item.dest.display()
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -792,10 +786,10 @@ impl<D: Download> RepositoryClient<D> {
             if local_path.is_file() {
                 let expected = ExpectedChecksum::Sha256(locked.sha256.clone());
                 if let Err(err) = verify_file_digest(&local_path, &expected) {
-                    let _ = std::fs::remove_file(&local_path);
+                    warn_remove_file(&local_path);
                     if locked.packaging == "aar" {
                         if let Ok(jar_path) = self.safe_cache_path(&artifact_ref.file_name("jar")) {
-                            let _ = std::fs::remove_file(jar_path);
+                            warn_remove_file(&jar_path);
                         }
                     }
                     return Err(err).with_context(|| {
@@ -817,13 +811,32 @@ impl<D: Download> RepositoryClient<D> {
                 );
 
                 let (url, auth) = if let Some(ref u) = locked.url {
+                    let group_dir = locked.group.replace('.', "/");
+                    let expected_dir_prefix =
+                        format!("{group_dir}/{}/{}/", locked.name, locked.version);
+                    let expected_exact_suffix = format!(
+                        "{expected_dir_prefix}{}-{}.{}",
+                        locked.name, locked.version, locked.packaging
+                    );
                     let matched_repo = self
                         .active_repositories
                         .iter()
-                        .find(|r| url_matches_repo_prefix(u, &r.url))
+                        .find(|r| {
+                            if !url_matches_repo_prefix(u, &r.url) {
+                                return false;
+                            }
+                            let suffix = &u[r.url.trim_end_matches('/').len() + 1..];
+                            if suffix == expected_exact_suffix {
+                                return true;
+                            }
+                            // Allow timestamped -SNAPSHOT filenames or classifiers under the exact coordinate dir.
+                            suffix.starts_with(&expected_dir_prefix)
+                                && suffix.ends_with(&format!(".{}", locked.packaging))
+                                && !suffix[expected_dir_prefix.len()..].contains('/')
+                        })
                         .ok_or_else(|| {
                             anyhow::anyhow!(
-                                "Lockfile URL `{u}` for {}:{}:{} does not match any configured Maven repository",
+                                "Lockfile URL `{u}` for {}:{}:{} does not match any configured Maven repository or expected coordinate path",
                                 locked.group,
                                 locked.name,
                                 locked.version
@@ -862,78 +875,94 @@ impl<D: Download> RepositoryClient<D> {
 
         if !download_items.is_empty() {
             let mut fallback_verified_dests: HashSet<PathBuf> = HashSet::new();
-            if let Err(err) = self.download_batch_locked(&download_items) {
-                for item in &download_items {
-                    if let Some(ref expected) = item.expected_checksum {
-                        if item.dest.is_file() && verify_file_digest(&item.dest, expected).is_err()
-                        {
-                            let _ = std::fs::remove_file(&item.dest);
+            let mut batch_verified_sha256: HashMap<PathBuf, String> = HashMap::new();
+            match self.download_batch_locked(&download_items) {
+                Ok(digests) => {
+                    batch_verified_sha256.extend(digests);
+                }
+                Err(err) => {
+                    for item in &download_items {
+                        if let Some(ref expected) = item.expected_checksum {
+                            if item.dest.is_file()
+                                && verify_file_digest(&item.dest, expected).is_err()
+                            {
+                                warn_remove_file(&item.dest);
+                            }
                         }
                     }
-                }
-                if is_checksum_auth_or_offline_error(&err) || self.active_repositories.is_empty() {
-                    return Err(err);
-                }
-
-                // Multi-repo fallback when a locked URL or primary repo returns 404 / transport
-                // error. Every candidate is still verified against the lockfile's pinned SHA-256.
-                tracing::warn!(
-                    "Locked batch download failed ({err}); falling back across configured repositories"
-                );
-                for (locked, entry) in sorted_locked.iter().zip(resolved.iter_mut()) {
-                    if entry.path.is_file() {
-                        continue;
+                    if is_checksum_auth_or_offline_error(&err)
+                        || self.active_repositories.is_empty()
+                    {
+                        return Err(err);
                     }
-                    let expected = ExpectedChecksum::Sha256(locked.sha256.clone());
-                    let artifact_ref = RemoteArtifactRef::new(&entry.coordinate, &entry.version)
-                        .with_classifier(locked.classifier.as_deref());
-                    let repos = self.prioritized_repositories(entry.coordinate.group_id());
-                    let mut downloaded = false;
-                    let mut last_err: Option<anyhow::Error> = None;
 
-                    for (idx, repo) in repos {
-                        let candidate_url =
-                            self.resolve_artifact_url(artifact_ref, idx, repo, &locked.packaging);
-                        match self.download_to_cache_locked(
-                            &candidate_url,
-                            &entry.path,
-                            repo.auth.as_ref(),
-                            false,
-                            Some(&expected),
-                            false,
-                        ) {
-                            Ok(()) => {
-                                entry.source_url = Some(candidate_url);
-                                fallback_verified_dests.insert(entry.path.clone());
-                                downloaded = true;
-                                break;
-                            }
-                            Err(repo_err) => {
-                                if is_checksum_auth_or_offline_error(&repo_err) {
-                                    return Err(repo_err);
+                    // Multi-repo fallback when a locked URL or primary repo returns 404 / transport
+                    // error. Every candidate is still verified against the lockfile's pinned SHA-256.
+                    tracing::warn!(
+                        "Locked batch download failed ({err}); falling back across configured repositories"
+                    );
+                    for (locked, entry) in sorted_locked.iter().zip(resolved.iter_mut()) {
+                        if entry.path.is_file() {
+                            continue;
+                        }
+                        let expected = ExpectedChecksum::Sha256(locked.sha256.clone());
+                        let artifact_ref =
+                            RemoteArtifactRef::new(&entry.coordinate, &entry.version)
+                                .with_classifier(locked.classifier.as_deref());
+                        let repos = self.prioritized_repositories(entry.coordinate.group_id());
+                        let mut downloaded = false;
+                        let mut last_err: Option<anyhow::Error> = None;
+
+                        for (idx, repo) in repos {
+                            let candidate_url = self.resolve_artifact_url(
+                                artifact_ref,
+                                idx,
+                                repo,
+                                &locked.packaging,
+                            );
+                            match self.download_to_cache_locked(
+                                &candidate_url,
+                                &entry.path,
+                                repo.auth.as_ref(),
+                                false,
+                                Some(&expected),
+                                false,
+                            ) {
+                                Ok(()) => {
+                                    entry.source_url = Some(candidate_url);
+                                    fallback_verified_dests.insert(entry.path.clone());
+                                    downloaded = true;
+                                    break;
                                 }
-                                last_err = Some(repo_err);
+                                Err(repo_err) => {
+                                    if is_checksum_auth_or_offline_error(&repo_err) {
+                                        return Err(repo_err);
+                                    }
+                                    last_err = Some(repo_err);
+                                }
                             }
                         }
-                    }
-                    if !downloaded {
-                        return Err(last_err.unwrap_or(err)).with_context(|| {
-                            format!(
-                                "Failed downloading locked Maven artifact {}:{}:{} across all repositories",
-                                locked.group, locked.name, locked.version
-                            )
-                        });
+                        if !downloaded {
+                            return Err(last_err.unwrap_or(err)).with_context(|| {
+                                format!(
+                                    "Failed downloading locked Maven artifact {}:{}:{} across all repositories",
+                                    locked.group, locked.name, locked.version
+                                )
+                            });
+                        }
                     }
                 }
             }
             let mut first_checksum_err: Option<anyhow::Error> = None;
             for item in &download_items {
-                if fallback_verified_dests.contains(&item.dest) {
+                if fallback_verified_dests.contains(&item.dest)
+                    || batch_verified_sha256.contains_key(&item.dest)
+                {
                     continue;
                 }
                 if let Some(ref expected) = item.expected_checksum {
                     if let Err(err) = verify_file_digest(&item.dest, expected) {
-                        let _ = std::fs::remove_file(&item.dest);
+                        warn_remove_file(&item.dest);
                         if first_checksum_err.is_none() {
                             first_checksum_err = Some(err.context(format!(
                                 "Checksum verification failed for locked Maven artifact `{}`",
@@ -989,16 +1018,64 @@ fn is_checksum_auth_or_offline_error(err: &anyhow::Error) -> bool {
         || lower.contains("offline mode")
 }
 
-/// Checks that `artifact_url` lies under `repo_url` on a proper path boundary so
-/// `https://maven.corp.com.evil.com/...` never matches `https://maven.corp.com`.
-fn url_matches_repo_prefix(artifact_url: &str, repo_url: &str) -> bool {
-    let repo_trimmed = repo_url.trim_end_matches('/');
-    if artifact_url == repo_trimmed {
-        return true;
+fn warn_remove_file(path: &Path) {
+    if let Err(err) = std::fs::remove_file(path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "Failed removing stale or corrupted Maven cache file"
+            );
+        }
     }
-    artifact_url
-        .strip_prefix(repo_trimmed)
-        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub(crate) const MAX_CHECKSUM_SIDECAR_BYTES: u64 = 4 * 1024;
+pub(crate) const MAX_METADATA_XML_BYTES: u64 = 16 * 1024 * 1024;
+
+pub(crate) fn read_to_string_bounded(path: &Path, max_bytes: u64) -> Result<String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("Failed opening `{}`", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Failed reading `{}`", path.display()))?;
+    ensure!(
+        (bytes.len() as u64) <= max_bytes,
+        "File `{}` exceeds maximum allowed size ({max_bytes} bytes)",
+        path.display()
+    );
+    String::from_utf8(bytes)
+        .with_context(|| format!("File `{}` contains invalid UTF-8", path.display()))
+}
+
+/// Checks that `artifact_url` lies under `repo_url` on a proper path boundary without
+/// traversal segments or ambiguous characters so `https://maven.corp.com.evil.com/...`
+/// or `https://nexus.corp/maven/../../admin` never matches `https://nexus.corp/maven`.
+pub(crate) fn url_matches_repo_prefix(artifact_url: &str, repo_url: &str) -> bool {
+    let repo_trimmed = repo_url.trim_end_matches('/');
+    let Some(rest) = artifact_url.strip_prefix(repo_trimmed) else {
+        return false;
+    };
+    let Some(suffix) = rest.strip_prefix('/') else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return false;
+    }
+    let lower = suffix.to_ascii_lowercase();
+    if suffix.bytes().any(|b| {
+        matches!(b, b'?' | b'#' | b'@' | b'\\') || b.is_ascii_whitespace() || b.is_ascii_control()
+    }) || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return false;
+    }
+    suffix
+        .split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
 /// Orders resolved artifacts leaves-first (dependencies before dependents), breaking ties

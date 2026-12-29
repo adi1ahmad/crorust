@@ -4,7 +4,7 @@
 
 Getting `cargo build --target` to emit a binary is rarely where cross-platform shipping stalls. The friction starts afterward, when every operating system refuses a raw binary and expects its own installer format, signature, and host-locked tooling: Android wants a compiled resource table, 16 KiB-aligned `.so` libraries, and an APK signature; macOS Gatekeeper blocks unsigned Mach-O bundles; Windows requires MSIX package identity plus 64 KiB streaming block hashes; and classic AppImages fail on Ubuntu 24.04 when `libfuse.so.2` is missing (`dlopen(): error loading libfuse.so.2`).
 
-[`crorust`](https://crorust.com) (`v0.0.4`, Rust `1.90+`) is a build, packaging, and signing CLI for native Rust apps. You keep your `Cargo.toml`, your `src/`, and whatever renderer you already chose (`winit`, `wgpu`, `egui`, Bevy, Dioxus, Slint, Iced, or GPUI) without wrapping your UI in a WebView, then drop one `manifest.toml` beside `Cargo.toml`.
+[`crorust`](https://crorust.com) (`v0.0.4`, Rust `1.92+`) is a build, packaging, and signing CLI for native Rust apps. You keep your `Cargo.toml`, your `src/`, and whatever renderer you already chose (`winit`, `wgpu`, `egui`, Bevy, Dioxus, Slint, Iced, or GPUI) without wrapping your UI in a WebView, then drop one `manifest.toml` beside `Cargo.toml`.
 
 What this walkthrough covers:
 

@@ -45,7 +45,10 @@ pub(crate) fn encode_oid_der(arcs: &[u32]) -> Result<Vec<u8>> {
         "OID second arc must be < 40 when first arc < 2"
     );
     let mut body = Vec::new();
-    let first = arcs[0] * 40 + arcs[1];
+    let first = arcs[0]
+        .checked_mul(40)
+        .and_then(|v| v.checked_add(arcs[1]))
+        .context("OID first subidentifier overflows u32")?;
     encode_oid_subid(first, &mut body);
     for &arc in &arcs[2..] {
         encode_oid_subid(arc, &mut body);
@@ -474,14 +477,24 @@ pub fn verify_tsa_token(
     let not_before = parse_x509_time_unix(&tsa_cert.tbs_certificate.validity.not_before)?;
     let not_after = parse_x509_time_unix(&tsa_cert.tbs_certificate.validity.not_after)?;
     anyhow::ensure!(
-        gen_time_unix >= not_before && gen_time_unix <= not_after,
-        "TSTInfo.genTime ({gen_time_unix}) is outside TSA certificate validity window ({not_before}..={not_after})"
+        gen_time_unix >= 0,
+        "TSTInfo.genTime ({gen_time_unix}) must not precede Unix epoch (1970-01-01T00:00:00Z)"
+    );
+    let skew_secs = match policy {
+        TrustPolicy::X509TrustStore { clock_skew, .. } => {
+            i64::try_from(clock_skew.as_secs()).unwrap_or(i64::MAX)
+        }
+        _ => 0,
+    };
+    anyhow::ensure!(
+        gen_time_unix >= not_before.saturating_sub(skew_secs)
+            && gen_time_unix <= not_after.saturating_add(skew_secs),
+        "TSTInfo.genTime ({gen_time_unix}) is outside TSA certificate validity window ({not_before}..={not_after}, skew={skew_secs}s)"
     );
 
     let tsa_trusted = match policy {
         TrustPolicy::X509TrustStore {
             roots_pem,
-            check_time,
             clock_skew,
             ..
         } => {
@@ -491,11 +504,8 @@ pub fn verify_tsa_token(
                 .filter(|c| c.as_slice() != verified_cms.cert_der.as_slice())
                 .cloned()
                 .collect();
-            let tsa_eval_time = if gen_time_unix >= 0 {
-                Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(gen_time_unix as u64))
-            } else {
-                *check_time
-            };
+            let tsa_eval_time =
+                Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(gen_time_unix as u64));
             let chain_ok = verify_x509_chain(
                 &verified_cms.cert_der,
                 &intermediates,
@@ -542,20 +552,38 @@ fn verify_ess_signing_cert_binding(signed_attrs_der: &[u8], cert_der: &[u8]) -> 
         );
         let sc_body = strip_der_tlv_header(sc_v2_tlv)?;
         let (certs_seq_tlv, sc_trailing) = split_next_der_tlv(sc_body)?;
-        anyhow::ensure!(
-            sc_trailing.is_empty(),
-            "Trailing bytes in SigningCertificateV2 SEQUENCE"
-        );
+        // RFC 5035 §5: optional trailing `policies SEQUENCE OF PolicyInformation`.
+        if !sc_trailing.is_empty() {
+            anyhow::ensure!(
+                sc_trailing.first() == Some(&0x30),
+                "SigningCertificateV2 trailing field must be policies SEQUENCE (0x30)"
+            );
+            let (_policies_tlv, after_policies) = split_next_der_tlv(sc_trailing)?;
+            anyhow::ensure!(
+                after_policies.is_empty(),
+                "Trailing bytes after SigningCertificateV2.policies"
+            );
+        }
         anyhow::ensure!(
             certs_seq_tlv.first() == Some(&0x30),
             "SigningCertificateV2.certs must be SEQUENCE"
         );
         let certs_body = strip_der_tlv_header(certs_seq_tlv)?;
-        let (ess_id_tlv, certs_trailing) = split_next_der_tlv(certs_body)?;
-        anyhow::ensure!(
-            certs_trailing.is_empty(),
-            "Trailing bytes in SigningCertificateV2.certs SEQUENCE"
-        );
+        let (ess_id_tlv, mut certs_trailing) = split_next_der_tlv(certs_body)?;
+        let mut cert_id_count = 1usize;
+        while !certs_trailing.is_empty() {
+            anyhow::ensure!(
+                cert_id_count < 64,
+                "SigningCertificateV2.certs exceeds maximum count (64)"
+            );
+            let (extra_tlv, next) = split_next_der_tlv(certs_trailing)?;
+            anyhow::ensure!(
+                extra_tlv.first() == Some(&0x30),
+                "SigningCertificateV2.certs entry must be ESSCertIDv2 SEQUENCE"
+            );
+            cert_id_count += 1;
+            certs_trailing = next;
+        }
         anyhow::ensure!(
             ess_id_tlv.first() == Some(&0x30),
             "ESSCertIDv2 must be SEQUENCE"
@@ -605,20 +633,38 @@ fn verify_ess_signing_cert_binding(signed_attrs_der: &[u8], cert_der: &[u8]) -> 
         );
         let sc_body = strip_der_tlv_header(sc_v1_tlv)?;
         let (certs_seq_tlv, sc_trailing) = split_next_der_tlv(sc_body)?;
-        anyhow::ensure!(
-            sc_trailing.is_empty(),
-            "Trailing bytes in SigningCertificate SEQUENCE"
-        );
+        // RFC 2634 §5.4: optional trailing `policies SEQUENCE OF PolicyInformation`.
+        if !sc_trailing.is_empty() {
+            anyhow::ensure!(
+                sc_trailing.first() == Some(&0x30),
+                "SigningCertificate trailing field must be policies SEQUENCE (0x30)"
+            );
+            let (_policies_tlv, after_policies) = split_next_der_tlv(sc_trailing)?;
+            anyhow::ensure!(
+                after_policies.is_empty(),
+                "Trailing bytes after SigningCertificate.policies"
+            );
+        }
         anyhow::ensure!(
             certs_seq_tlv.first() == Some(&0x30),
             "SigningCertificate.certs must be SEQUENCE"
         );
         let certs_body = strip_der_tlv_header(certs_seq_tlv)?;
-        let (ess_id_tlv, certs_trailing) = split_next_der_tlv(certs_body)?;
-        anyhow::ensure!(
-            certs_trailing.is_empty(),
-            "Trailing bytes in SigningCertificate.certs SEQUENCE"
-        );
+        let (ess_id_tlv, mut certs_trailing) = split_next_der_tlv(certs_body)?;
+        let mut cert_id_count = 1usize;
+        while !certs_trailing.is_empty() {
+            anyhow::ensure!(
+                cert_id_count < 64,
+                "SigningCertificate.certs exceeds maximum count (64)"
+            );
+            let (extra_tlv, next) = split_next_der_tlv(certs_trailing)?;
+            anyhow::ensure!(
+                extra_tlv.first() == Some(&0x30),
+                "SigningCertificate.certs entry must be ESSCertID SEQUENCE"
+            );
+            cert_id_count += 1;
+            certs_trailing = next;
+        }
         anyhow::ensure!(
             ess_id_tlv.first() == Some(&0x30),
             "ESSCertID must be SEQUENCE"
@@ -1287,6 +1333,143 @@ mod tests {
             verified.tsa_trusted,
             "TSA token must remain trusted after TSA leaf expiry when evaluated at genTime"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_ess_signing_cert_v2_multi_cert_and_optional_policies_and_v1() -> Result<()> {
+        use crate::crypto::encode_cms_attribute;
+        let cert_der = b"dummy-tsa-leaf-cert-bytes";
+        let leaf_hash = Sha256::digest(cert_der).to_vec();
+        let ca_hash = Sha256::digest(b"dummy-ca-cert").to_vec();
+        let ess_leaf = encode_der_tlv(0x30, &encode_der_tlv(0x04, &leaf_hash));
+        let ess_ca = encode_der_tlv(0x30, &encode_der_tlv(0x04, &ca_hash));
+        let certs_seq = encode_der_tlv(0x30, &[ess_leaf, ess_ca].concat());
+        let policies_seq = encode_der_tlv(0x30, &[]);
+        let sc_v2_with_policies =
+            encode_der_tlv(0x30, &[certs_seq.clone(), policies_seq.clone()].concat());
+        let attr = encode_cms_attribute(OID_ESS_SIGNING_CERT_V2, &sc_v2_with_policies)?;
+        let sa = encode_der_tlv(0xA0, &attr);
+        verify_ess_signing_cert_binding(&sa, cert_der)?;
+
+        // Trailing bytes after policies SEQUENCE must be rejected.
+        let sc_v2_trailing =
+            encode_der_tlv(0x30, &[certs_seq, policies_seq, vec![0x05, 0x00]].concat());
+        let attr_bad = encode_cms_attribute(OID_ESS_SIGNING_CERT_V2, &sc_v2_trailing)?;
+        let sa_bad = encode_der_tlv(0xA0, &attr_bad);
+        assert!(verify_ess_signing_cert_binding(&sa_bad, cert_der).is_err());
+
+        // ESSCertID v1 (SHA-1) accepted when matching.
+        let leaf_sha1 = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, cert_der);
+        let ess_v1 = encode_der_tlv(0x30, &encode_der_tlv(0x04, leaf_sha1.as_ref()));
+        let sc_v1 = encode_der_tlv(0x30, &encode_der_tlv(0x30, &ess_v1));
+        let attr_v1 = encode_cms_attribute(OID_ESS_SIGNING_CERT, &sc_v1)?;
+        let sa_v1 = encode_der_tlv(0xA0, &attr_v1);
+        verify_ess_signing_cert_binding(&sa_v1, cert_der)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_tsa_rejects_pre_1970_and_applies_clock_skew() -> Result<()> {
+        use crate::crypto::trust::test_pki::{
+            build_signed_x509_cert, encode_extension, encode_x509_name_cn,
+            generate_p256_pkcs8_and_spki,
+        };
+        use crate::crypto::{
+            encode_cms_attribute, CmsContentMode, CmsSignedDataBuilder, IdentityKeypair,
+            RsaCmsSigOidMode, SigningKeyAlgorithm,
+        };
+
+        let (root_key, root_spki) = generate_p256_pkcs8_and_spki()?;
+        let (tsa_key, tsa_spki) = generate_p256_pkcs8_and_spki()?;
+        let root_name = encode_x509_name_cn("Skew Test Root")?;
+        let tsa_name = encode_x509_name_cn("Skew Test Leaf")?;
+        let ca_exts = vec![
+            encode_extension(&[2, 5, 29, 19], true, &[0x30, 0x03, 0x01, 0x01, 0xFF])?,
+            encode_extension(&[2, 5, 29, 15], true, &[0x03, 0x02, 0x01, 0x06])?,
+        ];
+        let root_der = build_signed_x509_cert(
+            1,
+            &root_name,
+            &root_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &root_spki,
+            &ca_exts,
+            &root_key,
+        )?;
+        let root_pem = super::super::encode_pem_block("CERTIFICATE", &root_der).into_bytes();
+        let ku_tsa = encode_extension(&[2, 5, 29, 15], true, &[0x03, 0x02, 0x07, 0x80])?;
+        let eku_tsa = encode_extension(
+            &[2, 5, 29, 37],
+            true,
+            &encode_der_tlv(0x30, &encode_oid_der(OID_EKU_TIME_STAMPING)?),
+        )?;
+        let tsa_der = build_signed_x509_cert(
+            2,
+            &root_name,
+            &tsa_name,
+            b"250101000000Z",
+            b"260101000000Z",
+            &tsa_spki,
+            &[ku_tsa, eku_tsa],
+            &root_key,
+        )?;
+        let tsa_pem = format!(
+            "{}\n{}",
+            super::super::encode_pem_block("PRIVATE KEY", &tsa_key),
+            super::super::encode_pem_block("CERTIFICATE", &tsa_der)
+        );
+        let tsa_kp = IdentityKeypair::new(&tsa_pem)?;
+        let sig_bytes = b"sig";
+        let digest = Sha256::digest(sig_bytes).to_vec();
+        let make_token = |gen_time: &[u8]| -> Result<Vec<u8>> {
+            let mut tst_body = Vec::new();
+            tst_body.extend_from_slice(&[0x02, 0x01, 0x01]);
+            tst_body.extend_from_slice(&encode_oid_der(&[1, 2, 3, 4])?);
+            let hash_alg = encode_der_tlv(0x30, &encode_oid_der(OID_SHA256)?);
+            let hashed_msg = encode_der_tlv(0x04, &digest);
+            tst_body.extend_from_slice(&encode_der_tlv(0x30, &[hash_alg, hashed_msg].concat()));
+            tst_body.extend_from_slice(&[0x02, 0x01, 0x01]);
+            tst_body.extend_from_slice(&encode_der_tlv(0x18, gen_time));
+            let tst = encode_der_tlv(0x30, &tst_body);
+            let cert_hash = Sha256::digest(&tsa_der).to_vec();
+            let ess_cert_v2 = encode_der_tlv(0x30, &encode_der_tlv(0x04, &cert_hash));
+            let signing_cert_v2 = encode_der_tlv(0x30, &encode_der_tlv(0x30, &ess_cert_v2));
+            let ess_attr = encode_cms_attribute(OID_ESS_SIGNING_CERT_V2, &signing_cert_v2)?;
+            CmsSignedDataBuilder {
+                signer: &tsa_kp,
+                algorithm: SigningKeyAlgorithm::EcdsaP256Sha256,
+                content_type_oid: OID_ID_CT_TST_INFO,
+                content_mode: CmsContentMode::AttachedRfc5652OctetString { data: &tst },
+                rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
+                extra_signed_attrs: Vec::new(),
+                timestamp_attr_oid: None,
+            }
+            .build_der_with_extras(None, &[ess_attr], &[])
+        };
+
+        let policy_tight = TrustPolicy::X509TrustStore {
+            roots_pem: vec![root_pem.clone()],
+            require_publisher_match: false,
+            check_time: None,
+            clock_skew: std::time::Duration::from_secs(0),
+        };
+        let policy_skew = TrustPolicy::X509TrustStore {
+            roots_pem: vec![root_pem],
+            require_publisher_match: false,
+            check_time: None,
+            clock_skew: std::time::Duration::from_secs(120),
+        };
+
+        // Pre-1970 rejected even with large skew.
+        let pre1970 = make_token(b"19691231235959Z")?;
+        assert!(verify_tsa_token(&pre1970, sig_bytes, None, &policy_skew).is_err());
+
+        // 30s past notAfter: rejected with 0s skew, accepted with 120s skew.
+        let slightly_late = make_token(b"20260101000030Z")?;
+        assert!(verify_tsa_token(&slightly_late, sig_bytes, None, &policy_tight).is_err());
+        assert!(verify_tsa_token(&slightly_late, sig_bytes, None, &policy_skew).is_ok());
         Ok(())
     }
 }

@@ -22,134 +22,15 @@ fn write_plain_attr(elem: &mut ProtoWriter, name: &str, value: &str) {
     elem.write_message(XML_ELEMENT_ATTRIBUTE, &attr);
 }
 
-pub(super) fn compiled_attr_to_proto_item(
-    value_str: &str,
-    compiled: CompiledAttrValue,
-    symbols: Option<&ResourceSymbols>,
-) -> Option<ProtoWriter> {
-    compiled_attr_to_proto_item_with_icon(value_str, compiled, symbols, true)
-}
-
 fn compiled_attr_to_proto_item_with_icon(
     value_str: &str,
     compiled: CompiledAttrValue,
     symbols: Option<&ResourceSymbols>,
     has_icon: bool,
 ) -> Option<ProtoWriter> {
-    let mut item = ProtoWriter::new();
-    match compiled {
-        CompiledAttrValue::EscapedString(_) => return None,
-        CompiledAttrValue::String(_) => {
-            // If it's a `@...` or `?attr/...` string that couldn't resolve in permissive mode,
-            // still emit `aapt.pb.Reference` with `name` (and fallback ID if any) for bundletool.
-            if let Some(stripped) = value_str.strip_prefix('@') {
-                let normalized = stripped.strip_prefix('+').unwrap_or(stripped);
-                let mut ref_msg = ProtoWriter::new();
-                if let Some(id_val) =
-                    resolve_proto_ref_id_with_icon(value_str, symbols, None, has_icon)
-                {
-                    ref_msg.write_uint32(2, id_val);
-                }
-                ref_msg.write_string(3, normalized);
-                item.write_message(1, &ref_msg);
-                return Some(item);
-            }
-            if let Some(stripped) = value_str.strip_prefix('?') {
-                let mut ref_msg = ProtoWriter::new();
-                // aapt.pb.Reference.Type.ATTRIBUTE = 1
-                ref_msg.write_uint32(1, 1);
-                if let Some(id_val) =
-                    resolve_proto_ref_id_with_icon(value_str, symbols, None, has_icon)
-                {
-                    ref_msg.write_uint32(2, id_val);
-                }
-                ref_msg.write_string(3, stripped);
-                item.write_message(1, &ref_msg);
-                return Some(item);
-            }
-            return None;
-        }
-        CompiledAttrValue::Reference(id) => {
-            let stripped = value_str.strip_prefix('@').unwrap_or(value_str);
-            let normalized = stripped.strip_prefix('+').unwrap_or(stripped);
-            let mut ref_msg = ProtoWriter::new();
-            ref_msg.write_uint32(2, id);
-            ref_msg.write_string(3, normalized);
-            item.write_message(1, &ref_msg);
-        }
-        CompiledAttrValue::Attribute(id) => {
-            let stripped = value_str.strip_prefix('?').unwrap_or(value_str);
-            let mut ref_msg = ProtoWriter::new();
-            // aapt.pb.Reference.Type.ATTRIBUTE = 1
-            ref_msg.write_uint32(1, 1);
-            ref_msg.write_uint32(2, id);
-            ref_msg.write_string(3, stripped);
-            item.write_message(1, &ref_msg);
-        }
-        CompiledAttrValue::NullUndefined => {
-            let mut prim = ProtoWriter::new();
-            prim.write_message(1, &ProtoWriter::new());
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::NullEmpty => {
-            let mut prim = ProtoWriter::new();
-            prim.write_message(2, &ProtoWriter::new());
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::Float(f) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_float(3, f);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::Dimension(d) => {
-            let mut prim = ProtoWriter::new();
-            // aapt.pb.Primitive.dimension_value = 13 (uint32 varint; field 4 is deprecated float)
-            prim.write_uint32(13, d);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::Fraction(f) => {
-            let mut prim = ProtoWriter::new();
-            // aapt.pb.Primitive.fraction_value = 14 (uint32 varint; field 5 is deprecated float)
-            prim.write_uint32(14, f);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::IntDec(v) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_int32(6, v);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::IntHex(v) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(7, v);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::IntBoolean(b) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_bool(8, b);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::ColorArgb8(c) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(9, c);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::ColorRgb8(c) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(10, c);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::ColorArgb4(c) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(11, c);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::ColorRgb4(c) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(12, c);
-            item.write_message(7, &prim);
-        }
-    }
-    Some(item)
+    super::wire::write_proto_item_from_compiled(value_str, &compiled, |s| {
+        resolve_proto_ref_id_with_icon(s, symbols, None, has_icon)
+    })
 }
 
 fn build_compiled_item_for_attr(
@@ -231,6 +112,10 @@ impl<'a> ProtoManifestVisitor<'a> {
 impl ManifestDomVisitor for ProtoManifestVisitor<'_> {
     type Error = anyhow::Error;
 
+    fn max_depth_exceeded(&mut self, max_depth: usize) -> Result<()> {
+        anyhow::bail!("Manifest DOM element nesting depth exceeded limit ({max_depth})")
+    }
+
     fn start_element(
         &mut self,
         tag: &str,
@@ -309,7 +194,7 @@ pub fn encode_manifest_xml_with_symbols_and_framework(
     framework_table: Option<&ResourceCatalogTable>,
 ) -> Result<Vec<u8>> {
     let mut resolved = manifest.clone();
-    crate::manifest::merger::resolve_base_placeholders(&mut resolved);
+    crate::manifest::merger::resolve_base_placeholders(&mut resolved)?;
     let has_icon = resolved.application.icon.is_some();
     let mut visitor = ProtoManifestVisitor::new(symbols, framework_table, has_icon);
     resolved.visit_dom(ManifestDomOptions::aab_proto(), &mut visitor)?;

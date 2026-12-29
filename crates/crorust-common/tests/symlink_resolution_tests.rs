@@ -104,7 +104,7 @@ fn test_zip_add_directory_follows_contained_symlinks_deterministically() -> Resu
     {
         let mut zip = BoundaryZipArchive::new(&zip_file)?;
         zip.add_directory(&src, Path::new("assets"), ArchiveEntryOptions::Unaligned)?;
-        zip.finish()?;
+        zip.finalize_archive()?;
     }
 
     let mut archive = ZipArchive::new(File::open(&zip_file)?)?;
@@ -165,5 +165,93 @@ fn test_copy_dir_all_cycle_termination() -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_diamond_dag_copy_fallback_hits_budget_limit() -> Result<()> {
+    use crorust_common::boundary_archive::{
+        copy_dir_all_with_budget, ArchiveExtractionLimits, ExtractionLimitTracker,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let root = dunce::canonicalize(tmp.path())?;
+    let src = root.join("src");
+    let dst = root.join("dst");
+    let leaf_dir = src.join("d10");
+    std::fs::create_dir_all(&leaf_dir)?;
+    std::fs::write(leaf_dir.join("blob.bin"), vec![0x42u8; 4096])?;
+
+    // Build a depth-10 diamond DAG: each level has two symlinks pointing to the next level (2^10 = 1024x).
+    for level in (1..10).rev() {
+        let dir = src.join(format!("d{level}"));
+        std::fs::create_dir_all(&dir)?;
+        let next = format!("../d{}", level + 1);
+        std::os::unix::fs::symlink(&next, dir.join("a"))?;
+        std::os::unix::fs::symlink(&next, dir.join("b"))?;
+    }
+
+    let limits = ArchiveExtractionLimits {
+        max_entries: 500,
+        max_entry_bytes: 1024 * 1024,
+        max_total_bytes: 256 * 1024,
+    };
+    let mut tracker = ExtractionLimitTracker::new(limits);
+    let err = copy_dir_all_with_budget(&root, &src.join("d1"), &dst, &mut tracker, "test-dag")
+        .expect_err("diamond DAG copy fallback must hit extraction budget");
+    assert!(
+        err.chain().any(|c| c
+            .downcast_ref::<crorust_common::ArchiveSecurityError>()
+            .is_some()),
+        "expected ArchiveSecurityError, got: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_zip64_eocd_roundtrip_and_duplicate_symlink_rejected() -> Result<()> {
+    use crorust_common::boundary_archive::{AlignedArchiveSink, EntryCompressionStrategy};
+    let mut sink = AlignedArchiveSink::in_memory().with_zip64(true);
+    sink.write_entry(
+        "hello.txt",
+        b"zip64-payload",
+        EntryCompressionStrategy::CompressedDeflate,
+    )?;
+    let bytes = sink.finalize_archive_bytes()?;
+    let mut archive = ZipArchive::new(std::io::Cursor::new(&bytes))?;
+    assert_eq!(archive.len(), 1);
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut archive.by_name("hello.txt")?, &mut out)?;
+    assert_eq!(out, b"zip64-payload");
+
+    // Verify duplicate symlink entries in a ZIP are rejected by unpack_archive_stream.
+    #[cfg(unix)]
+    {
+        let tmp = tempfile::tempdir()?;
+        let dup_zip = tmp.path().join("dup.zip");
+        let f = File::create(&dup_zip)?;
+        let mut zw = zip::ZipWriter::new(f);
+        zw.start_file("target.txt", zip::write::SimpleFileOptions::default())?;
+        std::io::Write::write_all(&mut zw, b"ok")?;
+        zw.add_symlink(
+            "link",
+            "target.txt",
+            zip::write::SimpleFileOptions::default(),
+        )?;
+        zw.add_symlink(
+            "./link",
+            "target.txt",
+            zip::write::SimpleFileOptions::default(),
+        )?;
+        zw.finish()?;
+        let out_dir = tmp.path().join("out");
+        let err = unpack_archive_stream(&dup_zip, &out_dir)
+            .expect_err("duplicate symlink entry must be rejected");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("duplicate"),
+            "unexpected error: {err:#}"
+        );
+    }
     Ok(())
 }

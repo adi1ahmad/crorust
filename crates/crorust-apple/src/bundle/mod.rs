@@ -8,6 +8,3 @@ pub use pipeline::{
     assemble_darwin_package, assemble_darwin_package_with_options, DarwinPackageOptions,
     DarwinPackageSpec, PackageOutputDescriptor,
 };
-
-/// Backwards-compatible type alias for [`AppBundleDirector`].
-pub type AppleBundleContainer = AppBundleDirector;

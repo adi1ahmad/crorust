@@ -391,7 +391,7 @@ impl CargoCompilationEnvironment {
                 self.append_c_compiler_flag("-isystem");
                 self.append_c_compiler_flag(&crorust_common::sanitize_path(&host_musl_inc));
             }
-        } else {
+        } else if !cfg!(target_os = "linux") {
             tracing::warn!(
                 target = %triple_name,
                 "Cross-compiling Linux musl without an explicit musl sysroot on a non-Linux host; \
@@ -436,14 +436,29 @@ pub(crate) fn resolve_musl_sysroot_root(base: &Path, arch: TargetArch) -> PathBu
     }
 
     if let Ok(entries) = std::fs::read_dir(base) {
-        let mut subdirs: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let sysroot = entry.path().join("sysroot");
-                sysroot.join("usr").join("include").is_dir().then_some((name, sysroot))
-            })
-            .collect();
+        let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Depth 1: `<base>/<dir>/sysroot/usr/include`
+            let sysroot = path.join("sysroot");
+            if sysroot.join("usr").join("include").is_dir() {
+                subdirs.push((name, sysroot));
+                continue;
+            }
+            // Depth 2: `<base>/<wrapper>/<arch>-buildroot-linux-musl/sysroot/usr/include`
+            if path.is_dir() {
+                if let Ok(inner_entries) = std::fs::read_dir(&path) {
+                    for inner in inner_entries.flatten() {
+                        let inner_name = inner.file_name().to_string_lossy().into_owned();
+                        let inner_sysroot = inner.path().join("sysroot");
+                        if inner_sysroot.join("usr").join("include").is_dir() {
+                            subdirs.push((inner_name, inner_sysroot));
+                        }
+                    }
+                }
+            }
+        }
         subdirs.sort_by(|a, b| a.0.cmp(&b.0));
 
         if let Some((_, preferred)) = subdirs.iter().find(|(name, _)| name.starts_with(arch_prefix))

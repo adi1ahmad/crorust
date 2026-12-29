@@ -27,9 +27,10 @@ pub use blobs::{
 pub use bundle::{sign_bundle, verify_bundle, BundleSignOptions};
 pub use cms::sign_code_directory_cms;
 pub use macho::{
-    extract_superblob_from_macho_file, is_macho_bytes, is_macho_file, sign_macho_bytes,
-    sign_macho_file, verify_macho_authenticity, verify_macho_bytes_authenticity, verify_macho_file,
-    verify_macho_signature, MachFile, MachSlice, MachoSignOptions, SignedMachoInfo,
+    create_universal_macho_file, extract_superblob_from_macho_file, is_macho_bytes, is_macho_file,
+    sign_macho_bytes, sign_macho_file, verify_macho_authenticity, verify_macho_bytes_authenticity,
+    verify_macho_file, verify_macho_signature, MachFile, MachSlice, MachoSignOptions,
+    SignedMachoInfo,
 };
 pub use requirements::{
     build_designated_requirement, encode_empty_requirements_set, extract_team_id_from_signer,
@@ -40,46 +41,52 @@ pub use resources::{
     canonical_rules_v2, canonical_rules_v2_for_bundle, NestedCodeSeal,
 };
 pub use staple::{
-    extract_cdhash_20_hex, staple_ticket_to_app, staple_ticket_to_dmg,
+    extract_all_cdhashes_20, extract_cdhash_20_hex, staple_ticket_to_app, staple_ticket_to_dmg,
     validate_cloudkit_cms_ticket, validate_cloudkit_cms_ticket_for_cdhash, KOLY_SIG_OFFSET_POS,
     KOLY_SIG_SIZE_POS, KOLY_SIZE,
 };
 
 pub fn extract_bundle_identifier_from_package(bundle: &Path) -> Result<String> {
-    let macos_candidate = bundle.join("Contents").join("Info.plist");
-    let framework_candidate = bundle
-        .join("Versions")
-        .join("Current")
-        .join("Resources")
-        .join("Info.plist");
-    let plist_path = if macos_candidate.is_file() {
-        macos_candidate
-    } else if framework_candidate.is_file() {
-        let canonical_bundle = dunce::canonicalize(bundle)
-            .with_context(|| format!("Failed canonicalizing bundle root {}", bundle.display()))?;
-        let resolved_plist = dunce::canonicalize(&framework_candidate).with_context(|| {
+    let (resource_root, plist_path, is_macos, is_versioned_framework) =
+        crate::codesign::bundle::resolve_bundle_root(bundle)?;
+    let canonical_bundle = crorust_common::ContainedRoot::from_canonical_path(
+        dunce::canonicalize(bundle)
+            .with_context(|| format!("Failed canonicalizing bundle root {}", bundle.display()))?,
+    );
+    if is_macos {
+        crate::codesign::bundle::ensure_not_symlink(&resource_root, "Contents directory")?;
+    }
+    if is_versioned_framework {
+        let canonical_plist = dunce::canonicalize(&plist_path).with_context(|| {
             format!(
                 "Failed canonicalizing framework Info.plist {}",
-                framework_candidate.display()
+                plist_path.display()
             )
         })?;
         anyhow::ensure!(
-            crorust_common::is_path_contained(&resolved_plist, &canonical_bundle),
+            canonical_bundle.contains(&canonical_plist),
             "Framework Versions/Current symlink escapes bundle root: {}",
-            resolved_plist.display()
+            canonical_plist.display()
         );
-        resolved_plist
-    } else {
-        bundle.join("Info.plist")
-    };
-    let bytes = std::fs::read(&plist_path)
-        .with_context(|| format!("Failed to read property list at {}", plist_path.display()))?;
-    let val: plist::Value = plist::from_bytes(&bytes)
+    }
+    crate::codesign::bundle::ensure_not_symlink(&plist_path, "Info.plist")?;
+    let resolved_plist = dunce::canonicalize(&plist_path)
+        .with_context(|| format!("Failed canonicalizing Info.plist {}", plist_path.display()))?;
+    anyhow::ensure!(
+        canonical_bundle.contains(&resolved_plist),
+        "Bundle Info.plist `{}` escapes bundle root `{}`",
+        resolved_plist.display(),
+        canonical_bundle.as_path().display()
+    );
+    let bytes = crate::codesign::bundle::read_file_bounded(
+        &resolved_plist,
+        crate::plist::property_list::MAX_PLIST_BYTES,
+    )
+    .with_context(|| format!("Failed to read property list at {}", plist_path.display()))?;
+    let parsed = crate::plist::DarwinPropertyList::from_bytes(&bytes)
         .with_context(|| format!("Failed parsing Info.plist at {}", plist_path.display()))?;
-    val.as_dictionary()
-        .and_then(|dict| dict.get("CFBundleIdentifier"))
-        .and_then(|v| v.as_string())
-        .map(|s| s.to_string())
+    parsed
+        .bundle_identifier
         .context("CFBundleIdentifier not found in Info.plist")
 }
 

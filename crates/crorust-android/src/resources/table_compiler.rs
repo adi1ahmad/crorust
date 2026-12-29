@@ -160,6 +160,131 @@ pub fn compile_resources(
     compile_resources_with_framework(package_name, icon_name, theme_name, symbols, None)
 }
 
+/// Assigns stable 1-based ARSC type IDs (`0x7fTTNNNN`), preserving pinned IDs from
+/// `symbols.id_map` and `<public>` declarations and failing cleanly on collisions or >255 overflow.
+fn allocate_type_ids(
+    symbols: Option<&ResourceSymbols>,
+    icon_name: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut type_id_to_name: BTreeMap<u8, String> = BTreeMap::new();
+    let mut name_to_type_id: BTreeMap<String, u8> = BTreeMap::new();
+
+    if let Some(sym) = symbols {
+        for ((res_type, _), &id) in &sym.id_map {
+            let tid = ((id >> 16) & 0xff) as u8;
+            if tid > 0 && !name_to_type_id.contains_key(res_type) {
+                if let Some(existing_type) = type_id_to_name.get(&tid) {
+                    anyhow::ensure!(
+                        existing_type == res_type,
+                        "Conflicting symbol type ID 0x{tid:02x}: `{existing_type}` vs `{res_type}`"
+                    );
+                } else {
+                    type_id_to_name.insert(tid, res_type.clone());
+                    name_to_type_id.insert(res_type.clone(), tid);
+                }
+            }
+        }
+        for res_type in &sym.types {
+            if !name_to_type_id.contains_key(res_type) {
+                let next_tid = type_id_to_name
+                    .keys()
+                    .copied()
+                    .max()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .context("ARSC resource type ID exceeded 255")?;
+                type_id_to_name.insert(next_tid, res_type.clone());
+                name_to_type_id.insert(res_type.clone(), next_tid);
+            }
+        }
+        if let Some(ref ir) = sym.table_ir {
+            for ((res_type, _), &pin_id) in &ir.public_pins {
+                let tid = ((pin_id >> 16) & 0xff) as u8;
+                if tid > 0 && !name_to_type_id.contains_key(res_type) {
+                    if let Some(existing_type) = type_id_to_name.get(&tid) {
+                        anyhow::ensure!(
+                            existing_type == res_type,
+                            "Conflicting <public> type ID 0x{tid:02x}: `{existing_type}` vs `{res_type}`"
+                        );
+                    } else {
+                        type_id_to_name.insert(tid, res_type.clone());
+                        name_to_type_id.insert(res_type.clone(), tid);
+                    }
+                }
+            }
+            for res_type in ir.entries.keys() {
+                if !name_to_type_id.contains_key(res_type) {
+                    let next_tid = type_id_to_name
+                        .keys()
+                        .copied()
+                        .max()
+                        .unwrap_or(0)
+                        .checked_add(1)
+                        .context("ARSC resource type ID exceeded 255")?;
+                    type_id_to_name.insert(next_tid, res_type.clone());
+                    name_to_type_id.insert(res_type.clone(), next_tid);
+                }
+            }
+        }
+    }
+
+    let mut ensure_type = |tname: &str| -> Result<()> {
+        if !name_to_type_id.contains_key(tname) {
+            let next_tid = type_id_to_name
+                .keys()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .context("ARSC resource type ID exceeded 255")?;
+            type_id_to_name.insert(next_tid, tname.to_string());
+            name_to_type_id.insert(tname.to_string(), next_tid);
+        }
+        Ok(())
+    };
+
+    if symbols.is_none() || icon_name.is_some() {
+        ensure_type("mipmap")?;
+    }
+    ensure_type("attr")?;
+    ensure_type("style")?;
+    if symbols.is_none() || symbols.is_some_and(|s| !s.string_values.is_empty()) {
+        ensure_type("string")?;
+    }
+
+    let max_type_id = type_id_to_name.keys().copied().max().unwrap_or(0);
+    Ok((1..=max_type_id)
+        .map(|tid| {
+            type_id_to_name
+                .get(&tid)
+                .cloned()
+                .unwrap_or_else(|| format!("_reserved_{tid}"))
+        })
+        .collect())
+}
+
+fn emit_type_chunk(
+    type_id: u8,
+    cfg: &ResourceConfig,
+    entry_count: u32,
+    index: Vec<u32>,
+    entries: Vec<Option<ResourceTableEntry>>,
+) -> AndroidChunk {
+    let config_bytes = cfg.to_arsc_bytes().to_vec();
+    AndroidChunk::TableType(
+        ResourceTypeHeader {
+            type_id_number: type_id,
+            configuration_flags: 0,
+            reserved_word: 0,
+            total_entry_count: entry_count,
+            entries_byte_offset: 20 + config_bytes.len() as u32 + (index.len() * 4) as u32,
+            config_payload: config_bytes,
+        },
+        index,
+        entries,
+    )
+}
+
 pub fn compile_resources_with_framework(
     package_name: &str,
     icon_name: Option<&str>,
@@ -187,79 +312,7 @@ pub fn compile_resources_with_framework(
         }
     }
 
-    // Preserve exact 1-based type IDs from `symbols.id_map` (`0x7fTTNNNN`) so compiled
-    // ARSC chunks always match the constants emitted into `R.class`.
-    let mut type_id_to_name: BTreeMap<u8, String> = BTreeMap::new();
-    let mut name_to_type_id: BTreeMap<String, u8> = BTreeMap::new();
-
-    if let Some(sym) = symbols {
-        for ((res_type, _), &id) in &sym.id_map {
-            let tid = ((id >> 16) & 0xff) as u8;
-            if tid > 0 && !name_to_type_id.contains_key(res_type) {
-                type_id_to_name
-                    .entry(tid)
-                    .or_insert_with(|| res_type.clone());
-                name_to_type_id.insert(res_type.clone(), tid);
-            }
-        }
-        for res_type in &sym.types {
-            if !name_to_type_id.contains_key(res_type) {
-                let next_tid = type_id_to_name.keys().copied().max().unwrap_or(0) + 1;
-                type_id_to_name.insert(next_tid, res_type.clone());
-                name_to_type_id.insert(res_type.clone(), next_tid);
-            }
-        }
-        if let Some(ref ir) = sym.table_ir {
-            for ((res_type, _), &pin_id) in &ir.public_pins {
-                let tid = ((pin_id >> 16) & 0xff) as u8;
-                if tid > 0 && !name_to_type_id.contains_key(res_type) {
-                    if let Some(existing_type) = type_id_to_name.get(&tid) {
-                        anyhow::ensure!(
-                            existing_type == res_type,
-                            "Conflicting <public> type ID 0x{tid:02x}: `{existing_type}` vs `{res_type}`"
-                        );
-                    } else {
-                        type_id_to_name.insert(tid, res_type.clone());
-                        name_to_type_id.insert(res_type.clone(), tid);
-                    }
-                }
-            }
-            for res_type in ir.entries.keys() {
-                if !name_to_type_id.contains_key(res_type) {
-                    let next_tid = type_id_to_name.keys().copied().max().unwrap_or(0) + 1;
-                    type_id_to_name.insert(next_tid, res_type.clone());
-                    name_to_type_id.insert(res_type.clone(), next_tid);
-                }
-            }
-        }
-    }
-
-    let mut ensure_type = |tname: &str| {
-        if !name_to_type_id.contains_key(tname) {
-            let next_tid = type_id_to_name.keys().copied().max().unwrap_or(0) + 1;
-            type_id_to_name.insert(next_tid, tname.to_string());
-            name_to_type_id.insert(tname.to_string(), next_tid);
-        }
-    };
-
-    if symbols.is_none() || icon_name.is_some() {
-        ensure_type("mipmap");
-    }
-    ensure_type("attr");
-    ensure_type("style");
-    if symbols.is_none() || symbols.is_some_and(|s| !s.string_values.is_empty()) {
-        ensure_type("string");
-    }
-
-    let max_type_id = type_id_to_name.keys().copied().max().unwrap_or(0);
-    let types: Vec<String> = (1..=max_type_id)
-        .map(|tid| {
-            type_id_to_name
-                .get(&tid)
-                .cloned()
-                .unwrap_or_else(|| format!("_reserved_{tid}"))
-        })
-        .collect();
+    let types = allocate_type_ids(symbols, icon_name)?;
 
     let mut key_strings = Vec::new();
     let mut key_map: BTreeMap<String, u32> = BTreeMap::new();
@@ -811,19 +864,7 @@ pub fn compile_resources_with_framework(
                 entries[entry_idx] = Some(entry);
             }
 
-            let config_bytes = cfg.to_arsc_bytes().to_vec();
-            type_chunks.push(AndroidChunk::TableType(
-                ResourceTypeHeader {
-                    type_id_number: type_id,
-                    configuration_flags: 0,
-                    reserved_word: 0,
-                    total_entry_count: entry_count,
-                    entries_byte_offset: 20 + config_bytes.len() as u32 + (index.len() * 4) as u32,
-                    config_payload: config_bytes,
-                },
-                index,
-                entries,
-            ));
+            type_chunks.push(emit_type_chunk(type_id, &cfg, entry_count, index, entries));
         }
     }
 

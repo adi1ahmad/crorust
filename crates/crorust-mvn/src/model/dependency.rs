@@ -1,6 +1,6 @@
-use crate::model::coordinate::{MavenCoordinates, SemverVersion};
+use crate::interval::VersionRange;
+use crate::model::coordinate::MavenCoordinates;
 use anyhow::{Context, Result};
-use pubgrub::range::Range;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -133,10 +133,10 @@ impl DependencyRequirement {
         &self.exclusions.exclusions
     }
 
-    pub fn range(&self) -> Result<Range<SemverVersion>> {
+    pub fn range(&self) -> Result<VersionRange> {
         match &self.version {
             Some(v) => crate::interval::parse_version_constraint(v),
-            None => Ok(Range::any()),
+            None => Ok(VersionRange::any()),
         }
     }
 }

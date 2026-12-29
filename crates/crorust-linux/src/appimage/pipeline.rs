@@ -184,7 +184,7 @@ pub fn assemble_linux_package_with_options(
         })?;
         _temp_staging_guard = Some(crorust_common::TempPathGuard::new(staging_dir.clone()));
 
-        let app = AppImageContainerBuilder::new(
+        let mut app = AppImageContainerBuilder::new(
             &staging_dir,
             spec.application_name.to_string(),
             spec.target_arch.to_string(),
@@ -198,8 +198,9 @@ pub fn assemble_linux_package_with_options(
         populate_appdir(&app, spec, opts)?;
 
         if opts.appdir_only {
+            app.commit_staged_to(spec.output_path)?;
             return Ok(PackageOutputDescriptor::new(
-                app.bundle_appdir().to_path_buf(),
+                spec.output_path.to_path_buf(),
                 String::new(),
                 0,
             ));
@@ -290,6 +291,49 @@ mod tests {
             desc2.path.join("usr/lib/libnew.so").is_file(),
             "current shared library must be installed into usr/lib"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_appdir_only_without_appdir_root_commits_to_output_path() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let bin_path = tmp.path().join("SoloApp");
+        std::fs::write(&bin_path, b"#!/bin/sh\necho solo\n")?;
+        let out_appdir = tmp.path().join("SoloApp.AppDir");
+
+        let spec = LinuxPackageSpec {
+            application_name: "SoloApp",
+            target_arch: "x86_64",
+            binary_path: &bin_path,
+            icon_path: None,
+            shared_libraries: &[],
+            desktop_file_content: None,
+            output_path: &out_appdir,
+            options: Some(AppImageOptions {
+                backend: SquashfsBackend::PureRust,
+                compression: SquashfsCompression::Gzip,
+                ..Default::default()
+            }),
+            signing_identity: None,
+        };
+
+        let desc = assemble_linux_package_with_options(
+            &spec,
+            &LinuxPackageOptions {
+                appdir_root: None,
+                appdir_only: true,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(desc.path, out_appdir);
+        assert!(
+            desc.path.is_dir(),
+            "returned AppDir `{}` must exist on disk after return",
+            desc.path.display()
+        );
+        assert!(desc.path.join("SoloApp").is_file());
+        assert!(desc.path.join("SoloApp.desktop").is_file());
+        assert!(desc.path.join("AppRun").exists());
         Ok(())
     }
 }

@@ -3,6 +3,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+pub(crate) const MAX_PLIST_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DarwinPropertyList {
     pub bundle_identifier: Option<String>,
@@ -287,12 +289,21 @@ impl DarwinPropertyList {
         Ok(())
     }
 
-    pub fn read_from_file(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("Failed to open Info.plist at {}", path.display()))?;
-        let dict: plist::Dictionary = plist::from_reader(file)
-            .with_context(|| format!("Failed to parse Info.plist at {}", path.display()))?;
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        anyhow::ensure!(
+            (bytes.len() as u64) <= MAX_PLIST_BYTES,
+            "Info.plist exceeds maximum allowed size ({MAX_PLIST_BYTES} bytes)"
+        );
+        let dict: plist::Dictionary =
+            plist::from_bytes(bytes).context("Failed to parse Info.plist")?;
         Ok(Self::from_dictionary(&dict))
+    }
+
+    pub fn read_from_file(path: &Path) -> Result<Self> {
+        let bytes = crate::codesign::bundle::read_file_bounded(path, MAX_PLIST_BYTES)
+            .with_context(|| format!("Failed to read Info.plist at {}", path.display()))?;
+        Self::from_bytes(&bytes)
+            .with_context(|| format!("Failed to parse Info.plist at {}", path.display()))
     }
 
     pub fn cf_bundle_identifier(&self) -> Option<&str> {

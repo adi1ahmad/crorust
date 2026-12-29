@@ -112,7 +112,7 @@ impl Aab {
                 .entries
                 .contains_key("base/manifest/AndroidManifest.xml")
         {
-            self.add_manifest_with_symbols(symbols)?;
+            self.add_manifest_with_symbols_and_framework(symbols, framework_table)?;
         }
         let res_table_bytes = proto::encode_resource_table_with_framework(
             &self.manifest,
@@ -288,6 +288,11 @@ impl Aab {
         // Build into a sibling temporary archive and atomically publish it only after the
         // ZIP trailer (and JAR v1 signature entries) have been fully written. On failure the
         // guard removes the temporary file and any pre-existing final `.aab` remains intact.
+        if let Some(parent) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create output directory `{}`", parent.display())
+            })?;
+        }
         let parent = self
             .path
             .parent()
@@ -348,7 +353,7 @@ impl Aab {
         for (name, sig_data) in jar_sig_files {
             zip.create_file(Path::new(&name), ArchiveEntryOptions::Compressed, &sig_data)?;
         }
-        zip.finish().with_context(|| {
+        zip.finalize_archive().with_context(|| {
             format!(
                 "Failed finalizing temporary AAB archive `{}`",
                 tmp_path.display()

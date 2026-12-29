@@ -4,13 +4,14 @@
 use crate::codesign::blobs::{
     encode_blob_wrapper, encode_code_directory, encode_plist_der_entitlements_blob,
     encode_superblob, encode_xml_entitlements_blob, entitlement_exec_seg_flags,
-    find_sha256_codedirectory, hash_code_pages_sha256, hash_code_pages_sha256_with_shift,
-    parse_code_directory, parse_superblob, CodeDirectoryParams, ParsedCodeDirectory,
-    SpecialSlotDigests, CSMAGIC_BLOBWRAPPER, CSSLOT_APPLICATION, CSSLOT_CODEDIRECTORY,
-    CSSLOT_DER_ENTITLEMENTS, CSSLOT_ENTITLEMENTS, CSSLOT_INFOSLOT, CSSLOT_REPSPECIFIC,
-    CSSLOT_REQUIREMENTS, CSSLOT_RESOURCEDIR, CSSLOT_SIGNATURESLOT, CSSLOT_TICKETSLOT, CS_ADHOC,
-    CS_EXECSEG_MAIN_BINARY, CS_LINKER_SIGNED, CS_RUNTIME, CS_SUPPORTS_EXECSEG, CS_SUPPORTS_RUNTIME,
-    MACHO_PAGE_SIZE, MACHO_PAGE_SIZE_SHIFT,
+    find_sha256_codedirectory, hash_code_pages_sha256, parse_code_directory, parse_superblob,
+    CodeDirectoryParams, ParsedCodeDirectory, SpecialSlotDigests, CSMAGIC_BLOBWRAPPER,
+    CSSLOT_ALTERNATE_CODEDIRECTORIES_END, CSSLOT_ALTERNATE_CODEDIRECTORIES_START,
+    CSSLOT_APPLICATION, CSSLOT_CODEDIRECTORY, CSSLOT_DER_ENTITLEMENTS, CSSLOT_ENTITLEMENTS,
+    CSSLOT_INFOSLOT, CSSLOT_REPSPECIFIC, CSSLOT_REQUIREMENTS, CSSLOT_RESOURCEDIR,
+    CSSLOT_SIGNATURESLOT, CSSLOT_TICKETSLOT, CS_ADHOC, CS_EXECSEG_MAIN_BINARY, CS_HASHTYPE_SHA1,
+    CS_HASHTYPE_SHA256, CS_HASHTYPE_SHA256_TRUNCATED, CS_HASHTYPE_SHA384, CS_LINKER_SIGNED,
+    CS_RUNTIME, CS_SUPPORTS_EXECSEG, CS_SUPPORTS_RUNTIME, MACHO_PAGE_SIZE, MACHO_PAGE_SIZE_SHIFT,
 };
 use crate::codesign::cms::{
     evaluate_apple_cms_trust, make_verification_report, sign_code_directory_cms,
@@ -23,7 +24,9 @@ use crorust_common::crypto::trust::{
 };
 use crorust_common::IdentityKeypair;
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha384};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -83,6 +86,8 @@ pub(crate) struct FatArchEntry {
 }
 
 /// Options controlling how a Mach-O executable or dylib is signed.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
 pub struct MachoSignOptions<'a> {
     pub identifier: &'a str,
     pub signer: Option<&'a IdentityKeypair>,
@@ -90,6 +95,44 @@ pub struct MachoSignOptions<'a> {
     pub info_plist_bytes: Option<&'a [u8]>,
     pub code_resources_bytes: Option<&'a [u8]>,
     pub entitlements: Option<&'a plist::Value>,
+}
+
+impl<'a> MachoSignOptions<'a> {
+    pub fn new(identifier: &'a str) -> Self {
+        Self {
+            identifier,
+            signer: None,
+            hardened_runtime: false,
+            info_plist_bytes: None,
+            code_resources_bytes: None,
+            entitlements: None,
+        }
+    }
+
+    pub fn with_signer(mut self, signer: Option<&'a IdentityKeypair>) -> Self {
+        self.signer = signer;
+        self
+    }
+
+    pub fn with_hardened_runtime(mut self, hardened_runtime: bool) -> Self {
+        self.hardened_runtime = hardened_runtime;
+        self
+    }
+
+    pub fn with_info_plist_bytes(mut self, info_plist_bytes: Option<&'a [u8]>) -> Self {
+        self.info_plist_bytes = info_plist_bytes;
+        self
+    }
+
+    pub fn with_code_resources_bytes(mut self, code_resources_bytes: Option<&'a [u8]>) -> Self {
+        self.code_resources_bytes = code_resources_bytes;
+        self
+    }
+
+    pub fn with_entitlements(mut self, entitlements: Option<&'a plist::Value>) -> Self {
+        self.entitlements = entitlements;
+        self
+    }
 }
 
 /// Summary returned after signing a Mach-O binary (primary slice).
@@ -220,6 +263,13 @@ fn validate_fat_slices(slices: &[FatArchEntry], header_end: u64, total_len: u64)
         anyhow::ensure!(
             entry.align <= MAX_FAT_ALIGN_SHIFT,
             "Universal Mach-O slice {i} alignment shift {} exceeds maximum {MAX_FAT_ALIGN_SHIFT}",
+            entry.align
+        );
+        let align_bytes = 1u64 << entry.align;
+        anyhow::ensure!(
+            entry.offset % align_bytes == 0,
+            "Universal Mach-O slice {i} offset ({}) is not aligned to 2^{} ({align_bytes} bytes)",
+            entry.offset,
             entry.align
         );
         anyhow::ensure!(
@@ -459,6 +509,223 @@ pub fn sign_macho_file(
     Ok(info)
 }
 
+/// Combines 1 or more thin 64-bit Mach-O slices into a FAT32 (`FAT_MAGIC`)
+/// or FAT64 (`FAT_MAGIC_64`, when any offset/size > `u32::MAX`) Universal binary.
+/// Aligns `arm64`/`arm64_32` slices to 16 KiB (`2^14`) and `x86_64` (and others) to 4 KiB (`2^12`).
+pub fn create_universal_macho_file(slices: &[&Path], out_path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        !slices.is_empty() && slices.len() <= MAX_FAT_ARCH_SLICES,
+        "Universal Mach-O requires 1..={MAX_FAT_ARCH_SLICES} slices, got {}",
+        slices.len()
+    );
+
+    struct InputSlice<'a> {
+        path: &'a Path,
+        cputype: u32,
+        cpusubtype: u32,
+        size: u64,
+        align: u32,
+    }
+
+    let mut inputs = Vec::with_capacity(slices.len());
+    let mut seen_archs = HashSet::with_capacity(slices.len());
+    for &slice_path in slices {
+        let mut f = File::open(slice_path)
+            .with_context(|| format!("Failed opening Mach-O slice at {}", slice_path.display()))?;
+        let file_len = f
+            .metadata()
+            .with_context(|| format!("Failed reading metadata for {}", slice_path.display()))?
+            .len();
+        anyhow::ensure!(
+            file_len >= 32,
+            "Mach-O slice `{}` is smaller than 32-byte mach_header_64",
+            slice_path.display()
+        );
+        let (_, meta) =
+            read_thin_macho64_header_and_meta(&mut f, 0, file_len).with_context(|| {
+                format!(
+                    "Universal Mach-O input `{}` must be a thin 64-bit Mach-O binary",
+                    slice_path.display()
+                )
+            })?;
+        anyhow::ensure!(
+            seen_archs.insert((meta.cputype, meta.cpusubtype)),
+            "Universal Mach-O contains duplicate architecture slice (0x{:08x}, 0x{:08x})",
+            meta.cputype,
+            meta.cpusubtype
+        );
+        let align = if meta.cputype == CPU_TYPE_ARM64 || meta.cputype == CPU_TYPE_ARM64_32 {
+            14 // 16 KiB
+        } else {
+            12 // 4 KiB
+        };
+        inputs.push(InputSlice {
+            path: slice_path,
+            cputype: meta.cputype,
+            cpusubtype: meta.cpusubtype,
+            size: file_len,
+            align,
+        });
+    }
+
+    let compute_layout = |is_fat64: bool| -> Result<(usize, Vec<u64>, bool)> {
+        let entry_size = if is_fat64 { 32usize } else { 20usize };
+        let header_size = 8usize + inputs.len() * entry_size;
+        let mut cursor = header_size as u64;
+        let mut offsets = Vec::with_capacity(inputs.len());
+        let mut needs_64 = false;
+        for s in &inputs {
+            let aligned = align_up_u64(cursor, 1u64 << s.align)?;
+            if aligned > u64::from(u32::MAX) || s.size > u64::from(u32::MAX) {
+                needs_64 = true;
+            }
+            offsets.push(aligned);
+            cursor = aligned
+                .checked_add(s.size)
+                .context("Universal Mach-O total size overflow")?;
+        }
+        Ok((header_size, offsets, needs_64))
+    };
+
+    let (mut header_size, mut offsets, needs_64) = compute_layout(false)?;
+    let is_fat64 = needs_64;
+    if is_fat64 {
+        let (h64, off64, _) = compute_layout(true)?;
+        header_size = h64;
+        offsets = off64;
+    }
+
+    let parent = out_path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Failed creating output directory for Universal Mach-O: {}",
+                parent.display()
+            )
+        })?;
+        parent
+    };
+    let tmp = crorust_common::unique_temp_path(tmp_dir, ".universal-macho.tmp");
+    let mut guard = crorust_common::TempPathGuard::new(tmp.clone());
+
+    {
+        let out_file = File::create(&tmp).with_context(|| {
+            format!(
+                "Failed creating temporary Universal Mach-O {}",
+                tmp.display()
+            )
+        })?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+        writer.write_all(&vec![0u8; header_size])?;
+
+        let mut cursor = header_size as u64;
+        let mut copy_buf = vec![0u8; 128 * 1024];
+        for (input, &slice_off) in inputs.iter().zip(offsets.iter()) {
+            if slice_off > cursor {
+                let mut pad_rem = slice_off - cursor;
+                let zeros = vec![0u8; 16 * 1024];
+                while pad_rem > 0 {
+                    let n = pad_rem.min(zeros.len() as u64) as usize;
+                    writer.write_all(&zeros[..n])?;
+                    pad_rem -= n as u64;
+                }
+                cursor = slice_off;
+            }
+            let mut src = File::open(input.path).with_context(|| {
+                format!("Failed reopening Mach-O slice {}", input.path.display())
+            })?;
+            let mut copied = 0u64;
+            loop {
+                let n = src.read(&mut copy_buf)?;
+                if n == 0 {
+                    break;
+                }
+                writer.write_all(&copy_buf[..n])?;
+                copied += n as u64;
+            }
+            anyhow::ensure!(
+                copied == input.size,
+                "Mach-O slice `{}` changed size while assembling Universal binary ({copied} vs {})",
+                input.path.display(),
+                input.size
+            );
+            cursor += copied;
+        }
+
+        writer.flush()?;
+        let mut inner = writer.into_inner()?;
+        inner.seek(SeekFrom::Start(0))?;
+
+        let entry_size = if is_fat64 { 32usize } else { 20usize };
+        let magic = if is_fat64 { FAT_MAGIC_64 } else { FAT_MAGIC };
+        let mut header = vec![0u8; header_size];
+        header[0..4].copy_from_slice(&magic.to_be_bytes());
+        header[4..8].copy_from_slice(&(inputs.len() as u32).to_be_bytes());
+        for (i, (input, &slice_off)) in inputs.iter().zip(offsets.iter()).enumerate() {
+            let base = 8 + i * entry_size;
+            header[base..base + 4].copy_from_slice(&input.cputype.to_be_bytes());
+            header[base + 4..base + 8].copy_from_slice(&input.cpusubtype.to_be_bytes());
+            if is_fat64 {
+                header[base + 8..base + 16].copy_from_slice(&slice_off.to_be_bytes());
+                header[base + 16..base + 24].copy_from_slice(&input.size.to_be_bytes());
+                header[base + 24..base + 28].copy_from_slice(&input.align.to_be_bytes());
+            } else {
+                let off32 = u32::try_from(slice_off).context("FAT32 slice offset overflow")?;
+                let sz32 = u32::try_from(input.size).context("FAT32 slice size overflow")?;
+                header[base + 8..base + 12].copy_from_slice(&off32.to_be_bytes());
+                header[base + 12..base + 16].copy_from_slice(&sz32.to_be_bytes());
+                header[base + 16..base + 20].copy_from_slice(&input.align.to_be_bytes());
+            }
+        }
+        inner.write_all(&header)?;
+        inner.flush()?;
+        inner.sync_all()?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("Failed setting mode 0o755 on {}", tmp.display()))?;
+    }
+
+    crorust_common::atomic_replace_file(&tmp, out_path).with_context(|| {
+        format!(
+            "Failed atomically replacing Universal Mach-O at {}",
+            out_path.display()
+        )
+    })?;
+    guard.disarm();
+    Ok(())
+}
+
+/// Extracts the raw `LC_CODE_SIGNATURE` SuperBlob bytes from every architecture slice in a thin
+/// or Universal Mach-O binary without reading the entire binary into memory.
+pub(crate) fn extract_all_superblobs_from_macho_file(path: &Path) -> Result<Vec<Vec<u8>>> {
+    let mut file = File::open(path)
+        .with_context(|| format!("Failed opening Mach-O artifact: {}", path.display()))?;
+    let file_len = file.metadata()?.len();
+    let slices = read_macho_slice_bounds(&mut file, file_len)?;
+    anyhow::ensure!(
+        !slices.is_empty(),
+        "Mach-O binary contains no architecture slices"
+    );
+    let mut out = Vec::with_capacity(slices.len());
+    for slice in &slices {
+        let (_, meta) = read_thin_macho64_header_and_meta(&mut file, slice.offset, slice.size)?;
+        let cs = meta
+            .code_sig
+            .context("Mach-O slice has no LC_CODE_SIGNATURE load command")?;
+        let mut sig = vec![0u8; cs.datasize];
+        file.seek(SeekFrom::Start(slice.offset + cs.dataoff as u64))?;
+        file.read_exact(&mut sig)?;
+        out.push(sig);
+    }
+    Ok(out)
+}
+
 /// Extracts the raw `LC_CODE_SIGNATURE` SuperBlob bytes from the primary slice
 /// (`CPU_TYPE_ARM64` preferred for Universal Mach-O binaries, otherwise slice 0)
 /// without reading the entire binary into memory.
@@ -499,6 +766,7 @@ struct CodeSigCmdInfo {
 struct ThinMacho64Metadata {
     is_le: bool,
     cputype: u32,
+    cpusubtype: u32,
     filetype: u32,
     ncmds: u32,
     sizeofcmds: u32,
@@ -532,6 +800,7 @@ fn parse_thin_macho64_metadata_header(
     };
 
     let cputype = read_u32(bytes, 4, is_le);
+    let cpusubtype = read_u32(bytes, 8, is_le);
     let filetype = read_u32(bytes, 12, is_le);
     let ncmds = read_u32(bytes, 16, is_le);
     let sizeofcmds_u32 = read_u32(bytes, 20, is_le);
@@ -743,6 +1012,7 @@ fn parse_thin_macho64_metadata_header(
     Ok(ThinMacho64Metadata {
         is_le,
         cputype,
+        cpusubtype,
         filetype,
         ncmds,
         sizeofcmds: sizeofcmds_u32,
@@ -925,7 +1195,7 @@ fn prepare_thin_macho64_signing<'a>(
     );
 
     // 2. Align code signature start (`dataoff`) to 16-byte boundary.
-    let dataoff = align_up(pre_sig_eof, 16);
+    let dataoff = align_up(pre_sig_eof, 16)?;
     let dataoff_u32 = u32::try_from(dataoff).map_err(|_| {
         anyhow::anyhow!("Mach-O exceeds 4 GiB LC_CODE_SIGNATURE dataoff limit ({dataoff} bytes)")
     })?;
@@ -1021,7 +1291,7 @@ fn prepare_thin_macho64_signing<'a>(
             + 8
             + cms_headroom,
         16,
-    );
+    )?;
     let reserved_len_u32 = u32::try_from(reserved_superblob_len).map_err(|_| {
         anyhow::anyhow!(
             "Mach-O code signature superblob exceeds u32::MAX ({reserved_superblob_len} bytes)"
@@ -1089,7 +1359,7 @@ fn patch_thin_macho64_header(buf: &mut [u8], prep: &PreparedThinSigning<'_>) -> 
         };
     let new_linkedit_filesize =
         (prep.dataoff as u64 + prep.reserved_superblob_len as u64) - linkedit.fileoff;
-    let new_linkedit_vmsize = align_up_u64(new_linkedit_filesize, page_size);
+    let new_linkedit_vmsize = align_up_u64(new_linkedit_filesize, page_size)?;
     write_u64(
         buf,
         linkedit.cmd_offset + 32,
@@ -1210,7 +1480,7 @@ fn sign_thin_macho64_stream<R: Read + Seek, W: Write>(
 
     // Read only the page-aligned header prefix into RAM, patch Mach-O headers in RAM,
     // hash Page 0..header_prefix_len, and stream the remainder in 2 MiB Rayon batches.
-    let header_prefix_len = align_up(prep.cmds_end + 16, MACHO_PAGE_SIZE).min(prep.pre_sig_eof);
+    let header_prefix_len = align_up(prep.cmds_end + 16, MACHO_PAGE_SIZE)?.min(prep.pre_sig_eof);
     let mut code_slots = Vec::with_capacity(prep.n_code_slots as usize);
 
     src.seek(SeekFrom::Start(slice_offset))?;
@@ -1330,7 +1600,7 @@ fn sign_fat_macho(
         let align_bytes = 1usize
             .checked_shl(arch.align)
             .context("Universal Mach-O slice alignment shift overflow")?;
-        cursor = align_up(cursor, align_bytes);
+        cursor = align_up(cursor, align_bytes)?;
         out.resize(cursor, 0u8);
         let slice_start = cursor;
         out.extend_from_slice(&arch.signed_slice);
@@ -1401,7 +1671,7 @@ fn sign_fat_macho_stream<R: Read + Seek, W: Write + Seek>(
         let align_bytes = 1u64
             .checked_shl(final_align)
             .context("Universal Mach-O slice alignment shift overflow")?;
-        let aligned_cursor = align_up_u64(cursor, align_bytes);
+        let aligned_cursor = align_up_u64(cursor, align_bytes)?;
         if aligned_cursor > cursor {
             let pad = (aligned_cursor - cursor) as usize;
             let zeros = vec![0u8; pad];
@@ -1517,6 +1787,7 @@ pub(crate) fn verify_macho_file_authenticity_with_cds(
             sig_bytes[superblob_total_len..].iter().all(|&b| b == 0),
             "LC_CODE_SIGNATURE contains non-zero trailing slack bytes past CS_SuperBlob"
         );
+        reject_duplicate_superblob_slots(&entries)?;
         let cd_blob = find_sha256_codedirectory(&entries)
             .context("Mach-O CS_SuperBlob is missing SHA-256 CS_CodeDirectory")?;
         let cd = parse_code_directory(cd_blob)?;
@@ -1526,86 +1797,25 @@ pub(crate) fn verify_macho_file_authenticity_with_cds(
         cdhash_20.copy_from_slice(&cdhash_full[..20]);
         cdhashes.push(cdhash_20);
 
-        let code_limit = cd.code_limit;
-        anyhow::ensure!(
-            code_limit == cs.dataoff as u64,
-            "CS_CodeDirectory codeLimit ({code_limit}) does not equal LC_CODE_SIGNATURE dataoff ({})",
-            cs.dataoff
-        );
-        if code_limit == 0 {
-            anyhow::ensure!(
-                cd.n_code_slots == 0,
-                "CS_CodeDirectory records {} code slots for empty codeLimit",
-                cd.n_code_slots
-            );
-        } else if cd.page_size_shift == 0 {
-            anyhow::ensure!(
-                cd.n_code_slots == 1,
-                "Unpaged CS_CodeDirectory must record 1 code slot, got {}",
-                cd.n_code_slots
-            );
-            file.seek(SeekFrom::Start(slice_off))?;
-            let mut hasher = Sha256::new();
-            let mut buf = [0u8; 64 * 1024];
-            let mut rem = code_limit as usize;
-            while rem > 0 {
-                let n = rem.min(buf.len());
-                file.read_exact(&mut buf[..n])?;
-                hasher.update(&buf[..n]);
-                rem -= n;
-            }
-            let expected: [u8; 32] = hasher.finalize().into();
-            anyhow::ensure!(
-                cd.code_slot_hash(0) == Some(expected.as_slice()),
-                "Code page 0 SHA-256 hash mismatch (unpaged binary tampering detected)"
-            );
-        } else {
-            anyhow::ensure!(
-                (10..=24).contains(&cd.page_size_shift),
-                "Unsupported CS_CodeDirectory pageSizeShift {}",
-                cd.page_size_shift
-            );
-            let page_size = 1usize << cd.page_size_shift;
-            let expected_slot_count = (code_limit as usize).div_ceil(page_size);
-            anyhow::ensure!(
-                expected_slot_count == cd.n_code_slots as usize,
-                "Code slot count mismatch: expected {expected_slot_count}, got {}",
-                cd.n_code_slots
-            );
-
-            let batch_bytes = (STREAM_BATCH_PAGES * MACHO_PAGE_SIZE)
-                .max(page_size)
-                .min(code_limit as usize);
-            let batch_aligned = (batch_bytes / page_size).max(1) * page_size;
-            let mut batch_buf = vec![0u8; batch_aligned];
-            file.seek(SeekFrom::Start(slice_off))?;
-
-            let mut remaining = code_limit as usize;
-            let mut page_idx = 0usize;
-            while remaining > 0 {
-                let to_read = batch_buf.len().min(remaining);
-                let active = &mut batch_buf[..to_read];
-                file.read_exact(active)?;
-                let batch_hashes: Vec<[u8; 32]> =
-                    active.par_chunks(page_size).map(sha256_array).collect();
-                for expected in batch_hashes {
-                    let actual = cd
-                        .code_slot_hash(page_idx)
-                        .context("Code page slot out of bounds")?;
-                    anyhow::ensure!(
-                        actual == expected.as_slice(),
-                        "Code page {page_idx} SHA-256 hash mismatch (Page-0 or binary tampering detected)"
-                    );
-                    page_idx += 1;
-                }
-                remaining -= to_read;
-            }
+        verify_macho_cd_code_slots_reader(&mut file, slice_off, cs.dataoff as u64, &cd, "primary")?;
+        let alt_cds = collect_alternate_cds(&entries)?;
+        for (idx, (alt_cd, _)) in alt_cds.iter().enumerate() {
+            verify_macho_cd_code_slots_reader(
+                &mut file,
+                slice_off,
+                cs.dataoff as u64,
+                alt_cd,
+                &format!("alternate[{idx}]"),
+            )?;
         }
 
+        let alt_cd_refs: Vec<(&ParsedCodeDirectory, &[u8])> =
+            alt_cds.iter().map(|(c, b)| (c, *b)).collect();
         let (slice_signer, slice_ts) = verify_slice_superblob_and_cms(
             &entries,
             cd_blob,
             &cd,
+            &alt_cd_refs,
             policy,
             &mut overall_trust,
             &mut all_diagnostics,
@@ -1685,6 +1895,7 @@ pub(crate) fn verify_macho_bytes_authenticity_with_cds(
             sig_bytes[superblob_total_len..].iter().all(|&b| b == 0),
             "LC_CODE_SIGNATURE contains non-zero trailing slack bytes past CS_SuperBlob"
         );
+        reject_duplicate_superblob_slots(&entries)?;
         let cd_blob = find_sha256_codedirectory(&entries)
             .context("Mach-O CS_SuperBlob is missing SHA-256 CS_CodeDirectory")?;
         let cd = parse_code_directory(cd_blob)?;
@@ -1694,33 +1905,26 @@ pub(crate) fn verify_macho_bytes_authenticity_with_cds(
         cdhash_20.copy_from_slice(&cdhash_full[..20]);
         cdhashes.push(cdhash_20);
 
-        // Verify codeLimit strictly matches LC_CODE_SIGNATURE dataoff.
-        let code_limit = cd.code_limit as usize;
-        anyhow::ensure!(
-            code_limit == dataoff,
-            "CS_CodeDirectory codeLimit ({code_limit}) does not equal LC_CODE_SIGNATURE dataoff ({dataoff})"
-        );
-        let expected_slots =
-            hash_code_pages_sha256_with_shift(&slice.data[..code_limit], cd.page_size_shift)?;
-        anyhow::ensure!(
-            expected_slots.len() == cd.n_code_slots as usize,
-            "Code slot count mismatch: expected {}, got {}",
-            expected_slots.len(),
-            cd.n_code_slots
-        );
-        for (page_idx, (actual, expected)) in
-            cd.code_slot_hashes().zip(expected_slots.iter()).enumerate()
-        {
-            anyhow::ensure!(
-                actual == expected.as_slice(),
-                "Code page {page_idx} SHA-256 hash mismatch (Page-0 or binary tampering detected)"
-            );
+        let mut cursor = std::io::Cursor::new(slice.data);
+        verify_macho_cd_code_slots_reader(&mut cursor, 0, dataoff as u64, &cd, "primary")?;
+        let alt_cds = collect_alternate_cds(&entries)?;
+        for (idx, (alt_cd, _)) in alt_cds.iter().enumerate() {
+            verify_macho_cd_code_slots_reader(
+                &mut cursor,
+                0,
+                dataoff as u64,
+                alt_cd,
+                &format!("alternate[{idx}]"),
+            )?;
         }
 
+        let alt_cd_refs: Vec<(&ParsedCodeDirectory, &[u8])> =
+            alt_cds.iter().map(|(c, b)| (c, *b)).collect();
         let (slice_signer, slice_ts) = verify_slice_superblob_and_cms(
             &entries,
             cd_blob,
             &cd,
+            &alt_cd_refs,
             policy,
             &mut overall_trust,
             &mut all_diagnostics,
@@ -1771,10 +1975,171 @@ pub(crate) fn verify_macho_bytes_authenticity_with_cds(
     Ok((results, cdhashes, report))
 }
 
+fn reject_duplicate_superblob_slots(entries: &[(u32, Vec<u8>)]) -> Result<()> {
+    let mut seen_slots = HashSet::with_capacity(entries.len());
+    for (slot, _) in entries {
+        anyhow::ensure!(
+            seen_slots.insert(*slot),
+            "CS_SuperBlob contains duplicate slot 0x{slot:08x}"
+        );
+    }
+    Ok(())
+}
+
+fn collect_alternate_cds(entries: &[(u32, Vec<u8>)]) -> Result<Vec<(ParsedCodeDirectory, &[u8])>> {
+    let mut alt_cds = Vec::new();
+    for (slot, blob) in entries {
+        if (CSSLOT_ALTERNATE_CODEDIRECTORIES_START..=CSSLOT_ALTERNATE_CODEDIRECTORIES_END)
+            .contains(slot)
+        {
+            let alt_cd = parse_code_directory(blob).with_context(|| {
+                format!("Invalid alternate Mach-O CS_CodeDirectory in slot 0x{slot:08x}")
+            })?;
+            alt_cds.push((alt_cd, blob.as_slice()));
+        }
+    }
+    Ok(alt_cds)
+}
+
+fn hash_bytes_for_cd_type(data: &[u8], hash_type: u8) -> Result<Vec<u8>> {
+    match hash_type {
+        CS_HASHTYPE_SHA1 => Ok(Sha1::digest(data).to_vec()),
+        CS_HASHTYPE_SHA256 => Ok(Sha256::digest(data).to_vec()),
+        CS_HASHTYPE_SHA256_TRUNCATED => Ok(Sha256::digest(data)[..20].to_vec()),
+        CS_HASHTYPE_SHA384 => Ok(Sha384::digest(data).to_vec()),
+        other => bail!("Unsupported CS_CodeDirectory hashType {other}"),
+    }
+}
+
+fn verify_macho_cd_code_slots_reader<R: Read + Seek>(
+    reader: &mut R,
+    slice_off: u64,
+    expected_code_limit: u64,
+    cd: &ParsedCodeDirectory,
+    label: &str,
+) -> Result<()> {
+    let code_limit = cd.code_limit;
+    anyhow::ensure!(
+        code_limit == expected_code_limit,
+        "{label} CS_CodeDirectory codeLimit ({code_limit}) does not equal LC_CODE_SIGNATURE dataoff ({expected_code_limit})"
+    );
+    if code_limit == 0 {
+        anyhow::ensure!(
+            cd.n_code_slots == 0,
+            "{label} CS_CodeDirectory records {} code slots for empty codeLimit",
+            cd.n_code_slots
+        );
+        return Ok(());
+    }
+    if cd.page_size_shift == 0 {
+        anyhow::ensure!(
+            cd.n_code_slots == 1,
+            "{label} unpaged CS_CodeDirectory must record 1 code slot, got {}",
+            cd.n_code_slots
+        );
+        reader.seek(SeekFrom::Start(slice_off))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut rem = code_limit as usize;
+        let expected = match cd.hash_type {
+            CS_HASHTYPE_SHA1 => {
+                let mut h = Sha1::new();
+                while rem > 0 {
+                    let n = rem.min(buf.len());
+                    reader.read_exact(&mut buf[..n])?;
+                    h.update(&buf[..n]);
+                    rem -= n;
+                }
+                h.finalize().to_vec()
+            }
+            CS_HASHTYPE_SHA256 => {
+                let mut h = Sha256::new();
+                while rem > 0 {
+                    let n = rem.min(buf.len());
+                    reader.read_exact(&mut buf[..n])?;
+                    h.update(&buf[..n]);
+                    rem -= n;
+                }
+                h.finalize().to_vec()
+            }
+            CS_HASHTYPE_SHA256_TRUNCATED => {
+                let mut h = Sha256::new();
+                while rem > 0 {
+                    let n = rem.min(buf.len());
+                    reader.read_exact(&mut buf[..n])?;
+                    h.update(&buf[..n]);
+                    rem -= n;
+                }
+                h.finalize()[..20].to_vec()
+            }
+            CS_HASHTYPE_SHA384 => {
+                let mut h = Sha384::new();
+                while rem > 0 {
+                    let n = rem.min(buf.len());
+                    reader.read_exact(&mut buf[..n])?;
+                    h.update(&buf[..n]);
+                    rem -= n;
+                }
+                h.finalize().to_vec()
+            }
+            other => bail!("Unsupported CS_CodeDirectory hashType {other}"),
+        };
+        anyhow::ensure!(
+            cd.code_slot_hash(0) == Some(expected.as_slice()),
+            "{label} code page 0 hash mismatch (unpaged binary tampering detected)"
+        );
+        return Ok(());
+    }
+    anyhow::ensure!(
+        (10..=24).contains(&cd.page_size_shift),
+        "Unsupported {label} CS_CodeDirectory pageSizeShift {}",
+        cd.page_size_shift
+    );
+    let page_size = 1usize << cd.page_size_shift;
+    let expected_slot_count = (code_limit as usize).div_ceil(page_size);
+    anyhow::ensure!(
+        expected_slot_count == cd.n_code_slots as usize,
+        "{label} code slot count mismatch: expected {expected_slot_count}, got {}",
+        cd.n_code_slots
+    );
+
+    let batch_bytes = (STREAM_BATCH_PAGES * MACHO_PAGE_SIZE)
+        .max(page_size)
+        .min(code_limit as usize);
+    let batch_aligned = ((batch_bytes / page_size).max(1) * page_size).min(code_limit as usize);
+    let mut batch_buf = vec![0u8; batch_aligned];
+    reader.seek(SeekFrom::Start(slice_off))?;
+
+    let hash_type = cd.hash_type;
+    let mut remaining = code_limit as usize;
+    let mut page_idx = 0usize;
+    while remaining > 0 {
+        let to_read = batch_buf.len().min(remaining);
+        let active = &mut batch_buf[..to_read];
+        reader.read_exact(active)?;
+        let batch_hashes: Result<Vec<Vec<u8>>> = active
+            .par_chunks(page_size)
+            .map(|chunk| hash_bytes_for_cd_type(chunk, hash_type))
+            .collect();
+        for expected in batch_hashes? {
+            let actual = cd
+                .code_slot_hash(page_idx)
+                .context("Code page slot out of bounds")?;
+            anyhow::ensure!(
+                actual == expected.as_slice(),
+                "{label} code page {page_idx} hash mismatch (Page-0 or binary tampering detected)"
+            );
+            page_idx += 1;
+        }
+        remaining -= to_read;
+    }
+    Ok(())
+}
+
 fn verify_slice_superblob_and_cms(
     entries: &[(u32, Vec<u8>)],
     cd_blob: &[u8],
     cd: &ParsedCodeDirectory,
+    alt_cds: &[(&ParsedCodeDirectory, &[u8])],
     policy: &TrustPolicy,
     overall_trust: &mut Option<TrustStatus>,
     all_diagnostics: &mut Vec<String>,
@@ -1847,6 +2212,16 @@ fn verify_slice_superblob_and_cms(
 
     // Verify CMS SignedData when not ad-hoc, or report TrustStatus::AdHoc.
     let (signer_opt, ts_opt) = if (cd.flags & CS_ADHOC) != 0 {
+        if let Some((_, sig_blob)) = entries.iter().find(|(s, _)| *s == CSSLOT_SIGNATURESLOT) {
+            anyhow::ensure!(
+                sig_blob.len() == 8
+                    && u32::from_be_bytes(sig_blob[0..4].try_into().unwrap())
+                        == CSMAGIC_BLOBWRAPPER
+                    && u32::from_be_bytes(sig_blob[4..8].try_into().unwrap()) == 8,
+                "Ad-hoc Mach-O must not contain non-empty CSSLOT_SIGNATURESLOT ({} bytes)",
+                sig_blob.len()
+            );
+        }
         let slice_trust = TrustStatus::AdHoc;
         *overall_trust = Some(match overall_trust.take() {
             Some(prev) => prev.combine(slice_trust),
@@ -1879,7 +2254,7 @@ fn verify_slice_superblob_and_cms(
             .unwrap_or(cd_blob);
         let cms_der = &wrapper[8..];
         let (slice_trust, signer_opt, ts_opt, mut diags) =
-            evaluate_apple_cms_trust(cms_der, slot0_cd_blob, cd_blob, policy)?;
+            evaluate_apple_cms_trust(cms_der, slot0_cd_blob, cd_blob, alt_cds, policy)?;
         *overall_trust = Some(match overall_trust.take() {
             Some(prev) => prev.combine(slice_trust),
             None => slice_trust,
@@ -1934,17 +2309,26 @@ fn sha256_array(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn align_up(value: usize, align: usize) -> usize {
-    debug_assert!(align.is_power_of_two());
+fn align_up(value: usize, align: usize) -> Result<usize> {
+    anyhow::ensure!(
+        align.is_power_of_two(),
+        "align_up alignment ({align}) must be a power of two"
+    );
     value
         .checked_add(align - 1)
-        .expect("align_up usize overflow")
-        & !(align - 1)
+        .map(|v| v & !(align - 1))
+        .with_context(|| format!("align_up usize overflow (value={value}, align={align})"))
 }
 
-fn align_up_u64(value: u64, align: u64) -> u64 {
-    debug_assert!(align.is_power_of_two());
-    value.checked_add(align - 1).expect("align_up_u64 overflow") & !(align - 1)
+fn align_up_u64(value: u64, align: u64) -> Result<u64> {
+    anyhow::ensure!(
+        align.is_power_of_two(),
+        "align_up_u64 alignment ({align}) must be a power of two"
+    );
+    value
+        .checked_add(align - 1)
+        .map(|v| v & !(align - 1))
+        .with_context(|| format!("align_up_u64 overflow (value={value}, align={align})"))
 }
 
 fn read_u32(buf: &[u8], off: usize, is_le: bool) -> u32 {
@@ -2198,6 +2582,83 @@ mod tests {
         let fat_path = dir.path().join("universal_bin");
         std::fs::write(&fat_path, &fat)?;
         assert!(is_macho_file(&fat_path));
+        Ok(())
+    }
+
+    #[test]
+    fn test_create_universal_macho_file_aligns_signs_and_verifies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let make_thin = |cputype: u32, cpusubtype: u32| -> Result<Vec<u8>> {
+            let mut buf = vec![0u8; 4096];
+            write_u32(&mut buf, 0, MH_MAGIC_64, true)?;
+            write_u32(&mut buf, 4, cputype, true)?;
+            write_u32(&mut buf, 8, cpusubtype, true)?;
+            write_u32(&mut buf, 12, MH_EXECUTE, true)?;
+            write_u32(&mut buf, 16, 2, true)?;
+            write_u32(&mut buf, 20, 144, true)?;
+            // LC_SEGMENT_64 __TEXT
+            write_u32(&mut buf, 32, LC_SEGMENT_64, true)?;
+            write_u32(&mut buf, 36, 72, true)?;
+            buf[40..46].copy_from_slice(b"__TEXT");
+            write_u64(&mut buf, 56, 0x1_0000_0000, true)?;
+            write_u64(&mut buf, 64, 4096, true)?;
+            write_u64(&mut buf, 72, 0, true)?;
+            write_u64(&mut buf, 80, 4096, true)?;
+            write_u32(&mut buf, 88, 5, true)?;
+            write_u32(&mut buf, 92, 5, true)?;
+            // LC_SEGMENT_64 __LINKEDIT
+            write_u32(&mut buf, 104, LC_SEGMENT_64, true)?;
+            write_u32(&mut buf, 108, 72, true)?;
+            buf[112..122].copy_from_slice(b"__LINKEDIT");
+            write_u64(&mut buf, 128, 0x1_0000_1000, true)?;
+            write_u64(&mut buf, 136, 4096, true)?;
+            write_u64(&mut buf, 144, 4096, true)?;
+            write_u64(&mut buf, 152, 0, true)?;
+            write_u32(&mut buf, 160, 1, true)?;
+            write_u32(&mut buf, 164, 1, true)?;
+            Ok(buf)
+        };
+
+        let arm_path = dir.path().join("app_arm64");
+        let x86_path = dir.path().join("app_x86_64");
+        std::fs::write(&arm_path, make_thin(CPU_TYPE_ARM64, 0)?)?;
+        std::fs::write(&x86_path, make_thin(CPU_TYPE_X86_64, 3)?)?;
+
+        let out_path = dir.path().join("app_universal");
+        create_universal_macho_file(&[arm_path.as_path(), x86_path.as_path()], &out_path)?;
+
+        let fat_bytes = std::fs::read(&out_path)?;
+        let entries = parse_fat_arch_table(FAT_MAGIC, &fat_bytes, fat_bytes.len() as u64)?;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].cputype, CPU_TYPE_ARM64);
+        assert_eq!(entries[0].align, 14);
+        assert_eq!(
+            entries[0].offset, 0x4000,
+            "arm64 slice must align to 16 KiB"
+        );
+        assert_eq!(entries[1].cputype, CPU_TYPE_X86_64);
+        assert_eq!(entries[1].align, 12);
+        assert_eq!(
+            entries[1].offset % 0x1000,
+            0,
+            "x86_64 slice must align to 4 KiB"
+        );
+
+        // Duplicate arch must be rejected.
+        let dup_out = dir.path().join("dup_universal");
+        assert!(
+            create_universal_macho_file(&[arm_path.as_path(), arm_path.as_path()], &dup_out)
+                .is_err()
+        );
+
+        // Sign and verify the Universal binary.
+        let signer = IdentityKeypair::debug_identity();
+        let sign_opts = MachoSignOptions::new("com.example.universal")
+            .with_signer(Some(signer))
+            .with_hardened_runtime(true);
+        sign_macho_file(&out_path, &sign_opts, None)?;
+        let report = verify_macho_authenticity(&out_path, &TrustPolicy::IntegrityOnly)?;
+        assert!(report.verified_integrity);
         Ok(())
     }
 }

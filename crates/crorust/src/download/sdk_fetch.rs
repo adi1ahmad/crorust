@@ -274,19 +274,23 @@ impl<'a> SdkToolchainFetcher<'a> {
     pub fn fetch_android_standalone_compilers(&self) -> Result<()> {
         let mut tools_to_fetch = Vec::new();
 
-        if let Some(r8_artifact) = catalog::ToolCatalog::get_r8("9.5.26") {
+        if let Some(r8_artifact) = catalog::ToolCatalog::get_r8(catalog::DEFAULT_R8_VERSION) {
             if self.tool_manager.find_installed(&r8_artifact).is_none() {
                 tools_to_fetch.push(r8_artifact);
             }
         }
 
-        if let Some(desugar_libs) = catalog::ToolCatalog::get_desugar_jdk_libs("2.1.4") {
+        if let Some(desugar_libs) =
+            catalog::ToolCatalog::get_desugar_jdk_libs(catalog::DEFAULT_DESUGAR_VERSION)
+        {
             if self.tool_manager.find_installed(&desugar_libs).is_none() {
                 tools_to_fetch.push(desugar_libs);
             }
         }
 
-        if let Some(desugar_cfg) = catalog::ToolCatalog::get_desugar_jdk_libs_config("2.1.4") {
+        if let Some(desugar_cfg) =
+            catalog::ToolCatalog::get_desugar_jdk_libs_config(catalog::DEFAULT_DESUGAR_VERSION)
+        {
             if self.tool_manager.find_installed(&desugar_cfg).is_none() {
                 tools_to_fetch.push(desugar_cfg);
             }
@@ -460,13 +464,19 @@ impl<'a> SdkToolchainFetcher<'a> {
             self.env.cache_directory(),
             &output,
             self.env.manifest_config().toolchain().mirror_url.as_deref(),
+            self.env
+                .manifest_config()
+                .toolchain()
+                .allow_mirror_fallback(),
             self.env.skip_artifact_verification(),
         )
     }
 
     pub(crate) fn provision_macos_sdk_to_cache(cache_root: &Path, output: &Path) -> Result<()> {
         let client = crate::core::services::BuildServices::shared_http_client()?;
-        Self::provision_macos_sdk_to_cache_with_options(&client, cache_root, output, None, false)
+        Self::provision_macos_sdk_to_cache_with_options(
+            &client, cache_root, output, None, false, false,
+        )
     }
 
     fn provision_macos_sdk_to_cache_with_options(
@@ -474,8 +484,10 @@ impl<'a> SdkToolchainFetcher<'a> {
         cache_root: &Path,
         output: &Path,
         mirror_url: Option<&str>,
+        allow_mirror_fallback: bool,
         skip_artifact_verification: bool,
     ) -> Result<()> {
+        let has_mirror = mirror_url.is_some_and(|m| !m.trim().is_empty());
         let pinned_url = match mirror_url.map(str::trim).filter(|m| !m.is_empty()) {
             Some(mirror) => format!("{}/CLTools_macOSNMOS_SDK.pkg", mirror.trim_end_matches('/')),
             None => apple_catalog::VERIFIED_FALLBACK_APPLE_SDK_URL.to_string(),
@@ -595,6 +607,12 @@ impl<'a> SdkToolchainFetcher<'a> {
             Err(err) => {
                 if !Self::is_http_404(&err) {
                     return Err(err);
+                }
+                if has_mirror && !allow_mirror_fallback {
+                    return Err(err).context(
+                        "Configured toolchain mirror returned HTTP 404 for macOS SDK. \
+                         Refusing to fall back to upstream Apple CDN (set `toolchain.allow_mirror_fallback = true` to opt in).",
+                    );
                 }
                 tracing::warn!(
                     "Pinned macOS SDK URL returned HTTP 404 ({}); querying live Apple sucatalog",

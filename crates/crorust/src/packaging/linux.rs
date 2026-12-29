@@ -48,6 +48,7 @@ fn downgrade_if_appdir_incomplete(
 struct ResolvedArchInputs {
     main: PathBuf,
     shared_lib_paths: Vec<PathBuf>,
+    lib_warnings: Vec<crorust_common::BuildWarning>,
 }
 
 #[derive(Default)]
@@ -257,7 +258,7 @@ impl LinuxPackager {
         } else {
             None
         };
-        let (shared_lib_paths, _) = Self::resolve_shared_libs(&main, cdylib.as_deref());
+        let (shared_lib_paths, lib_warnings) = Self::resolve_shared_libs(&main, cdylib.as_deref());
         let mut bins = vec![main.clone()];
         bins.extend(shared_lib_paths.iter().cloned());
 
@@ -296,6 +297,7 @@ impl LinuxPackager {
             ResolvedArchInputs {
                 main,
                 shared_lib_paths,
+                lib_warnings,
             },
         ))
     }
@@ -417,6 +419,7 @@ impl PlatformPackager for LinuxPackager {
                 let ResolvedArchInputs {
                     main,
                     shared_lib_paths,
+                    lib_warnings,
                 } = match resolved_inputs {
                     Some(inputs) => inputs,
                     None => {
@@ -448,13 +451,14 @@ impl PlatformPackager for LinuxPackager {
                         };
                         let (shared_lib_paths, lib_warnings) =
                             Self::resolve_shared_libs(&main, cdylib.as_deref());
-                        report.extend_warnings(lib_warnings);
                         ResolvedArchInputs {
                             main,
                             shared_lib_paths,
+                            lib_warnings,
                         }
                     }
                 };
+                report.extend_warnings(lib_warnings);
                 let shared_lib_refs: Vec<&Path> =
                     shared_lib_paths.iter().map(PathBuf::as_path).collect();
                 let project_assets = env.project_root_dir().join("assets");

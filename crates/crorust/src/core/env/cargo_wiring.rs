@@ -7,6 +7,7 @@ use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 impl SessionExecutionContext {
+    /// Configures a Cargo invocation environment with target sysroots, linkers, and SDK variables.
     pub fn prepare_cargo_compilation(
         &self,
         target: TargetCompilationUnit,
@@ -223,6 +224,7 @@ impl SessionExecutionContext {
         Ok(())
     }
 
+    /// Resolves the compiled Cargo output path for `target` and `crate_kind` under `target_dir`.
     pub fn resolve_cargo_artifact(
         &self,
         target_dir: &Path,

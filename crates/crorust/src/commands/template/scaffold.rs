@@ -5,11 +5,10 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use tar::Archive;
 
 const TEMPLATE_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/template.tar.zst"));
 
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg(feature = "unstable-internals")]
 /// Returns the deterministic `.tar.zst` bytes for `templates/minimal` embedded at build time.
 pub fn embedded_minimal_template_archive() -> &'static [u8] {
     TEMPLATE_ARCHIVE
@@ -180,11 +179,9 @@ fn template_zstd_stream_cap() -> u64 {
 
 fn extract_zst_reader<R: Read>(reader: R, dest_dir: &Path) -> Result<()> {
     let limits = crorust_common::ArchiveExtractionLimits::TEMPLATE_ARCHIVE;
-    let stream_cap = template_zstd_stream_cap();
-    let zstd_reader = zstd::stream::Decoder::new(reader)?.take(stream_cap);
-    let mut archive = Archive::new(zstd_reader);
-    crorust_common::tar_archive::unpack_tar_archive_with_limits(
-        &mut archive,
+    let zstd_reader = zstd::stream::Decoder::new(reader)?;
+    crorust_common::tar_archive::unpack_tar_reader_with_limits(
+        zstd_reader,
         dest_dir,
         0,
         crorust_common::tar_archive::ExtractionPolicy::strict_no_links(),
@@ -280,7 +277,7 @@ pub struct ScaffoldEngine<'a> {
 }
 
 impl<'a> ScaffoldEngine<'a> {
-    #[cfg(any(test, feature = "unstable-internals"))]
+    #[cfg(feature = "unstable-internals")]
     pub fn new(names: &'a ProjectNames, root: &'a Path) -> Self {
         Self::new_with_variant(names, root, TemplateVariant::Minimal)
     }

@@ -17,6 +17,7 @@ impl SessionExecutionContext {
         })
     }
 
+    /// Locates the Android SDK root using manifest overrides, environment, cache, and host discovery.
     pub fn locate_android_sdk(&self) -> PathBuf {
         let android_cfg = self.manifest_config().android_platform_config();
         let has_custom_override = android_cfg.sdk.is_some();
@@ -83,6 +84,7 @@ impl SessionExecutionContext {
         )
     }
 
+    /// Resolves the path to `platforms/android-<compileSdk>/android.jar`.
     pub fn resolve_android_jar(&self) -> PathBuf {
         let sdk_version = self.android_compile_sdk_version();
         let target_relative = Path::new("platforms")
@@ -106,6 +108,7 @@ impl SessionExecutionContext {
         self.resolve_android_sdk().join(target_relative)
     }
 
+    /// Resolves the Windows SDK root directory.
     pub fn resolve_windows_sdk(&self) -> PathBuf {
         let windows_cfg = self.manifest_config().windows_platform_config();
         let tier1 = self
@@ -170,8 +173,10 @@ impl SessionExecutionContext {
         )
     }
 
+    /// Default macOS SDK version used when none is specified in `manifest.toml`.
     pub const DEFAULT_MACOS_SDK_VERSION: &'static str = "14.0";
 
+    /// Resolves the macOS SDK (`MacOSX.sdk`) root directory.
     pub fn resolve_macos_sdk(&self) -> PathBuf {
         if let Some(sdk) = self.resolve_configured_path(
             self.manifest_config()
@@ -228,14 +233,17 @@ impl SessionExecutionContext {
         )
     }
 
+    /// Returns the managed `Android.sdk` directory path inside the cache.
     pub fn resolve_android_sdk(&self) -> PathBuf {
         self.cache_directory().join("Android.sdk")
     }
 
+    /// Resolves the root Android NDK directory containing `toolchains/` from a candidate path.
     pub fn resolve_ndk_sysroot(path: &Path) -> PathBuf {
         resolve_ndk_sysroot(path)
     }
 
+    /// Resolves the Android NDK root using manifest overrides, cache, environment, and host discovery.
     pub fn resolve_android_ndk(&self) -> PathBuf {
         let host_triple = self.cargo_session().host_triple();
         let android_cfg = self.manifest_config().android_platform_config();
@@ -393,6 +401,7 @@ impl SessionExecutionContext {
         resolve_ndk_sysroot(&resolved)
     }
 
+    /// Locates a valid JDK 17 installation in managed caches or host discovery roots.
     pub fn locate_java_jdk(&self) -> Option<PathBuf> {
         let roots = vec![
             self.cache_directory().to_path_buf(),
@@ -412,6 +421,7 @@ impl SessionExecutionContext {
         }
     }
 
+    /// Locates the Android `d8` compiler binary in SDK `build-tools` or `PATH`.
     pub fn locate_d8(&self) -> Result<PathBuf> {
         let sdk_root = self.locate_android_sdk();
         let build_tools = sdk_root.join("build-tools");
@@ -462,6 +472,7 @@ impl SessionExecutionContext {
         )
     }
 
+    /// Resolves the iOS device SDK (`iPhoneOS.sdk`) root directory.
     pub fn resolve_ios_sdk(&self) -> PathBuf {
         if let Some(sdk) = self
             .resolve_configured_path(self.manifest_config().ios_platform_config().sdk.as_deref())
@@ -501,6 +512,7 @@ impl SessionExecutionContext {
         cached
     }
 
+    /// Resolves the iOS Simulator SDK (`iPhoneSimulator.sdk`) root directory.
     pub fn resolve_ios_simulator_sdk(&self) -> PathBuf {
         let ios_cfg = self.manifest_config().ios_platform_config();
         let has_custom_override = ios_cfg.sdk.is_some()
@@ -552,6 +564,7 @@ impl SessionExecutionContext {
         )
     }
 
+    /// Returns the cached `DeveloperDiskImage.dmg` path for iOS version `major.minor`.
     pub fn resolve_developer_disk_image(&self, major: u32, minor: u32) -> PathBuf {
         self.cache_directory()
             .join("iPhoneOS.platform")
@@ -560,6 +573,7 @@ impl SessionExecutionContext {
             .join("DeveloperDiskImage.dmg")
     }
 
+    /// Resolves the `lldb-server` binary path for `target`.
     pub fn resolve_lldb_server(&self, target: TargetCompilationUnit) -> Result<PathBuf> {
         match target.target_platform() {
             TargetPlatform::Android => {
@@ -579,6 +593,7 @@ impl SessionExecutionContext {
         }
     }
 
+    /// Resolves the Linux GNU sysroot path for the primary target architecture.
     pub fn linux_sysroot(&self) -> PathBuf {
         let arch = self
             .build_target()
@@ -589,6 +604,7 @@ impl SessionExecutionContext {
         self.linux_sysroot_for(arch)
     }
 
+    /// Resolves the Linux GNU sysroot path for `arch`.
     pub fn linux_sysroot_for(&self, arch: TargetArch) -> PathBuf {
         let arch_name = match arch {
             TargetArch::X64 => "Linux.sysroot-x86_64",
@@ -621,6 +637,7 @@ impl SessionExecutionContext {
         }
     }
 
+    /// Resolves the cached static `musl` sysroot path for `arch`, if staged.
     pub fn linux_musl_sysroot_for(&self, arch: TargetArch) -> Option<PathBuf> {
         let arch_name = match arch {
             TargetArch::X64 => "Linux.musl-sysroot-x86_64",

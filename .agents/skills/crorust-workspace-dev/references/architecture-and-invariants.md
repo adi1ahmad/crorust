@@ -36,7 +36,7 @@
 
 ## 3. Testing, Style & Hygiene Conventions
 
-- **Rust Edition & MSRV:** Rust 2021 edition, MSRV `1.90`.
+- **Rust Edition & MSRV:** Rust 2021 edition, MSRV `1.92`.
 - **Standard workspace checks:**
   ```bash
   cargo fmt --all -- --check

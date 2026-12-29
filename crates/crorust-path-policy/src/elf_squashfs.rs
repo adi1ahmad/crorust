@@ -1,3 +1,12 @@
+//! Dependency-free ELF64/ELF32 layout parser for locating embedded SquashFS v4 payloads and
+//! AppImage Type-2 signature sections (`.sha256_sig`, `.sig_key`, `.digest_md5`).
+//!
+//! # Security Invariants
+//! - Caps program/section header counts at [`MAX_ELF_PHDRS`] / [`MAX_ELF_SHDRS`] (4096) and
+//!   signature sections at [`MAX_SIG_SECTION_BYTES`] (1 MiB).
+//! - Rejects overlapping signature spans, `SHF_ALLOC` signature sections, and post-ELF padding
+//!   beyond [`MAX_POST_ELF_PADDING`] (64 KiB) before any SquashFS offset is trusted.
+
 use std::io::{Read, Seek, SeekFrom};
 
 pub const SHF_ALLOC: u64 = 0x2;
@@ -6,6 +15,8 @@ pub const SHT_NOBITS: u32 = 8;
 pub const PT_LOAD: u32 = 1;
 pub const MAX_SIG_SECTION_BYTES: u64 = 1024 * 1024;
 pub const MAX_POST_ELF_PADDING: u64 = 64 * 1024;
+pub const MAX_ELF_PHDRS: u64 = 4096;
+pub const MAX_ELF_SHDRS: u64 = 4096;
 pub const SQUASHFS_SUPERBLOCK_SIZE: u64 = 96;
 pub const SQUASHFS_MAGIC: [u8; 4] = *b"hsqs";
 
@@ -80,6 +91,11 @@ pub fn scan_elf64_appimage_layout<R: Read + Seek>(
     let mut ph_table_span = ElfSectionSpan { offset: 0, size: 0 };
 
     if e_phoff != 0 && e_phnum != 0 {
+        if e_phnum > MAX_ELF_PHDRS {
+            return Err(format!(
+                "ELF64 e_phnum ({e_phnum}) exceeds maximum ({MAX_ELF_PHDRS})"
+            ));
+        }
         if e_phentsize < 56 {
             return Err(format!("invalid ELF64 e_phentsize: {e_phentsize}"));
         }
@@ -96,29 +112,64 @@ pub fn scan_elf64_appimage_layout<R: Read + Seek>(
         };
         image_end = image_end.max(ph_end);
 
-        let mut ph_buf = [0u8; 56];
-        for i in 0..e_phnum {
-            let off = e_phoff + i * e_phentsize;
+        if e_phentsize == 56 {
             reader
-                .seek(SeekFrom::Start(off))
+                .seek(SeekFrom::Start(e_phoff))
                 .map_err(|e| e.to_string())?;
-            reader.read_exact(&mut ph_buf).map_err(|e| e.to_string())?;
-            let p_type = read_u32_le(&ph_buf, 0);
-            let p_offset = read_u64_le(&ph_buf, 8);
-            let p_filesz = read_u64_le(&ph_buf, 32);
-            let seg_end = p_offset
-                .checked_add(p_filesz)
-                .ok_or("PT segment overflow")?;
-            if p_filesz > 0 {
-                if seg_end > file_len {
-                    return Err("ELF64 program segment exceeds file length".into());
+            const BATCH: usize = 64;
+            let mut batch_buf = vec![0u8; 56 * BATCH];
+            let mut remaining = e_phnum as usize;
+            while remaining > 0 {
+                let take = remaining.min(BATCH);
+                let slice = &mut batch_buf[..take * 56];
+                reader.read_exact(slice).map_err(|e| e.to_string())?;
+                for ph_buf in slice.as_chunks::<56>().0 {
+                    let p_type = read_u32_le(ph_buf, 0);
+                    let p_offset = read_u64_le(ph_buf, 8);
+                    let p_filesz = read_u64_le(ph_buf, 32);
+                    let seg_end = p_offset
+                        .checked_add(p_filesz)
+                        .ok_or("PT segment overflow")?;
+                    if p_filesz > 0 {
+                        if seg_end > file_len {
+                            return Err("ELF64 program segment exceeds file length".into());
+                        }
+                        image_end = image_end.max(seg_end);
+                        if p_type == PT_LOAD {
+                            pt_load_spans.push(ElfSectionSpan {
+                                offset: p_offset,
+                                size: p_filesz,
+                            });
+                        }
+                    }
                 }
-                image_end = image_end.max(seg_end);
-                if p_type == PT_LOAD {
-                    pt_load_spans.push(ElfSectionSpan {
-                        offset: p_offset,
-                        size: p_filesz,
-                    });
+                remaining -= take;
+            }
+        } else {
+            let mut ph_buf = [0u8; 56];
+            for i in 0..e_phnum {
+                let off = e_phoff + i * e_phentsize;
+                reader
+                    .seek(SeekFrom::Start(off))
+                    .map_err(|e| e.to_string())?;
+                reader.read_exact(&mut ph_buf).map_err(|e| e.to_string())?;
+                let p_type = read_u32_le(&ph_buf, 0);
+                let p_offset = read_u64_le(&ph_buf, 8);
+                let p_filesz = read_u64_le(&ph_buf, 32);
+                let seg_end = p_offset
+                    .checked_add(p_filesz)
+                    .ok_or("PT segment overflow")?;
+                if p_filesz > 0 {
+                    if seg_end > file_len {
+                        return Err("ELF64 program segment exceeds file length".into());
+                    }
+                    image_end = image_end.max(seg_end);
+                    if p_type == PT_LOAD {
+                        pt_load_spans.push(ElfSectionSpan {
+                            offset: p_offset,
+                            size: p_filesz,
+                        });
+                    }
                 }
             }
         }
@@ -132,6 +183,11 @@ pub fn scan_elf64_appimage_layout<R: Read + Seek>(
     let mut non_sig_spans = Vec::new();
 
     if e_shoff != 0 && e_shnum != 0 {
+        if e_shnum > MAX_ELF_SHDRS {
+            return Err(format!(
+                "ELF64 e_shnum ({e_shnum}) exceeds maximum ({MAX_ELF_SHDRS})"
+            ));
+        }
         if e_shentsize < 64 {
             return Err(format!("invalid ELF64 e_shentsize: {e_shentsize}"));
         }
@@ -182,18 +238,12 @@ pub fn scan_elf64_appimage_layout<R: Read + Seek>(
             Vec::new()
         };
 
-        let mut sh = [0u8; 64];
-        for idx in 0..e_shnum {
-            let hdr_off = e_shoff + idx * e_shentsize;
-            reader
-                .seek(SeekFrom::Start(hdr_off))
-                .map_err(|e| e.to_string())?;
-            reader.read_exact(&mut sh).map_err(|e| e.to_string())?;
-            let sh_name = read_u32_le(&sh, 0) as usize;
-            let sh_type = read_u32_le(&sh, 4);
-            let sh_flags = read_u64_le(&sh, 8);
-            let sh_offset = read_u64_le(&sh, 24);
-            let sh_size = read_u64_le(&sh, 32);
+        let mut process_shdr = |idx: u64, sh: &[u8]| -> Result<(), String> {
+            let sh_name = read_u32_le(sh, 0) as usize;
+            let sh_type = read_u32_le(sh, 4);
+            let sh_flags = read_u64_le(sh, 8);
+            let sh_offset = read_u64_le(sh, 24);
+            let sh_size = read_u64_le(sh, 32);
 
             if sh_type != SHT_NOBITS {
                 let sec_end = sh_offset.checked_add(sh_size).ok_or("section overflow")?;
@@ -238,6 +288,37 @@ pub fn scan_elf64_appimage_layout<R: Read + Seek>(
                     offset: sh_offset,
                     size: sh_size,
                 });
+            }
+            Ok(())
+        };
+
+        if e_shentsize == 64 {
+            reader
+                .seek(SeekFrom::Start(e_shoff))
+                .map_err(|e| e.to_string())?;
+            const BATCH: usize = 64;
+            let mut batch_buf = vec![0u8; 64 * BATCH];
+            let mut idx: u64 = 0;
+            let mut remaining = e_shnum as usize;
+            while remaining > 0 {
+                let take = remaining.min(BATCH);
+                let slice = &mut batch_buf[..take * 64];
+                reader.read_exact(slice).map_err(|e| e.to_string())?;
+                for sh in slice.as_chunks::<64>().0 {
+                    process_shdr(idx, sh)?;
+                    idx += 1;
+                }
+                remaining -= take;
+            }
+        } else {
+            let mut sh = [0u8; 64];
+            for idx in 0..e_shnum {
+                let hdr_off = e_shoff + idx * e_shentsize;
+                reader
+                    .seek(SeekFrom::Start(hdr_off))
+                    .map_err(|e| e.to_string())?;
+                reader.read_exact(&mut sh).map_err(|e| e.to_string())?;
+                process_shdr(idx, &sh)?;
             }
         }
     }

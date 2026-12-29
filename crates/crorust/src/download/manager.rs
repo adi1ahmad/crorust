@@ -21,7 +21,6 @@ pub struct ToolManager {
     is_offline: bool,
     skip_artifact_verification: bool,
     client: Client,
-    cache_sysroots_dir: PathBuf,
     cache_download_dir: PathBuf,
 }
 
@@ -74,7 +73,6 @@ impl ToolManager {
         client: Client,
     ) -> Result<Self> {
         let cache_download_dir = cache_dir.join("download");
-        let cache_sysroots_dir = cache_dir.join("sysroots");
 
         Ok(Self {
             cache_dir,
@@ -83,7 +81,6 @@ impl ToolManager {
             is_offline,
             skip_artifact_verification: false,
             client,
-            cache_sysroots_dir,
             cache_download_dir,
         })
     }
@@ -159,25 +156,7 @@ impl ToolManager {
     }
 
     pub fn find_installed(&self, artifact: &ToolArtifact) -> Option<PathBuf> {
-        let canonical = self.canonical_install_dir(artifact);
-        if canonical.join(".complete").exists() {
-            return Some(canonical);
-        }
-
-        if artifact.category == ToolCategory::Sysroot {
-            let unversioned = self.cache_sysroots_dir.join(artifact.name.as_ref());
-            if unversioned.join(".complete").exists() {
-                return Some(unversioned);
-            }
-            if artifact.name.starts_with("Linux.sysroot-") {
-                let generic_sysroot = self.cache_sysroots_dir.join("Linux.sysroot");
-                if generic_sysroot.join(".complete").exists() {
-                    return Some(generic_sysroot);
-                }
-            }
-        }
-
-        None
+        Self::find_installed_in(&self.cache_dir, &self.host_triple, artifact)
     }
 
     pub fn ensure_tool(&self, artifact: &ToolArtifact) -> Result<PathBuf> {
@@ -555,9 +534,9 @@ pub(crate) fn safe_archive_filename(url: &str, fallback: &str) -> Result<String>
     Ok(candidate.to_string())
 }
 
-#[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
+#[cfg(feature = "unstable-internals")]
 pub use crorust_common::tar_archive::{
-    unpack_tar_archive_with_limits, unpack_tar_archive_with_strip,
+    unpack_tar_reader_with_limits, unpack_tar_reader_with_strip,
 };
 
 pub fn extract_any_archive_with_strip(
@@ -632,11 +611,10 @@ pub fn extract_any_archive_with_strip(
             ) {
                 Ok(()) => return Ok(()),
                 Err(err) => {
-                    let msg = format!("{err:#}");
-                    if msg.contains("Security violation")
-                        || msg.contains("path traversal")
-                        || msg.contains("escapes extraction root")
-                    {
+                    if err.chain().any(|c| {
+                        c.downcast_ref::<crorust_common::ArchiveSecurityError>()
+                            .is_some()
+                    }) {
                         return Err(err);
                     }
                 }
@@ -682,7 +660,6 @@ pub(crate) fn resolve_verified_digest<'a>(
 mod security_tests {
     use super::*;
     use std::io::Cursor;
-    use tar::Archive;
 
     fn build_raw_tar_entry(
         path: &str,
@@ -727,9 +704,8 @@ mod security_tests {
             None,
             b"evil",
         );
-        let mut archive = Archive::new(Cursor::new(tar_bytes));
-        let err = unpack_tar_archive_with_strip(
-            &mut archive,
+        let err = crorust_common::tar_archive::unpack_tar_reader_with_strip(
+            Cursor::new(tar_bytes),
             &dir.path().join("stage_a"),
             1,
             ExtractionPolicy::default(),
@@ -747,9 +723,8 @@ mod security_tests {
             Some("../../etc/passwd"),
             b"",
         );
-        let mut sym_archive = Archive::new(Cursor::new(sym_bytes));
-        let err = unpack_tar_archive_with_strip(
-            &mut sym_archive,
+        let err = crorust_common::tar_archive::unpack_tar_reader_with_strip(
+            Cursor::new(sym_bytes),
             &dir.path().join("stage_b"),
             1,
             ExtractionPolicy::default(),
@@ -767,9 +742,8 @@ mod security_tests {
             Some("top/../../outside"),
             b"",
         );
-        let mut hlink_archive = Archive::new(Cursor::new(hlink_bytes));
-        let err = unpack_tar_archive_with_strip(
-            &mut hlink_archive,
+        let err = crorust_common::tar_archive::unpack_tar_reader_with_strip(
+            Cursor::new(hlink_bytes),
             &dir.path().join("stage_c"),
             1,
             ExtractionPolicy::default(),
@@ -844,9 +818,8 @@ mod security_tests {
             max_entries: 16,
         };
         let stage_bomb = dir.path().join("stage_bomb");
-        let mut archive = Archive::new(Cursor::new(&tar_buf));
-        let err = unpack_tar_archive_with_limits(
-            &mut archive,
+        let err = crorust_common::tar_archive::unpack_tar_reader_with_limits(
+            Cursor::new(&tar_buf),
             &stage_bomb,
             0,
             ExtractionPolicy::default(),
@@ -874,9 +847,8 @@ mod security_tests {
             builder.finish()?;
         }
         let stage_sym = dir.path().join("stage_sym");
-        let mut sym_archive = Archive::new(Cursor::new(&sym_tar));
-        let err = unpack_tar_archive_with_limits(
-            &mut sym_archive,
+        let err = crorust_common::tar_archive::unpack_tar_reader_with_limits(
+            Cursor::new(&sym_tar),
             &stage_sym,
             0,
             ExtractionPolicy::default(),

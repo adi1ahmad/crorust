@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![allow(missing_docs)]
+#![cfg_attr(not(feature = "unstable-internals"), warn(missing_docs))]
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/crorust.png",
     html_favicon_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/templates/crorust.ruxt/assets/icon_192.png"
@@ -129,10 +129,7 @@ macro_rules! internal_reexports {
         #[allow(unused_imports)]
         $vis use crate::commands::i::{run_system_i_check, SystemIEngine};
         #[allow(unused_imports)]
-        $vis use crate::core::env::{
-            resolve_ndk_sysroot, sanitize_path, AndroidNdkRoot, AndroidSdkRoot, AppleSdkSysroot,
-            WindowsSdkDirectory,
-        };
+        $vis use crate::core::env::{resolve_ndk_sysroot, sanitize_path};
         #[allow(unused_imports)]
         $vis use crate::core::target::{AppStore, AppleTargetEnv, LinuxLibcVariant};
         #[allow(unused_imports)]

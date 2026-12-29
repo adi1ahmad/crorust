@@ -56,7 +56,9 @@ pub(crate) fn compute_android_bytecode_stamp(
     let min_sdk = sdk_levels.min_sdk;
     let desugar_enabled = min_sdk < 26;
     let desugar_rules_hash = if desugar_enabled {
-        crate::toolchain::catalog::ToolCatalog::get_desugar_jdk_libs_config("2.1.4")
+        crate::toolchain::catalog::ToolCatalog::get_desugar_jdk_libs_config(
+            crate::toolchain::catalog::DEFAULT_DESUGAR_VERSION,
+        )
             .map(|a| a.sha256.to_string())
     } else {
         None

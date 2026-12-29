@@ -153,11 +153,9 @@ fn test_apple_02_untrusted_cloudkit_ticket_degrades_app_and_dmg_trust_and_bad_wr
 
     sign_bundle(
         &app_dir,
-        &BundleSignOptions {
-            signer: Some(&trusted_signer),
-            entitlements: None,
-            hardened_runtime: true,
-        },
+        &BundleSignOptions::new()
+            .with_signer(Some(&trusted_signer))
+            .with_hardened_runtime(true),
         None,
     )?;
 
@@ -294,11 +292,9 @@ fn test_apple_03_escaping_files2_symlink_and_symlink_ancestor_rejected() -> Resu
     let signer = IdentityKeypair::debug_identity().clone();
     let sign_err = sign_bundle(
         &app_dir,
-        &BundleSignOptions {
-            signer: Some(&signer),
-            entitlements: None,
-            hardened_runtime: true,
-        },
+        &BundleSignOptions::new()
+            .with_signer(Some(&signer))
+            .with_hardened_runtime(true),
         None,
     )
     .expect_err("sealer must reject escaping symlink inside bundle");
@@ -311,11 +307,9 @@ fn test_apple_03_escaping_files2_symlink_and_symlink_ancestor_rejected() -> Resu
     // Sign clean bundle first.
     sign_bundle(
         &app_dir,
-        &BundleSignOptions {
-            signer: Some(&signer),
-            entitlements: None,
-            hardened_runtime: true,
-        },
+        &BundleSignOptions::new()
+            .with_signer(Some(&signer))
+            .with_hardened_runtime(true),
         None,
     )?;
     assert!(verify_bundle(&app_dir, &TrustPolicy::IntegrityOnly)?.verified_integrity);
@@ -346,14 +340,11 @@ fn test_apple_03_escaping_files2_symlink_and_symlink_ancestor_rejected() -> Resu
     let plist_bytes = std::fs::read(contents.join("Info.plist"))?;
     sign_macho_file(
         &contents.join("MacOS/escape_app"),
-        &MachoSignOptions {
-            identifier: "com.example.escape",
-            signer: Some(&signer),
-            hardened_runtime: true,
-            info_plist_bytes: Some(&plist_bytes),
-            code_resources_bytes: Some(&patched_cr),
-            entitlements: None,
-        },
+        &MachoSignOptions::new("com.example.escape")
+            .with_signer(Some(&signer))
+            .with_hardened_runtime(true)
+            .with_info_plist_bytes(Some(&plist_bytes))
+            .with_code_resources_bytes(Some(&patched_cr)),
         None,
     )?;
 
@@ -368,11 +359,9 @@ fn test_apple_03_escaping_files2_symlink_and_symlink_ancestor_rejected() -> Resu
     std::fs::remove_file(&escape_link)?;
     sign_bundle(
         &app_dir,
-        &BundleSignOptions {
-            signer: Some(&signer),
-            entitlements: None,
-            hardened_runtime: true,
-        },
+        &BundleSignOptions::new()
+            .with_signer(Some(&signer))
+            .with_hardened_runtime(true),
         None,
     )?;
     let outside_dir = temp.path().join("outside_sub");
@@ -420,11 +409,7 @@ fn test_apple_03_versioned_framework_real_current_dir_rejects_injected_and_tampe
     let signer = IdentityKeypair::debug_identity().clone();
     sign_bundle(
         &fw_dir,
-        &BundleSignOptions {
-            signer: Some(&signer),
-            entitlements: None,
-            hardened_runtime: false,
-        },
+        &BundleSignOptions::new().with_signer(Some(&signer)),
         None,
     )?;
 
@@ -465,14 +450,9 @@ fn test_apple_04_macho_superblob_allowlist_special_slots_and_ticket_slot() -> Re
 
     let (signed, info) = sign_macho_bytes(
         &macho,
-        &MachoSignOptions {
-            identifier: "com.example.macho04",
-            signer: Some(&trusted_signer),
-            hardened_runtime: true,
-            info_plist_bytes: None,
-            code_resources_bytes: None,
-            entitlements: None,
-        },
+        &MachoSignOptions::new("com.example.macho04")
+            .with_signer(Some(&trusted_signer))
+            .with_hardened_runtime(true),
         None,
     )?;
 
@@ -622,14 +602,7 @@ fn test_apple_05_code_directory_hash_pair_special_start_and_macho_trailing_cmds(
     trailing_macho[20..24].copy_from_slice(&160u32.to_le_bytes());
     let err_cmds = sign_macho_bytes(
         &trailing_macho,
-        &MachoSignOptions {
-            identifier: "com.example.trailing",
-            signer: None,
-            hardened_runtime: false,
-            info_plist_bytes: None,
-            code_resources_bytes: None,
-            entitlements: None,
-        },
+        &MachoSignOptions::new("com.example.trailing"),
         None,
     )
     .expect_err("Mach-O with trailing unparsed load command bytes must be rejected");
@@ -654,10 +627,7 @@ fn test_apple_07_dmg_options_explicit_hfs_timestamp_is_deterministic() -> Result
     let dmg_custom_b = temp.path().join("custom_b.dmg");
 
     create_disk_image(&app_dir, &dmg_default, "Timestamped")?;
-    let opts = DmgOptions {
-        hfs_timestamp: Some(1_700_000_000),
-        ..Default::default()
-    };
+    let opts = DmgOptions::default().with_hfs_timestamp(Some(1_700_000_000));
     create_disk_image_with_options(&app_dir, &dmg_custom_a, "Timestamped", &opts)?;
     create_disk_image_with_options(&app_dir, &dmg_custom_b, "Timestamped", &opts)?;
 
@@ -701,11 +671,9 @@ fn test_apple_09_rebuild_removes_stale_stapled_ticket_and_passes_verify() -> Res
     // Initial full build.
     let desc = assemble_darwin_package_with_options(
         &spec,
-        &DarwinPackageOptions {
-            development_signing: Some(false),
-            incremental_reuse: false,
-            ..Default::default()
-        },
+        &DarwinPackageOptions::default()
+            .with_development_signing(Some(false))
+            .with_incremental_reuse(false),
         None,
     )?;
     let app_dir = desc.path;
@@ -721,11 +689,9 @@ fn test_apple_09_rebuild_removes_stale_stapled_ticket_and_passes_verify() -> Res
     // 1. Incremental rebuild without notarization must remove stale ticket and pass verify_bundle!
     assemble_darwin_package_with_options(
         &spec,
-        &DarwinPackageOptions {
-            development_signing: Some(false),
-            incremental_reuse: true,
-            ..Default::default()
-        },
+        &DarwinPackageOptions::default()
+            .with_development_signing(Some(false))
+            .with_incremental_reuse(true),
         None,
     )?;
     assert!(
@@ -738,11 +704,9 @@ fn test_apple_09_rebuild_removes_stale_stapled_ticket_and_passes_verify() -> Res
     std::fs::write(&stale_ticket, b"another-stale-dummy-ticket")?;
     assemble_darwin_package_with_options(
         &spec,
-        &DarwinPackageOptions {
-            development_signing: Some(false),
-            incremental_reuse: false,
-            ..Default::default()
-        },
+        &DarwinPackageOptions::default()
+            .with_development_signing(Some(false))
+            .with_incremental_reuse(false),
         None,
     )?;
     assert!(

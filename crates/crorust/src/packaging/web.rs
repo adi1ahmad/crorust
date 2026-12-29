@@ -90,6 +90,30 @@ impl PlatformPackager for WebPackager {
                 asset_roots.push(dir);
             }
         }
+        // Include sibling workspace member `src/` dirs so edits in workspace crates invalidate SkipAll.
+        if let Some(ws_root) = project_root.ancestors().find(|a| {
+            let manifest = a.join("Cargo.toml");
+            manifest.is_file()
+                && std::fs::read_to_string(&manifest)
+                    .is_ok_and(|s| s.contains("[workspace]"))
+        }) {
+            if let Ok(text) = std::fs::read_to_string(ws_root.join("Cargo.toml")) {
+                if let Ok(doc) = toml::from_str::<toml::Value>(&text) {
+                    if let Some(members) = doc
+                        .get("workspace")
+                        .and_then(|w| w.get("members"))
+                        .and_then(|m| m.as_array())
+                    {
+                        for m in members.iter().filter_map(|v| v.as_str()) {
+                            let member_src = ws_root.join(m).join("src");
+                            if member_src.is_dir() && !asset_roots.contains(&member_src) {
+                                asset_roots.push(member_src);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut input_files = Vec::new();
         for file_name in [
             "Trunk.toml",

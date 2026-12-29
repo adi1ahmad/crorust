@@ -28,7 +28,9 @@ pub(crate) fn assemble_via_gradle(
     out: &Path,
     signing: Option<&SigningMaterial>,
 ) -> Result<()> {
-    let _ = std::fs::remove_file(ctx.platform_dir.join(PackagingStamp::FILE_NAME));
+    let _ = std::fs::remove_file(ctx.platform_dir.join(PackagingStamp::file_name_for_format(
+        env.build_target().package_format(),
+    )));
     crate::android::gradle::build(env, libraries, out, signing)
 }
 
@@ -194,10 +196,7 @@ pub(crate) fn assemble_full_package(
         })
         .unwrap_or_default();
 
-    let staged_assets_dir = ctx.platform_dir.join("staged_assets");
-    if staged_assets_dir.exists() {
-        let _ = std::fs::remove_dir_all(&staged_assets_dir);
-    }
+    let staged_assets_dir = crorust_common::unique_temp_path(&ctx.platform_dir, "staged_assets");
     let _staged_guard = TempPathGuard::new(staged_assets_dir.clone());
     let mut has_staged_assets = false;
     let mut direct_asset_dirs: Vec<PathBuf> = Vec::new();

@@ -1,7 +1,7 @@
 use crate::crypto::cms::encode_der_tlv;
 use crate::crypto::identity_keypair::{
     extract_serial_bytes, format_x509_name_rfc4514, parse_x509_time_unix, OID_EC_PUBLIC_KEY,
-    OID_RSA_ENCRYPTION, OID_SECP256R1, OID_SECP384R1,
+    OID_RSA_ENCRYPTION, OID_SECP256R1,
 };
 use crate::crypto::tsa::encode_oid_der;
 use anyhow::{bail, Context, Result};
@@ -56,7 +56,7 @@ pub fn parse_x509_certificate_summaries(pem_or_der: &[u8]) -> Result<Vec<Certifi
                 .context("Failed to parse PEM certificates")?
                 .into_iter()
                 .filter(|(tag, _)| tag == "CERTIFICATE")
-                .map(|(_, contents)| contents)
+                .map(|(_, contents)| contents.to_vec())
                 .collect()
         } else {
             vec![pem_or_der.to_vec()]
@@ -201,7 +201,6 @@ pub fn validate_p256_pkcs8_pem(pkcs8_pem: &str) -> Result<()> {
     let rng = SystemRandom::new();
     let _ = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &parsed_der, &rng)
         .map_err(|err| anyhow::anyhow!("Invalid ECDSA P-256 PKCS#8 private key: {err}"))?;
-    let _ = OID_SECP384R1; // keep constant referenced
     Ok(())
 }
 

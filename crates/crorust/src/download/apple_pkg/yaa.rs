@@ -3,6 +3,7 @@
 
 use super::PkgSecurityError;
 use anyhow::{bail, Context, Result};
+#[cfg(any(test, feature = "unstable-internals"))]
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 pub struct YaaExtractor;
 
 impl YaaExtractor {
+    #[cfg(any(test, feature = "unstable-internals"))]
     pub fn extract(yaa_path: &Path, destination: &Path) -> Result<()> {
         let reader = std::io::BufReader::new(File::open(yaa_path)?);
         Self::extract_reader(reader, destination)
@@ -226,25 +228,37 @@ impl YaaExtractor {
 
             let sanitized_target = match rel_path.as_deref() {
                 Some(raw_path) => {
-                    let clean = crorust_path_policy::sanitize_relative_path(Path::new(raw_path))
-                        .map_err(|e| {
-                            anyhow::Error::new(PkgSecurityError(format!(
-                                "Unsafe YAA path `{raw_path}`: {e}"
-                            )))
-                        })?;
-                    if clean.as_os_str().is_empty() {
+                    let prevalidated =
+                        super::ApplePkgExtractor::prevalidate_raw_sdk_path(raw_path, "YAA")?;
+                    if !prevalidated.is_empty()
+                        && (super::ApplePkgExtractor::is_skippable_sdk_entry(&prevalidated)
+                            || super::ApplePkgExtractor::has_invalid_windows_filename_chars(
+                                &prevalidated,
+                            ))
+                    {
                         None
                     } else {
-                        let full = canonical_dest.join(clean);
-                        if !crorust_common::boundary_archive::is_path_contained(
-                            &full,
-                            &canonical_dest,
-                        ) {
-                            return Err(anyhow::Error::new(PkgSecurityError(format!(
-                                "Unsafe YAA path `{raw_path}`: escapes destination root"
-                            ))));
+                        let clean =
+                            crorust_path_policy::sanitize_relative_path(Path::new(raw_path))
+                                .map_err(|e| {
+                                    anyhow::Error::new(PkgSecurityError(format!(
+                                        "Unsafe YAA path `{raw_path}`: {e}"
+                                    )))
+                                })?;
+                        if clean.as_os_str().is_empty() {
+                            None
+                        } else {
+                            let full = canonical_dest.join(clean);
+                            if !crorust_common::boundary_archive::is_path_contained(
+                                &full,
+                                &canonical_dest,
+                            ) {
+                                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                                    "Unsafe YAA path `{raw_path}`: escapes destination root"
+                                ))));
+                            }
+                            Some(full)
                         }
-                        Some(full)
                     }
                 }
                 None => None,

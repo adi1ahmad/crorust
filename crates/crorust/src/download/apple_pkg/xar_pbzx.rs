@@ -333,6 +333,137 @@ pub(crate) fn verify_xar_cms_signature(pkg_path: &Path, trusted_roots_pem: &[u8]
     verify_xar_signature(pkg_path, trusted_roots_pem)
 }
 
+struct PbzxReader<R: Read> {
+    inner: R,
+    raw_buf: Vec<u8>,
+    cur_chunk: Vec<u8>,
+    cur_pos: usize,
+    total_emitted: u64,
+    finished: bool,
+}
+
+impl<R: Read> PbzxReader<R> {
+    /// Creates a streaming `pbzx` decoder after the 4-byte `pbzx` magic has already been consumed.
+    fn from_after_magic(mut inner: R) -> Result<Self> {
+        let mut flags_buf = [0u8; 8];
+        inner
+            .read_exact(&mut flags_buf)
+            .context("Failed reading pbzx header flags")?;
+        Ok(Self {
+            inner,
+            raw_buf: Vec::new(),
+            cur_chunk: Vec::new(),
+            cur_pos: 0,
+            total_emitted: 0,
+            finished: false,
+        })
+    }
+
+    fn load_next_chunk(&mut self) -> Result<bool> {
+        let mut chunk_hdr = [0u8; 16];
+        let mut first = [0u8; 1];
+        match self.inner.read(&mut first) {
+            Ok(0) => {
+                self.finished = true;
+                return Ok(false);
+            }
+            Ok(_) => {
+                chunk_hdr[0] = first[0];
+                self.inner
+                    .read_exact(&mut chunk_hdr[1..])
+                    .context("Truncated pbzx chunk header")?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let uncompressed_len = u64::from_be_bytes(chunk_hdr[0..8].try_into().unwrap());
+        let compressed_len = u64::from_be_bytes(chunk_hdr[8..16].try_into().unwrap());
+        if compressed_len > MAX_PBZX_CHUNK_BYTES {
+            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                "pbzx chunk compressed length ({compressed_len} bytes) exceeds maximum allowed ({MAX_PBZX_CHUNK_BYTES} bytes)"
+            ))));
+        }
+        if uncompressed_len > MAX_PBZX_UNCOMPRESSED_CHUNK_BYTES {
+            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                "pbzx chunk uncompressed length ({uncompressed_len} bytes) exceeds maximum allowed ({MAX_PBZX_UNCOMPRESSED_CHUNK_BYTES} bytes)"
+            ))));
+        }
+
+        self.raw_buf.clear();
+        (&mut self.inner)
+            .take(compressed_len)
+            .read_to_end(&mut self.raw_buf)?;
+        anyhow::ensure!(
+            self.raw_buf.len() as u64 == compressed_len,
+            "Truncated pbzx chunk: expected {compressed_len} bytes, got {}",
+            self.raw_buf.len()
+        );
+
+        self.cur_chunk.clear();
+        self.cur_pos = 0;
+        let written = if self.raw_buf.starts_with(b"\xfd7zX") {
+            let chunk_cap = if uncompressed_len > 0 {
+                uncompressed_len
+            } else {
+                MAX_PBZX_UNCOMPRESSED_CHUNK_BYTES
+            };
+            let decompressor = xz2::read::XzDecoder::new(&self.raw_buf[..]);
+            let mut limited = decompressor.take(chunk_cap.saturating_add(1));
+            limited
+                .read_to_end(&mut self.cur_chunk)
+                .context("Failed decompressing XZ chunk in pbzx payload")?;
+            let n = self.cur_chunk.len() as u64;
+            if n > chunk_cap {
+                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                    "pbzx XZ chunk decompressed size exceeds limit ({chunk_cap} bytes)"
+                ))));
+            }
+            n
+        } else {
+            self.cur_chunk.extend_from_slice(&self.raw_buf);
+            self.cur_chunk.len() as u64
+        };
+
+        self.total_emitted = self.total_emitted.checked_add(written).ok_or_else(|| {
+            anyhow::Error::new(PkgSecurityError(
+                "pbzx total decompressed size overflow".into(),
+            ))
+        })?;
+        if self.total_emitted > MAX_PBZX_TOTAL_UNCOMPRESSED_BYTES {
+            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                "pbzx total decompressed size exceeds limit ({MAX_PBZX_TOTAL_UNCOMPRESSED_BYTES} bytes)"
+            ))));
+        }
+        Ok(true)
+    }
+
+    fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: Read> Read for PbzxReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.cur_pos >= self.cur_chunk.len() {
+            if self.finished {
+                return Ok(0);
+            }
+            match self.load_next_chunk() {
+                Ok(true) => {}
+                Ok(false) => return Ok(0),
+                Err(e) => return Err(std::io::Error::other(e)),
+            }
+        }
+        let avail = &self.cur_chunk[self.cur_pos..];
+        let to_copy = avail.len().min(buf.len());
+        buf[..to_copy].copy_from_slice(&avail[..to_copy]);
+        self.cur_pos += to_copy;
+        Ok(to_copy)
+    }
+}
+
 pub(crate) fn extract_xar_pbzx(pkg_path: &Path, staging: &Path) -> Result<()> {
     let mut file = File::open(pkg_path)?;
     let (heap_offset, cksum_alg, toc_compressed, toc_meta) = read_xar_header_and_toc(&mut file)?;
@@ -378,100 +509,17 @@ pub(crate) fn extract_xar_pbzx(pkg_path: &Path, staging: &Path) -> Result<()> {
     payload_reader.read_exact(&mut p_magic)?;
 
     if &p_magic == b"pbzx" {
-        // pbzx stream format:
-        // 4 bytes: 'pbzx'
-        // 8 bytes: flags (big-endian u64)
-        // Sequence of chunks:
-        //   8 bytes: uncompressed length (be u64)
-        //   8 bytes: compressed length (be u64)
-        //   compressed bytes
-        let mut flags_buf = [0u8; 8];
-        payload_reader.read_exact(&mut flags_buf)?;
-
-        let cpio_path = staging.join("payload.cpio");
-        {
-            let mut cpio_out = std::io::BufWriter::new(File::create(&cpio_path)?);
-            let mut chunk_hdr = [0u8; 16];
-            let mut total_uncompressed: u64 = 0;
-
-            loop {
-                let mut first = [0u8; 1];
-                match payload_reader.read(&mut first) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        chunk_hdr[0] = first[0];
-                        payload_reader
-                            .read_exact(&mut chunk_hdr[1..])
-                            .context("Truncated pbzx chunk header")?;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-                let uncompressed_len = u64::from_be_bytes(chunk_hdr[0..8].try_into().unwrap());
-                let compressed_len = u64::from_be_bytes(chunk_hdr[8..16].try_into().unwrap());
-                if compressed_len > MAX_PBZX_CHUNK_BYTES {
-                    return Err(anyhow::Error::new(PkgSecurityError(format!(
-                        "pbzx chunk compressed length ({compressed_len} bytes) exceeds maximum allowed ({MAX_PBZX_CHUNK_BYTES} bytes)"
-                    ))));
-                }
-                if uncompressed_len > MAX_PBZX_UNCOMPRESSED_CHUNK_BYTES {
-                    return Err(anyhow::Error::new(PkgSecurityError(format!(
-                        "pbzx chunk uncompressed length ({uncompressed_len} bytes) exceeds maximum allowed ({MAX_PBZX_UNCOMPRESSED_CHUNK_BYTES} bytes)"
-                    ))));
-                }
-
-                let mut chunk_buf = Vec::new();
-                (&mut payload_reader)
-                    .take(compressed_len)
-                    .read_to_end(&mut chunk_buf)?;
-                anyhow::ensure!(
-                    chunk_buf.len() as u64 == compressed_len,
-                    "Truncated pbzx chunk: expected {compressed_len} bytes, got {}",
-                    chunk_buf.len()
-                );
-
-                // Check if chunk is XZ compressed
-                let written = if chunk_buf.starts_with(b"\xfd7zX") {
-                    let chunk_cap = if uncompressed_len > 0 {
-                        uncompressed_len
-                    } else {
-                        MAX_PBZX_UNCOMPRESSED_CHUNK_BYTES
-                    };
-                    let decompressor = xz2::read::XzDecoder::new(&chunk_buf[..]);
-                    let mut limited = decompressor.take(chunk_cap.saturating_add(1));
-                    let n = std::io::copy(&mut limited, &mut cpio_out)
-                        .context("Failed decompressing XZ chunk in pbzx payload")?;
-                    if n > chunk_cap {
-                        return Err(anyhow::Error::new(PkgSecurityError(format!(
-                            "pbzx XZ chunk decompressed size exceeds limit ({chunk_cap} bytes)"
-                        ))));
-                    }
-                    n
-                } else {
-                    use std::io::Write;
-                    cpio_out.write_all(&chunk_buf)?;
-                    chunk_buf.len() as u64
-                };
-
-                total_uncompressed = total_uncompressed.checked_add(written).ok_or_else(|| {
-                    anyhow::Error::new(PkgSecurityError(
-                        "pbzx total decompressed size overflow".into(),
-                    ))
-                })?;
-                if total_uncompressed > MAX_PBZX_TOTAL_UNCOMPRESSED_BYTES {
-                    return Err(anyhow::Error::new(PkgSecurityError(format!(
-                        "pbzx total decompressed size exceeds limit ({MAX_PBZX_TOTAL_UNCOMPRESSED_BYTES} bytes)"
-                    ))));
-                }
-            }
-        }
-
-        // Drain any remaining bytes if pbzx ended early, then verify `<archived-checksum>`.
-        std::io::copy(&mut payload_reader, &mut std::io::sink())?;
+        let mut pbzx_reader = PbzxReader::from_after_magic(payload_reader)?;
+        let unpack_res = ApplePkgExtractor::unpack_payload_reader(&mut pbzx_reader, &unpacked);
+        // Drain any remaining pbzx chunks (catching truncated trailing chunk headers) and then
+        // drain any trailing payload bytes before verifying `<archived-checksum>`.
+        let pbzx_drain_res = std::io::copy(&mut pbzx_reader, &mut std::io::sink());
+        let mut payload_reader = pbzx_reader.into_inner();
+        let drain_res = std::io::copy(&mut payload_reader, &mut std::io::sink());
+        unpack_res?;
+        pbzx_drain_res?;
+        drain_res?;
         payload_reader.verify_checksum()?;
-
-        // Inflate CPIO or Apple Archive (YAA1/AA01) into `unpacked` directory
-        ApplePkgExtractor::unpack_payload_archive(&cpio_path, &unpacked)?;
-        let _ = std::fs::remove_file(&cpio_path);
         Ok(())
     } else if p_magic[0..2] == [0x1f, 0x8b] {
         // Gzip-compressed flat .pkg payload

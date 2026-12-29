@@ -13,13 +13,21 @@ use std::path::Path;
 
 use crate::codesign::blobs::{
     find_sha256_codedirectory, parse_code_directory, parse_superblob_exact, CSMAGIC_BLOBWRAPPER,
+    CSSLOT_ALTERNATE_CODEDIRECTORIES_END, CSSLOT_ALTERNATE_CODEDIRECTORIES_START,
     CSSLOT_CODEDIRECTORY, CSSLOT_REQUIREMENTS, CSSLOT_SIGNATURESLOT, CSSLOT_TICKETSLOT,
+    CS_HASHTYPE_SHA1, CS_HASHTYPE_SHA256, CS_HASHTYPE_SHA256_TRUNCATED, CS_HASHTYPE_SHA384,
 };
 use crate::codesign::cms::{evaluate_apple_cms_trust, make_verification_report};
 use crate::codesign::staple::{KOLY_SIG_OFFSET_POS, KOLY_SIG_SIZE_POS, KOLY_SIZE};
+use sha1::Sha1;
+use sha2::Sha384;
+use std::collections::HashSet;
+use std::io::BufReader;
 
 /// Safety limit for the embedded DMG `CS_SuperBlob` signature region.
-const MAX_DMG_SUPERBLOB_SIZE: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_DMG_SUPERBLOB_SIZE: u64 = 64 * 1024 * 1024;
+/// Safety limit for the DMG XML resource-fork plist.
+pub(crate) const MAX_DMG_XML_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedKolyTrailer {
@@ -81,6 +89,10 @@ impl ParsedKolyTrailer {
 
         if sig_offset == 0 && sig_size == 0 {
             if xml_len > 0 {
+                anyhow::ensure!(
+                    xml_len <= MAX_DMG_XML_BYTES,
+                    "DMG XML plist size ({xml_len} bytes) exceeds 64 MiB safety limit"
+                );
                 let xml_end = xml_offset
                     .checked_add(xml_len)
                     .context("DMG xmlOffset + xmlLength overflow")?;
@@ -106,9 +118,10 @@ impl ParsedKolyTrailer {
                 "DMG code signature region ({sig_offset}..{sig_end}) must abut koly trailer at {trailer_start}"
             );
             if xml_len > 0 {
-                let data_end = data_fork_off
-                    .checked_add(data_fork_len)
-                    .context("DMG dataForkOffset + dataForkLength overflow")?;
+                anyhow::ensure!(
+                    xml_len <= MAX_DMG_XML_BYTES,
+                    "DMG XML plist size ({xml_len} bytes) exceeds 64 MiB safety limit"
+                );
                 anyhow::ensure!(
                     xml_offset >= data_end,
                     "DMG xml ({xml_offset}) overlaps data fork (ends at {data_end})"
@@ -139,6 +152,7 @@ impl ParsedKolyTrailer {
 }
 
 /// Configuration options for creating a read-only HFSX UDIF (`UDZO`) disk image.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmgOptions {
     /// Optional UNIX epoch timestamp (seconds since `1970-01-01T00:00:00Z`, e.g. parsed from
@@ -148,6 +162,18 @@ pub struct DmgOptions {
     pub hfs_timestamp: Option<u32>,
     /// Whether to include a root `/Applications` drag-to-install symlink in the DMG volume.
     pub include_applications_symlink: bool,
+}
+
+impl DmgOptions {
+    pub fn with_hfs_timestamp(mut self, hfs_timestamp: Option<u32>) -> Self {
+        self.hfs_timestamp = hfs_timestamp;
+        self
+    }
+
+    pub fn with_include_applications_symlink(mut self, include: bool) -> Self {
+        self.include_applications_symlink = include;
+        self
+    }
 }
 
 impl Default for DmgOptions {
@@ -265,6 +291,32 @@ pub fn verify_dmg_authenticity_reader<R: Read + Seek>(
     let sig_size = parsed_koly.sig_size;
 
     if sig_offset == 0 && sig_size == 0 {
+        anyhow::ensure!(
+            parsed_koly.xml_len > 0 && parsed_koly.xml_len <= MAX_DMG_XML_BYTES,
+            "Unsigned DMG `{}` is missing a valid XML resource-fork plist (xml_len={})",
+            path.display(),
+            parsed_koly.xml_len
+        );
+        let xml_len_usize = usize::try_from(parsed_koly.xml_len)
+            .context("DMG XML plist length exceeds platform address space")?;
+        let mut xml_bytes = vec![0u8; xml_len_usize];
+        file.seek(SeekFrom::Start(parsed_koly.xml_offset))?;
+        file.read_exact(&mut xml_bytes)
+            .context("Failed reading unsigned DMG XML plist")?;
+        let xml_val: plist::Value = plist::from_reader_xml(std::io::Cursor::new(&xml_bytes))
+            .context("Unsigned DMG XML plist is invalid")?;
+        let has_blkx = xml_val
+            .as_dictionary()
+            .and_then(|d| d.get("resource-fork"))
+            .and_then(|v| v.as_dictionary())
+            .and_then(|rf| rf.get("blkx"))
+            .and_then(|b| b.as_array())
+            .is_some_and(|arr| !arr.is_empty());
+        anyhow::ensure!(
+            has_blkx,
+            "Unsigned DMG `{}` XML plist is missing non-empty resource-fork/blkx array",
+            path.display()
+        );
         if parsed_koly.csum_type == 2
             && parsed_koly.csum_size == 32
             && parsed_koly.data_fork_len > 0
@@ -272,7 +324,7 @@ pub fn verify_dmg_authenticity_reader<R: Read + Seek>(
             let expected_crc = parsed_koly.csum_value;
             file.seek(SeekFrom::Start(parsed_koly.data_fork_off))?;
             let mut crc = flate2::Crc::new();
-            let mut buf = [0u8; 64 * 1024];
+            let mut buf = vec![0u8; 64 * 1024];
             let mut rem = parsed_koly.data_fork_len;
             while rem > 0 {
                 let n = rem.min(buf.len() as u64) as usize;
@@ -310,6 +362,15 @@ pub fn verify_dmg_authenticity_reader<R: Read + Seek>(
     file.read_exact(&mut superblob_bytes)?;
     let entries =
         parse_superblob_exact(&superblob_bytes).context("Invalid DMG CS_SuperBlob framing")?;
+
+    let mut seen_slots = HashSet::with_capacity(entries.len());
+    for (slot, _) in &entries {
+        anyhow::ensure!(
+            seen_slots.insert(*slot),
+            "CS_SuperBlob contains duplicate slot 0x{slot:08x}"
+        );
+    }
+
     let cd_blob = find_sha256_codedirectory(&entries)
         .context("DMG CS_SuperBlob is missing a SHA-256 CS_CodeDirectory")?;
     let cd = parse_code_directory(cd_blob)?;
@@ -330,11 +391,20 @@ pub fn verify_dmg_authenticity_reader<R: Read + Seek>(
         CSSLOT_TICKETSLOT,
     ];
     let mut ticket_report: Option<VerificationReport> = None;
+    let mut alt_cds: Vec<(crate::codesign::blobs::ParsedCodeDirectory, &[u8])> = Vec::new();
     for (slot, blob) in &entries {
         anyhow::ensure!(
             ALLOWED_DMG_SLOTS.contains(slot),
             "DMG CS_SuperBlob contains unexpected unauthenticated slot 0x{slot:08x}"
         );
+        if (CSSLOT_ALTERNATE_CODEDIRECTORIES_START..=CSSLOT_ALTERNATE_CODEDIRECTORIES_END)
+            .contains(slot)
+        {
+            let alt_cd = parse_code_directory(blob).with_context(|| {
+                format!("Invalid alternate DMG CS_CodeDirectory in slot 0x{slot:08x}")
+            })?;
+            alt_cds.push((alt_cd, blob.as_slice()));
+        }
         if *slot == CSSLOT_TICKETSLOT {
             anyhow::ensure!(
                 blob.len() > 8
@@ -358,53 +428,38 @@ pub fn verify_dmg_authenticity_reader<R: Read + Seek>(
         cd.code_limit
     );
     anyhow::ensure!(
-        cd.page_size_shift == 0 || cd.page_size_shift <= 24,
+        cd.page_size_shift == 0 || (10..=24).contains(&cd.page_size_shift),
         "Unsupported DMG CS_CodeDirectory pageSize shift {}",
         cd.page_size_shift
     );
     // Stream-hash the signed DMG prefix in bounded 128 KiB chunks so multi-gigabyte images
     // (including > 4 GiB `codeLimit64` DMGs) never get loaded into memory.
+    let mut scratch = vec![0u8; 128 * 1024];
     file.seek(SeekFrom::Start(0))?;
-    let code_limit_u64 = cd.code_limit;
-    if code_limit_u64 == 0 {
+    {
+        let mut buffered = BufReader::with_capacity(128 * 1024, &mut file);
+        verify_dmg_cd_code_slots(&mut buffered, &cd, sig_offset, &mut scratch, "primary")?;
+    }
+    for (idx, (alt_cd, _)) in alt_cds.iter().enumerate() {
         anyhow::ensure!(
-            cd.n_code_slots == 0,
-            "DMG CS_CodeDirectory records {} code slots for an empty codeLimit",
-            cd.n_code_slots
+            alt_cd.code_limit == sig_offset,
+            "Alternate DMG CS_CodeDirectory[{idx}] codeLimit ({}) does not equal signature offset {sig_offset}",
+            alt_cd.code_limit
         );
-    } else if cd.page_size_shift == 0 {
         anyhow::ensure!(
-            cd.n_code_slots == 1,
-            "DMG unpaged CS_CodeDirectory must record exactly one code slot, found {}",
-            cd.n_code_slots
+            alt_cd.page_size_shift == 0 || (10..=24).contains(&alt_cd.page_size_shift),
+            "Unsupported alternate DMG CS_CodeDirectory[{idx}] pageSize shift {}",
+            alt_cd.page_size_shift
         );
-        let mut hasher = Sha256::new();
-        stream_hash_into(&mut file, code_limit_u64, &mut hasher)?;
-        let actual = hasher.finalize();
-        anyhow::ensure!(
-            cd.code_slot_hash(0) == Some(actual.as_slice()),
-            "DMG code slot 0 SHA-256 hash mismatch (DMG payload tampering detected)"
-        );
-    } else {
-        let page_size = 1u64 << cd.page_size_shift;
-        let expected_slots = code_limit_u64.div_ceil(page_size);
-        anyhow::ensure!(
-            u64::from(cd.n_code_slots) == expected_slots,
-            "DMG CS_CodeDirectory code slot count mismatch: expected {expected_slots}, recorded {}",
-            cd.n_code_slots
-        );
-        let mut remaining = code_limit_u64;
-        for (page_idx, recorded) in cd.code_slot_hashes().enumerate() {
-            let page_len = remaining.min(page_size);
-            let mut hasher = Sha256::new();
-            stream_hash_into(&mut file, page_len, &mut hasher)?;
-            let actual = hasher.finalize();
-            anyhow::ensure!(
-                recorded == actual.as_slice(),
-                "DMG code slot {page_idx} SHA-256 hash mismatch (DMG payload tampering detected)"
-            );
-            remaining -= page_len;
-        }
+        file.seek(SeekFrom::Start(0))?;
+        let mut buffered = BufReader::with_capacity(128 * 1024, &mut file);
+        verify_dmg_cd_code_slots(
+            &mut buffered,
+            alt_cd,
+            sig_offset,
+            &mut scratch,
+            &format!("alternate[{idx}]"),
+        )?;
     }
 
     // Special slot -2 (Requirements): verify against the SuperBlob's requirements blob.
@@ -467,27 +522,120 @@ pub fn verify_dmg_authenticity_reader<R: Read + Seek>(
         .map(|(_, b)| b.as_slice())
         .unwrap_or(cd_blob);
     let cms_der = &wrapper[8..];
+    let alt_cd_refs: Vec<(&crate::codesign::blobs::ParsedCodeDirectory, &[u8])> =
+        alt_cds.iter().map(|(c, b)| (c, *b)).collect();
     let (trust_status, signer, timestamp, diagnostics) =
-        evaluate_apple_cms_trust(cms_der, slot0_cd_blob, cd_blob, policy)
+        evaluate_apple_cms_trust(cms_der, slot0_cd_blob, cd_blob, &alt_cd_refs, policy)
             .context("DMG CMS SignedData verification failed over CS_CodeDirectory")?;
     let mut report =
         make_verification_report(path, true, trust_status, signer, timestamp, diagnostics);
     if let Some(tr) = ticket_report {
-        if matches!(policy, TrustPolicy::X509TrustStore { .. }) {
-            report.merge_subreport("cloudkit-ticket", tr);
-        } else {
-            for diag in tr.diagnostics {
-                report.diagnostics.push(format!("[cloudkit-ticket] {diag}"));
-            }
-        }
+        merge_cloudkit_ticket_report(&mut report, tr, policy);
     }
     Ok(report)
 }
 
-/// Feeds exactly `remaining` bytes from the current file position into `hasher` using a bounded
-/// 128 KiB buffer.
-fn stream_hash_into<R: Read>(file: &mut R, mut remaining: u64, hasher: &mut Sha256) -> Result<()> {
-    let mut buffer = [0u8; 128 * 1024];
+pub(crate) fn merge_cloudkit_ticket_report(
+    report: &mut VerificationReport,
+    ticket_report: VerificationReport,
+    policy: &TrustPolicy,
+) {
+    if matches!(policy, TrustPolicy::X509TrustStore { .. }) {
+        report.merge_subreport("cloudkit-ticket", ticket_report);
+    } else {
+        for diag in ticket_report.diagnostics {
+            report.diagnostics.push(format!("[cloudkit-ticket] {diag}"));
+        }
+    }
+}
+
+fn verify_dmg_cd_code_slots<R: Read>(
+    file: &mut R,
+    cd: &crate::codesign::blobs::ParsedCodeDirectory,
+    code_limit_u64: u64,
+    scratch: &mut [u8],
+    label: &str,
+) -> Result<()> {
+    if code_limit_u64 == 0 {
+        anyhow::ensure!(
+            cd.n_code_slots == 0,
+            "DMG {label} CS_CodeDirectory records {} code slots for an empty codeLimit",
+            cd.n_code_slots
+        );
+        return Ok(());
+    }
+    if cd.page_size_shift == 0 {
+        anyhow::ensure!(
+            cd.n_code_slots == 1,
+            "DMG {label} unpaged CS_CodeDirectory must record exactly one code slot, found {}",
+            cd.n_code_slots
+        );
+        let actual = stream_hash_for_type(file, code_limit_u64, cd.hash_type, scratch)?;
+        anyhow::ensure!(
+            cd.code_slot_hash(0) == Some(actual.as_slice()),
+            "DMG {label} code slot 0 hash mismatch (DMG payload tampering detected)"
+        );
+        return Ok(());
+    }
+    let page_size = 1u64 << cd.page_size_shift;
+    let expected_slots = code_limit_u64.div_ceil(page_size);
+    anyhow::ensure!(
+        u64::from(cd.n_code_slots) == expected_slots,
+        "DMG {label} CS_CodeDirectory code slot count mismatch: expected {expected_slots}, recorded {}",
+        cd.n_code_slots
+    );
+    let mut remaining = code_limit_u64;
+    for (page_idx, recorded) in cd.code_slot_hashes().enumerate() {
+        let page_len = remaining.min(page_size);
+        let actual = stream_hash_for_type(file, page_len, cd.hash_type, scratch)?;
+        anyhow::ensure!(
+            recorded == actual.as_slice(),
+            "DMG {label} code slot {page_idx} hash mismatch (DMG payload tampering detected)"
+        );
+        remaining -= page_len;
+    }
+    Ok(())
+}
+
+fn stream_hash_for_type<R: Read>(
+    file: &mut R,
+    remaining: u64,
+    hash_type: u8,
+    buf: &mut [u8],
+) -> Result<Vec<u8>> {
+    match hash_type {
+        CS_HASHTYPE_SHA1 => {
+            let mut hasher = Sha1::new();
+            stream_hash_into(file, remaining, &mut hasher, buf)?;
+            Ok(hasher.finalize().to_vec())
+        }
+        CS_HASHTYPE_SHA256 => {
+            let mut hasher = Sha256::new();
+            stream_hash_into(file, remaining, &mut hasher, buf)?;
+            Ok(hasher.finalize().to_vec())
+        }
+        CS_HASHTYPE_SHA256_TRUNCATED => {
+            let mut hasher = Sha256::new();
+            stream_hash_into(file, remaining, &mut hasher, buf)?;
+            Ok(hasher.finalize()[..20].to_vec())
+        }
+        CS_HASHTYPE_SHA384 => {
+            let mut hasher = Sha384::new();
+            stream_hash_into(file, remaining, &mut hasher, buf)?;
+            Ok(hasher.finalize().to_vec())
+        }
+        other => bail!("Unsupported DMG CS_CodeDirectory hashType {other}"),
+    }
+}
+
+/// Feeds exactly `remaining` bytes from the current file position into `hasher` using the
+/// caller-provided reusable scratch buffer.
+fn stream_hash_into<R: Read, D: Digest>(
+    file: &mut R,
+    mut remaining: u64,
+    hasher: &mut D,
+    buffer: &mut [u8],
+) -> Result<()> {
     while remaining > 0 {
         let to_read = remaining.min(buffer.len() as u64) as usize;
         file.read_exact(&mut buffer[..to_read])?;

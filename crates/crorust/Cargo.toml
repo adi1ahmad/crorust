@@ -161,6 +161,10 @@ name = "platform_resolution_tests"
 required-features = ["unstable-internals"]
 
 [[test]]
+name = "wave2_remediation_tests"
+required-features = ["unstable-internals"]
+
+[[test]]
 name = "reproducible_build_tests"
 required-features = ["unstable-internals"]
 

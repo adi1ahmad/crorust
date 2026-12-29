@@ -9,6 +9,7 @@ use super::{
 use anyhow::{bail, Context, Result};
 use crorust_common::archive_directory::CentralDirectoryLocator;
 use crorust_common::identity_keypair::{IdentityKeypair, SigningKeyAlgorithm};
+use crorust_common::ParseBudget;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -541,33 +542,55 @@ pub struct ParsedV3Block {
 }
 
 const MAX_APK_V2_FIELD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_APK_SIG_BLOCK_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SIGNERS: usize = 16;
+const MAX_CERTS_PER_SIGNER: usize = 64;
+const MAX_DIGESTS_PER_SIGNER: usize = 32;
+const MAX_ATTRS_PER_SIGNER: usize = 64;
+const MAX_SIGS_PER_SIGNER: usize = 32;
 
 fn read_bounded_bytes<R: Read>(
     r: &mut R,
     len: u32,
     max_allowed: usize,
     label: &str,
+    budget: &mut ParseBudget,
 ) -> Result<Vec<u8>> {
     let n = len as usize;
     anyhow::ensure!(
         n <= max_allowed && n <= MAX_APK_V2_FIELD_BYTES,
         "Malformed APK {label}: length {n} exceeds bound {max_allowed}"
     );
-    let mut buf = vec![0u8; n];
-    r.read_exact(&mut buf)?;
+    budget.charge(n, 0, label)?;
+    let mut buf = Vec::with_capacity(n.min(64 * 1024));
+    let read = r.take(n as u64).read_to_end(&mut buf)?;
+    anyhow::ensure!(
+        read == n,
+        "Truncated APK {label}: expected {n} bytes, got {read}"
+    );
     Ok(buf)
 }
 
-fn read_signatures_list<R: Read>(r: &mut R, sigs_len: u32, label: &str) -> Result<Vec<ParsedSig>> {
+fn read_signatures_list<R: Read>(
+    r: &mut R,
+    sigs_len: u32,
+    label: &str,
+    budget: &mut ParseBudget,
+) -> Result<Vec<ParsedSig>> {
     let mut signatures = Vec::new();
     let mut sigs_remaining = sigs_len;
     while sigs_remaining > 0 {
+        anyhow::ensure!(
+            signatures.len() < MAX_SIGS_PER_SIGNER,
+            "Malformed APK {label} block: signature count exceeds limit ({MAX_SIGS_PER_SIGNER})"
+        );
         let single_sig_len = read_u32_le(r)?;
-        sigs_remaining = sigs_remaining
-            .checked_sub(single_sig_len.saturating_add(4))
-            .with_context(|| {
-                format!("Malformed APK {label} block: sig_size exceeds remaining_sig_size")
-            })?;
+        let entry_total = single_sig_len
+            .checked_add(4)
+            .with_context(|| format!("Malformed APK {label} block: sig_size + 4 overflow"))?;
+        sigs_remaining = sigs_remaining.checked_sub(entry_total).with_context(|| {
+            format!("Malformed APK {label} block: sig_size exceeds remaining_sig_size")
+        })?;
         let algorithm = read_u32_le(r)?;
         let raw_sig_len = read_u32_le(r)?;
         let max_sig = (single_sig_len as usize)
@@ -577,7 +600,7 @@ fn read_signatures_list<R: Read>(r: &mut R, sigs_len: u32, label: &str) -> Resul
             raw_sig_len as usize == max_sig,
             "Malformed APK {label} block: signature length ({raw_sig_len}) != enclosing record ({max_sig})"
         );
-        let signature = read_bounded_bytes(r, raw_sig_len, max_sig, "signature")?;
+        let signature = read_bounded_bytes(r, raw_sig_len, max_sig, "signature", budget)?;
         signatures.push(ParsedSig {
             algorithm,
             signature,
@@ -586,128 +609,167 @@ fn read_signatures_list<R: Read>(r: &mut R, sigs_len: u32, label: &str) -> Resul
     Ok(signatures)
 }
 
-pub fn read_v2_signature_block<R: Read>(r: &mut R, pair_value_len: u64) -> Result<ParsedV2Block> {
+struct RawParsedSigner {
+    signed_data: Vec<u8>,
+    sdk_bounds: Option<(u32, u32)>,
+    signatures: Vec<ParsedSig>,
+    public_key: Vec<u8>,
+}
+
+fn read_signature_block_signers<R: Read>(
+    r: &mut R,
+    pair_value_len: u64,
+    label: &str,
+    has_sdk_bounds: bool,
+    budget: &mut ParseBudget,
+) -> Result<Vec<RawParsedSigner>> {
     let mut signers = Vec::new();
     anyhow::ensure!(
         pair_value_len >= 4,
-        "Malformed APK v2 block: pair value length ({pair_value_len}) < 4"
+        "Malformed APK {label} block: pair value length ({pair_value_len}) < 4"
     );
     let mut remaining = read_u32_le(r)? as u64;
     anyhow::ensure!(
         remaining == pair_value_len - 4,
-        "Malformed APK v2 block: signers length ({remaining}) != pair value length ({})",
+        "Malformed APK {label} block: signers length ({remaining}) != pair value length ({})",
         pair_value_len - 4
     );
     while remaining > 0 {
+        anyhow::ensure!(
+            signers.len() < MAX_SIGNERS,
+            "Malformed APK {label} block: signer count exceeds limit ({MAX_SIGNERS})"
+        );
         let signer_length = read_u32_le(r)?;
-        remaining = remaining
-            .checked_sub((signer_length as u64).saturating_add(4))
-            .context("Malformed APK v2 block: signer_size exceeds remaining_size")?;
+        let signer_total = (signer_length as u64)
+            .checked_add(4)
+            .with_context(|| format!("Malformed APK {label} block: signer_size + 4 overflow"))?;
+        remaining = remaining.checked_sub(signer_total).with_context(|| {
+            format!("Malformed APK {label} block: signer_size exceeds remaining_size")
+        })?;
         let mut signer_rem = signer_length as usize;
 
         let data_len = read_u32_le(r)?;
-        signer_rem = signer_rem
-            .checked_sub(4)
-            .context("Malformed APK v2 block: truncated signed_data length")?;
-        let signed_data = read_bounded_bytes(r, data_len, signer_rem, "signed_data")?;
+        signer_rem = signer_rem.checked_sub(4).with_context(|| {
+            format!("Malformed APK {label} block: truncated signed_data length")
+        })?;
+        let signed_data = read_bounded_bytes(r, data_len, signer_rem, "signed_data", budget)?;
         signer_rem -= signed_data.len();
+
+        let sdk_bounds = if has_sdk_bounds {
+            signer_rem = signer_rem.checked_sub(8).with_context(|| {
+                format!("Malformed APK {label} block: truncated min_sdk/max_sdk")
+            })?;
+            let min_sdk = read_u32_le(r)?;
+            let max_sdk = read_u32_le(r)?;
+            Some((min_sdk, max_sdk))
+        } else {
+            None
+        };
 
         let sigs_len = read_u32_le(r)?;
         signer_rem = signer_rem
             .checked_sub(4)
             .and_then(|rem| rem.checked_sub(sigs_len as usize))
-            .context("Malformed APK v2 block: signatures sequence exceeds signer_size")?;
-        let signatures = read_signatures_list(r, sigs_len, "v2")?;
+            .with_context(|| {
+                format!("Malformed APK {label} block: signatures sequence exceeds signer_size")
+            })?;
+        let signatures = read_signatures_list(r, sigs_len, label, budget)?;
 
         let key_len = read_u32_le(r)?;
         signer_rem = signer_rem
             .checked_sub(4)
-            .context("Malformed APK v2 block: truncated public_key length")?;
+            .with_context(|| format!("Malformed APK {label} block: truncated public_key length"))?;
         anyhow::ensure!(
             key_len as usize == signer_rem,
-            "Malformed APK v2 block: public_key length ({key_len}) != remaining signer bytes ({signer_rem})"
+            "Malformed APK {label} block: public_key length ({key_len}) != remaining signer bytes ({signer_rem})"
         );
-        let public_key = read_bounded_bytes(r, key_len, signer_rem, "public_key")?;
+        let public_key = read_bounded_bytes(r, key_len, signer_rem, "public_key", budget)?;
 
-        signers.push(ParsedSigner {
+        signers.push(RawParsedSigner {
             signed_data,
+            sdk_bounds,
             signatures,
             public_key,
         });
     }
+    Ok(signers)
+}
+
+pub fn read_v2_signature_block<R: Read>(r: &mut R, pair_value_len: u64) -> Result<ParsedV2Block> {
+    let mut budget = ParseBudget::new(MAX_APK_SIG_BLOCK_BUDGET_BYTES, 8);
+    read_v2_signature_block_with_budget(r, pair_value_len, &mut budget)
+}
+
+pub(crate) fn read_v2_signature_block_with_budget<R: Read>(
+    r: &mut R,
+    pair_value_len: u64,
+    budget: &mut ParseBudget,
+) -> Result<ParsedV2Block> {
+    let raw = read_signature_block_signers(r, pair_value_len, "v2", false, budget)?;
+    let signers = raw
+        .into_iter()
+        .map(|s| ParsedSigner {
+            signed_data: s.signed_data,
+            signatures: s.signatures,
+            public_key: s.public_key,
+        })
+        .collect();
     Ok(ParsedV2Block { signers })
 }
 
 pub fn read_v3_signature_block<R: Read>(r: &mut R, pair_value_len: u64) -> Result<ParsedV3Block> {
-    let mut signers = Vec::new();
-    anyhow::ensure!(
-        pair_value_len >= 4,
-        "Malformed APK v3 block: pair value length ({pair_value_len}) < 4"
-    );
-    let mut remaining = read_u32_le(r)? as u64;
-    anyhow::ensure!(
-        remaining == pair_value_len - 4,
-        "Malformed APK v3 block: signers length ({remaining}) != pair value length ({})",
-        pair_value_len - 4
-    );
-    while remaining > 0 {
-        let signer_length = read_u32_le(r)?;
-        remaining = remaining
-            .checked_sub((signer_length as u64).saturating_add(4))
-            .context("Malformed APK v3 block: signer_size exceeds remaining_size")?;
-        let mut signer_rem = signer_length as usize;
+    let mut budget = ParseBudget::new(MAX_APK_SIG_BLOCK_BUDGET_BYTES, 8);
+    read_v3_signature_block_with_budget(r, pair_value_len, &mut budget)
+}
 
-        let data_len = read_u32_le(r)?;
-        signer_rem = signer_rem
-            .checked_sub(4)
-            .context("Malformed APK v3 block: truncated signed_data length")?;
-        let signed_data = read_bounded_bytes(r, data_len, signer_rem, "signed_data")?;
-        signer_rem -= signed_data.len();
-
-        signer_rem = signer_rem
-            .checked_sub(8)
-            .context("Malformed APK v3 block: truncated min_sdk/max_sdk")?;
-        let min_sdk = read_u32_le(r)?;
-        let max_sdk = read_u32_le(r)?;
-
-        let sigs_len = read_u32_le(r)?;
-        signer_rem = signer_rem
-            .checked_sub(4)
-            .and_then(|rem| rem.checked_sub(sigs_len as usize))
-            .context("Malformed APK v3 block: signatures sequence exceeds signer_size")?;
-        let signatures = read_signatures_list(r, sigs_len, "v3")?;
-
-        let key_len = read_u32_le(r)?;
-        signer_rem = signer_rem
-            .checked_sub(4)
-            .context("Malformed APK v3 block: truncated public_key length")?;
-        anyhow::ensure!(
-            key_len as usize == signer_rem,
-            "Malformed APK v3 block: public_key length ({key_len}) != remaining signer bytes ({signer_rem})"
-        );
-        let public_key = read_bounded_bytes(r, key_len, signer_rem, "public_key")?;
-
-        signers.push(ParsedV3Signer {
-            signed_data,
-            min_sdk,
-            max_sdk,
-            signatures,
-            public_key,
-        });
-    }
+pub(crate) fn read_v3_signature_block_with_budget<R: Read>(
+    r: &mut R,
+    pair_value_len: u64,
+    budget: &mut ParseBudget,
+) -> Result<ParsedV3Block> {
+    let raw = read_signature_block_signers(r, pair_value_len, "v3", true, budget)?;
+    let signers = raw
+        .into_iter()
+        .map(|s| {
+            let (min_sdk, max_sdk) = s.sdk_bounds.unwrap_or((0, 0));
+            ParsedV3Signer {
+                signed_data: s.signed_data,
+                min_sdk,
+                max_sdk,
+                signatures: s.signatures,
+                public_key: s.public_key,
+            }
+        })
+        .collect();
     Ok(ParsedV3Block { signers })
 }
 
 pub fn read_signed_data_payload<R: Read>(r: &mut R, is_v3: bool) -> Result<ParsedSignedData> {
+    let mut budget = ParseBudget::new(MAX_APK_SIG_BLOCK_BUDGET_BYTES, 8);
+    read_signed_data_payload_with_budget(r, is_v3, &mut budget)
+}
+
+pub(crate) fn read_signed_data_payload_with_budget<R: Read>(
+    r: &mut R,
+    is_v3: bool,
+    budget: &mut ParseBudget,
+) -> Result<ParsedSignedData> {
     let mut digests = Vec::new();
     let mut certificates = Vec::new();
     let mut additional_attributes = Vec::new();
 
     let mut remaining_digests = read_u32_le(r)?;
     while remaining_digests > 0 {
+        anyhow::ensure!(
+            digests.len() < MAX_DIGESTS_PER_SIGNER,
+            "Malformed APK SignedData: digest count exceeds limit ({MAX_DIGESTS_PER_SIGNER})"
+        );
         let entry_len = read_u32_le(r)?;
+        let entry_total = entry_len
+            .checked_add(4)
+            .context("Malformed APK SignedData: digest entry_len + 4 overflow")?;
         remaining_digests = remaining_digests
-            .checked_sub(entry_len.saturating_add(4))
+            .checked_sub(entry_total)
             .context("Malformed APK SignedData: digest length overflow")?;
         let algorithm = read_u32_le(r)?;
         let digest_len = read_u32_le(r)?;
@@ -718,18 +780,25 @@ pub fn read_signed_data_payload<R: Read>(r: &mut R, is_v3: bool) -> Result<Parse
             digest_len as usize == max_digest,
             "Malformed APK SignedData: digest length ({digest_len}) != enclosing record ({max_digest})"
         );
-        let digest = read_bounded_bytes(r, digest_len, max_digest, "digest")?;
+        let digest = read_bounded_bytes(r, digest_len, max_digest, "digest", budget)?;
         digests.push((algorithm, digest));
     }
 
     let mut remaining_certs = read_u32_le(r)?;
     while remaining_certs > 0 {
+        anyhow::ensure!(
+            certificates.len() < MAX_CERTS_PER_SIGNER,
+            "Malformed APK SignedData: certificate count exceeds limit ({MAX_CERTS_PER_SIGNER})"
+        );
         let cert_entry_len = read_u32_le(r)?;
         let max_cert = remaining_certs as usize;
+        let entry_total = cert_entry_len
+            .checked_add(4)
+            .context("Malformed APK SignedData: cert entry_len + 4 overflow")?;
         remaining_certs = remaining_certs
-            .checked_sub(cert_entry_len.saturating_add(4))
+            .checked_sub(entry_total)
             .context("Malformed APK SignedData: cert length overflow")?;
-        let cert = read_bounded_bytes(r, cert_entry_len, max_cert, "certificate")?;
+        let cert = read_bounded_bytes(r, cert_entry_len, max_cert, "certificate", budget)?;
         certificates.push(cert);
     }
 
@@ -743,15 +812,28 @@ pub fn read_signed_data_payload<R: Read>(r: &mut R, is_v3: bool) -> Result<Parse
 
     let mut remaining_attrs = read_u32_le(r)?;
     while remaining_attrs > 0 {
+        anyhow::ensure!(
+            additional_attributes.len() < MAX_ATTRS_PER_SIGNER,
+            "Malformed APK SignedData: attribute count exceeds limit ({MAX_ATTRS_PER_SIGNER})"
+        );
         let attr_len = read_u32_le(r)?;
+        let entry_total = attr_len
+            .checked_add(4)
+            .context("Malformed APK SignedData: attribute entry_len + 4 overflow")?;
         remaining_attrs = remaining_attrs
-            .checked_sub(attr_len.saturating_add(4))
+            .checked_sub(entry_total)
             .context("Malformed APK SignedData: additional_attributes length overflow")?;
         let val_len = (attr_len as usize)
             .checked_sub(4)
             .context("Malformed APK SignedData: attribute entry_len < 4")?;
         let attr_id = read_u32_le(r)?;
-        let attr_val = read_bounded_bytes(r, val_len as u32, val_len, "additional_attribute")?;
+        let attr_val = read_bounded_bytes(
+            r,
+            u32::try_from(val_len).context("APK SignedData attribute length exceeds u32::MAX")?,
+            val_len,
+            "additional_attribute",
+            budget,
+        )?;
         additional_attributes.push((attr_id, attr_val));
     }
 
@@ -764,16 +846,125 @@ pub fn read_signed_data_payload<R: Read>(r: &mut R, is_v3: bool) -> Result<Parse
     })
 }
 
+fn write_len_u32(out: &mut Vec<u8>, len: usize, label: &str) -> Result<u32> {
+    let len_u32 = u32::try_from(len)
+        .with_context(|| format!("APK {label} length ({len}) exceeds u32::MAX"))?;
+    write_u32_le(out, len_u32)?;
+    Ok(len_u32)
+}
+
 fn write_additional_attributes(out: &mut Vec<u8>, attrs: &[(u32, Vec<u8>)]) -> Result<()> {
     let mut attrs_buf = Vec::new();
     for (id, val) in attrs {
-        let entry_len = (4 + val.len()) as u32;
+        let entry_len = u32::try_from(
+            4usize
+                .checked_add(val.len())
+                .context("APK additional_attribute size overflow")?,
+        )
+        .context("APK additional_attribute length exceeds u32::MAX")?;
         write_u32_le(&mut attrs_buf, entry_len)?;
         write_u32_le(&mut attrs_buf, *id)?;
         attrs_buf.write_all(val)?;
     }
-    write_u32_le(out, attrs_buf.len() as u32)?;
+    write_len_u32(out, attrs_buf.len(), "additional_attributes")?;
     out.write_all(&attrs_buf)?;
+    Ok(())
+}
+
+fn build_apk_signature_block_entry(
+    digests: &ApkContentDigests,
+    keypair: &IdentityKeypair,
+    alg_id: u32,
+    alg: SigningKeyAlgorithm,
+    sdk_bounds: Option<(u32, u32)>,
+    additional_attributes: &[(u32, Vec<u8>)],
+    destination: &mut Vec<u8>,
+) -> Result<()> {
+    let scheme_label = if sdk_bounds.is_some() { "v3" } else { "v2" };
+    let digest_bytes = digests.digest_for_alg(alg_id)?;
+    let chain = keypair.certificate_chain_der();
+    let certs: Vec<&[u8]> = if chain.is_empty() {
+        vec![keypair.leaf_certificate_der()]
+    } else {
+        chain.iter().map(|c| c.as_slice()).collect()
+    };
+    let mut certs_total_len: usize = 0;
+    for cert_der in &certs {
+        certs_total_len = certs_total_len
+            .checked_add(4)
+            .and_then(|n| n.checked_add(cert_der.len()))
+            .context("APK certificate chain length overflow")?;
+    }
+
+    let mut signed_data = Vec::new();
+    let digest_len_u32 =
+        u32::try_from(digest_bytes.len()).context("APK digest length exceeds u32::MAX")?;
+    let digest_entry_size = 8u32
+        .checked_add(digest_len_u32)
+        .context("APK digest entry size overflow")?;
+    let digests_seq_size = digest_entry_size
+        .checked_add(4)
+        .context("APK digests sequence size overflow")?;
+    write_u32_le(&mut signed_data, digests_seq_size)?;
+    write_u32_le(&mut signed_data, digest_entry_size)?;
+    write_u32_le(&mut signed_data, alg_id)?;
+    write_u32_le(&mut signed_data, digest_len_u32)?;
+    signed_data.write_all(digest_bytes)?;
+
+    write_len_u32(&mut signed_data, certs_total_len, "certificates")?;
+    for cert_der in certs {
+        write_len_u32(&mut signed_data, cert_der.len(), "certificate")?;
+        signed_data.write_all(cert_der)?;
+    }
+
+    if let Some((min_sdk, max_sdk)) = sdk_bounds {
+        write_u32_le(&mut signed_data, min_sdk)?;
+        write_u32_le(&mut signed_data, max_sdk)?;
+    }
+
+    write_additional_attributes(&mut signed_data, additional_attributes)?;
+
+    let signature = keypair
+        .sign_with_algorithm(alg, &signed_data)
+        .with_context(|| {
+            format!("failed computing APK {scheme_label} signature (alg 0x{alg_id:x})")
+        })?;
+    let pubkey_der = keypair.spki_der();
+
+    let mut signer_bytes = Vec::new();
+    write_len_u32(&mut signer_bytes, signed_data.len(), "signed_data")?;
+    signer_bytes.write_all(&signed_data)?;
+    if let Some((min_sdk, max_sdk)) = sdk_bounds {
+        write_u32_le(&mut signer_bytes, min_sdk)?;
+        write_u32_le(&mut signer_bytes, max_sdk)?;
+    }
+
+    let sig_len_u32 =
+        u32::try_from(signature.len()).context("APK signature length exceeds u32::MAX")?;
+    let sig_entry_size = 8u32
+        .checked_add(sig_len_u32)
+        .context("APK signature entry size overflow")?;
+    let sigs_seq_size = sig_entry_size
+        .checked_add(4)
+        .context("APK signatures sequence size overflow")?;
+    write_u32_le(&mut signer_bytes, sigs_seq_size)?;
+    write_u32_le(&mut signer_bytes, sig_entry_size)?;
+    write_u32_le(&mut signer_bytes, alg_id)?;
+    write_u32_le(&mut signer_bytes, sig_len_u32)?;
+    signer_bytes.write_all(&signature)?;
+
+    write_len_u32(&mut signer_bytes, pubkey_der.len(), "public_key")?;
+    signer_bytes.write_all(pubkey_der)?;
+
+    let signer_len_u32 =
+        u32::try_from(signer_bytes.len()).context("APK signer block exceeds u32::MAX")?;
+    let signer_seq_size = signer_len_u32
+        .checked_add(4)
+        .context("APK signers sequence size overflow")?;
+    write_u32_le(destination, signer_seq_size)?;
+    write_u32_le(destination, signer_len_u32)?;
+    destination.write_all(&signer_bytes)?;
+
     Ok(())
 }
 
@@ -785,55 +976,15 @@ fn build_apk_v2_signature_block_multi(
     additional_attributes: &[(u32, Vec<u8>)],
     destination: &mut Vec<u8>,
 ) -> Result<()> {
-    let digest_bytes = digests.digest_for_alg(alg_id)?;
-    let chain = keypair.certificate_chain_der();
-    let certs: Vec<&[u8]> = if chain.is_empty() {
-        vec![keypair.leaf_certificate_der()]
-    } else {
-        chain.iter().map(|c| c.as_slice()).collect()
-    };
-    let certs_total_len: usize = certs.iter().map(|c| 4 + c.len()).sum();
-
-    let mut signed_data = Vec::new();
-    let digest_entry_size = 4 + 4 + digest_bytes.len() as u32;
-    write_u32_le(&mut signed_data, digest_entry_size + 4)?;
-    write_u32_le(&mut signed_data, digest_entry_size)?;
-    write_u32_le(&mut signed_data, alg_id)?;
-    write_u32_le(&mut signed_data, digest_bytes.len() as u32)?;
-    signed_data.write_all(digest_bytes)?;
-
-    write_u32_le(&mut signed_data, certs_total_len as u32)?;
-    for cert_der in certs {
-        write_u32_le(&mut signed_data, cert_der.len() as u32)?;
-        signed_data.write_all(cert_der)?;
-    }
-
-    write_additional_attributes(&mut signed_data, additional_attributes)?;
-
-    let signature = keypair
-        .sign_with_algorithm(alg, &signed_data)
-        .with_context(|| format!("failed computing APK v2 signature (alg 0x{alg_id:x})"))?;
-    let pubkey_der = keypair.spki_der();
-
-    let mut signer_bytes = Vec::new();
-    write_u32_le(&mut signer_bytes, signed_data.len() as u32)?;
-    signer_bytes.write_all(&signed_data)?;
-
-    let sig_entry_size = 4 + 4 + signature.len() as u32;
-    write_u32_le(&mut signer_bytes, sig_entry_size + 4)?;
-    write_u32_le(&mut signer_bytes, sig_entry_size)?;
-    write_u32_le(&mut signer_bytes, alg_id)?;
-    write_u32_le(&mut signer_bytes, signature.len() as u32)?;
-    signer_bytes.write_all(&signature)?;
-
-    write_u32_le(&mut signer_bytes, pubkey_der.len() as u32)?;
-    signer_bytes.write_all(pubkey_der)?;
-
-    write_u32_le(destination, signer_bytes.len() as u32 + 4)?;
-    write_u32_le(destination, signer_bytes.len() as u32)?;
-    destination.write_all(&signer_bytes)?;
-
-    Ok(())
+    build_apk_signature_block_entry(
+        digests,
+        keypair,
+        alg_id,
+        alg,
+        None,
+        additional_attributes,
+        destination,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -847,58 +998,13 @@ pub(super) fn build_apk_v3_signature_block(
     additional_attributes: &[(u32, Vec<u8>)],
     destination: &mut Vec<u8>,
 ) -> Result<()> {
-    let digest_bytes = digests.digest_for_alg(alg_id)?;
-    let chain = keypair.certificate_chain_der();
-    let certs: Vec<&[u8]> = if chain.is_empty() {
-        vec![keypair.leaf_certificate_der()]
-    } else {
-        chain.iter().map(|c| c.as_slice()).collect()
-    };
-    let certs_total_len: usize = certs.iter().map(|c| 4 + c.len()).sum();
-
-    let mut signed_data = Vec::new();
-    let digest_entry_size = 4 + 4 + digest_bytes.len() as u32;
-    write_u32_le(&mut signed_data, digest_entry_size + 4)?;
-    write_u32_le(&mut signed_data, digest_entry_size)?;
-    write_u32_le(&mut signed_data, alg_id)?;
-    write_u32_le(&mut signed_data, digest_bytes.len() as u32)?;
-    signed_data.write_all(digest_bytes)?;
-
-    write_u32_le(&mut signed_data, certs_total_len as u32)?;
-    for cert_der in certs {
-        write_u32_le(&mut signed_data, cert_der.len() as u32)?;
-        signed_data.write_all(cert_der)?;
-    }
-
-    write_u32_le(&mut signed_data, min_sdk)?;
-    write_u32_le(&mut signed_data, max_sdk)?;
-
-    write_additional_attributes(&mut signed_data, additional_attributes)?;
-
-    let signature = keypair
-        .sign_with_algorithm(alg, &signed_data)
-        .with_context(|| format!("failed computing APK v3 signature (alg 0x{alg_id:x})"))?;
-    let pubkey_der = keypair.spki_der();
-
-    let mut signer_bytes = Vec::new();
-    write_u32_le(&mut signer_bytes, signed_data.len() as u32)?;
-    signer_bytes.write_all(&signed_data)?;
-    write_u32_le(&mut signer_bytes, min_sdk)?;
-    write_u32_le(&mut signer_bytes, max_sdk)?;
-
-    let sig_entry_size = 4 + 4 + signature.len() as u32;
-    write_u32_le(&mut signer_bytes, sig_entry_size + 4)?;
-    write_u32_le(&mut signer_bytes, sig_entry_size)?;
-    write_u32_le(&mut signer_bytes, alg_id)?;
-    write_u32_le(&mut signer_bytes, signature.len() as u32)?;
-    signer_bytes.write_all(&signature)?;
-
-    write_u32_le(&mut signer_bytes, pubkey_der.len() as u32)?;
-    signer_bytes.write_all(pubkey_der)?;
-
-    write_u32_le(destination, signer_bytes.len() as u32 + 4)?;
-    write_u32_le(destination, signer_bytes.len() as u32)?;
-    destination.write_all(&signer_bytes)?;
-
-    Ok(())
+    build_apk_signature_block_entry(
+        digests,
+        keypair,
+        alg_id,
+        alg,
+        Some((min_sdk, max_sdk)),
+        additional_attributes,
+        destination,
+    )
 }

@@ -41,7 +41,19 @@ fn build_live_appimage(
         gid: 0,
         mtime: 0,
     };
+    let mut created_dirs = std::collections::HashSet::new();
     for (rel_path, content) in extra_files {
+        let mut cur = PathBuf::new();
+        if let Some(parent) = Path::new(*rel_path).parent() {
+            for comp in parent.components() {
+                cur.push(comp);
+                if created_dirs.insert(cur.clone()) {
+                    sqfs_writer
+                        .push_dir(&cur, exec_header)
+                        .expect("push parent dir");
+                }
+            }
+        }
         sqfs_writer
             .push_file(Cursor::new(*content), *rel_path, file_header)
             .expect("push extra file");
@@ -401,4 +413,53 @@ fn test_runtime_stub_forwards_sigterm_and_cleans_up_mount_dir() {
 #[test]
 fn test_runtime_stub_forwards_sigint_and_cleans_up_mount_dir() {
     assert_signal_forwarding_and_cleanup(libc::SIGINT);
+}
+
+#[test]
+fn test_runtime_stub_forwards_sighup_and_cleans_up_mount_dir() {
+    assert_signal_forwarding_and_cleanup(libc::SIGHUP);
+}
+
+#[test]
+fn test_runtime_stub_extract_rejects_escaping_symlink_ancestor_in_existing_dir() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let appimage = dir.path().join("ancestor_escape.AppImage");
+    build_live_appimage(
+        &appimage,
+        b"#!/bin/sh\nexit 0\n",
+        &[("sub/nested/payload.txt", b"SHOULD_NOT_ESCAPE")],
+    );
+
+    let victim_dir = dir.path().join("victim");
+    fs::create_dir_all(&victim_dir).expect("create victim");
+
+    let work_dir = dir.path().join("work");
+    let pre_existing_root = work_dir.join("squashfs-root");
+    fs::create_dir_all(&pre_existing_root).expect("create squashfs-root");
+    // Pre-existing symlink ancestor `squashfs-root/sub -> victim_dir`
+    std::os::unix::fs::symlink(&victim_dir, pre_existing_root.join("sub"))
+        .expect("plant escaping symlink ancestor");
+
+    let out = run_output(
+        Command::new(&appimage)
+            .arg("--appimage-extract")
+            .current_dir(&work_dir),
+    )
+    .expect("run --appimage-extract");
+    assert!(
+        !out.status.success(),
+        "--appimage-extract must reject escaping symlink ancestor inside existing squashfs-root"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Security violation"),
+        "expected Security violation diagnostic, got: {stderr}"
+    );
+    assert!(
+        fs::read_dir(&victim_dir)
+            .expect("read victim")
+            .next()
+            .is_none(),
+        "victim directory must remain completely untouched"
+    );
 }

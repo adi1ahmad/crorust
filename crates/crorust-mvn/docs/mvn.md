@@ -22,7 +22,7 @@ flowchart TB
     end
 
     subgraph Solver["PubGrub Solver Subsystem"]
-        PubGrub["solver::mod.rs<br/><i>Conflict-driven clause learning (CDCL)</i>"]
+        PubGrub["registry::client::provider.rs<br/><i>ExclusionAwareProvider (pubgrub 0.4.0)</i>"]
         Report["solver::report.rs<br/><i>Human-readable conflict explainer</i>"]
         PubGrub --> Report
     end
@@ -50,7 +50,7 @@ Maven dependencies specify version ranges using mathematical interval notation:
 - `(,2.0]`: Any version $v \le 2.0$.
 - `1.2.3`: Soft requirement for version 1.2.3 (or exact match).
 
-[`interval::IntervalParser`](https://github.com/adi1ahmad/crorust/blob/main/crates/crorust-mvn/src/interval/parser.rs) uses a state machine lexer and token stream to construct `VersionConstraint` objects supporting union, intersection, and endpoint inclusion checks.
+[`interval::IntervalParser`](https://github.com/adi1ahmad/crorust/blob/main/crates/crorust-mvn/src/interval/parser.rs) uses a state machine lexer and token stream to construct encapsulated [`VersionRange`](https://github.com/adi1ahmad/crorust/blob/main/crates/crorust-mvn/src/interval/range.rs) values (backed by `pubgrub 0.4.0` `Ranges<MavenVersion>`) supporting union, intersection, and endpoint inclusion checks.
 
 ---
 
@@ -78,7 +78,7 @@ Android Archive (`.aar`) packages are ZIP archives containing:
 - `res/`: Android resources (layouts, drawables, values).
 - `jni/<abi>/`: Native shared libraries (`.so`).
 
-[`ParallelAarUnpacker`](https://github.com/adi1ahmad/crorust/blob/main/crates/crorust-mvn/src/extract.rs) distributes extraction across CPU cores using Rayon, staging `.jar` files into the compilation classpath and `.so` libraries into the native linker search paths.
+[`ParallelAarUnpacker`](https://github.com/adi1ahmad/crorust/blob/main/crates/crorust-mvn/src/extract.rs) distributes `.aar` unpacking across CPU cores via Rayon (`par_iter`), safely extracting `classes.jar`, `res/`, `AndroidManifest.xml`, `R.txt`, and `jni/<abi>/*.so` through `crorust_common::unpack_archive_stream_with_strip` with strict extraction limits and containment checks.
 
 ---
 

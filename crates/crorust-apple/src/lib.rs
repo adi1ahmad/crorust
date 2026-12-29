@@ -59,13 +59,14 @@ pub mod plist;
 
 pub use bundle::{
     assemble_darwin_package, assemble_darwin_package_with_options, AppBundleDirector,
-    AppleBundleContainer, DarwinPackageOptions, DarwinPackageSpec, DarwinPlatform,
-    PackageOutputDescriptor, IOS_ICON_SIZES, MACOS_ICON_SIZES,
+    DarwinPackageOptions, DarwinPackageSpec, DarwinPlatform, PackageOutputDescriptor,
+    IOS_ICON_SIZES, MACOS_ICON_SIZES,
 };
 pub use codesign::{
-    extract_bundle_identifier_from_package, extract_cdhash_20_hex, staple_ticket_to_app,
-    staple_ticket_to_dmg, validate_cloudkit_cms_ticket, validate_cloudkit_cms_ticket_for_cdhash,
-    verify_bundle, verify_macho_authenticity,
+    create_universal_macho_file, extract_all_cdhashes_20, extract_bundle_identifier_from_package,
+    extract_cdhash_20_hex, staple_ticket_to_app, staple_ticket_to_dmg,
+    validate_cloudkit_cms_ticket, validate_cloudkit_cms_ticket_for_cdhash, verify_bundle,
+    verify_macho_authenticity,
 };
 pub use dmg::{
     create_disk_image, create_disk_image_with_options, sign_disk_image, sign_disk_image_with_tsa,
@@ -88,8 +89,8 @@ mod tests {
             bundle_name: Some("TestApp".to_string()),
             ..Default::default()
         };
-        let mut bundle = AppleBundleContainer::new(temp.path(), info).unwrap();
-        assert!(bundle.stage_executable_binary(Path::new("")).is_err());
+        let mut bundle = AppBundleDirector::new(temp.path(), info).unwrap();
+        assert!(bundle.stage_bundle_executable(Path::new("")).is_err());
     }
 
     fn minimal_macho64(filetype: u32) -> Vec<u8> {
@@ -144,11 +145,11 @@ mod tests {
             ..Default::default()
         };
 
-        let mut mac_bundle = AppleBundleContainer::new(temp.path(), mac_info)?;
-        mac_bundle.stage_executable_binary(&dummy_exe)?;
-        mac_bundle.attach_application_icon(&icon_path)?;
-        mac_bundle.stage_library(&dummy_dylib)?;
-        mac_bundle.finalize_bundle(None)?;
+        let mut mac_bundle = AppBundleDirector::new(temp.path(), mac_info)?;
+        mac_bundle.stage_bundle_executable(&dummy_exe)?;
+        mac_bundle.rasterize_and_attach_icon(&icon_path)?;
+        mac_bundle.add_framework_or_dylib(&dummy_dylib)?;
+        mac_bundle.seal_and_sign(None)?;
 
         let mac_appdir = mac_bundle.bundle_appdir();
         assert!(mac_appdir.join("Contents/MacOS/my_app").is_file());
@@ -192,10 +193,10 @@ mod tests {
             ..Default::default()
         };
 
-        let mut ios_bundle = AppleBundleContainer::open_or_new(temp.path(), ios_info)?;
-        ios_bundle.stage_executable_binary(&dummy_exe)?;
-        ios_bundle.register_existing_icon();
-        ios_bundle.finalize_bundle(None)?;
+        let mut ios_bundle = AppBundleDirector::open_or_new(temp.path(), ios_info)?;
+        ios_bundle.stage_bundle_executable(&dummy_exe)?;
+        ios_bundle.register_existing_icons();
+        ios_bundle.seal_and_sign(None)?;
 
         let ios_appdir = ios_bundle.bundle_appdir();
         assert!(ios_appdir.join("Info.plist").is_file());

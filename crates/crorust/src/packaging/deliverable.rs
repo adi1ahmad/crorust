@@ -12,9 +12,13 @@ use std::path::{Path, PathBuf};
 /// `SessionExecutionContext::output_path`, and platform packagers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedDeliverable {
+    /// Expected output path on disk.
     pub path: PathBuf,
+    /// Package format represented by this output.
     pub format: PackageFormat,
+    /// Role of this output within the packaging report.
     pub kind: DeliverableKind,
+    /// Whether packaging fails if this output is missing.
     pub required: bool,
 }
 
@@ -148,29 +152,45 @@ pub fn plan_deliverables(
     planned
 }
 
+/// Classification of a packaged output artifact in [`PackagingReport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliverableKind {
+    /// Primary distribution archive or installer (`.apk`, `.aab`, `.ipa`, `.msix`, `.AppImage`).
     PrimaryPackage,
+    /// Apple `.app` bundle directory.
     AppBundle,
+    /// macOS `.dmg` disk image.
     DiskImage,
+    /// Standalone native executable (`.exe`).
     Executable,
+    /// Static web distribution bundle (`dist/`).
     WebBundle,
+    /// Supplementary or secondary output file.
     Auxiliary,
 }
 
+/// Metadata record for a produced deliverable artifact (ADR-0002).
 #[derive(Debug, Clone, Serialize)]
 pub struct Deliverable {
+    /// Path to the produced artifact on disk.
     pub path: PathBuf,
+    /// Role classification of this artifact.
     pub kind: DeliverableKind,
+    /// Lowercase hex SHA-256 digest when the artifact is a regular file.
     pub sha256: Option<String>,
+    /// File size in bytes (`0` for directories or unmeasured paths).
     pub size_bytes: u64,
+    /// Whether this artifact is mandatory for a successful build.
     pub required: bool,
+    /// Package format of the artifact, if known.
     pub format: Option<PackageFormat>,
+    /// Human-readable summary of signing or trust status, if applicable.
     pub signing_summary: Option<String>,
 }
 
 impl Deliverable {
+    /// Builds a [`Deliverable`] by streaming-hashing `path` when it is a regular file.
     pub fn from_path(path: PathBuf, kind: DeliverableKind, required: bool) -> Self {
         let (sha256, size_bytes) = if path.is_file() {
             match crorust_common::hash_file_streaming(&path) {
@@ -212,6 +232,7 @@ impl Deliverable {
         })
     }
 
+    /// Converts a lower-level [`crorust_common::PackageOutputDescriptor`] into a [`Deliverable`].
     pub fn from_descriptor(
         desc: &crorust_common::PackageOutputDescriptor,
         kind: DeliverableKind,
@@ -232,45 +253,56 @@ impl Deliverable {
         }
     }
 
+    /// Sets the package format on this deliverable.
     pub fn with_format(mut self, format: PackageFormat) -> Self {
         self.format = Some(format);
         self
     }
 
+    /// Attaches a human-readable signing summary string to this deliverable.
     pub fn with_signing_summary(mut self, summary: impl Into<String>) -> Self {
         self.signing_summary = Some(summary.into());
         self
     }
 }
 
+/// Structured output report returned by packaging pipelines (ADR-0002).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PackagingReport {
+    /// Ordered list of deliverables produced during packaging.
     pub deliverables: Vec<Deliverable>,
+    /// Non-fatal warnings emitted during packaging.
     pub warnings: Vec<BuildWarning>,
 }
 
 impl PackagingReport {
+    /// Creates an empty [`PackagingReport`].
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Appends `deliverable` and returns `self` for chaining.
     pub fn with_deliverable(mut self, deliverable: Deliverable) -> Self {
         self.deliverables.push(deliverable);
         self
     }
 
+    /// Appends `deliverable` to [`Self::deliverables`].
     pub fn push_deliverable(&mut self, deliverable: Deliverable) {
         self.deliverables.push(deliverable);
     }
 
+    /// Appends a non-fatal warning to [`Self::warnings`].
     pub fn push_warning(&mut self, warning: BuildWarning) {
         self.warnings.push(warning);
     }
 
+    /// Extends [`Self::warnings`] with an iterator of warnings.
     pub fn extend_warnings(&mut self, warnings: impl IntoIterator<Item = BuildWarning>) {
         self.warnings.extend(warnings);
     }
 
+    /// Converts `desc` into a [`Deliverable`], appends it, and propagates its warnings.
     pub fn push_descriptor(
         &mut self,
         desc: &crorust_common::PackageOutputDescriptor,

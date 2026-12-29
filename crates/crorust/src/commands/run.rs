@@ -137,7 +137,12 @@ pub fn run(env: &SessionExecutionContext, launch_args: &[String]) -> Result<()> 
             // Pre-create .cache directory before starting Trunk so Trunk's internal canonicalize
             // never errors on a missing ignore directory across Linux, macOS, and Windows.
             let cache_dir = env.project_root_dir().join(".cache");
-            let _ = std::fs::create_dir_all(&cache_dir);
+            std::fs::create_dir_all(&cache_dir).with_context(|| {
+                format!(
+                    "Failed creating web cache directory `{}`",
+                    cache_dir.display()
+                )
+            })?;
 
             let web_cfg = &env.manifest_config().web;
             let address = web_cfg.address.as_deref().unwrap_or("127.0.0.1");
@@ -146,7 +151,12 @@ pub fn run(env: &SessionExecutionContext, launch_args: &[String]) -> Result<()> 
 
             let dist_dir =
                 crate::packaging::web::resolve_web_dist_dir(web_cfg, env.project_root_dir());
-            let _ = std::fs::create_dir_all(&dist_dir);
+            std::fs::create_dir_all(&dist_dir).with_context(|| {
+                format!(
+                    "Failed creating web dist directory `{}`",
+                    dist_dir.display()
+                )
+            })?;
 
             println!("Serving web application on http://{}:{}...", address, port);
 

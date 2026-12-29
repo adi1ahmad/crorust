@@ -19,13 +19,6 @@ pub use merger::{
 };
 pub use typed_values::{CompiledAttrValue, Strictness};
 
-pub fn encode_xml_document_to_axml(
-    xml: &str,
-    table: &crate::resources::ResourceCatalogTable,
-) -> anyhow::Result<crate::protocol::AndroidChunk> {
-    compile_xml(xml, table)
-}
-
 pub fn synthesize_binary_manifest(
     manifest: &AndroidXmlManifestDescriptor,
 ) -> anyhow::Result<Vec<u8>> {

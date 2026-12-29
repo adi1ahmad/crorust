@@ -21,16 +21,22 @@ flowchart TB
     end
 
     subgraph Security["Cryptography & Signing Primitives"]
-        Key["crypto::IdentityKeypair<br/><i>RSA / ECDSA (P-256/P-384, SEC1) & X.509</i>"]
-        CMS["crypto::cms / pki / trust / tsa<br/><i>Canonical DER CMS, X.509/PKI, TrustStore, RFC 3161 TSA</i>"]
+        Key["crypto::identity_keypair<br/><i>RSA / ECDSA (P-256/P-384, SEC1) & X.509</i>"]
+        CMS["crypto::{cms, pki, trust, tsa}<br/><i>Canonical DER CMS, X.509/PKI, TrustPolicy, RFC 3161 TSA</i>"]
     end
 
-    Archives & ELF & VFS & Security --> CrorustEngine["crorust & Platform Bundlers"]
+    subgraph Containment["Containment, Parsing & Imaging"]
+        Tar["tar_archive, tree_walk & crorust-path-policy<br/><i>Safe TAR/ZIP extraction & ContainedRoot</i>"]
+        Guards["parse_budget, lock, temp & raster_transform<br/><i>ParseBudget, fd-lock, TempPathGuard, RasterResizer</i>"]
+    end
+
+    Archives & ELF & VFS & Security & Containment --> CrorustEngine["crorust & Platform Bundlers"]
 
     style Archives fill:#1a2332,stroke:#388bfd,stroke-width:1.5px,color:#e6edf3
     style ELF fill:#3d2e14,stroke:#d29922,stroke-width:1.5px,color:#e6edf3
     style VFS fill:#421d22,stroke:#f85149,stroke-width:1.5px,color:#e6edf3
     style Security fill:#163824,stroke:#3fb950,stroke-width:1.5px,color:#e6edf3
+    style Containment fill:#2f1f4a,stroke:#a371f7,stroke-width:1.5px,color:#e6edf3
 ```
 
 ---

@@ -15,7 +15,6 @@ use anyhow::Result;
 use std::collections::BTreeMap;
 
 use super::wire::ProtoWriter;
-use super::xml_proto::compiled_attr_to_proto_item;
 
 fn write_string_entry(type_msg: &mut ProtoWriter, entry_idx: u32, name: &str, value: &str) {
     let mut entry = ProtoWriter::new();
@@ -104,44 +103,17 @@ fn compiled_value_to_proto_item_for_table(
     symbols: Option<&ResourceSymbols>,
     framework_table: Option<&ResourceCatalogTable>,
 ) -> ProtoWriter {
-    let mut item = ProtoWriter::new();
     match cv {
-        CompiledAttrValue::EscapedString(s) => {
-            let mut sv = ProtoWriter::new();
-            sv.write_string(1, s);
-            item.write_message(2, &sv);
-        }
-        CompiledAttrValue::String(s) => {
-            if let Some(stripped) = s.strip_prefix('@') {
-                let normalized = stripped.strip_prefix('+').unwrap_or(stripped);
-                let mut ref_msg = ProtoWriter::new();
-                if let Some(id_val) = resolve_proto_ref_id(s, symbols, framework_table) {
-                    ref_msg.write_uint32(2, id_val);
-                }
-                ref_msg.write_string(3, normalized);
-                item.write_message(1, &ref_msg);
-            } else if let Some(stripped) = s.strip_prefix('?') {
-                let normalized = stripped.strip_prefix('+').unwrap_or(stripped);
-                let mut ref_msg = ProtoWriter::new();
-                ref_msg.write_uint32(1, 1); // ATTRIBUTE
-                if let Some(id_val) = resolve_proto_ref_id(s, symbols, framework_table) {
-                    ref_msg.write_uint32(2, id_val);
-                }
-                ref_msg.write_string(3, normalized);
-                item.write_message(1, &ref_msg);
-            } else {
-                let mut sv = ProtoWriter::new();
-                sv.write_string(1, s);
-                item.write_message(2, &sv);
-            }
-        }
-        other => {
-            if let Some(w) = compiled_attr_to_proto_item(raw_str, other.clone(), symbols) {
-                return w;
-            }
-        }
+        CompiledAttrValue::EscapedString(s) => super::wire::write_proto_item_str(s),
+        CompiledAttrValue::String(s) => super::wire::write_proto_item_from_compiled(s, cv, |r| {
+            resolve_proto_ref_id(r, symbols, framework_table)
+        })
+        .unwrap_or_else(|| super::wire::write_proto_item_str(s)),
+        other => super::wire::write_proto_item_from_compiled(raw_str, other, |r| {
+            resolve_proto_ref_id(r, symbols, framework_table)
+        })
+        .unwrap_or_default(),
     }
-    item
 }
 
 fn write_ir_entry(
@@ -973,17 +945,23 @@ mod tests {
     #[test]
     fn test_primitive_dimension_fraction_and_compound_array_plural_tags() {
         // Dimension -> Primitive.dimension_value = 13 (WT 0)
-        let dim_item =
-            compiled_attr_to_proto_item("padding", CompiledAttrValue::Dimension(0x1001), None)
-                .expect("Dimension item");
+        let dim_item = super::super::wire::write_proto_item_from_compiled(
+            "padding",
+            &CompiledAttrValue::Dimension(0x1001),
+            |_| None,
+        )
+        .expect("Dimension item");
         let dim_fields = decode_fields(&dim_item.into_bytes());
         let dim_prim = decode_fields(get_bytes(&dim_fields, 7));
         assert_eq!(dim_prim, vec![(13, 0, ProtoVal::Varint(0x1001))]);
 
         // Fraction -> Primitive.fraction_value = 14 (WT 0)
-        let frac_item =
-            compiled_attr_to_proto_item("pivotX", CompiledAttrValue::Fraction(0x2000), None)
-                .expect("Fraction item");
+        let frac_item = super::super::wire::write_proto_item_from_compiled(
+            "pivotX",
+            &CompiledAttrValue::Fraction(0x2000),
+            |_| None,
+        )
+        .expect("Fraction item");
         let frac_fields = decode_fields(&frac_item.into_bytes());
         let frac_prim = decode_fields(get_bytes(&frac_fields, 7));
         assert_eq!(frac_prim, vec![(14, 0, ProtoVal::Varint(0x2000))]);

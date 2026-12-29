@@ -14,7 +14,7 @@ crorust is a [build, packaging, and signing engine](https://crorust.com) for Rus
 
 In this guide, we’ll take a Rust app from `cargo run` to six targets, look at where cross-platform builds usually break, and see exactly which parts crorust removes from your plate. We will also be clear about what it does not do. Cross-platform Rust should be practical, not magical.
 
-*This walkthrough uses `crorust 0.0.4` and the default `minimal` template on stable Rust (`1.90+`). Pin the version in your own CI.*
+*This walkthrough uses `crorust 0.0.4` and the default `minimal` template on stable Rust (`1.92+`). Pin the version in your own CI.*
 
 ## Why cross-platform Rust gets hard
 
@@ -109,7 +109,7 @@ The starter template handles the entrypoint glue for desktop, Android, and the b
 
 Enough theory. Let’s build something.
 
-You need Rust 1.90 or newer, Cargo, and a host C toolchain that Clang/LLD can use. On a fresh machine, let crorust tell you what is missing:
+You need Rust 1.92 or newer, Cargo, and a host C toolchain that Clang/LLD can use. On a fresh machine, let crorust tell you what is missing:
 
 ```sh
 # Install the CLI from crates.io

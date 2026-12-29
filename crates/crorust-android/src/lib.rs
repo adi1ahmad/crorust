@@ -98,4 +98,3 @@ pub use resources::{
 pub use utils::{AndroidAbi, AndroidVersionCode};
 
 pub use crorust_common::{ArchiveEntryOptions, Certificate, IdentityKeypair};
-pub use zip;

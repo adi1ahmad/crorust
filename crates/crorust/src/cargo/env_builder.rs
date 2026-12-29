@@ -160,9 +160,23 @@ impl CargoCompilationEnvironment {
         let c_compiler = match &c_compiler_path {
             Ok(p) => {
                 self.record_tool_parent_dir(p);
+                #[cfg(target_os = "linux")]
+                if let Err(err) = crate::download::env::check_nixos_tool_execution_for_distro(
+                    crate::download::env::detect_linux_environment(),
+                    "clang",
+                    "clang",
+                ) {
+                    tracing::warn!(error = %err, path = %p.display(), "NixOS clang execution check warning");
+                }
                 p.to_string_lossy().to_string()
             }
-            Err(_) => "clang".to_string(),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed resolving `clang` via tool_resolver; falling back to bare `clang` on PATH"
+                );
+                "clang".to_string()
+            }
         };
         let cxx_compiler_path =
             tool_resolver::resolve(&tool_resolver::CLANG_CXX, extra_dirs, &shim_dir);
@@ -171,7 +185,13 @@ impl CargoCompilationEnvironment {
                 self.record_tool_parent_dir(p);
                 p.to_string_lossy().to_string()
             }
-            Err(_) => "clang++".to_string(),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed resolving `clang++` via tool_resolver; falling back to bare `clang++` on PATH"
+                );
+                "clang++".to_string()
+            }
         };
 
         // Ensure `lld` (e.g. Homebrew keg-only `/opt/homebrew/opt/lld/bin` or Windows `LLVM\bin`)

@@ -131,14 +131,7 @@ fn test_macho_128mib_peak_heap_under_16mib() {
     let macho_path = dir.path().join("large_macho");
     write_synthetic_thin_macho64(&macho_path, 128 * 1024 * 1024).unwrap();
 
-    let opts = MachoSignOptions {
-        identifier: "com.example.membound",
-        signer: None,
-        hardened_runtime: false,
-        info_plist_bytes: None,
-        code_resources_bytes: None,
-        entitlements: None,
-    };
+    let opts = MachoSignOptions::new("com.example.membound");
 
     let baseline = CURRENT.load(Ordering::SeqCst);
     reset_peak();
@@ -191,10 +184,8 @@ fn test_msix_100mib_peak_heap_under_16mib() {
         output_path: &out_msix,
     };
     let streaming = [(payload_path.as_path(), "Assets/large_asset.bin".to_string())];
-    let opts = WindowsPackageOptions {
-        streaming_files: &streaming,
-        ..Default::default()
-    };
+    let mut opts = WindowsPackageOptions::default();
+    opts.streaming_files = &streaming;
 
     let baseline = CURRENT.load(Ordering::SeqCst);
     reset_peak();

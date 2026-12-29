@@ -38,7 +38,7 @@ fn test_extract_zip_prevents_directory_escape() -> Result<()> {
             ArchiveEntryOptions::Unaligned,
             b"hello inside",
         )?;
-        zip.finish()?;
+        zip.finalize_archive()?;
     }
 
     let extract_dir = temp.path().join("output");
@@ -118,7 +118,7 @@ fn test_dangling_symlink_in_dest_dir_rejected() -> Result<()> {
 fn test_oversized_alignment_rejected() -> Result<()> {
     let temp = TempDir::new()?;
     let zip_path = temp.path().join("align.zip");
-    let mut sink = crorust_common::boundary_archive::AlignedArchiveSink::create_target(&zip_path)?;
+    let mut sink = crorust_common::boundary_archive::AlignedArchiveSink::new_path(&zip_path)?;
     let err = sink
         .write_entry(
             "foo.bin",

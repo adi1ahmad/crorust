@@ -74,6 +74,7 @@ fn merge_toolchain(dst: &mut ToolchainConfig, incoming: ToolchainConfig) {
     let ToolchainConfig {
         offline,
         mirror_url,
+        allow_mirror_fallback,
         nix,
         cache_scope,
         cache_dir,
@@ -87,6 +88,9 @@ fn merge_toolchain(dst: &mut ToolchainConfig, incoming: ToolchainConfig) {
     }
     if mirror_url.is_some() {
         dst.mirror_url = mirror_url;
+    }
+    if allow_mirror_fallback.is_some() {
+        dst.allow_mirror_fallback = allow_mirror_fallback;
     }
     if nix.is_some() {
         dst.nix = nix;

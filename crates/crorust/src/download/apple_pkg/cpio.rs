@@ -57,6 +57,8 @@ impl CpioExtractor {
             (u32, u32, u64),
             Vec<(PathBuf, u32)>,
         > = std::collections::HashMap::new();
+        let mut skipped_inodes: std::collections::HashSet<(u32, u32, u64)> =
+            std::collections::HashSet::new();
         let mut magic = [0u8; 6];
         let mut tracker = crorust_common::ExtractionLimitTracker::new(limits);
         let mut saw_trailer = false;
@@ -198,11 +200,15 @@ impl CpioExtractor {
             // Pre-validate raw entry structure before skipping documentation or Windows-illegal
             // filenames (such as Perl manpages like `B::Xref.3pm`), because cross-host
             // `crorust-path-policy` intentionally rejects any `[A-Za-z]:` segment prefix.
-            let prevalidated = Self::prevalidate_raw_cpio_path(&raw_name)?;
+            let prevalidated =
+                super::ApplePkgExtractor::prevalidate_raw_sdk_path(&raw_name, "CPIO")?;
             if !prevalidated.is_empty()
-                && (Self::is_skippable_sdk_entry(&prevalidated)
-                    || (cfg!(windows) && Self::has_invalid_windows_filename_chars(&prevalidated)))
+                && (super::ApplePkgExtractor::is_skippable_sdk_entry(&prevalidated)
+                    || super::ApplePkgExtractor::has_invalid_windows_filename_chars(&prevalidated))
             {
+                if meta.ino != 0 {
+                    skipped_inodes.insert((meta.devmajor, meta.devminor, meta.ino));
+                }
                 Self::skip_entry_payload(
                     &mut reader,
                     meta.filesize,
@@ -260,13 +266,16 @@ impl CpioExtractor {
                     Self::skip_payload_padding(&mut reader, meta.filesize)?;
                 }
             } else if file_type == 0o120000 {
-                const MAX_CPIO_SYMLINK_BYTES: u64 = 65_536;
-                if meta.filesize > MAX_CPIO_SYMLINK_BYTES {
-                    return Err(anyhow::Error::new(PkgSecurityError(format!(
-                        "CPIO symlink target length ({}) exceeds safety limit",
-                        meta.filesize
-                    ))));
-                }
+                const MAX_CPIO_SYMLINK_TARGET_BYTES: u64 = 4096;
+                anyhow::ensure!(
+                    meta.filesize <= MAX_CPIO_SYMLINK_TARGET_BYTES,
+                    PkgSecurityError(format!(
+                        "CPIO symlink target exceeds maximum length ({MAX_CPIO_SYMLINK_TARGET_BYTES} bytes)"
+                    ))
+                );
+                tracker
+                    .record_bytes(meta.filesize, "CPIO symlink target")
+                    .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
                 let mut link_target_buf = vec![0u8; meta.filesize as usize];
                 reader.read_exact(&mut link_target_buf)?;
                 if meta.pad_data {
@@ -386,6 +395,20 @@ impl CpioExtractor {
             saw_trailer,
             "Truncated CPIO archive: missing TRAILER!!! record"
         );
+        // Remove hardlinks whose inode belonged to a intentionally skipped doc/man/Windows-illegal entry.
+        deferred_hardlinks.retain(|ino, _| !skipped_inodes.contains(ino));
+        if !deferred_hardlinks.is_empty() {
+            let count: usize = deferred_hardlinks.values().map(Vec::len).sum();
+            let first = deferred_hardlinks
+                .values()
+                .flat_map(|v| v.iter())
+                .map(|(p, _)| p.display().to_string())
+                .next()
+                .unwrap_or_default();
+            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                "CPIO archive contains {count} unresolved deferred hardlink(s) at TRAILER!!! (first: `{first}`)"
+            ))));
+        }
         Self::resolve_symlinks(&canonical_dest, deferred_symlinks, &mut tracker)?;
         Ok(())
     }
@@ -446,63 +469,17 @@ impl CpioExtractor {
         Ok(())
     }
 
-    /// Rejects structurally unsafe raw CPIO entry paths (NUL bytes, backslashes, `..` traversal,
-    /// and leading Windows drive prefixes such as `C:`) before checking skip rules, without
-    /// rejecting POSIX filenames like Perl manpages (`B::Xref.3pm`) inside nested directories.
-    fn prevalidate_raw_cpio_path(raw_name: &str) -> Result<String> {
-        if raw_name.contains('\0') || raw_name.contains('\\') {
-            return Err(anyhow::Error::new(PkgSecurityError(format!(
-                "Unsafe CPIO entry path `{raw_name}`: contains NUL byte or backslash"
-            ))));
-        }
-
-        let mut segments = Vec::new();
-        for seg in raw_name.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." {
-                return Err(anyhow::Error::new(PkgSecurityError(format!(
-                    "Unsafe CPIO entry path `{raw_name}`: parent directory traversal ('..') is prohibited"
-                ))));
-            }
-            segments.push(seg);
-        }
-
-        if let Some(first) = segments.first() {
-            let b = first.as_bytes();
-            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-                return Err(anyhow::Error::new(PkgSecurityError(format!(
-                    "Unsafe CPIO entry path `{raw_name}`: Windows drive prefix is prohibited"
-                ))));
-            }
-        }
-
-        Ok(segments.join("/"))
-    }
-
     /// Check if path belongs to SDK documentation or manual pages that are not needed for compiling or linking.
+    #[cfg(feature = "unstable-internals")]
     pub fn is_skippable_sdk_entry(clean: &str) -> bool {
-        let p = clean.to_ascii_lowercase();
-        p.contains("/share/man/")
-            || p.starts_with("share/man/")
-            || p.starts_with("usr/share/man/")
-            || p.contains("/share/doc/")
-            || p.starts_with("share/doc/")
-            || p.starts_with("usr/share/doc/")
-            || p.contains("/share/info/")
-            || p.starts_with("share/info/")
-            || p.starts_with("usr/share/info/")
+        super::ApplePkgExtractor::is_skippable_sdk_entry(clean)
     }
 
     /// Checks if any segment of the relative entry path contains Windows-reserved characters:
     /// `:`, `<`, `>`, `"`, `|`, `?`, `*`.
+    #[cfg(feature = "unstable-internals")]
     pub fn has_invalid_windows_filename_chars(clean: &str) -> bool {
-        clean.split(['/', '\\']).any(|segment| {
-            segment
-                .chars()
-                .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
-        })
+        super::ApplePkgExtractor::has_invalid_windows_filename_chars(clean)
     }
 
     /// Consumes and discards payload data and padding for skipped archive entries,
@@ -612,19 +589,11 @@ impl CpioExtractor {
                 let native_ok = {
                     #[cfg(unix)]
                     {
-                        if link_path.exists() || link_path.is_symlink() {
-                            let _ = std::fs::remove_file(&link_path);
-                            let _ = std::fs::remove_dir_all(&link_path);
-                        }
                         std::os::unix::fs::symlink(&target_rel, &link_path).is_ok()
                     }
                     #[cfg(windows)]
                     {
                         if let Some(ref target) = resolved {
-                            if link_path.exists() || link_path.is_symlink() {
-                                let _ = std::fs::remove_file(&link_path);
-                                let _ = std::fs::remove_dir_all(&link_path);
-                            }
                             if target.is_dir() {
                                 std::os::windows::fs::symlink_dir(&target_clean, &link_path).is_ok()
                             } else {
@@ -649,10 +618,6 @@ impl CpioExtractor {
                 }
 
                 if let Some(target) = resolved {
-                    if link_path.exists() || link_path.is_symlink() {
-                        let _ = std::fs::remove_file(&link_path);
-                        let _ = std::fs::remove_dir_all(&link_path);
-                    }
                     if target.is_dir() {
                         // Guard 1: Prevent copying an ancestor directory into its own descendant
                         // (e.g. `Ruby.framework/Versions/2.6/Headers/ruby/ruby -> .`), which would
@@ -841,7 +806,7 @@ mod tests {
         let cases = [
             "./../Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk/usr/share/man/man3/B::Xref.3pm",
             "./Library/usr/share/man/man3/B::Xref\0.3pm",
-            r".\Library\usr\share\man\man3\B::Xref.3pm",
+            r".\..\Library\usr\share\man\man3\B::Xref.3pm",
         ];
 
         for bad_path in cases {

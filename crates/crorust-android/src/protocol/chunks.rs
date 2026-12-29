@@ -697,7 +697,9 @@ impl AndroidChunk {
                 reader.seek(SeekFrom::Start(header_end))?;
                 let mut packages = Vec::new();
                 while reader.stream_position()? < chunk_end {
-                    packages.push(Self::parse_bounded_with_depth(reader, chunk_end, budget)?);
+                    let child = Self::parse_bounded_with_depth(reader, chunk_end, budget)?;
+                    budget.charge(std::mem::size_of::<Self>(), 0, "ARSC Table package slot")?;
+                    packages.push(child);
                 }
                 Ok(Self::Table(pkg_count, packages))
             }
@@ -727,7 +729,13 @@ impl AndroidChunk {
                 reader.seek(SeekFrom::Start(header_end))?;
                 let mut children = Vec::new();
                 while reader.stream_position()? < chunk_end {
-                    children.push(Self::parse_bounded_with_depth(reader, chunk_end, budget)?);
+                    let child = Self::parse_bounded_with_depth(reader, chunk_end, budget)?;
+                    budget.charge(
+                        std::mem::size_of::<Self>(),
+                        0,
+                        "ARSC TablePackage child slot",
+                    )?;
+                    children.push(child);
                 }
 
                 Ok(Self::TablePackage(
@@ -817,6 +825,16 @@ impl AndroidChunk {
                 } else if (flags & 0x02) != 0 {
                     // FLAG_OFFSET16: entry_count 16-bit offsets scaled by 4, 0xffff is NO_ENTRY
                     let cap = bounded_capacity(entry_count as usize, 2, remaining)?;
+                    budget.charge(
+                        cap.saturating_mul(std::mem::size_of::<u32>())
+                            .saturating_add(
+                                cap.saturating_mul(
+                                    std::mem::size_of::<Option<ResourceTableEntry>>(),
+                                ),
+                            ),
+                        0,
+                        "ARSC TableType offset16 table",
+                    )?;
                     let mut raw_offsets16 = Vec::with_capacity(cap);
                     for _ in 0..entry_count {
                         raw_offsets16.push(read_u16_le(reader)?);
@@ -855,6 +873,16 @@ impl AndroidChunk {
                 } else {
                     // Standard dense 32-bit offsets
                     let cap = bounded_capacity(entry_count as usize, 4, remaining)?;
+                    budget.charge(
+                        cap.saturating_mul(std::mem::size_of::<u32>())
+                            .saturating_add(
+                                cap.saturating_mul(
+                                    std::mem::size_of::<Option<ResourceTableEntry>>(),
+                                ),
+                            ),
+                        0,
+                        "ARSC TableType dense offset table",
+                    )?;
                     let mut raw_offsets = Vec::with_capacity(cap);
                     for _ in 0..entry_count {
                         raw_offsets.push(read_u32_le(reader)?);
@@ -915,6 +943,11 @@ impl AndroidChunk {
                 reader.seek(SeekFrom::Start(header_end))?;
                 let remaining = chunk_end.saturating_sub(header_end);
                 let cap = bounded_capacity(entry_count as usize, 4, remaining)?;
+                budget.charge(
+                    cap.saturating_mul(std::mem::size_of::<u32>()),
+                    0,
+                    "ARSC TableTypeSpec flags",
+                )?;
                 let mut flags = Vec::with_capacity(cap);
                 for _ in 0..entry_count {
                     flags.push(read_u32_le(reader)?);
@@ -933,7 +966,9 @@ impl AndroidChunk {
                 reader.seek(SeekFrom::Start(header_end))?;
                 let mut children = Vec::new();
                 while reader.stream_position()? < chunk_end {
-                    children.push(Self::parse_bounded_with_depth(reader, chunk_end, budget)?);
+                    let child = Self::parse_bounded_with_depth(reader, chunk_end, budget)?;
+                    budget.charge(std::mem::size_of::<Self>(), 0, "AXML Xml child slot")?;
+                    children.push(child);
                 }
                 Ok(Self::Xml(children))
             }
@@ -1022,6 +1057,12 @@ impl AndroidChunk {
                         attrs_end <= chunk_end,
                         "XmlStartElement attributes ({attrs_base}..{attrs_end}) exceed chunk_end {chunk_end}"
                     );
+                    budget.charge(
+                        usize::from(attribute_count)
+                            .saturating_mul(std::mem::size_of::<XmlAttributeRecord>()),
+                        0,
+                        "AXML XmlStartElement attributes",
+                    )?;
                     for idx in 0..u64::from(attribute_count) {
                         reader.seek(SeekFrom::Start(
                             attrs_base + idx * u64::from(attribute_size),
@@ -1093,6 +1134,11 @@ impl AndroidChunk {
                 let payload_bytes = chunk_end.saturating_sub(header_end);
                 let count = usize::try_from(payload_bytes / 4).unwrap_or(0);
                 let cap = bounded_capacity(count, 4, payload_bytes)?;
+                budget.charge(
+                    cap.saturating_mul(std::mem::size_of::<u32>()),
+                    0,
+                    "AXML XmlResourceMap ids",
+                )?;
                 let mut ids = Vec::with_capacity(cap);
                 for _ in 0..count {
                     ids.push(read_u32_le(reader)?);
@@ -1108,6 +1154,7 @@ impl AndroidChunk {
                         "Unknown chunk (0x{chunk_type:04x}) payload length {payload_len} exceeds 16 MiB limit"
                     );
                 }
+                budget.charge(payload_len, 0, "AndroidChunk unknown payload")?;
                 let mut data = vec![0u8; payload_len];
                 reader.seek(SeekFrom::Start(header_end))?;
                 reader.read_exact(&mut data)?;

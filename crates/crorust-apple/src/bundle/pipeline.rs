@@ -1,4 +1,4 @@
-use crate::bundle::AppleBundleContainer;
+use crate::bundle::AppBundleDirector;
 use crate::plist::DarwinPropertyList;
 use anyhow::{Context, Result};
 use crorust_common::crypto::cms::TsaTransportCallback;
@@ -19,6 +19,7 @@ pub struct DarwinPackageSpec<'a> {
     pub signing_identity: Option<&'a IdentityKeypair>,
 }
 
+#[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub struct DarwinPackageOptions<'a> {
     pub development_signing: Option<bool>,
@@ -29,6 +30,38 @@ pub struct DarwinPackageOptions<'a> {
     /// When true, opens an existing `.app` via `open_or_new` and reuses cached icons
     /// instead of wiping and re-rasterizing the bundle (unifies full + incremental builds).
     pub incremental_reuse: bool,
+}
+
+impl<'a> DarwinPackageOptions<'a> {
+    pub fn with_development_signing(mut self, dev: Option<bool>) -> Self {
+        self.development_signing = dev;
+        self
+    }
+
+    pub fn with_icon_cache_dir(mut self, dir: Option<&'a Path>) -> Self {
+        self.icon_cache_dir = dir;
+        self
+    }
+
+    pub fn with_provisioning_profile_bytes(mut self, bytes: Option<&'a [u8]>) -> Self {
+        self.provisioning_profile_bytes = bytes;
+        self
+    }
+
+    pub fn with_extra_resources(mut self, extra: &'a [(&'a Path, &'a Path)]) -> Self {
+        self.extra_resources = extra;
+        self
+    }
+
+    pub fn with_entitlements(mut self, entitlements: Option<plist::Value>) -> Self {
+        self.entitlements = entitlements;
+        self
+    }
+
+    pub fn with_incremental_reuse(mut self, incremental_reuse: bool) -> Self {
+        self.incremental_reuse = incremental_reuse;
+        self
+    }
 }
 
 pub use crorust_common::PackageOutputDescriptor;
@@ -47,9 +80,9 @@ pub fn assemble_darwin_package_with_options(
         metadata.bundle_name = Some(spec.bundle_name.to_string());
     }
     let mut bundle = if opts.incremental_reuse {
-        AppleBundleContainer::open_or_new(spec.output_dir, metadata)
+        AppBundleDirector::open_or_new(spec.output_dir, metadata)
     } else {
-        AppleBundleContainer::new(spec.output_dir, metadata)
+        AppBundleDirector::new(spec.output_dir, metadata)
     }
     .with_context(|| {
         format!(
@@ -65,15 +98,19 @@ pub fn assemble_darwin_package_with_options(
     // Install provisioning profile FIRST so profile-derived entitlements and team prefixes
     // are populated before overlaying caller entitlements and explicit development flags.
     if let Some(profile_bytes) = opts.provisioning_profile_bytes {
-        bundle.install_provisioning_profile(profile_bytes)?;
+        bundle.write_embedded_provisioning_profile(profile_bytes)?;
     } else if let Some(profile_path) = spec.provisioning_profile {
-        let profile_bytes = std::fs::read(profile_path).with_context(|| {
+        let profile_bytes = crate::codesign::bundle::read_file_bounded(
+            profile_path,
+            crate::codesign::bundle::MAX_PROVISIONING_PROFILE_BYTES,
+        )
+        .with_context(|| {
             format!(
                 "failed reading provisioning profile `{}`",
                 profile_path.display()
             )
         })?;
-        bundle.install_provisioning_profile(&profile_bytes)?;
+        bundle.write_embedded_provisioning_profile(&profile_bytes)?;
     } else if opts.incremental_reuse {
         let stale_profile = if bundle.property_list().is_ios() {
             bundle.bundle_appdir().join("embedded.mobileprovision")
@@ -102,7 +139,7 @@ pub fn assemble_darwin_package_with_options(
     }
 
     bundle
-        .stage_executable_binary(spec.executable_binary)
+        .stage_bundle_executable(spec.executable_binary)
         .with_context(|| {
             format!(
                 "failed to add executable `{}` to bundle",
@@ -111,17 +148,13 @@ pub fn assemble_darwin_package_with_options(
         })?;
 
     if let Some(icon) = spec.icon_path {
-        if opts.incremental_reuse && bundle.has_existing_icon() {
-            bundle.register_existing_icon();
-        } else {
-            bundle
-                .attach_application_icon(icon)
-                .with_context(|| format!("failed to add icon `{}` to bundle", icon.display()))?;
-        }
+        bundle
+            .rasterize_and_attach_icon(icon)
+            .with_context(|| format!("failed to add icon `{}` to bundle", icon.display()))?;
     }
 
     for framework in spec.frameworks {
-        bundle.stage_library(framework).with_context(|| {
+        bundle.add_framework_or_dylib(framework).with_context(|| {
             format!(
                 "failed to add framework `{}` to bundle",
                 framework.display()
@@ -130,7 +163,7 @@ pub fn assemble_darwin_package_with_options(
     }
 
     for (src, rel_dest) in opts.extra_resources {
-        bundle.install_resource_file(src, rel_dest)?;
+        bundle.add_resource_file(src, rel_dest)?;
     }
 
     // Remove any stale stapled CloudKit notarization ticket before re-signing so an
@@ -150,7 +183,7 @@ pub fn assemble_darwin_package_with_options(
     }
 
     bundle
-        .finalize_bundle_with_tsa(spec.signing_identity.cloned(), tsa_client)
+        .seal_and_sign_with_tsa(spec.signing_identity.cloned(), tsa_client)
         .context("failed to codesign and finalize Darwin app bundle")?;
 
     let appdir = bundle.bundle_appdir().to_path_buf();
@@ -187,7 +220,7 @@ pub fn assemble_darwin_package_with_options(
     };
 
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 131072];
+    let mut buffer = vec![0u8; 131072];
     for sealed_path in [&code_resources_path, &main_exe_path] {
         let rel = sealed_path.strip_prefix(&appdir).unwrap_or(sealed_path);
         let normalized = rel.to_string_lossy().replace('\\', "/");

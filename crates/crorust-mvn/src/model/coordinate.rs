@@ -339,10 +339,6 @@ fn parse_maven_version_items(input: &str) -> Vec<VersionItem> {
 pub struct SemverVersion {
     raw: String,
     items: Vec<VersionItem>,
-    /// Sentinel flag exclusively for `pubgrub::version::Version::lowest()`.
-    is_lowest: bool,
-    /// Infinitesimal successor counter exclusively for `pubgrub::version::Version::bump()`.
-    bump_level: u32,
 }
 
 impl SemverVersion {
@@ -351,15 +347,7 @@ impl SemverVersion {
     }
 
     pub fn is_stable_release(&self) -> bool {
-        !self.is_lowest && !self.items.iter().any(VersionItem::has_prerelease)
-    }
-
-    pub fn is_lowest(&self) -> bool {
-        self.is_lowest
-    }
-
-    pub fn is_bumped(&self) -> bool {
-        self.bump_level > 0
+        !self.items.iter().any(VersionItem::has_prerelease)
     }
 }
 
@@ -373,9 +361,7 @@ impl Eq for SemverVersion {}
 
 impl std::hash::Hash for SemverVersion {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.is_lowest.hash(state);
         self.items.hash(state);
-        self.bump_level.hash(state);
     }
 }
 
@@ -387,34 +373,7 @@ impl PartialOrd for SemverVersion {
 
 impl Ord for SemverVersion {
     fn cmp(&self, other: &Self) -> Ordering {
-        match (self.is_lowest, other.is_lowest) {
-            (true, true) => return self.bump_level.cmp(&other.bump_level),
-            (true, false) => return Ordering::Less,
-            (false, true) => return Ordering::Greater,
-            (false, false) => {}
-        }
         compare_item_lists(&self.items, &other.items)
-            .then_with(|| self.bump_level.cmp(&other.bump_level))
-    }
-}
-
-impl pubgrub::version::Version for SemverVersion {
-    fn lowest() -> Self {
-        Self {
-            raw: "0-lowest".to_string(),
-            items: Vec::new(),
-            is_lowest: true,
-            bump_level: 0,
-        }
-    }
-
-    fn bump(&self) -> Self {
-        Self {
-            raw: self.raw.clone(),
-            items: self.items.clone(),
-            is_lowest: self.is_lowest,
-            bump_level: self.bump_level.saturating_add(1),
-        }
     }
 }
 
@@ -436,8 +395,6 @@ impl FromStr for SemverVersion {
         Ok(Self {
             raw: trimmed.to_string(),
             items,
-            is_lowest: false,
-            bump_level: 0,
         })
     }
 }
@@ -523,6 +480,10 @@ impl<'a> RemoteArtifactRef<'a> {
         file_version: &str,
         extension: &str,
     ) -> String {
+        assert!(
+            crate::registry::metadata::is_safe_maven_filename_token(file_version),
+            "unsafe Maven file_version token: `{file_version}`"
+        );
         let base = repository_base_url.trim_end_matches('/');
         let group_dir = self.package.group.replace('.', "/");
         let dir_ver = self.version.as_raw();
@@ -556,7 +517,6 @@ impl fmt::Display for RemoteArtifactRef<'_> {
 mod tests {
     use super::*;
     use anyhow::Result;
-    use pubgrub::version::Version as PubGrubVersion;
     use std::str::FromStr;
 
     #[test]
@@ -611,22 +571,6 @@ mod tests {
         assert_eq!(guava.to_string(), "33.0.0-android");
         assert!(guava.is_stable_release());
 
-        Ok(())
-    }
-
-    #[test]
-    fn test_pubgrub_version_bump_monotonicity() -> Result<()> {
-        let lowest = SemverVersion::lowest();
-        assert!(lowest.is_lowest());
-        for raw in ["0-alpha1", "0", "1.0", "1.2.3.1", "1.0.Final", "2.1.0-rc1"] {
-            let v = SemverVersion::from_str(raw)?;
-            assert!(!v.is_lowest());
-            let b1 = v.bump();
-            let b2 = b1.bump();
-            assert!(lowest < v);
-            assert!(v < b1);
-            assert!(b1 < b2);
-        }
         Ok(())
     }
 

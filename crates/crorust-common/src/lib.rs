@@ -1,4 +1,5 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 #![allow(missing_docs)]
 #![doc(
@@ -75,6 +76,8 @@ pub mod path;
 pub mod process;
 #[cfg(feature = "imaging")]
 pub mod raster_transform;
+#[cfg(feature = "imaging")]
+pub use raster_transform::synthesize_transparent_png;
 pub mod symlink;
 #[cfg(feature = "tar")]
 pub mod tar_archive;
@@ -83,7 +86,7 @@ pub mod tree_walk;
 
 /// Structured non-fatal warning emitted by any format packager or dependency resolver (ADR-0002).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "crypto", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BuildWarning {
     pub code: String,
     pub message: String,

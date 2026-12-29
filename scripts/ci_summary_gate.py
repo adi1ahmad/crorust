@@ -16,7 +16,7 @@ IGNORED_SYSTEM_STEPS = {"Set up job", "Complete job"}
 
 CI_STAGES = [
     ("tier1-linux", "Tier 1: Tests, Quality & CLI (Ubuntu)"),
-    ("tier1-msrv", "Tier 1: MSRV Check (Rust 1.90)"),
+    ("tier1-msrv", "Tier 1: MSRV Check (Rust 1.92)"),
     ("tier1-nix", "Tier 1: Nix Flake & Shell Check (Ubuntu)"),
     ("tier1-windows", "Tier 1: Tests & CLI (Windows)"),
     ("macos-ci", "Tier 1-3: Unified macOS CI (Primary)"),

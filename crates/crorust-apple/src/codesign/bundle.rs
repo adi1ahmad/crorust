@@ -24,15 +24,39 @@ use crorust_common::crypto::cms::TsaTransportCallback;
 use crorust_common::crypto::trust::{TrustPolicy, VerificationReport};
 use crorust_common::{ContainedRoot, IdentityKeypair};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
 /// Options for signing an Apple bundle (`.app`, `.framework`, `.appex`, `.xpc`).
+#[non_exhaustive]
+#[derive(Clone, Debug, Default)]
 pub struct BundleSignOptions<'a> {
     pub signer: Option<&'a IdentityKeypair>,
     pub entitlements: Option<&'a plist::Value>,
     pub hardened_runtime: bool,
+}
+
+impl<'a> BundleSignOptions<'a> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_signer(mut self, signer: Option<&'a IdentityKeypair>) -> Self {
+        self.signer = signer;
+        self
+    }
+
+    pub fn with_entitlements(mut self, entitlements: Option<&'a plist::Value>) -> Self {
+        self.entitlements = entitlements;
+        self
+    }
+
+    pub fn with_hardened_runtime(mut self, hardened_runtime: bool) -> Self {
+        self.hardened_runtime = hardened_runtime;
+        self
+    }
 }
 
 /// Signs an Apple bundle directory strictly inside-out, returning the main executable's
@@ -64,9 +88,10 @@ fn sign_bundle_inner(
     ensure_not_symlink(&plist_path, "Info.plist")?;
     let info_plist_bytes = read_file_bounded(&plist_path, MAX_PLIST_BYTES)
         .with_context(|| format!("Missing Info.plist in bundle at {}", plist_path.display()))?;
-    let plist_meta = DarwinPropertyList::read_from_file(&plist_path)?;
+    let plist_meta = DarwinPropertyList::from_bytes(&info_plist_bytes)
+        .with_context(|| format!("Failed parsing Info.plist at {}", plist_path.display()))?;
 
-    // Enforce v0.0.3 SHA-256-only deployment floor (macOS >= 10.15, iOS >= 11.0).
+    // Enforce SHA-256-only deployment floor (macOS >= 10.15, iOS >= 11.0).
     ensure_sha256_deployment_floor(
         plist_meta.min_macos_version.as_deref(),
         plist_meta.min_ios_version.as_deref(),
@@ -166,20 +191,39 @@ fn sign_bundle_inner(
         if !sub_dir.is_dir() {
             continue;
         }
-        let mut children: Vec<PathBuf> = std::fs::read_dir(&sub_dir)?
+        let mut children: Vec<PathBuf> = std::fs::read_dir(&sub_dir)
+            .with_context(|| {
+                format!(
+                    "Failed reading nested bundle directory {}",
+                    sub_dir.display()
+                )
+            })?
             .map(|e| e.map(|entry| entry.path()))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .with_context(|| {
+                format!(
+                    "Failed iterating nested bundle directory {}",
+                    sub_dir.display()
+                )
+            })?;
         children.sort();
 
         for child in children {
-            let meta = std::fs::symlink_metadata(&child)?;
+            let meta = std::fs::symlink_metadata(&child).with_context(|| {
+                format!("Failed inspecting nested bundle entry {}", child.display())
+            })?;
             if meta.file_type().is_symlink() {
                 continue;
             }
             let file_name = child
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or_default();
+                .with_context(|| {
+                    format!(
+                        "Nested bundle entry filename is not valid UTF-8: {}",
+                        child.display()
+                    )
+                })?;
             let rel_path = format!("{dir_name}/{file_name}");
 
             if meta.is_dir() && is_nested_code_bundle(&child) {
@@ -248,14 +292,21 @@ fn sign_bundle_inner(
                 if helper == main_exe_path {
                     continue;
                 }
-                let meta = std::fs::symlink_metadata(&helper)?;
+                let meta = std::fs::symlink_metadata(&helper).with_context(|| {
+                    format!("Failed inspecting helper executable {}", helper.display())
+                })?;
                 if meta.file_type().is_symlink() || !meta.is_file() || !is_macho_file(&helper) {
                     continue;
                 }
                 let file_name = helper
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or_default();
+                    .with_context(|| {
+                        format!(
+                            "Helper executable filename is not valid UTF-8: {}",
+                            helper.display()
+                        )
+                    })?;
                 let rel_path = format!("MacOS/{file_name}");
                 let ident = format!("{bundle_id}.{file_name}");
                 let macho_opts = MachoSignOptions {
@@ -294,12 +345,22 @@ fn sign_bundle_inner(
     if std::fs::symlink_metadata(&code_sig_dir).is_ok() {
         ensure_not_symlink(&code_sig_dir, "_CodeSignature directory")?;
     }
-    std::fs::create_dir_all(&code_sig_dir)?;
+    std::fs::create_dir_all(&code_sig_dir).with_context(|| {
+        format!(
+            "Failed creating _CodeSignature directory {}",
+            code_sig_dir.display()
+        )
+    })?;
     let code_resources_path = code_sig_dir.join("CodeResources");
     if std::fs::symlink_metadata(&code_resources_path).is_ok() {
         ensure_not_symlink(&code_resources_path, "_CodeSignature/CodeResources")?;
     }
-    std::fs::write(&code_resources_path, &code_resources_xml)?;
+    write_file_atomic(&code_resources_path, &code_resources_xml).with_context(|| {
+        format!(
+            "Failed atomically writing CodeResources at {}",
+            code_resources_path.display()
+        )
+    })?;
 
     // 4. Sign the main bundle executable binding Info.plist (-1), Requirements (-2),
     //    CodeResources (-3), and optional Entitlements (-5 & -7).
@@ -336,7 +397,7 @@ fn sign_bundle_inner(
                         current_cs_dir.display()
                     )
                 })?;
-                std::fs::write(current_cs_dir.join("CodeResources"), &code_resources_xml)
+                write_file_atomic(&current_cs_dir.join("CodeResources"), &code_resources_xml)
                     .with_context(|| {
                         format!(
                             "Failed mirroring CodeResources into {}",
@@ -385,6 +446,12 @@ fn sign_bundle_inner(
                         })?;
                     }
                 }
+                prune_stale_entries(&current_dir, &resource_root).with_context(|| {
+                    format!(
+                        "Failed pruning stale entries from Versions/Current ({})",
+                        current_dir.display()
+                    )
+                })?;
             }
             for child in std::fs::read_dir(bundle_dir).with_context(|| {
                 format!("Failed reading framework root {}", bundle_dir.display())
@@ -553,9 +620,9 @@ fn is_nested_code_bundle(dir: &Path) -> bool {
 
 // ── Offline Apple Bundle Signature & Resource Verifier ────────────────────────
 
-/// Validates that `CFBundleExecutable` is a single safe filename without path separators,
-/// NUL bytes, or `.` / `..` traversal components.
-pub(crate) fn validate_bundle_executable_name(name: &str) -> Result<&str> {
+/// Validates that `name` is a single safe path component without separators, NUL bytes,
+/// or `.` / `..` traversal segments.
+pub(crate) fn validate_single_path_component(name: &str, label: &str) -> Result<()> {
     anyhow::ensure!(
         !name.is_empty()
             && !name.contains('/')
@@ -563,13 +630,20 @@ pub(crate) fn validate_bundle_executable_name(name: &str) -> Result<&str> {
             && !name.contains('\0')
             && name != "."
             && name != "..",
-        "Invalid CFBundleExecutable `{name}`: must be a single safe filename"
+        "Invalid {label} `{name}`: must be a single safe filename"
     );
     let mut comps = Path::new(name).components();
     anyhow::ensure!(
         matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none(),
-        "Invalid CFBundleExecutable `{name}`: must be a single safe filename"
+        "Invalid {label} `{name}`: must be a single safe filename"
     );
+    Ok(())
+}
+
+/// Validates that `CFBundleExecutable` is a single safe filename without path separators,
+/// NUL bytes, or `.` / `..` traversal components.
+pub(crate) fn validate_bundle_executable_name(name: &str) -> Result<&str> {
+    validate_single_path_component(name, "CFBundleExecutable")?;
     Ok(name)
 }
 
@@ -644,14 +718,14 @@ fn verify_bundle_inner(
     );
     ensure_not_symlink(&plist_path, "Info.plist")?;
 
-    let info = DarwinPropertyList::read_from_file(&plist_path)
-        .with_context(|| format!("Failed reading Info.plist at {}", plist_path.display()))?;
     let plist_bytes = read_file_bounded(&plist_path, MAX_PLIST_BYTES).with_context(|| {
         format!(
             "Failed reading Info.plist bytes at {}",
             plist_path.display()
         )
     })?;
+    let info = DarwinPropertyList::from_bytes(&plist_bytes)
+        .with_context(|| format!("Failed parsing Info.plist at {}", plist_path.display()))?;
 
     let exe_name = info
         .executable_name
@@ -740,9 +814,9 @@ fn verify_bundle_inner(
                             )
                         })?;
                 let ticket_report =
-                    crate::codesign::staple::validate_cloudkit_cms_ticket_with_policy(
+                    crate::codesign::staple::validate_cloudkit_cms_ticket_with_policy_multi(
                         &ticket_bytes,
-                        None,
+                        &main_cdhashes,
                         policy,
                     )
                     .with_context(|| {
@@ -751,21 +825,7 @@ fn verify_bundle_inner(
                             stapled_ticket_path.display()
                         )
                     })?;
-                for cdhash in &main_cdhashes {
-                    if !crate::codesign::staple::ticket_contains_cdhash(&ticket_bytes, cdhash)? {
-                        anyhow::bail!(
-                            "CloudKit stapled ticket does not cover Mach-O slice CDHash {}",
-                            hex::encode(cdhash)
-                        );
-                    }
-                }
-                if matches!(policy, TrustPolicy::X509TrustStore { .. }) {
-                    report.merge_subreport("cloudkit-ticket", ticket_report);
-                } else {
-                    for diag in ticket_report.diagnostics {
-                        report.diagnostics.push(format!("[cloudkit-ticket] {diag}"));
-                    }
-                }
+                crate::dmg::merge_cloudkit_ticket_report(&mut report, ticket_report, policy);
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
@@ -835,14 +895,24 @@ fn verify_bundle_inner(
         .and_then(|v| v.as_dictionary())
         .context("_CodeSignature/CodeResources is missing 'files2' dictionary")?;
 
+    // Build an NFD-normalized map of `files2` keys so NFC-recorded names match NFD on disk
+    // (macOS HFS+/APFS canonical form) while rejecting NFD-colliding keys.
+    let mut files_v2_nfd: HashMap<String, String> = HashMap::with_capacity(files_v2.len());
+    for rel_key in files_v2.keys() {
+        validate_code_resource_key(rel_key)?;
+        let nfd_key: String = rel_key.nfd().collect();
+        if let Some(existing) = files_v2_nfd.insert(nfd_key, rel_key.clone()) {
+            bail!("CodeResources files2 contains NFD-colliding keys: `{existing}` and `{rel_key}`");
+        }
+    }
+
     let mut nested_dirs: Vec<String> = Vec::new();
 
     for (rel_key, val) in files_v2 {
-        validate_code_resource_key(rel_key)?;
         let entry_dict = val.as_dictionary().with_context(|| {
             format!("CodeResources files2 entry `{rel_key}` must be a dictionary")
         })?;
-        let entry_path = resource_root.join(rel_key);
+        let entry_path = resolve_nfd_entry_path(&resource_root, rel_key);
         if let Some(parent) = entry_path.parent() {
             crorust_common::boundary_archive::ensure_no_symlink_ancestors(&resource_root, parent)
                 .with_context(|| {
@@ -1034,11 +1104,14 @@ fn verify_bundle_inner(
         if !ft.is_file() && !ft.is_symlink() {
             continue;
         }
-        let rel = path
-            .strip_prefix(&resource_root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel_path = path.strip_prefix(&resource_root).unwrap_or(path);
+        let rel_str = rel_path.to_str().with_context(|| {
+            format!(
+                "Bundle resource path is not valid UTF-8: {}",
+                rel_path.display()
+            )
+        })?;
+        let rel = rel_str.replace('\\', "/");
 
         if rel == "_CodeSignature/CodeResources"
             || (is_macos && rel == "CodeResources")
@@ -1056,8 +1129,9 @@ fn verify_bundle_inner(
             continue;
         }
 
+        let nfd_rel: String = rel.nfd().collect();
         anyhow::ensure!(
-            files_v2.contains_key(&rel),
+            files_v2.contains_key(&rel) || files_v2_nfd.contains_key(&nfd_rel),
             "Unsealed extra file in Apple bundle `{}`: `{rel}` is not in _CodeSignature/CodeResources",
             bundle_dir.display()
         );
@@ -1202,7 +1276,179 @@ fn verify_bundle_inner(
         }
     }
 
+    if !is_versioned_framework {
+        let profile_name = if is_macos {
+            "embedded.provisionprofile"
+        } else {
+            "embedded.mobileprovision"
+        };
+        let profile_path = resource_root.join(profile_name);
+        match std::fs::symlink_metadata(&profile_path) {
+            Ok(meta) => {
+                anyhow::ensure!(
+                    !meta.file_type().is_symlink() && meta.is_file(),
+                    "Provisioning profile must be a regular file (not a symlink): {}",
+                    profile_path.display()
+                );
+                let prov_report = verify_embedded_provisioning_profile(
+                    &profile_path,
+                    &code_directories,
+                    report.signer.as_ref(),
+                    policy,
+                )
+                .with_context(|| {
+                    format!(
+                        "Embedded provisioning profile verification failed for {}",
+                        profile_path.display()
+                    )
+                })?;
+                report.merge_subreport("provisioning-profile", prov_report);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed inspecting provisioning profile at {}",
+                        profile_path.display()
+                    )
+                });
+            }
+        }
+    }
+
     Ok((report, main_cdhashes, code_directories))
+}
+
+fn verify_embedded_provisioning_profile(
+    profile_path: &Path,
+    code_directories: &[crate::codesign::blobs::ParsedCodeDirectory],
+    macho_signer: Option<&crorust_common::crypto::trust::VerifiedSigner>,
+    policy: &TrustPolicy,
+) -> Result<VerificationReport> {
+    use crorust_common::crypto::cms::{
+        extract_cms_ber_encapsulated_content, verify_cms_signed_data_detailed,
+    };
+    use crorust_common::crypto::pki::parse_x509_certificate_summaries;
+    use crorust_common::crypto::trust::{evaluate_x509_trust_policy, TrustStatus, VerifiedSigner};
+    use std::time::SystemTime;
+
+    let prov_bytes =
+        read_file_bounded(profile_path, MAX_PROVISIONING_PROFILE_BYTES).with_context(|| {
+            format!(
+                "Failed reading provisioning profile {}",
+                profile_path.display()
+            )
+        })?;
+    let cms_signer = verify_cms_signed_data_detailed(&prov_bytes, None, false)
+        .context("Provisioning profile CMS SignedData verification failed")?;
+    let inner_xml = extract_cms_ber_encapsulated_content(&prov_bytes)
+        .context("Provisioning profile is missing encapsulated XML plist content")?;
+    let plist_val: plist::Value = plist::from_reader_xml(std::io::Cursor::new(&inner_xml))
+        .context("Failed parsing provisioning profile XML plist")?;
+    let dict = plist_val
+        .as_dictionary()
+        .context("Provisioning profile XML root must be a plist dictionary")?;
+
+    let effective_time = match policy {
+        TrustPolicy::X509TrustStore { check_time, .. } => {
+            check_time.unwrap_or_else(SystemTime::now)
+        }
+        _ => SystemTime::now(),
+    };
+
+    let mut diagnostics = Vec::new();
+    let mut expired = false;
+    if let Some(exp_date) = dict.get("ExpirationDate").and_then(|v| v.as_date()) {
+        let exp_time: SystemTime = exp_date.into();
+        if effective_time > exp_time {
+            expired = true;
+            diagnostics.push(format!(
+                "Provisioning profile expired at {}",
+                exp_date.to_xml_format()
+            ));
+        }
+    }
+
+    // Verify TeamIdentifier matches every Mach-O slice's CodeDirectory team_id when both exist.
+    if let Some(team_ids_val) = dict.get("TeamIdentifier").and_then(|v| v.as_array()) {
+        let profile_teams: Vec<&str> = team_ids_val.iter().filter_map(|v| v.as_string()).collect();
+        if !profile_teams.is_empty() {
+            for (idx, cd) in code_directories.iter().enumerate() {
+                if let Some(cd_team) = cd.team_id.as_deref().filter(|s| !s.is_empty()) {
+                    anyhow::ensure!(
+                        profile_teams.contains(&cd_team),
+                        "Provisioning profile TeamIdentifier {:?} does not match Mach-O slice {idx} team_id `{cd_team}`",
+                        profile_teams
+                    );
+                }
+            }
+        }
+    }
+
+    // Verify Mach-O signer certificate appears in DeveloperCertificates when both exist.
+    if let (Some(signer), Some(dev_certs_val)) = (
+        macho_signer,
+        dict.get("DeveloperCertificates").and_then(|v| v.as_array()),
+    ) {
+        let cert_fps: Vec<String> = dev_certs_val
+            .iter()
+            .filter_map(|v| v.as_data())
+            .map(|der| hex::encode(Sha256::digest(der)))
+            .collect();
+        if !cert_fps.is_empty() {
+            anyhow::ensure!(
+                cert_fps
+                    .iter()
+                    .any(|fp| fp.eq_ignore_ascii_case(&signer.fingerprint_sha256)),
+                "Mach-O signer certificate ({}) is not authorized by provisioning profile DeveloperCertificates",
+                signer.fingerprint_sha256
+            );
+        }
+    }
+
+    let intermediates: Vec<Vec<u8>> = cms_signer
+        .chain_der
+        .iter()
+        .filter(|c| c.as_slice() != cms_signer.cert_der.as_slice())
+        .cloned()
+        .collect();
+    let effective_check_time = match policy {
+        TrustPolicy::X509TrustStore { check_time, .. } => *check_time,
+        _ => None,
+    };
+    let mut trust_status = evaluate_x509_trust_policy(
+        &cms_signer.cert_der,
+        &intermediates,
+        policy,
+        None,
+        effective_check_time,
+        false,
+        true,
+        &mut diagnostics,
+    );
+    if expired {
+        trust_status = TrustStatus::Untrusted;
+    }
+
+    let fp = hex::encode(Sha256::digest(&cms_signer.cert_der));
+    let key_algorithm = parse_x509_certificate_summaries(&cms_signer.cert_der)
+        .ok()
+        .and_then(|mut s| s.pop())
+        .map(|s| s.key_algorithm)
+        .unwrap_or_else(|| "unknown".to_string());
+
+    Ok(VerificationReport {
+        artifact_path: profile_path.to_path_buf(),
+        verified_integrity: !expired,
+        trust_status,
+        signer: Some(VerifiedSigner {
+            subject_dn: cms_signer.subject_dn,
+            fingerprint_sha256: fp,
+            key_algorithm,
+        }),
+        timestamp: None,
+        diagnostics,
+    })
 }
 
 fn verify_framework_current_dir_matches_sealed(
@@ -1266,7 +1512,88 @@ fn verify_framework_current_dir_matches_sealed(
     Ok(())
 }
 
-fn ensure_not_symlink(path: &Path, label: &str) -> Result<()> {
+fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = crorust_common::unique_temp_path(parent, ".coderesources.tmp");
+    let mut guard = crorust_common::TempPathGuard::new(tmp.clone());
+    std::fs::write(&tmp, bytes)
+        .with_context(|| format!("Failed writing temporary file {}", tmp.display()))?;
+    crorust_common::atomic_replace_file(&tmp, dest)
+        .with_context(|| format!("Failed atomically replacing {}", dest.display()))?;
+    guard.disarm();
+    Ok(())
+}
+
+/// Resolves `rel_key` under `resource_root`, falling back to NFD-equivalent component matching
+/// when an entry recorded as NFC exists on disk in NFD (or vice versa).
+fn resolve_nfd_entry_path(resource_root: &Path, rel_key: &str) -> PathBuf {
+    let direct = resource_root.join(rel_key);
+    if std::fs::symlink_metadata(&direct).is_ok() {
+        return direct;
+    }
+    let mut current = resource_root.to_path_buf();
+    for seg in rel_key.split('/') {
+        let exact = current.join(seg);
+        if std::fs::symlink_metadata(&exact).is_ok() {
+            current = exact;
+            continue;
+        }
+        let target_nfd: String = seg.nfd().collect();
+        let matched = std::fs::read_dir(&current)
+            .ok()
+            .and_then(|rd| {
+                rd.filter_map(|e| e.ok()).find(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|s| s.nfd().eq(target_nfd.chars()))
+                })
+            })
+            .map(|e| e.path());
+        match matched {
+            Some(p) => current = p,
+            None => return direct,
+        }
+    }
+    current
+}
+
+/// Removes any files or directories inside `dst` that do not exist in `src` (Prune-On-Sync
+/// for Windows `Versions/Current` copy-fallback mirroring).
+fn prune_stale_entries(dst: &Path, src: &Path) -> Result<()> {
+    let mut to_remove: Vec<(PathBuf, bool)> = Vec::new();
+    for entry in WalkDir::new(dst).follow_links(false).contents_first(true) {
+        let entry = entry.with_context(|| format!("Failed walking {}", dst.display()))?;
+        let path = entry.path();
+        if path == dst {
+            continue;
+        }
+        let rel = path.strip_prefix(dst).unwrap_or(path);
+        let src_equiv = src.join(rel);
+        match std::fs::symlink_metadata(&src_equiv) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                to_remove.push((path.to_path_buf(), entry.file_type().is_dir()));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed checking source mirror path {}", src_equiv.display())
+                });
+            }
+        }
+    }
+    for (path, is_dir) in to_remove {
+        if is_dir {
+            std::fs::remove_dir_all(&path)
+                .with_context(|| format!("Failed pruning stale directory {}", path.display()))?;
+        } else {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("Failed pruning stale file {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_not_symlink(path: &Path, label: &str) -> Result<()> {
     let meta = std::fs::symlink_metadata(path)
         .with_context(|| format!("Failed inspecting {label} at {}", path.display()))?;
     anyhow::ensure!(
@@ -1277,10 +1604,11 @@ fn ensure_not_symlink(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-const MAX_PLIST_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) use crate::plist::property_list::MAX_PLIST_BYTES;
+pub(crate) const MAX_PROVISIONING_PROFILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CODE_RESOURCES_BYTES: u64 = 64 * 1024 * 1024;
 
-fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     use std::io::Read;
     let file = std::fs::File::open(path)
         .with_context(|| format!("Failed opening file {}", path.display()))?;

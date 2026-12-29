@@ -5,8 +5,6 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufWriter, IsTerminal, Read, Write};
 use std::path::Path;
-#[cfg(any(test, feature = "unstable-internals"))]
-use std::path::PathBuf;
 use std::time::Duration;
 
 /// Typed download errors so callers (e.g. pinned Android platform fallback) can distinguish
@@ -49,21 +47,6 @@ impl std::fmt::Display for DownloadError {
 impl std::error::Error for DownloadError {}
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-
-#[cfg(any(test, feature = "unstable-internals"))]
-/// Generates a process-unique, thread-unique temporary part file path.
-pub fn generate_unique_part_path(dest_file: &Path) -> PathBuf {
-    let ext = dest_file
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("bin");
-    let dir = dest_file.parent().unwrap_or_else(|| Path::new("."));
-    let stem = dest_file
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("download");
-    crorust_common::unique_temp_path(dir, &format!("{stem}.{ext}.part"))
-}
 
 /// Installs the `ring` crypto provider for `rustls` once per process.
 /// Idempotent: returns `Err` harmlessly if a caller already installed another provider.
@@ -278,6 +261,7 @@ impl<'a> VerifiableDownload<'a> {
             .unwrap_or("download");
         let (part_handle, part_file) =
             crorust_common::fs::create_temp_file_nofollow(parent, &format!(".{stem}.part-"))?;
+        let mut part_guard = crorust_common::TempPathGuard::new(part_file.clone());
 
         let mut writer = BufWriter::new(part_handle);
         let mut sha256_hasher = Sha256::new();
@@ -302,11 +286,7 @@ impl<'a> VerifiableDownload<'a> {
             Ok(())
         })();
 
-        if let Err(err) = stream_result {
-            let _ = std::fs::remove_file(&part_file);
-            return Err(err).context(format!("Failed while downloading from {}", self.url));
-        }
-
+        stream_result.with_context(|| format!("Failed while downloading from {}", self.url))?;
         drop(writer);
 
         if let Some(expected) = self.expected_sha256 {
@@ -322,7 +302,6 @@ impl<'a> VerifiableDownload<'a> {
             };
 
             if !is_match {
-                let _ = std::fs::remove_file(&part_file);
                 return Err(anyhow::Error::new(DownloadError::ChecksumMismatch {
                     algorithm: algo_name,
                     url: self.url.to_string(),
@@ -332,10 +311,8 @@ impl<'a> VerifiableDownload<'a> {
             }
         }
 
-        if let Err(err) = crorust_common::fs::atomic_replace_file(&part_file, dest_file) {
-            let _ = std::fs::remove_file(&part_file);
-            return Err(err);
-        }
+        crorust_common::fs::atomic_replace_file(&part_file, dest_file)?;
+        part_guard.disarm();
 
         if !self.quiet {
             pb.finish_with_message("📥 downloaded & verified");

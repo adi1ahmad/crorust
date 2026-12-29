@@ -7,7 +7,7 @@ description: >-
   coding invariants, and local CI dogfood gates. Use ONLY inside a checkout of the crorust
   codebase — do not use for downstream apps that simply invoke the crorust CLI.
 license: AGPL-3.0-only
-compatibility: For contributors inside the crorust Git repository (Rust >= 1.90, Python 3, Bash).
+compatibility: For contributors inside the crorust Git repository (Rust >= 1.92, Python 3, Bash).
 metadata:
   author: crorust
   version: "0.0.4"

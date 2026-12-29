@@ -158,13 +158,13 @@ fn test_tool_manager_canonical_sysroot_discovery() {
 
 #[test]
 fn test_generate_unique_part_path_collision_free_across_threads() {
-    use crorust::toolchain::generate_unique_part_path;
+    use crorust_common::unique_temp_path;
     use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    let dest = PathBuf::from("/tmp/cache/artifact.jar");
+    let dest = PathBuf::from("/tmp/cache");
     let seen_paths = Arc::new(Mutex::new(HashSet::new()));
     let thread_count = 50;
     let iterations_per_thread = 100;
@@ -175,7 +175,7 @@ fn test_generate_unique_part_path_collision_free_across_threads() {
         let dest = dest.clone();
         handles.push(thread::spawn(move || {
             for _ in 0..iterations_per_thread {
-                let part = generate_unique_part_path(&dest);
+                let part = unique_temp_path(&dest, "artifact.jar.part");
                 let mut guard = seen.lock().unwrap();
                 assert!(
                     guard.insert(part.clone()),
@@ -308,7 +308,7 @@ fn test_atomic_rename_with_backoff_success() {
 #[test]
 fn test_tar_archive_with_hardlinks_extracts_cleanly() -> anyhow::Result<()> {
     use crorust::toolchain::catalog::ExtractionPolicy;
-    use crorust::toolchain::manager::unpack_tar_archive_with_strip;
+    use crorust::toolchain::manager::unpack_tar_reader_with_strip;
     use std::io::Cursor;
     use tar::{Builder, Header};
 
@@ -337,9 +337,8 @@ fn test_tar_archive_with_hardlinks_extracts_cleanly() -> anyhow::Result<()> {
     let staging_dir = temp_dir.path().join("staging");
     std::fs::create_dir_all(&staging_dir)?;
 
-    let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
-    unpack_tar_archive_with_strip(
-        &mut archive,
+    unpack_tar_reader_with_strip(
+        Cursor::new(tar_bytes),
         &staging_dir,
         1, // strip "pkg"
         ExtractionPolicy::default(),
@@ -359,7 +358,7 @@ fn test_tar_archive_with_hardlinks_extracts_cleanly() -> anyhow::Result<()> {
 #[test]
 fn test_tar_archive_with_symlinks_extracts_cleanly() -> anyhow::Result<()> {
     use crorust::toolchain::catalog::ExtractionPolicy;
-    use crorust::toolchain::manager::unpack_tar_archive_with_strip;
+    use crorust::toolchain::manager::unpack_tar_reader_with_strip;
     use std::io::Cursor;
     use tar::{Builder, Header};
 
@@ -413,9 +412,8 @@ fn test_tar_archive_with_symlinks_extracts_cleanly() -> anyhow::Result<()> {
     let staging_dir = temp_dir.path().join("staging");
     std::fs::create_dir_all(&staging_dir)?;
 
-    let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
-    unpack_tar_archive_with_strip(
-        &mut archive,
+    unpack_tar_reader_with_strip(
+        Cursor::new(tar_bytes),
         &staging_dir,
         1, // strip "pkg"
         ExtractionPolicy::default(),

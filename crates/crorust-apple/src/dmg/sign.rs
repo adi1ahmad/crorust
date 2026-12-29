@@ -71,7 +71,7 @@ pub fn sign_udif_dmg(
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
     let mut remaining = sig_offset;
-    let mut buf = [0u8; STREAM_CHUNK_SIZE];
+    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
     while remaining > 0 {
         let to_read = remaining.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..to_read])?;

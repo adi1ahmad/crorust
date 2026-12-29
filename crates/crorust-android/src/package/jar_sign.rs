@@ -5,10 +5,9 @@ use crorust_common::crypto::cms::{
     split_der_tlv, strip_der_tlv_header, verify_cms_signed_data_detailed, CmsContentMode,
     CmsSignedDataBuilder, RsaCmsSigOidMode,
 };
-use crorust_common::crypto::{TrustPolicy, VerificationReport};
+use crorust_common::crypto::{decode_x509_certificate_der, TrustPolicy, VerificationReport};
 use crorust_common::identity_keypair::{IdentityKeypair, SigningKeyAlgorithm};
-use crorust_common::{atomic_replace_file, ArchiveEntryOptions, BoundaryZipArchive};
-use rasn_pkix::Certificate;
+use crorust_common::{atomic_replace_file, ArchiveEntryOptions, BoundaryZipArchive, Certificate};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -343,14 +342,14 @@ fn rewrite_apk_entries_without_v1(
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     for i in 0..archive.len() {
-        let (name, is_stored, is_dir, data_start, declared_size) = {
+        let (name, is_stored, is_dir, declared_size, compressed_size) = {
             let entry = archive.by_index_raw(i)?;
             (
                 entry.name()?.into_owned(),
                 entry.compression() == zip::CompressionMethod::Stored,
                 entry.is_dir(),
-                entry.data_start(),
                 entry.size(),
+                entry.compressed_size(),
             )
         };
         if is_dir || is_jar_signature_file(&name) {
@@ -363,12 +362,8 @@ fn rewrite_apk_entries_without_v1(
             .remaining_entry_cap(&name)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         if is_stored {
-            let align = if (name.starts_with("lib/") && name.ends_with(".so"))
-                || data_start.is_some_and(|off| off % 16384 == 0)
-            {
+            let align = if name.starts_with("lib/") && name.ends_with(".so") {
                 16384
-            } else if data_start.is_some_and(|off| off % 4096 == 0) {
-                4096
             } else {
                 4
             };
@@ -385,12 +380,13 @@ fn rewrite_apk_entries_without_v1(
                 .record_bytes(copied, label)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         } else {
+            let charged_size = compressed_size.max(declared_size);
             anyhow::ensure!(
-                declared_size <= effective_cap,
-                "APK entry `{name}` declared size ({declared_size} bytes) exceeded extraction byte limit ({effective_cap} bytes)"
+                charged_size <= effective_cap,
+                "APK entry `{name}` size ({charged_size} bytes) exceeded extraction byte limit ({effective_cap} bytes)"
             );
             tracker
-                .record_bytes(declared_size, label)
+                .record_bytes(charged_size, label)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             let entry = archive.by_index_raw(i)?;
             new_zip.add_zip_file(entry)?;
@@ -505,8 +501,8 @@ pub(crate) fn verify_jar_pkcs7_and_chain(
 ) -> Result<(Certificate, Vec<u8>, Vec<Vec<u8>>)> {
     let detailed = verify_cms_signed_data_detailed(cert_sig_bytes, Some(cert_sf_bytes), false)
         .context("CMS SignedData verification failed for JAR signature block")?;
-    let certificate = rasn::der::decode::<Certificate>(&detailed.cert_der)
-        .map_err(|e| anyhow::anyhow!("Failed decoding matched JAR signer certificate: {e}"))?;
+    let certificate = decode_x509_certificate_der(&detailed.cert_der)
+        .context("Failed decoding matched JAR signer certificate")?;
 
     // Inspect the DER SignedData envelope to confirm the signature block is genuinely detached
     // (PKCS#7 JAR signatures must omit eContent). The matched signer certificate itself is
@@ -592,9 +588,33 @@ pub(crate) fn verify_jar_signature_archive_all(
 pub(crate) fn verify_jar_signature_archive_all_reader<R: Read + Seek>(
     mut reader: R,
 ) -> Result<Vec<JarVerificationResult>> {
+    // Reject truncated files with the canonical locator error first, then reject prepended
+    // bytes (Janus-style polyglot prefix) on v1-only archives/AABs even if EOCD offsets are patched.
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    anyhow::ensure!(
+        file_len >= 22,
+        "ZIP archive too small ({file_len} bytes < 22 bytes)"
+    );
+    reader.seek(SeekFrom::Start(0))?;
+    let mut magic = [0u8; 4];
+    reader
+        .read_exact(&mut magic)
+        .context("Archive too short to contain ZIP magic header")?;
+    anyhow::ensure!(
+        magic == *b"PK\x03\x04" || magic == *b"PK\x05\x06",
+        "Archive does not start with a valid ZIP header (rejected possible Janus prefix)"
+    );
+    reader.seek(SeekFrom::Start(0))?;
     reject_duplicate_zip_cd_entries(&mut reader)?;
     reader.seek(SeekFrom::Start(0))?;
     let mut archive = zip::ZipArchive::new(reader)?;
+
+    let max_entries = crorust_common::ArchiveExtractionLimits::DEFAULT.max_entries;
+    anyhow::ensure!(
+        archive.len() <= max_entries,
+        "Archive entry count ({}) exceeds limit ({max_entries})",
+        archive.len()
+    );
 
     // Single-pass central directory scan before skipping signature files so duplicate
     // entries (including shadowed META-INF/MANIFEST.MF or *.SF/*.RSA) are always rejected.
@@ -629,6 +649,9 @@ pub(crate) fn verify_jar_signature_archive_all_reader<R: Read + Seek>(
         let rest = &name[9..];
         if rest.contains('/') {
             continue;
+        }
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("SIG-") {
+            bail!("Unsupported/unverified JAR signature entry `{name}` rejected");
         }
         if rest.len() > 3 && rest[rest.len() - 3..].eq_ignore_ascii_case(".SF") {
             let alias = &rest[..rest.len() - 3];

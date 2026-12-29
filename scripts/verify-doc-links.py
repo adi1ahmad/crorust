@@ -72,7 +72,6 @@ def main() -> int:
         REPO_ROOT / "AGENTS.md",
         REPO_ROOT / "scripts" / "README.md",
         *doc_files,
-        *sorted((REPO_ROOT / "docs" / "articles").glob("*.md")),
         *sorted((REPO_ROOT / "crates").glob("*/README.md")),
         *sorted((REPO_ROOT / "templates").glob("*/README.md")),
         *sorted((REPO_ROOT / ".agents" / "skills").rglob("*.md")),

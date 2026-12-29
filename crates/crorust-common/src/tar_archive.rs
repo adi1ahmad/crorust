@@ -109,22 +109,6 @@ where
     Ok(())
 }
 
-/// Unpacks a TAR archive into `staging_dir` using default `SDK_ARCHIVE` limits.
-pub fn unpack_tar_archive_with_strip<R: Read>(
-    archive: &mut Archive<R>,
-    staging_dir: &Path,
-    strip: usize,
-    policy: ExtractionPolicy,
-) -> Result<()> {
-    unpack_tar_archive_with_limits(
-        archive,
-        staging_dir,
-        strip,
-        policy,
-        ArchiveExtractionLimits::SDK_ARCHIVE,
-    )
-}
-
 /// Unpacks a TAR stream into `staging_dir` using default `SDK_ARCHIVE` limits, wrapping
 /// `reader` in a decompressed-stream byte budget before handing it to the TAR parser.
 pub fn unpack_tar_reader_with_strip<R: Read>(
@@ -157,13 +141,13 @@ pub fn unpack_tar_reader_with_limits<R: Read>(
         .saturating_mul(2)
         .max(16 * 1024 * 1024);
     let mut archive = Archive::new(reader.take(stream_cap));
-    unpack_tar_archive_with_limits(&mut archive, staging_dir, strip, policy, limits)
+    unpack_tar_archive_inner(&mut archive, staging_dir, strip, policy, limits)
 }
 
 /// Unpacks a TAR archive into `staging_dir` under explicit `policy` and `limits`, enforcing
 /// traversal containment, symlink ancestor verification, entry/byte caps, and deferred link
 /// validation.
-pub fn unpack_tar_archive_with_limits<R: Read>(
+fn unpack_tar_archive_inner<R: Read>(
     archive: &mut Archive<R>,
     staging_dir: &Path,
     strip: usize,
@@ -326,7 +310,11 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                 // archives) so the file keeps its OS umask default instead of becoming 0000.
                 let safe_mode = mode & 0o0777;
                 if safe_mode != 0 {
-                    let _ = out_file.set_permissions(std::fs::Permissions::from_mode(safe_mode));
+                    out_file
+                        .set_permissions(std::fs::Permissions::from_mode(safe_mode))
+                        .with_context(|| {
+                            format!("Failed setting permissions on `{}`", out_path.display())
+                        })?;
                 }
             }
             #[cfg(not(unix))]
@@ -465,7 +453,7 @@ mod tests {
 
         let out_dir = tempfile::tempdir()?;
         let mut archive = tar::Archive::new(std::io::Cursor::new(tar_bytes));
-        unpack_tar_archive_with_limits(
+        unpack_tar_archive_inner(
             &mut archive,
             out_dir.path(),
             0,

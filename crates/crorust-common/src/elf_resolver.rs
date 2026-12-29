@@ -20,14 +20,26 @@ pub struct AvailableDynamicLibraryResolution {
     pub requires_ndk_cxx_runtime: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ElfIdentity {
+    class: ElfClass,
+    little_endian: bool,
+    machine: u16,
+}
+
 #[derive(Debug, Default)]
 struct ElfDynamicInfo {
+    identity: Option<ElfIdentity>,
     needed: HashSet<String>,
     rpath: Option<String>,
     runpath: Option<String>,
 }
 
-fn expand_origin_search_paths(artifact: &Path, raw: &str) -> Vec<PathBuf> {
+fn expand_origin_search_paths(
+    artifact: &Path,
+    raw: &str,
+    search_directories: &[&Path],
+) -> Vec<PathBuf> {
     if raw.len() > MAX_RPATH_BYTES {
         return Vec::new();
     }
@@ -39,17 +51,44 @@ fn expand_origin_search_paths(artifact: &Path, raw: &str) -> Vec<PathBuf> {
         return Vec::new();
     };
     let origin_str = origin.to_string_lossy();
+    let canon_roots: Vec<PathBuf> = search_directories
+        .iter()
+        .filter_map(|d| dunce::canonicalize(d).ok())
+        .collect();
     raw.split(':')
         .take(MAX_RPATH_ENTRIES)
         .filter(|entry| !entry.is_empty())
         .filter_map(|entry| {
+            let had_origin = entry.contains("${ORIGIN}") || entry.contains("$ORIGIN");
             let expanded = entry
                 .replace("${ORIGIN}", &origin_str)
                 .replace("$ORIGIN", &origin_str);
             if expanded.contains('$') {
                 return None;
             }
-            Some(PathBuf::from(expanded))
+            let candidate = PathBuf::from(&expanded);
+            if !candidate.is_absolute() {
+                return None;
+            }
+            if had_origin {
+                // Keep $ORIGIN expansions only if they don't escape via `..` traversal.
+                let canon = dunce::canonicalize(&candidate).ok()?;
+                if candidate
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                    && !canon.starts_with(&origin)
+                    && !canon_roots.iter().any(|r| canon.starts_with(r))
+                {
+                    return None;
+                }
+                return Some(canon);
+            }
+            let canon = dunce::canonicalize(&candidate).ok()?;
+            if canon_roots.iter().any(|r| canon.starts_with(r)) {
+                Some(canon)
+            } else {
+                None
+            }
         })
         .collect()
 }
@@ -103,6 +142,7 @@ fn trace_dynamic_dependencies_inner(
 
     let mut pending_queue = VecDeque::new();
     pending_queue.push_back(target_binary.to_path_buf());
+    let mut target_identity: Option<ElfIdentity> = None;
 
     while let Some(current_artifact) = pending_queue.pop_front() {
         let info = query_elf_dynamic_info(&current_artifact).with_context(|| {
@@ -111,16 +151,20 @@ fn trace_dynamic_dependencies_inner(
                 current_artifact.display()
             )
         })?;
+        if target_identity.is_none() {
+            target_identity = info.identity;
+        }
 
         // Per ld.so(8), DT_RUNPATH takes precedence over DT_RPATH when both are present.
         let origin_dirs = info
             .runpath
             .as_deref()
             .or(info.rpath.as_deref())
-            .map(|raw| expand_origin_search_paths(&current_artifact, raw))
+            .map(|raw| expand_origin_search_paths(&current_artifact, raw, search_directories))
             .unwrap_or_default();
-        let mut effective_dirs: Vec<&Path> = origin_dirs.iter().map(PathBuf::as_path).collect();
-        effective_dirs.extend_from_slice(search_directories);
+        // Caller-supplied sysroots always take precedence over embedded RUNPATH/RPATH.
+        let mut effective_dirs: Vec<&Path> = search_directories.to_vec();
+        effective_dirs.extend(origin_dirs.iter().map(PathBuf::as_path));
 
         let mut sorted_needed: Vec<String> = info.needed.into_iter().collect();
         sorted_needed.sort();
@@ -130,9 +174,12 @@ fn trace_dynamic_dependencies_inner(
                 requires_ndk_cxx_runtime = true;
             } else if !system_provided.contains(OsStr::new(&soname)) {
                 let resolved_path =
-                    locate_shared_object(&effective_dirs, &soname).with_context(|| {
-                        format!("Failed scanning search directories for shared library: {soname}")
-                    })?;
+                    locate_shared_object_matching(&effective_dirs, &soname, target_identity)
+                        .with_context(|| {
+                            format!(
+                                "Failed scanning search directories for shared library: {soname}"
+                            )
+                        })?;
 
                 match resolved_path {
                     Some(full_path) => {
@@ -157,32 +204,44 @@ fn trace_dynamic_dependencies_inner(
     Ok((resolved_paths, unresolved_sonames, requires_ndk_cxx_runtime))
 }
 
-fn query_elf_dynamic_info(library_path: &Path) -> Result<ElfDynamicInfo> {
-    let file = std::fs::File::open(library_path)
-        .with_context(|| format!("Failed opening ELF library at {}", library_path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut e_ident = [0u8; 16];
+fn query_elf_identity_from_reader<R: Read>(reader: &mut R) -> Result<ElfIdentity> {
+    let mut header = [0u8; 20];
     reader
-        .read_exact(&mut e_ident)
+        .read_exact(&mut header)
         .context("Failed reading ELF identification header")?;
 
-    if &e_ident[0..4] != b"\x7fELF" {
+    if &header[0..4] != b"\x7fELF" {
         bail!("Not an ELF binary: invalid magic signature");
     }
 
-    let class = match e_ident[4] {
+    let class = match header[4] {
         1 => ElfClass::Elf32,
         2 => ElfClass::Elf64,
         other => bail!("Unsupported ELF class: {}", other),
     };
 
-    let is_little_endian = match e_ident[5] {
+    let little_endian = match header[5] {
         1 => true,
         2 => false,
         other => bail!("Unsupported ELF data encoding: {}", other),
     };
 
-    parse_elf_dynamic_info(&mut reader, class, is_little_endian)
+    let machine = decode_u16(&header[18..20], little_endian);
+    Ok(ElfIdentity {
+        class,
+        little_endian,
+        machine,
+    })
+}
+
+fn query_elf_dynamic_info(library_path: &Path) -> Result<ElfDynamicInfo> {
+    let file = std::fs::File::open(library_path)
+        .with_context(|| format!("Failed opening ELF library at {}", library_path.display()))?;
+    let mut reader = BufReader::new(file);
+    let identity = query_elf_identity_from_reader(&mut reader)?;
+    let mut info = parse_elf_dynamic_info(&mut reader, identity.class, identity.little_endian)?;
+    info.identity = Some(identity);
+    Ok(info)
 }
 
 pub fn query_dt_needed_entries(library_path: &Path) -> Result<HashSet<String>> {
@@ -197,28 +256,8 @@ pub fn read_elf_dt_needed_direct(elf_bytes: &[u8]) -> Option<HashSet<String>> {
 }
 
 pub fn read_elf_dt_needed_stream<R: Read + Seek>(mut reader: R) -> Result<HashSet<String>> {
-    let mut e_ident = [0u8; 16];
-    reader
-        .read_exact(&mut e_ident)
-        .context("Failed reading ELF identification header")?;
-
-    if &e_ident[0..4] != b"\x7fELF" {
-        bail!("Not an ELF binary: invalid magic signature");
-    }
-
-    let class = match e_ident[4] {
-        1 => ElfClass::Elf32,
-        2 => ElfClass::Elf64,
-        other => bail!("Unsupported ELF class: {}", other),
-    };
-
-    let is_little_endian = match e_ident[5] {
-        1 => true,
-        2 => false,
-        other => bail!("Unsupported ELF data encoding: {}", other),
-    };
-
-    parse_elf_stream(&mut reader, class, is_little_endian)
+    let identity = query_elf_identity_from_reader(&mut reader)?;
+    parse_elf_stream(&mut reader, identity.class, identity.little_endian)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -591,6 +630,7 @@ fn parse_elf_dynamic_info<R: Read + Seek>(
     };
 
     Ok(ElfDynamicInfo {
+        identity: None,
         needed: sonames,
         rpath,
         runpath,
@@ -618,6 +658,14 @@ pub fn scan_directory_for_libraries(directory: &Path) -> Result<HashSet<OsString
 }
 
 pub fn locate_shared_object(directories: &[&Path], soname: &str) -> Result<Option<PathBuf>> {
+    locate_shared_object_matching(directories, soname, None)
+}
+
+fn locate_shared_object_matching(
+    directories: &[&Path],
+    soname: &str,
+    expected_identity: Option<ElfIdentity>,
+) -> Result<Option<PathBuf>> {
     anyhow::ensure!(
         !soname.is_empty()
             && !soname.contains('/')
@@ -631,7 +679,33 @@ pub fn locate_shared_object(directories: &[&Path], soname: &str) -> Result<Optio
     for base in directories {
         let candidate = base.join(soname);
         if candidate.is_file() {
-            return Ok(Some(dunce::canonicalize(candidate)?));
+            let canon = dunce::canonicalize(candidate)?;
+            if let Some(expected) = expected_identity {
+                let Ok(mut file) = std::fs::File::open(&canon) else {
+                    continue;
+                };
+                match query_elf_identity_from_reader(&mut file) {
+                    Ok(actual) if actual == expected => return Ok(Some(canon)),
+                    Ok(actual) => {
+                        tracing::debug!(
+                            path = %canon.display(),
+                            expected_machine = expected.machine,
+                            actual_machine = actual.machine,
+                            "Skipping ELF shared library with mismatched architecture/class/endianness"
+                        );
+                        continue;
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            path = %canon.display(),
+                            error = %err,
+                            "Skipping unreadable or non-ELF shared library candidate"
+                        );
+                        continue;
+                    }
+                }
+            }
+            return Ok(Some(canon));
         }
     }
     Ok(None)
@@ -730,5 +804,94 @@ mod tests {
                                                           // e_phentsize = 0, e_phnum = 0
         let needed = read_elf_dt_needed_direct(&elf).expect("static ELF with phnum=0 must succeed");
         assert!(needed.is_empty());
+    }
+
+    fn build_synthetic_elf64_with_needed(machine: u16, needed_soname: Option<&str>) -> Vec<u8> {
+        let mut elf = vec![0u8; 512];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELF64
+        elf[5] = 1; // LE
+        elf[6] = 1; // version
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&machine.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+
+        // PT_LOAD
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[72..80].copy_from_slice(&0u64.to_le_bytes());
+        elf[80..88].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[96..104].copy_from_slice(&512u64.to_le_bytes());
+
+        // PT_DYNAMIC
+        elf[120..124].copy_from_slice(&2u32.to_le_bytes());
+        elf[128..136].copy_from_slice(&200u64.to_le_bytes());
+        elf[136..144].copy_from_slice(&0x10c8u64.to_le_bytes());
+        elf[152..160].copy_from_slice(&64u64.to_le_bytes());
+
+        // DT_STRTAB -> 0x1130 (offset 304)
+        elf[200..208].copy_from_slice(&5i64.to_le_bytes());
+        elf[208..216].copy_from_slice(&0x1130u64.to_le_bytes());
+        if let Some(name) = needed_soname {
+            elf[216..224].copy_from_slice(&1i64.to_le_bytes()); // DT_NEEDED
+            elf[224..232].copy_from_slice(&1u64.to_le_bytes());
+            let mut strtab = vec![0u8];
+            strtab.extend_from_slice(name.as_bytes());
+            strtab.push(0);
+            elf[304..304 + strtab.len()].copy_from_slice(&strtab);
+        }
+        elf
+    }
+
+    #[test]
+    fn trace_dynamic_deps_skips_mismatched_arch_shared_object() {
+        const EM_X86_64: u16 = 62;
+        const EM_AARCH64: u16 = 183;
+        let dir_host = tempfile::tempdir().unwrap();
+        let dir_sysroot = tempfile::tempdir().unwrap();
+        let bin_path = dir_sysroot.path().join("app");
+        let wrong_so = dir_host.path().join("libfoo.so");
+        let right_so = dir_sysroot.path().join("libfoo.so");
+
+        std::fs::write(
+            &bin_path,
+            build_synthetic_elf64_with_needed(EM_AARCH64, Some("libfoo.so")),
+        )
+        .unwrap();
+        std::fs::write(
+            &wrong_so,
+            build_synthetic_elf64_with_needed(EM_X86_64, None),
+        )
+        .unwrap();
+        std::fs::write(
+            &right_so,
+            build_synthetic_elf64_with_needed(EM_AARCH64, None),
+        )
+        .unwrap();
+
+        let res = trace_dynamic_dependencies(
+            &bin_path,
+            &[dir_host.path(), dir_sysroot.path()],
+            &HashSet::new(),
+        )
+        .expect("should skip EM_X86_64 candidate and pick EM_AARCH64");
+        assert!(res
+            .resolved_paths
+            .contains(&dunce::canonicalize(&right_so).unwrap()));
+        assert!(!res
+            .resolved_paths
+            .contains(&dunce::canonicalize(&wrong_so).unwrap()));
+    }
+
+    #[test]
+    fn expand_origin_search_paths_ignores_relative_and_external_rpath() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("app");
+        std::fs::write(&bin, b"").unwrap();
+        let raw = format!(".:../lib:{}:$ORIGIN", outside.path().display());
+        let expanded = expand_origin_search_paths(&bin, &raw, &[dir.path()]);
+        assert_eq!(expanded, vec![dunce::canonicalize(dir.path()).unwrap()]);
     }
 }

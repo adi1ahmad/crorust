@@ -195,7 +195,9 @@ impl AppBundleDirector {
                 for (&size, (_, png_bytes)) in IOS_ICON_SIZES.iter().zip(rendered) {
                     let file_name = format!("icon_{size}x{size}.png");
                     let out_path = self.appdir.join(&file_name);
-                    std::fs::write(&out_path, png_bytes)?;
+                    std::fs::write(&out_path, png_bytes).with_context(|| {
+                        format!("Failed writing iOS icon {}", out_path.display())
+                    })?;
                     if !self.plist.icon_files.contains(&file_name) {
                         self.plist.icon_files.push(file_name);
                     }
@@ -217,9 +219,16 @@ impl AppBundleDirector {
 
                 let icns_path = self.resources_dir().join("AppIcon.icns");
                 if let Some(parent) = icns_path.parent() {
-                    std::fs::create_dir_all(parent)?;
+                    std::fs::create_dir_all(parent).with_context(|| {
+                        format!("Failed creating Resources directory {}", parent.display())
+                    })?;
                 }
-                icns_writer.write_to(BufWriter::new(File::create(&icns_path)?))?;
+                let icns_file = File::create(&icns_path).with_context(|| {
+                    format!("Failed creating ICNS icon file {}", icns_path.display())
+                })?;
+                icns_writer
+                    .write_to(BufWriter::new(icns_file))
+                    .with_context(|| format!("Failed writing ICNS icon {}", icns_path.display()))?;
                 self.plist.icon_file = Some("AppIcon".to_string());
             }
         }
@@ -274,16 +283,34 @@ impl AppBundleDirector {
     pub fn add_resource_file(&self, source: &Path, relative_dest: &Path) -> Result<()> {
         let dest = self.resolve_resource_dest(relative_dest, false)?;
         if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed creating resource parent directory {}",
+                    parent.display()
+                )
+            })?;
         }
-        std::fs::copy(source, dest)?;
+        std::fs::copy(source, &dest).with_context(|| {
+            format!(
+                "Failed copying resource {} -> {}",
+                source.display(),
+                dest.display()
+            )
+        })?;
         Ok(())
     }
 
     pub fn add_resource_dir(&self, source: &Path, relative_dest: &Path) -> Result<()> {
         let target = self.resolve_resource_dest(relative_dest, true)?;
-        std::fs::create_dir_all(&target)?;
-        crorust_common::copy_dir_all(source, &target)?;
+        std::fs::create_dir_all(&target)
+            .with_context(|| format!("Failed creating resource directory {}", target.display()))?;
+        crorust_common::copy_dir_all(source, &target).with_context(|| {
+            format!(
+                "Failed copying resource directory {} -> {}",
+                source.display(),
+                target.display()
+            )
+        })?;
         Ok(())
     }
 
@@ -298,19 +325,67 @@ impl AppBundleDirector {
             .with_context(|| format!("Invalid library path: {}", path.display()))?;
 
         let fw_dir = self.frameworks_dir();
-        std::fs::create_dir_all(&fw_dir)?;
+        std::fs::create_dir_all(&fw_dir).with_context(|| {
+            format!("Failed creating Frameworks directory {}", fw_dir.display())
+        })?;
         let dest = fw_dir.join(file_name);
 
         if path.is_dir() {
-            crorust_common::copy_dir_all(path, &dest)?;
+            crorust_common::copy_dir_all(path, &dest).with_context(|| {
+                format!(
+                    "Failed copying framework {} -> {}",
+                    path.display(),
+                    dest.display()
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for entry in walkdir::WalkDir::new(&dest).follow_links(false) {
+                    let entry = entry.with_context(|| {
+                        format!(
+                            "Failed walking copied framework directory {}",
+                            dest.display()
+                        )
+                    })?;
+                    if entry.file_type().is_file() && is_macho_file(entry.path()) {
+                        let mut perms = entry
+                            .metadata()
+                            .with_context(|| {
+                                format!(
+                                    "Failed reading metadata for framework binary {}",
+                                    entry.path().display()
+                                )
+                            })?
+                            .permissions();
+                        perms.set_mode(0o755);
+                        std::fs::set_permissions(entry.path(), perms).with_context(|| {
+                            format!(
+                                "Failed setting 0o755 on framework binary {}",
+                                entry.path().display()
+                            )
+                        })?;
+                    }
+                }
+            }
         } else {
-            std::fs::copy(path, &dest)?;
+            std::fs::copy(path, &dest).with_context(|| {
+                format!(
+                    "Failed copying library {} -> {}",
+                    path.display(),
+                    dest.display()
+                )
+            })?;
             #[cfg(unix)]
             if is_macho_file(&dest) {
                 use std::os::unix::fs::PermissionsExt;
-                let mut perms = std::fs::metadata(&dest)?.permissions();
+                let mut perms = std::fs::metadata(&dest)
+                    .with_context(|| format!("Failed reading metadata for {}", dest.display()))?
+                    .permissions();
                 perms.set_mode(0o755);
-                std::fs::set_permissions(&dest, perms)?;
+                std::fs::set_permissions(&dest, perms).with_context(|| {
+                    format!("Failed setting 0o755 on library {}", dest.display())
+                })?;
             }
         }
         Ok(())
@@ -392,9 +467,16 @@ impl AppBundleDirector {
             DarwinPlatform::Ios => self.appdir.join("embedded.mobileprovision"),
         };
         if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Failed creating provisioning profile parent directory {}",
+                    parent.display()
+                )
+            })?;
         }
-        std::fs::write(out_path, profile_cms_bytes)?;
+        std::fs::write(&out_path, profile_cms_bytes).with_context(|| {
+            format!("Failed writing provisioning profile {}", out_path.display())
+        })?;
         Ok(())
     }
 
@@ -533,58 +615,6 @@ impl AppBundleDirector {
         Ok(())
     }
 
-    pub fn register_existing_icon(&mut self) {
-        self.register_existing_icons();
-    }
-
-    pub fn info(&self) -> &DarwinPropertyList {
-        self.property_list()
-    }
-
-    pub fn info_mut(&mut self) -> &mut DarwinPropertyList {
-        self.property_list_mut()
-    }
-
-    pub fn attach_application_icon(&mut self, path: &Path) -> Result<()> {
-        self.rasterize_and_attach_icon(path)
-    }
-
-    pub fn install_resource_file(&self, path: &Path, dest: &Path) -> Result<()> {
-        self.add_resource_file(path, dest)
-    }
-
-    pub fn install_resource_directory(&self, source: &Path, dest: &Path) -> Result<()> {
-        self.add_resource_dir(source, dest)
-    }
-
-    pub fn stage_executable_binary(&mut self, path: &Path) -> Result<()> {
-        self.stage_bundle_executable(path)
-    }
-
-    pub fn stage_framework(&self, path: &Path) -> Result<()> {
-        self.add_framework_or_dylib(path)
-    }
-
-    pub fn stage_library(&self, path: &Path) -> Result<()> {
-        self.add_framework_or_dylib(path)
-    }
-
-    pub fn install_provisioning_profile(&mut self, raw_profile: &[u8]) -> Result<()> {
-        self.write_embedded_provisioning_profile(raw_profile)
-    }
-
-    pub fn finalize_bundle(&self, signer: Option<IdentityKeypair>) -> Result<()> {
-        self.seal_and_sign(signer)
-    }
-
-    pub fn finalize_bundle_with_tsa(
-        &self,
-        signer: Option<IdentityKeypair>,
-        tsa_client: Option<TsaTransportCallback<'_>>,
-    ) -> Result<()> {
-        self.seal_and_sign_with_tsa(signer, tsa_client)
-    }
-
     pub fn sign_dmg_archive(&self, path: &Path, signer: &IdentityKeypair) -> Result<()> {
         self.sign_dmg_archive_with_tsa(path, signer, None)
     }
@@ -612,17 +642,8 @@ impl AppBundleDirector {
 
 fn validate_bundle_stem<'a>(name: &'a str, label: &str) -> Result<&'a str> {
     let stem = name.strip_suffix(".app").unwrap_or(name);
-    anyhow::ensure!(
-        !stem.is_empty() && !stem.contains('/') && !stem.contains('\\') && !stem.contains('\0'),
-        "Invalid {label} `{name}`: must be a single non-empty path component"
-    );
-    let mut components = Path::new(stem).components();
-    match (components.next(), components.next()) {
-        (Some(std::path::Component::Normal(_)), None) => Ok(stem),
-        _ => anyhow::bail!(
-            "Invalid {label} `{name}`: must be a single normal path component without `.` or `..`"
-        ),
-    }
+    crate::codesign::bundle::validate_single_path_component(stem, label)?;
+    Ok(stem)
 }
 
 fn resolve_profile_entitlements(entitlements: &mut plist::Value, bundle_id: &str) -> Result<()> {

@@ -7,6 +7,7 @@ pub const DEFAULT_IOS_SDK_VERSION: &str = "16.5";
 
 /// Pinned R8/D8 version shared between the tool catalog and Android compiler wiring.
 pub const DEFAULT_R8_VERSION: &str = "9.5.26";
+pub const DEFAULT_DESUGAR_VERSION: &str = "2.1.4";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArchiveKind {
@@ -501,10 +502,10 @@ impl ToolCatalog {
                 list.push(pt);
             }
         }
-        if let Some(desugar_libs) = Self::get_desugar_jdk_libs("2.1.4") {
+        if let Some(desugar_libs) = Self::get_desugar_jdk_libs(DEFAULT_DESUGAR_VERSION) {
             list.push(desugar_libs);
         }
-        if let Some(desugar_cfg) = Self::get_desugar_jdk_libs_config("2.1.4") {
+        if let Some(desugar_cfg) = Self::get_desugar_jdk_libs_config(DEFAULT_DESUGAR_VERSION) {
             list.push(desugar_cfg);
         }
         for p in [
@@ -618,7 +619,7 @@ pub fn read_jdk_version(jdk_root: &Path) -> Option<String> {
     None
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg(feature = "unstable-internals")]
 pub fn read_platform_tools_version(pt_root: &Path) -> Option<String> {
     let props_path = pt_root.join("source.properties");
     let content = std::fs::read_to_string(props_path).ok()?;

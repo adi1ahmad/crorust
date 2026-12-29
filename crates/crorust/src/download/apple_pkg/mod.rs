@@ -178,32 +178,95 @@ impl ApplePkgExtractor {
     }
 
     pub(crate) fn unpack_payload_archive(payload_path: &Path, destination: &Path) -> Result<()> {
-        let mut magic = [0u8; 4];
-        if let Ok(mut f) = File::open(payload_path) {
-            if f.read_exact(&mut magic).is_ok() && (&magic == b"YAA1" || &magic == b"AA01") {
-                return Self::unpack_yaa_archive(payload_path, destination);
-            }
-        }
-        Self::unpack_cpio_archive(payload_path, destination)
-    }
-
-    /// Extracts Apple Archive (`YAA1` / `AA01`) payloads using the pure-Rust `YaaExtractor`.
-    fn unpack_yaa_archive(yaa_path: &Path, destination: &Path) -> Result<()> {
-        std::fs::create_dir_all(destination)?;
-        YaaExtractor::extract(yaa_path, destination)
-    }
-
-    fn unpack_cpio_archive(cpio_path: &Path, destination: &Path) -> Result<()> {
-        let file = File::open(cpio_path)?;
+        let file = File::open(payload_path)?;
         let reader = std::io::BufReader::new(file);
-        if let Err(e) = CpioExtractor::extract(reader, destination) {
+        Self::unpack_payload_reader(reader, destination)
+    }
+
+    pub(crate) fn unpack_payload_reader<R: Read>(mut reader: R, destination: &Path) -> Result<()> {
+        let mut magic = [0u8; 4];
+        let mut filled = 0usize;
+        while filled < magic.len() {
+            let n = reader.read(&mut magic[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        let prefix = std::io::Cursor::new(magic[..filled].to_vec());
+        let chained = prefix.chain(reader);
+        if filled == 4 && (&magic == b"YAA1" || &magic == b"AA01") {
+            std::fs::create_dir_all(destination)?;
+            return YaaExtractor::extract_reader(chained, destination);
+        }
+        if let Err(e) = CpioExtractor::extract(chained, destination) {
             let _ = std::fs::remove_dir_all(destination);
             return Err(e);
         }
         Ok(())
     }
 
-    #[cfg(any(test, feature = "unstable-internals"))]
+    /// Rejects structurally unsafe raw SDK entry paths (NUL bytes, `..` traversal across `/` or
+    /// `\`, and leading Windows drive prefixes such as `C:`) before checking skip rules, without
+    /// rejecting POSIX filenames like Perl manpages (`B::Xref.3pm`) inside nested directories or
+    /// valid backslash-separated relative paths matching `crorust-path-policy`.
+    pub(crate) fn prevalidate_raw_sdk_path(raw_name: &str, format: &str) -> Result<String> {
+        if raw_name.contains('\0') {
+            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                "Unsafe {format} entry path `{raw_name}`: contains NUL byte"
+            ))));
+        }
+
+        let mut segments = Vec::new();
+        for seg in raw_name.split(['/', '\\']) {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                    "Unsafe {format} entry path `{raw_name}`: parent directory traversal ('..') is prohibited"
+                ))));
+            }
+            segments.push(seg);
+        }
+
+        if let Some(first) = segments.first() {
+            let b = first.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                    "Unsafe {format} entry path `{raw_name}`: Windows drive prefix is prohibited"
+                ))));
+            }
+        }
+
+        Ok(segments.join("/"))
+    }
+
+    /// Check if path belongs to SDK documentation or manual pages that are not needed for compiling or linking.
+    pub(crate) fn is_skippable_sdk_entry(clean: &str) -> bool {
+        let p = clean.to_ascii_lowercase();
+        p.contains("/share/man/")
+            || p.starts_with("share/man/")
+            || p.starts_with("usr/share/man/")
+            || p.contains("/share/doc/")
+            || p.starts_with("share/doc/")
+            || p.starts_with("usr/share/doc/")
+            || p.contains("/share/info/")
+            || p.starts_with("share/info/")
+            || p.starts_with("usr/share/info/")
+    }
+
+    /// Checks if any segment of the relative entry path contains Windows-reserved characters:
+    /// `:`, `<`, `>`, `"`, `|`, `?`, `*`.
+    pub(crate) fn has_invalid_windows_filename_chars(clean: &str) -> bool {
+        clean.split(['/', '\\']).any(|segment| {
+            segment
+                .chars()
+                .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+        })
+    }
+
+    #[cfg(feature = "unstable-internals")]
     pub fn find_named_sdk_directory(root: &Path, sdk_prefix: &str) -> Option<PathBuf> {
         match Self::try_find_named_sdk_directory(root, sdk_prefix) {
             Ok(found) => found,
@@ -341,16 +404,30 @@ impl ApplePkgExtractor {
                         } else {
                             crorust_common::copy_dir_all(sdk_src, &staged_sdk)?;
                         }
-                        std::fs::write(staged_sdk.join(".complete"), b"ok\n")?;
 
                         if dest.exists() {
-                            let _ = std::fs::remove_dir_all(&dest);
+                            std::fs::remove_dir_all(&dest).with_context(|| {
+                                format!(
+                                    "Failed removing prior SDK directory `{}` before replacement",
+                                    dest.display()
+                                )
+                            })?;
                         }
                         if std::fs::rename(&staged_sdk, &dest).is_ok() {
                             staged_guard.disarm();
                         } else {
                             crorust_common::copy_dir_all(&staged_sdk, &dest)?;
                         }
+                        // Stamp `.complete` atomically ONLY after the SDK tree is fully in place.
+                        let complete_path = dest.join(".complete");
+                        let complete_tmp = crorust_common::unique_temp_path(&dest, ".complete.tmp");
+                        let mut complete_guard =
+                            crorust_common::TempPathGuard::new(complete_tmp.clone());
+                        std::fs::write(&complete_tmp, b"ok\n").with_context(|| {
+                            format!("Failed writing staging stamp `{}`", complete_tmp.display())
+                        })?;
+                        crorust_common::fs::atomic_replace_file(&complete_tmp, &complete_path)?;
+                        complete_guard.disarm();
                         Ok(())
                     },
                 )?;
@@ -798,8 +875,8 @@ mod tests {
         archive.extend_from_slice(trailer_name);
         std::fs::write(&cpio_path, &archive)?;
 
-        let err = ApplePkgExtractor::unpack_cpio_archive(&cpio_path, &dest).expect_err(
-            "unpack_cpio_archive must never fall back to bsdtar/cpio on security violation",
+        let err = ApplePkgExtractor::unpack_payload_archive(&cpio_path, &dest).expect_err(
+            "unpack_payload_archive must never fall back to bsdtar/cpio on security violation",
         );
         assert!(
             ApplePkgExtractor::is_security_error(&err),
@@ -910,7 +987,7 @@ mod tests {
         archive.extend_from_slice(name);
         std::fs::write(&cpio_path, &archive)?;
 
-        let err = ApplePkgExtractor::unpack_cpio_archive(&cpio_path, &dest)
+        let err = ApplePkgExtractor::unpack_payload_archive(&cpio_path, &dest)
             .expect_err("oversized CPIO entry must fail without falling back to bsdtar/cpio");
         assert!(
             ApplePkgExtractor::is_security_error(&err),

@@ -472,7 +472,7 @@ impl SystemIEngine {
         );
         self.check_offline_artifact(
             cache_roots,
-            ToolCatalog::get_r8("9.5.26"),
+            ToolCatalog::get_r8(crate::toolchain::catalog::DEFAULT_R8_VERSION),
             &mut missing_items,
         );
         self.check_offline_artifact(
@@ -495,12 +495,16 @@ impl SystemIEngine {
         if min_sdk_val < 26 {
             self.check_offline_artifact(
                 cache_roots,
-                ToolCatalog::get_desugar_jdk_libs("2.1.4"),
+                ToolCatalog::get_desugar_jdk_libs(
+                    crate::toolchain::catalog::DEFAULT_DESUGAR_VERSION,
+                ),
                 &mut missing_items,
             );
             self.check_offline_artifact(
                 cache_roots,
-                ToolCatalog::get_desugar_jdk_libs_config("2.1.4"),
+                ToolCatalog::get_desugar_jdk_libs_config(
+                    crate::toolchain::catalog::DEFAULT_DESUGAR_VERSION,
+                ),
                 &mut missing_items,
             );
         }

@@ -61,18 +61,30 @@ impl SigningPolicy {
     }
 }
 
+/// Immutable, serializable description of a resolved build and packaging plan (ADR-0001).
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildPlan {
+    /// Cargo package identifier.
     pub package_name: String,
+    /// Target platform to compile and package for.
     pub platform: TargetPlatform,
+    /// Output distribution package format.
     pub format: PackageFormat,
+    /// Cargo optimization profile (`debug` or `release`).
     pub opt: TargetOpt,
+    /// Distribution store profile (`sideload`, `play`, `apple`, `microsoft`).
     pub store: AppStore,
+    /// Ordered list of compilation units (one per target architecture).
     pub compilation_units: Vec<TargetCompilationUnit>,
+    /// Non-secret summary of the signing configuration.
     pub signing: SigningPolicy,
+    /// Resolved toolchain cache directory path.
     pub cache_dir: PathBuf,
+    /// Whether network access is disabled for this build.
     pub offline: bool,
+    /// Names of SDK/tool bundles required by this build.
     pub required_sdks: Vec<String>,
+    /// Planned output deliverable paths.
     pub planned_outputs: Vec<PathBuf>,
 }
 
@@ -95,10 +107,10 @@ fn required_sdks_for_target(build_target: &SessionBuildTarget) -> Vec<String> {
         TargetPlatform::Ios => {
             let has_sim = build_target
                 .iter_compile_targets()
-                .any(|u| u.rust_target_triple().is_ok_and(|t| t.contains("sim")));
+                .any(|u| u.target_apple_env() == Some(crate::core::target::AppleTargetEnv::Simulator));
             let has_dev = build_target
                 .iter_compile_targets()
-                .any(|u| u.rust_target_triple().is_ok_and(|t| !t.contains("sim")));
+                .any(|u| u.target_apple_env() != Some(crate::core::target::AppleTargetEnv::Simulator));
             let mut sdks = Vec::new();
             if has_dev {
                 sdks.push("ios-sdk".to_string());
@@ -123,6 +135,7 @@ fn required_sdks_for_target(build_target: &SessionBuildTarget) -> Vec<String> {
 }
 
 impl BuildPlan {
+    /// Constructs a [`BuildPlan`] from individual target parameters without planned outputs.
     pub fn from_parts(
         package_name: String,
         build_target: &SessionBuildTarget,
@@ -145,6 +158,7 @@ impl BuildPlan {
         }
     }
 
+    /// Constructs a [`BuildPlan`] including computed deliverable output paths.
     pub fn from_resolved(
         project: &ResolvedProject,
         build_target: &SessionBuildTarget,
@@ -165,6 +179,7 @@ impl BuildPlan {
         plan
     }
 
+    /// Constructs a [`BuildPlan`] snapshot from an existing [`SessionExecutionContext`].
     pub fn from_env(env: &SessionExecutionContext) -> Self {
         Self::from_resolved(
             &env.project,
@@ -196,16 +211,27 @@ impl SigningMaterial {
 /// Resolved project metadata, single-pass harmonized `ManifestConfig`, and target
 /// capability flags (`has_bin`, `has_lib`, `has_cdylib`).
 pub struct ResolvedProject {
+    /// Resolved Cargo workspace session.
     pub cargo: CargoWorkspaceSession,
+    /// Harmonized `manifest.toml` configuration.
     pub config: ManifestConfig,
+    /// Cargo package identifier.
     pub package_name: String,
+    /// Resolved application display name.
     pub app_name: String,
+    /// Workspace root directory if part of a Cargo workspace.
     pub workspace_root: Option<PathBuf>,
+    /// Package directory containing `Cargo.toml`.
     pub package_root: PathBuf,
+    /// Cargo target directory path.
     pub target_dir: PathBuf,
+    /// Whether the package defines a binary target.
     pub has_bin: bool,
+    /// Whether the package defines a library target.
     pub has_lib: bool,
+    /// Whether the package defines a `cdylib` target.
     pub has_cdylib: bool,
+    /// Resolved application icon path, if available.
     pub icon: Option<PathBuf>,
 }
 
@@ -264,6 +290,7 @@ impl ResolvedProject {
         Ok((resolved, build_target, cache_dir, offline))
     }
 
+    /// Harmonizes `cargo`'s manifest config against `build_target` in a single pass.
     pub fn resolve_with_cargo(
         cargo: CargoWorkspaceSession,
         build_target: &SessionBuildTarget,

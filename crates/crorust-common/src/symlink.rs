@@ -3,12 +3,31 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 fn remove_existing_path(dst: &Path) {
-    if let Ok(meta) = std::fs::symlink_metadata(dst) {
-        if meta.file_type().is_dir() {
-            let _ = std::fs::remove_dir_all(dst);
-        } else if std::fs::remove_file(dst).is_err() {
-            // On Windows, directory symlinks require remove_dir instead of remove_file.
-            let _ = std::fs::remove_dir(dst);
+    match std::fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                if let Err(err) = std::fs::remove_dir_all(dst) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!("Failed removing directory `{}`: {err}", dst.display());
+                    }
+                }
+            } else if let Err(err) = std::fs::remove_file(dst) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    // On Windows, directory symlinks require remove_dir instead of remove_file.
+                    if let Err(dir_err) = std::fs::remove_dir(dst) {
+                        if dir_err.kind() != std::io::ErrorKind::NotFound {
+                            tracing::warn!(
+                                "Failed removing path `{}` ({err}; remove_dir: {dir_err})",
+                                dst.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!("Failed inspecting `{}` for removal: {err}", dst.display());
         }
     }
 }
@@ -19,17 +38,20 @@ fn remove_existing_path(dst: &Path) {
 fn replace_path_from_staged(staged: &Path, dst: &Path) -> Result<()> {
     let dst_meta = std::fs::symlink_metadata(dst);
     let staged_is_dir = std::fs::symlink_metadata(staged)
-        .map(|m| m.file_type().is_dir())
-        .unwrap_or(false);
+        .with_context(|| format!("Failed inspecting staged entry `{}`", staged.display()))?
+        .file_type()
+        .is_dir();
 
     match dst_meta {
-        Err(_) => std::fs::rename(staged, dst).with_context(|| {
-            format!(
-                "Failed to move staged entry `{}` to `{}`",
-                staged.display(),
-                dst.display()
-            )
-        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => std::fs::rename(staged, dst)
+            .with_context(|| {
+                format!(
+                    "Failed to move staged entry `{}` to `{}`",
+                    staged.display(),
+                    dst.display()
+                )
+            }),
+        Err(err) => Err(err).with_context(|| format!("Failed inspecting `{}`", dst.display())),
         Ok(meta) if !meta.file_type().is_dir() && !staged_is_dir => {
             if std::fs::rename(staged, dst).is_ok() {
                 return Ok(());
@@ -134,12 +156,14 @@ pub fn safe_symlink_or_copy(src: &Path, dst: &Path) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = copy_src.metadata() {
-                let _ = std::fs::set_permissions(
-                    &staged,
-                    std::fs::Permissions::from_mode(meta.permissions().mode() & 0o0777),
-                );
-            }
+            let meta = copy_src
+                .metadata()
+                .with_context(|| format!("Failed reading metadata for `{}`", copy_src.display()))?;
+            std::fs::set_permissions(
+                &staged,
+                std::fs::Permissions::from_mode(meta.permissions().mode() & 0o0777),
+            )
+            .with_context(|| format!("Failed setting permissions on `{}`", staged.display()))?;
         }
     }
 
@@ -206,10 +230,24 @@ pub fn is_descendant_of_source(source: &Path, dest: &Path) -> Result<bool> {
             break;
         }
     }
-    let mut resolved_dest = if probe.exists() {
-        dunce::canonicalize(&probe).unwrap_or(probe)
-    } else {
-        dest.to_path_buf()
+    let mut resolved_dest = loop {
+        match dunce::canonicalize(&probe) {
+            Ok(p) => break p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = probe.file_name() {
+                    tail.push(name.to_os_string());
+                } else {
+                    break dest.to_path_buf();
+                }
+                if !probe.pop() {
+                    break dest.to_path_buf();
+                }
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Failed to canonicalize `{}`", probe.display()));
+            }
+        }
     };
     for part in tail.into_iter().rev() {
         resolved_dest.push(part);
@@ -299,12 +337,16 @@ fn copy_dir_all_guarded(
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    if let Ok(meta) = entry.metadata() {
-                        let _ = std::fs::set_permissions(
-                            &dst_child,
-                            std::fs::Permissions::from_mode(meta.permissions().mode() & 0o0777),
-                        );
-                    }
+                    let meta = entry.metadata().with_context(|| {
+                        format!("Failed reading metadata for `{}`", src_child.display())
+                    })?;
+                    std::fs::set_permissions(
+                        &dst_child,
+                        std::fs::Permissions::from_mode(meta.permissions().mode() & 0o0777),
+                    )
+                    .with_context(|| {
+                        format!("Failed setting permissions on `{}`", dst_child.display())
+                    })?;
                 }
             } else if file_type.is_symlink() {
                 let raw_target = std::fs::read_link(&src_child).with_context(|| {
@@ -423,12 +465,14 @@ fn copy_symlink_entry_guarded(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = resolved_src.metadata() {
-                let _ = std::fs::set_permissions(
-                    &staged,
-                    std::fs::Permissions::from_mode(meta.permissions().mode() & 0o0777),
-                );
-            }
+            let meta = resolved_src.metadata().with_context(|| {
+                format!("Failed reading metadata for `{}`", resolved_src.display())
+            })?;
+            std::fs::set_permissions(
+                &staged,
+                std::fs::Permissions::from_mode(meta.permissions().mode() & 0o0777),
+            )
+            .with_context(|| format!("Failed setting permissions on `{}`", staged.display()))?;
         }
     }
 

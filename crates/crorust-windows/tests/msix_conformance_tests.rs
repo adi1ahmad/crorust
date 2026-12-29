@@ -3,7 +3,7 @@ use crorust_common::identity_keypair::IdentityKeypair;
 #[cfg(feature = "experimental-mrm")]
 use crorust_windows::mrm::{MrmPriPackage, MrmPriPackageBuilder};
 use crorust_windows::package::block_map::{
-    deflate_blocks_sync_flush, MsixBlockMapDescriptor, APPX_BLOCKMAP_XMLNS,
+    deflate_blocks_full_flush, MsixBlockMapDescriptor, APPX_BLOCKMAP_XMLNS,
 };
 use crorust_windows::package::opc::{OpcContentTypesManifest, OPC_CONTENT_TYPES_XMLNS};
 use crorust_windows::security::authenticode::strip_der_tlv_header;
@@ -89,13 +89,13 @@ fn test_msix_xml_root_tags_namespaces_and_blockmap_rules() -> Result<()> {
         );
     }
 
-    // 3. Verify Z_SYNC_FLUSH stream inflates cleanly back to exact input bytes
+    // 3. Verify Z_FULL_FLUSH stream inflates cleanly back to exact input bytes
     let mut extracted = Vec::new();
     zip.by_name("big.bin")?.read_to_end(&mut extracted)?;
     assert_eq!(extracted, repetitive);
 
-    // 4. Verify deflate_blocks_sync_flush directly
-    let (deflated, _, blocks) = deflate_blocks_sync_flush(&repetitive)?;
+    // 4. Verify deflate_blocks_full_flush directly
+    let (deflated, _, blocks) = deflate_blocks_full_flush(&repetitive)?;
     let total_block_sum: u64 = blocks.iter().map(|b| b.size.unwrap()).sum();
     assert_eq!(total_block_sum, deflated.len() as u64);
 
@@ -367,16 +367,16 @@ fn test_strip_der_tlv_header_matrix() -> Result<()> {
 }
 
 #[test]
-fn test_deflate_blocks_sync_flush_edge_cases() -> Result<()> {
+fn test_deflate_blocks_full_flush_edge_cases() -> Result<()> {
     // 0-byte empty payload
-    let (empty_deflated, empty_crc, empty_blocks) = deflate_blocks_sync_flush(&[])?;
+    let (empty_deflated, empty_crc, empty_blocks) = deflate_blocks_full_flush(&[])?;
     assert!(!empty_deflated.is_empty());
     assert_eq!(empty_crc, 0);
     assert!(empty_blocks.is_empty());
 
     // Exact 65536-byte (1-block) payload
     let exact_block = vec![0x5Au8; 65536];
-    let (deflated, _, blocks) = deflate_blocks_sync_flush(&exact_block)?;
+    let (deflated, _, blocks) = deflate_blocks_full_flush(&exact_block)?;
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].size, Some(deflated.len() as u64));
 
@@ -552,38 +552,78 @@ fn test_authenticode_uses_rsa_encryption_oid_and_rejects_parent_pkcs1_arc() -> R
     // Valid signature passes and uses 1.2.840.113549.1.1.1 (rsaEncryption)
     parse_authenticode_signature(&p7x)?;
 
-    let info: rasn_cms::ContentInfo = rasn::der::decode(&p7x[4..]).unwrap();
-    let mut signed_data: rasn_cms::pkcs7_compat::SignedData =
-        rasn::der::decode(info.content.as_bytes()).unwrap();
+    // Verify SignedData.version == 1 and SignerInfo.signatureAlgorithm == rsaEncryption
+    // using pure DER TLV parsing (no rasn-cms dependency).
+    use crorust_common::crypto::cms::{
+        encode_asn1_oid_der, encode_der_tlv, split_der_tlv, strip_der_tlv_header as cms_strip,
+    };
+    let cms = &p7x[4..];
+    let ci_body = cms_strip(cms)?;
+    let (ci_oid, ci_rest) = split_der_tlv(ci_body)?;
+    let (exp0, _) = split_der_tlv(ci_rest)?;
+    let sd_tlv = cms_strip(exp0)?;
+    let sd_body = cms_strip(sd_tlv)?;
+    let (sd_ver, rest) = split_der_tlv(sd_body)?;
     assert_eq!(
-        signed_data.version,
-        rasn::types::Integer::from(1),
+        sd_ver,
+        &[0x02, 0x01, 0x01],
         "AppxSignature.p7x PKCS#7 SignedData.version must be 1 for Windows AppxSip.dll / MakeAppx"
     );
-    let mut signer = signed_data
-        .signer_infos
-        .to_vec()
-        .into_iter()
-        .next()
-        .unwrap()
-        .clone();
+    let (digest_algs, rest) = split_der_tlv(rest)?;
+    let (encap_ci, rest) = split_der_tlv(rest)?;
+    let mut certs_and_crls = Vec::new();
+    let mut cur = rest;
+    let signer_infos_tlv = loop {
+        let (tlv, next) = split_der_tlv(cur)?;
+        if next.is_empty() {
+            break tlv;
+        }
+        certs_and_crls.extend_from_slice(tlv);
+        cur = next;
+    };
+    let si_set_body = cms_strip(signer_infos_tlv)?;
+    let (si_tlv, _) = split_der_tlv(si_set_body)?;
+    let si_body = cms_strip(si_tlv)?;
+    let (si_ver, rest) = split_der_tlv(si_body)?;
+    let (si_sid, rest) = split_der_tlv(rest)?;
+    let (si_dig_alg, rest) = split_der_tlv(rest)?;
+    let (si_signed_attrs, rest) = split_der_tlv(rest)?;
+    let (si_sig_alg, si_after_sig_alg) = split_der_tlv(rest)?;
+    let expected_rsa_oid = encode_asn1_oid_der(&[1, 2, 840, 113549, 1, 1, 1])?;
+    let sig_alg_body = cms_strip(si_sig_alg)?;
+    let (sig_alg_oid, sig_alg_rest) = split_der_tlv(sig_alg_body)?;
     assert_eq!(
-        signer.signature_algorithm.algorithm,
-        rasn::types::ObjectIdentifier::from(rasn::types::Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS1_RSA),
+        sig_alg_oid,
+        expected_rsa_oid.as_slice(),
         "AppxSignature.p7x must use rsaEncryption OID (1.2.840.113549.1.1.1)"
     );
 
     // Mutating to parent PKCS#1 arc (1.2.840.113549.1.1) must be rejected
-    signer.signature_algorithm.algorithm =
-        rasn::types::ObjectIdentifier::from(rasn::types::Oid::ISO_MEMBER_BODY_US_RSADSI_PKCS1);
-    signed_data.signer_infos = rasn::types::SetOf::from_vec(vec![signer]);
-    let bad_sd_der = rasn::der::encode(&signed_data).unwrap();
-    let bad_ci = rasn_cms::ContentInfo {
-        content_type: info.content_type,
-        content: rasn::types::Any::new(bad_sd_der),
-    };
+    let bad_oid = encode_asn1_oid_der(&[1, 2, 840, 113549, 1, 1])?;
+    let bad_sig_alg = encode_der_tlv(0x30, &[bad_oid.as_slice(), sig_alg_rest].concat());
+    let bad_si_body = [
+        si_ver,
+        si_sid,
+        si_dig_alg,
+        si_signed_attrs,
+        &bad_sig_alg,
+        si_after_sig_alg,
+    ]
+    .concat();
+    let bad_si_set = encode_der_tlv(0x31, &encode_der_tlv(0x30, &bad_si_body));
+    let bad_sd_body = [
+        sd_ver,
+        digest_algs,
+        encap_ci,
+        certs_and_crls.as_slice(),
+        &bad_si_set,
+    ]
+    .concat();
+    let bad_sd = encode_der_tlv(0x30, &bad_sd_body);
+    let bad_exp0 = encode_der_tlv(0xA0, &bad_sd);
+    let bad_ci = encode_der_tlv(0x30, &[ci_oid, &bad_exp0].concat());
     let mut bad_p7x = p7x[..4].to_vec();
-    bad_p7x.extend_from_slice(&rasn::der::encode(&bad_ci).unwrap());
+    bad_p7x.extend_from_slice(&bad_ci);
     assert!(
         parse_authenticode_signature(&bad_p7x).is_err(),
         "parse_authenticode_signature must reject parent PKCS#1 arc OID"
@@ -800,7 +840,7 @@ fn test_ecdsa_p384_msix_end_to_end_sha384_and_mismatch_fail_fast() -> Result<()>
         "AppxBlockMap.xml must declare xmldsig-more#sha384: {bm_xml}"
     );
 
-    let digests = crorust_windows::read_p7x_from_archive(&good_path)?;
+    let digests = crorust_windows::verify_msix_integrity(&good_path)?;
     assert_eq!(
         digests.algorithm,
         crorust_windows::MsixDigestAlgorithm::Sha384
@@ -828,39 +868,13 @@ fn test_authenticode_mock_rfc3161_timestamp_attaches_ms_countersign_oid() -> Res
     // and returns a real DER TimeStampResp containing a signed TSTInfo with matching imprint & nonce.
     let tsa_signer = IdentityKeypair::debug_identity();
     let mut mock_tsa = |req_der: &[u8]| -> Result<Vec<u8>> {
-        fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-            let mut out = vec![tag];
-            if body.len() < 128 {
-                out.push(body.len() as u8);
-            } else if body.len() < 256 {
-                out.push(0x81);
-                out.push(body.len() as u8);
-            } else {
-                out.push(0x82);
-                out.extend_from_slice(&(body.len() as u16).to_be_bytes());
-            }
-            out.extend_from_slice(body);
-            out
-        }
-        fn split_tlv(input: &[u8]) -> (&[u8], &[u8]) {
-            let lb = input[1];
-            let (h, v) = if lb & 0x80 == 0 {
-                (2, lb as usize)
-            } else {
-                let n = (lb & 0x7f) as usize;
-                let mut l = 0usize;
-                for &b in &input[2..2 + n] {
-                    l = (l << 8) | (b as usize);
-                }
-                (2 + n, l)
-            };
-            (&input[..h + v], &input[h + v..])
-        }
-
-        let req_body = crorust_common::crypto::cms::strip_der_tlv_header(req_der)?;
-        let (_ver, rest) = split_tlv(req_body);
-        let (msg_imprint_tlv, rest) = split_tlv(rest);
-        let (nonce_tlv, _rest) = split_tlv(rest);
+        use crorust_common::crypto::cms::{
+            encode_der_tlv as der_tlv, split_der_tlv, strip_der_tlv_header as cms_strip,
+        };
+        let req_body = cms_strip(req_der)?;
+        let (_ver, rest) = split_der_tlv(req_body)?;
+        let (msg_imprint_tlv, rest) = split_der_tlv(rest)?;
+        let (nonce_tlv, _rest) = split_der_tlv(rest)?;
 
         // TSTInfo ::= SEQUENCE { version(1), policy OID(1.2.3.4), messageImprint, serialNumber(1), genTime, nonce }
         let mut tst_info_body = Vec::new();
@@ -1025,7 +1039,7 @@ fn test_embed_file_streams_multiblock_and_zero_byte_files() -> Result<()> {
     pkg.finalize_package(None)?;
 
     // Full Authenticode cross-check against ZIP (AXPC, AXCD, AXCT, AXBM) must pass.
-    let digests = crorust_windows::read_p7x_from_archive(&msix_path)?;
+    let digests = crorust_windows::verify_msix_integrity(&msix_path)?;
     assert_eq!(digests.axpc.len(), 32);
 
     let mut zip = ZipArchive::new(std::fs::File::open(&msix_path)?)?;
@@ -1259,7 +1273,7 @@ fn test_repackage_rejects_duplicate_and_special_targets_and_case_folds_sources()
         .collect();
     assert_eq!(dll_entries, vec!["assets/app.dll"]);
     // Also verify Authenticode ZIP cross-check succeeds after repackage.
-    crorust_windows::read_p7x_from_archive(&msix_path)?;
+    crorust_windows::verify_msix_integrity(&msix_path)?;
     Ok(())
 }
 
@@ -1307,7 +1321,7 @@ fn test_authenticode_spc_parsing_and_archive_cross_check_reject_tampering() -> R
     pkg.finalize_package(None)?;
 
     // Untampered archive passes full cross-check.
-    crorust_windows::read_p7x_from_archive(&msix_path)?;
+    crorust_windows::verify_msix_integrity(&msix_path)?;
 
     // Flip a byte inside `app.exe` payload without touching AppxSignature.p7x.
     let mut raw = std::fs::read(&msix_path)?;
@@ -1319,7 +1333,7 @@ fn test_authenticode_spc_parsing_and_archive_cross_check_reject_tampering() -> R
     raw[pos] ^= 0xff;
     std::fs::write(&msix_path, &raw)?;
 
-    let err = crorust_windows::read_p7x_from_archive(&msix_path)
+    let err = crorust_windows::verify_msix_integrity(&msix_path)
         .expect_err("tampered payload must fail AXPC digest cross-check");
     assert!(
         err.to_string().contains("AXPC digest mismatch"),
@@ -1352,7 +1366,7 @@ fn test_msix_zip64_eocd_tamper_detection_and_repackage_invariants() -> Result<()
         pkg.finalize_package(None)?;
 
         // Must pass full self-verification and emit ZIP64 EOCD + version_made_by=0x002d.
-        crorust_windows::read_p7x_from_archive(&msix_path)?;
+        crorust_windows::verify_msix_integrity(&msix_path)?;
         let raw = std::fs::read(&msix_path)?;
         let loc = crorust_common::CentralDirectoryLocator::new(&mut Cursor::new(raw.as_slice()))?;
         assert!(loc.is_zip64);
@@ -1371,7 +1385,7 @@ fn test_msix_zip64_eocd_tamper_detection_and_repackage_invariants() -> Result<()
         tampered_z64[z64_start + 12..z64_start + 14].copy_from_slice(&0x0014u16.to_le_bytes());
         let tampered_path = dir.path().join(format!("tampered_z64_{compress}.msix"));
         std::fs::write(&tampered_path, &tampered_z64)?;
-        let err = crorust_windows::read_p7x_from_archive(&tampered_path)
+        let err = crorust_windows::verify_msix_integrity(&tampered_path)
             .expect_err("tampered ZIP64 EOCD must fail AXCD verification");
         assert!(
             err.to_string().contains("AXCD digest mismatch"),
@@ -1387,7 +1401,7 @@ fn test_msix_zip64_eocd_tamper_detection_and_repackage_invariants() -> Result<()
             None,
             compress,
         )?;
-        crorust_windows::read_p7x_from_archive(&msix_path)?;
+        crorust_windows::verify_msix_integrity(&msix_path)?;
         let repack_raw = std::fs::read(&msix_path)?;
         let repack_loc =
             crorust_common::CentralDirectoryLocator::new(&mut Cursor::new(repack_raw.as_slice()))?;
@@ -1429,20 +1443,13 @@ fn test_msix_non_empty_assets_dir_still_synthesizes_default_logos() -> Result<()
         });
 
     let out_msix = dir.path().join("assets_non_empty.msix");
-    let spec = crorust_windows::UnifiedWindowsPackageSpec {
-        manifest: &manifest,
-        payload_files: &[],
-        streaming_files: &[(&exe_path, "app.exe".to_string())],
-        assets_dirs: &[assets_dir.as_path()],
-        icon_path: None,
-        icon_cache_dir: None,
-        resource_index: None,
-        target_arch: Some("x86_64"),
-        default_executable: Some("app.exe"),
-        release_mode: true,
-        signing_identity: None,
-        output_path: &out_msix,
-    };
+    let streaming_files = [(exe_path.as_path(), "app.exe".to_string())];
+    let assets_dirs = [assets_dir.as_path()];
+    let mut spec = crorust_windows::UnifiedWindowsPackageSpec::new(&manifest, &out_msix);
+    spec.streaming_files = &streaming_files;
+    spec.assets_dirs = &assets_dirs;
+    spec.target_arch = Some("x86_64");
+    spec.default_executable = Some("app.exe");
     let report = crorust_windows::assemble_windows_package_unified(&spec, None)?;
     assert!(
         report
@@ -1487,12 +1494,12 @@ fn test_repackage_updating_code_integrity_cat_preserves_axci() -> Result<()> {
     let new_ci_bytes = b"MOCK-CODE-INTEGRITY-CATALOG-V2";
     std::fs::write(&new_ci_cat, new_ci_bytes)?;
 
-    let repack_spec = crorust_windows::WindowsRepackageSpec {
-        msix_path: &msix_path,
-        updated_binaries: &[(&new_ci_cat, "AppxMetadata/CodeIntegrity.cat".to_string())],
-        signing_identity: Some(signer),
-        compress: true,
-    };
+    let updated = [(
+        new_ci_cat.as_path(),
+        "AppxMetadata/CodeIntegrity.cat".to_string(),
+    )];
+    let mut repack_spec = crorust_windows::WindowsRepackageSpec::new(&msix_path, &updated);
+    repack_spec.signing_identity = Some(signer);
     let desc = crorust_windows::repackage_windows_binaries(&repack_spec, None)?;
     assert!(!desc.sha256.is_empty());
     assert!(desc.file_size_bytes > 0);
@@ -1631,7 +1638,7 @@ fn test_windows_dn_serialnumber_and_build_time_rdn_matching() -> Result<()> {
     use rasn::prelude::*;
     use rasn_pkix::{AttributeTypeAndValue, Name, RelativeDistinguishedName};
 
-    // 1. format_windows_x500_dn maps OID 2.5.4.5 -> SERIALNUMBER.
+    // 1. format_windows_x500_dn_from_cert_der maps OID 2.5.4.5 -> SERIALNUMBER.
     let make_rdn = |oid: &[u32], val: &str| -> RelativeDistinguishedName {
         let oid_obj = ObjectIdentifier::from(Oid::new(oid).expect("valid OID"));
         let val_der = rasn::der::encode(&rasn::types::Utf8String::from(val)).expect("encode utf8");
@@ -1648,8 +1655,12 @@ fn test_windows_dn_serialnumber_and_build_time_rdn_matching() -> Result<()> {
         make_rdn(&[2, 5, 4, 5], "12345678"),
         make_rdn(&[2, 5, 4, 3], "Contoso EV"),
     ]);
+    let base_kp = IdentityKeypair::debug_identity();
+    let mut cert = base_kp.x509_certificate().clone();
+    cert.tbs_certificate.subject = name;
+    let cert_der = rasn::der::encode(&cert).expect("encode cert");
     assert_eq!(
-        crorust_windows::format_windows_x500_dn(&name),
+        crorust_windows::format_windows_x500_dn_from_cert_der(&cert_der)?,
         "CN=Contoso EV, SERIALNUMBER=12345678, C=US"
     );
 
@@ -2047,23 +2058,15 @@ fn test_msix_custom_store_logo_overrides_generated_icon() -> Result<()> {
         data: b"MZ\x90\x00".to_vec(),
     }];
 
-    assemble_windows_package_unified(
-        &UnifiedWindowsPackageSpec {
-            manifest: &manifest,
-            target_arch: Some("x64"),
-            default_executable: Some("app.exe"),
-            output_path: &out_msix,
-            release_mode: false,
-            signing_identity: None,
-            icon_path: Some(&icon_path),
-            icon_cache_dir: None,
-            assets_dirs: &[assets_dir.as_path()],
-            streaming_files: &[],
-            payload_files: &payload,
-            resource_index: None,
-        },
-        None,
-    )?;
+    let assets_dirs = [assets_dir.as_path()];
+    let mut spec = UnifiedWindowsPackageSpec::new(&manifest, &out_msix);
+    spec.payload_files = &payload;
+    spec.assets_dirs = &assets_dirs;
+    spec.icon_path = Some(&icon_path);
+    spec.target_arch = Some("x64");
+    spec.default_executable = Some("app.exe");
+    spec.release_mode = false;
+    assemble_windows_package_unified(&spec, None)?;
 
     let f = std::fs::File::open(&out_msix)?;
     let mut zip = zip::ZipArchive::new(f)?;
@@ -2227,5 +2230,163 @@ fn test_msix_authenticode_colon_pinned_fingerprint_and_debug_diagnostic() -> Res
     )?;
     assert!(pinned_report.verified_integrity);
     assert_eq!(pinned_report.trust_status, TrustStatus::Trusted);
+    Ok(())
+}
+
+#[test]
+fn test_msix_64k_boundary_matrix_stored_and_deflated() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for compress in [false, true] {
+        for size in [65_535usize, 65_537usize] {
+            let label = if compress { "deflated" } else { "stored" };
+            let msix_path = dir.path().join(format!("bound_{label}_{size}.msix"));
+            let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            let mut manifest = WindowsPackageManifestDocument::default();
+            manifest.identity.name = Some("Contoso.Boundary".into());
+            manifest.identity.version = Some("1.0.0.0".into());
+            let mut pkg = WindowsPackageContainer::new(msix_path.clone(), manifest, compress)?;
+            pkg.add_data(
+                std::path::Path::new("payload.bin"),
+                &payload,
+                crorust_common::ArchiveEntryOptions::Compressed,
+            )?;
+            pkg.finalize_package(None)?;
+            crorust_windows::verify_msix_integrity(&msix_path)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_msix_xml_escaping_multi_app_bom_and_dup_identity() -> Result<()> {
+    // 1. XML special chars roundtrip cleanly in DisplayName, Description, and Publisher.
+    let mut manifest = WindowsPackageManifestDocument::default();
+    manifest.identity.name = Some("Contoso.XmlChars".into());
+    manifest.identity.version = Some("1.0.0.0".into());
+    manifest.identity.publisher = Some(r##"CN="A & B <C>", O=D"##.into());
+    manifest.properties.display_name = Some("App & \"Quotes\" <1> '2'".into());
+    manifest.properties.description = Some("Desc <tag> & 'amp' \"q\"".into());
+    manifest
+        .applications
+        .application
+        .push(crorust_windows::ManifestApplicationEntry {
+            id: Some("App1".into()),
+            executable: None,
+            entry_point: Some("Windows.FullTrustApplication".into()),
+            visual_elements: None,
+        });
+    manifest
+        .applications
+        .application
+        .push(crorust_windows::ManifestApplicationEntry {
+            id: Some("App2".into()),
+            executable: Some("".into()),
+            entry_point: Some("Windows.FullTrustApplication".into()),
+            visual_elements: None,
+        });
+    manifest.normalize_for_target("x86_64", "main.exe")?;
+    assert_eq!(
+        manifest.applications.application[0].executable.as_deref(),
+        Some("main.exe")
+    );
+    assert_eq!(
+        manifest.applications.application[1].executable.as_deref(),
+        Some("main.exe"),
+        "normalize_for_target must backfill all empty <Application> executables"
+    );
+    let xml = manifest.to_xml_string()?;
+    assert!(
+        crorust_windows::extract_appx_manifest_publisher(xml.as_bytes())?.contains("A & B <C>"),
+        "Publisher XML roundtrip failed: {xml}"
+    );
+
+    // 2. Duplicate <Package>/<Identity> rejected; UTF-8 BOM accepted; whitespace Publisher rejected.
+    let dup_xml = br#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+  <Identity Name="A" Publisher="CN=One" Version="1.0.0.0" />
+  <Identity Name="B" Publisher="CN=Two" Version="1.0.0.0" />
+</Package>"#;
+    assert!(
+        crorust_windows::extract_appx_manifest_publisher(dup_xml).is_err(),
+        "duplicate <Identity> must be rejected"
+    );
+
+    let ws_xml = br#"<Package><Identity Name="A" Publisher="   " Version="1.0.0.0"/></Package>"#;
+    assert!(
+        crorust_windows::extract_appx_manifest_publisher(ws_xml).is_err(),
+        "whitespace-only Publisher must be rejected"
+    );
+
+    let bom_manifest = b"\xEF\xBB\xBF<?xml version=\"1.0\"?><Package><Identity Name=\"A\" Publisher=\"CN=Bom\" Version=\"1.0.0.0\"/></Package>";
+    assert_eq!(
+        crorust_windows::extract_appx_manifest_publisher(bom_manifest)?,
+        "CN=Bom"
+    );
+
+    // 3. [Content_Types].xml with UTF-8 BOM parses cleanly and .cat MIME is mapped.
+    let bom_ct = b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"cat\" ContentType=\"application/vnd.ms-pkiseccat\"/></Types>";
+    let ct = OpcContentTypesManifest::from_xml(bom_ct)?;
+    assert_eq!(ct.defaults[0].content_type, "application/vnd.ms-pkiseccat");
+    assert_eq!(
+        crorust_windows::package::opc::guess_opc_content_type("cat"),
+        "application/vnd.ms-pkiseccat"
+    );
+
+    // 4. Raw filesystem path with literal `%20` gets `%` percent-encoded by register_path.
+    let mut ct_builder = crorust_windows::OpcContentTypesBuilder::new();
+    ct_builder.register_path(std::path::Path::new("Assets/foo%20bar"));
+    let finished = ct_builder.finish();
+    assert!(
+        finished
+            .overrides
+            .iter()
+            .any(|o| o.part_name == "/Assets/foo%2520bar"),
+        "raw path %20 must be encoded as %2520: {:?}",
+        finished.overrides
+    );
+    Ok(())
+}
+
+#[test]
+fn test_phase1_regressions_code_integrity_and_bare_filename() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+
+    // 1. ARCH-06: CodeIntegrity.cat via WindowsPackageContainer::add_data & embed_file
+    //    must set AXCI, exclude from AppxBlockMap.xml, canonicalize entry casing, and verify.
+    let ci_msix = dir.path().join("container_ci.msix");
+    let mut manifest = WindowsPackageManifestDocument::default();
+    manifest.identity.name = Some("Contoso.ContainerCi".into());
+    manifest.identity.version = Some("1.0.0.0".into());
+    let mut pkg = WindowsPackageContainer::new(ci_msix.clone(), manifest, true)?;
+    pkg.add_data(
+        std::path::Path::new("appxmetadata/codeintegrity.cat"),
+        b"CI-VIA-CONTAINER",
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    pkg.finalize_package(None)?;
+
+    let digests = crorust_windows::verify_msix_integrity(&ci_msix)?;
+    assert!(digests.axci.is_some(), "AXCI digest must be populated");
+    let mut zip = ZipArchive::new(std::fs::File::open(&ci_msix)?)?;
+    assert!(
+        zip.by_name("AppxMetadata/CodeIntegrity.cat").is_ok(),
+        "CodeIntegrity.cat entry name must be canonicalized"
+    );
+    let mut bm_xml = String::new();
+    zip.by_name("AppxBlockMap.xml")?
+        .read_to_string(&mut bm_xml)?;
+    assert!(!bm_xml.to_ascii_lowercase().contains("codeintegrity.cat"));
+
+    // 2. QUAL-01: Bare filename `"out.msix"` (empty parent) succeeds via assemble_windows_package_unified.
+    let bare_name = format!(".crorust_bare_msix_test_{}.msix", std::process::id());
+    let bare_path = std::path::PathBuf::from(&bare_name);
+    let _cleanup = crorust_common::TempPathGuard::new(bare_path.clone());
+    let mut manifest2 = WindowsPackageManifestDocument::default();
+    manifest2.identity.name = Some("Contoso.BareOut".into());
+    manifest2.identity.version = Some("1.0.0.0".into());
+    let spec = crorust_windows::UnifiedWindowsPackageSpec::new(&manifest2, &bare_path);
+    crorust_windows::assemble_windows_package_unified(&spec, None)?;
+    assert!(bare_path.exists());
+    crorust_windows::verify_msix_integrity(&bare_path)?;
     Ok(())
 }

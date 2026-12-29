@@ -129,14 +129,7 @@ fn test_apple_cms_non_leaf_first_chain() -> Result<()> {
         .to_vec();
 
     let macho = common::build_minimal_macho64_binary(2);
-    let opts = MachoSignOptions {
-        identifier: "com.example.chain-test",
-        signer: Some(&leaf_signer),
-        hardened_runtime: false,
-        info_plist_bytes: None,
-        code_resources_bytes: None,
-        entitlements: None,
-    };
+    let opts = MachoSignOptions::new("com.example.chain-test").with_signer(Some(&leaf_signer));
     let (signed_macho, _) = sign_macho_bytes(&macho, &opts, None)?;
 
     let parsed = MachFile::parse(&signed_macho)?;
@@ -223,11 +216,9 @@ fn test_universal_app_rejects_partial_s8ch_ticket() -> Result<()> {
     let signer = IdentityKeypair::debug_identity();
     sign_bundle(
         &app_dir,
-        &BundleSignOptions {
-            signer: Some(signer),
-            entitlements: None,
-            hardened_runtime: true,
-        },
+        &BundleSignOptions::new()
+            .with_signer(Some(signer))
+            .with_hardened_runtime(true),
         None,
     )?;
 
@@ -345,11 +336,7 @@ fn test_sign_bundle_rejects_symlinked_frameworks_dir() -> Result<()> {
 
     let err = sign_bundle(
         &app_dir,
-        &BundleSignOptions {
-            signer: Some(IdentityKeypair::debug_identity()),
-            entitlements: None,
-            hardened_runtime: false,
-        },
+        &BundleSignOptions::new().with_signer(Some(IdentityKeypair::debug_identity())),
         None,
     )
     .expect_err("sign_bundle must reject symlinked Contents/Frameworks");
@@ -388,11 +375,7 @@ fn test_versioned_framework_copy_fallback_roundtrip() -> Result<()> {
     let signer = IdentityKeypair::debug_identity();
     sign_bundle(
         &fw_dir,
-        &BundleSignOptions {
-            signer: Some(signer),
-            entitlements: None,
-            hardened_runtime: false,
-        },
+        &BundleSignOptions::new().with_signer(Some(signer)),
         None,
     )?;
 

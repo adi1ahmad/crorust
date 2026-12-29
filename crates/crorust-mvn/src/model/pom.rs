@@ -69,8 +69,16 @@ pub fn artifact_extension_for_packaging(packaging: &str) -> &str {
     }
 }
 
+const MAX_POM_XML_BYTES: usize = 16 * 1024 * 1024;
+const MAX_POM_XML_DEPTH: usize = 128;
+
 impl ProjectObjectModel {
     pub fn from_xml(xml: &str) -> Result<Self> {
+        ensure!(
+            xml.len() <= MAX_POM_XML_BYTES,
+            "Maven POM XML size ({} bytes) exceeds limit ({MAX_POM_XML_BYTES} bytes)",
+            xml.len()
+        );
         let mut pom: Self =
             quick_xml::de::from_str(xml).context("Failed to deserialize POM XML")?;
         pom.properties = try_parse_pom_properties(xml)?;
@@ -253,6 +261,11 @@ pub fn interpolate_properties(input: &str, props: &HashMap<String, String>) -> S
 /// handling self-closing `<prop/>` elements and enforcing count ([`MAX_POM_PROPERTY_COUNT`]) and
 /// cumulative byte ([`MAX_POM_PROPERTY_TOTAL_BYTES`]) limits.
 pub fn try_parse_pom_properties(xml: &str) -> Result<HashMap<String, String>> {
+    ensure!(
+        xml.len() <= MAX_POM_XML_BYTES,
+        "Maven POM XML size ({} bytes) exceeds limit ({MAX_POM_XML_BYTES} bytes)",
+        xml.len()
+    );
     let mut props: HashMap<String, String> = HashMap::new();
     let mut reader = Reader::from_str(xml);
 
@@ -291,6 +304,10 @@ pub fn try_parse_pom_properties(xml: &str) -> Result<HashMap<String, String>> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
+                ensure!(
+                    path.len() < MAX_POM_XML_DEPTH,
+                    "Maven POM XML nesting depth exceeds limit ({MAX_POM_XML_DEPTH})"
+                );
                 let name = e.local_name().as_ref().to_string();
                 if path.len() == 2 && path[0] == "project" && path[1] == "properties" {
                     current_key = Some(name.clone());

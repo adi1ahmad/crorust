@@ -27,8 +27,6 @@ byteorder.workspace = true
 crorust-common = { workspace = true, default-features = false, features = ["archive", "crypto", "imaging"] }
 image = { workspace = true, features = ["png"] }
 quick-xml.workspace = true
-rasn.workspace = true
-rasn-pkix.workspace = true
 rayon.workspace = true
 serde.workspace = true
 sha2.workspace = true

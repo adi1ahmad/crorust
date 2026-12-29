@@ -98,7 +98,7 @@ impl WindowsPackageManifestDocument {
                 self.identity.processor_architecture = Some(normalized_existing.to_string());
             }
         }
-        if let Some(app) = self.applications.application.first_mut() {
+        for app in &mut self.applications.application {
             if app.executable.as_deref().unwrap_or("").is_empty() {
                 app.executable = Some(default_executable.to_string());
             }
@@ -403,11 +403,14 @@ impl ManifestVisualElements {
 
 /// Depth-aware canonical `<Package><Identity Publisher="..."/></Package>` parser.
 pub fn extract_appx_manifest_publisher(xml_bytes: &[u8]) -> Result<String> {
+    let xml_bytes = xml_bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(xml_bytes);
     let mut reader = quick_xml::Reader::from_reader(xml_bytes);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut depth: usize = 0;
     let mut in_package = false;
+    let mut saw_identity = false;
+    let mut found_publisher: Option<String> = None;
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(quick_xml::events::Event::Start(ref e)) => {
@@ -415,17 +418,23 @@ pub fn extract_appx_manifest_publisher(xml_bytes: &[u8]) -> Result<String> {
                 if depth == 0 && name.as_ref() == "Package" {
                     in_package = true;
                 } else if depth == 1 && in_package && name.as_ref() == "Identity" {
-                    if let Some(pub_val) = read_publisher_attr(e)? {
-                        return Ok(pub_val);
-                    }
+                    anyhow::ensure!(
+                        !saw_identity,
+                        "AppxManifest.xml contains duplicate <Package>/<Identity> elements"
+                    );
+                    saw_identity = true;
+                    found_publisher = read_publisher_attr(e)?;
                 }
                 depth += 1;
             }
             Ok(quick_xml::events::Event::Empty(ref e)) => {
                 if depth == 1 && in_package && e.local_name().as_ref() == "Identity" {
-                    if let Some(pub_val) = read_publisher_attr(e)? {
-                        return Ok(pub_val);
-                    }
+                    anyhow::ensure!(
+                        !saw_identity,
+                        "AppxManifest.xml contains duplicate <Package>/<Identity> elements"
+                    );
+                    saw_identity = true;
+                    found_publisher = read_publisher_attr(e)?;
                 }
             }
             Ok(quick_xml::events::Event::End(_)) => {
@@ -440,7 +449,13 @@ pub fn extract_appx_manifest_publisher(xml_bytes: &[u8]) -> Result<String> {
         }
         buf.clear();
     }
-    anyhow::bail!("AppxManifest.xml is missing <Package>/<Identity Publisher=\"...\"/>")
+    let publisher = found_publisher
+        .context("AppxManifest.xml is missing <Package>/<Identity Publisher=\"...\"/>")?;
+    anyhow::ensure!(
+        !publisher.trim().is_empty(),
+        "AppxManifest.xml <Package>/<Identity Publisher=\"...\"/> must not be empty"
+    );
+    Ok(publisher)
 }
 
 fn read_publisher_attr(e: &quick_xml::events::BytesStart<'_>) -> Result<Option<String>> {

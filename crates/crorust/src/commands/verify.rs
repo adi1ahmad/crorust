@@ -175,4 +175,21 @@ mod tests {
         ])
         .is_err());
     }
+
+    #[test]
+    fn test_verification_report_json_schema_fields() {
+        let report = VerificationReport {
+            artifact_path: PathBuf::from("demo.apk"),
+            verified_integrity: true,
+            trust_status: TrustStatus::DebugKey,
+            signer: None,
+            timestamp: None,
+            diagnostics: vec!["debug key".into()],
+        };
+        let val: serde_json::Value = serde_json::to_value(&report).unwrap();
+        assert_eq!(val["artifact_path"], "demo.apk");
+        assert_eq!(val["verified_integrity"], true);
+        assert_eq!(val["trust_status"], "debug_key");
+        assert_eq!(val["diagnostics"][0], "debug key");
+    }
 }

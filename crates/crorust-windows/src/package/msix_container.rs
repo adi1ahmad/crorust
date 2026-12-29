@@ -1,5 +1,5 @@
 use super::block_map::{
-    deflate_blocks_sync_flush_with_algorithm, MsixBlockMapBuilder, MsixDigestAlgorithm,
+    deflate_blocks_full_flush_with_algorithm, MsixBlockMapBuilder, MsixDigestAlgorithm,
 };
 use super::manifest::{extract_appx_manifest_publisher, WindowsPackageManifestDocument};
 use super::msix_zip::{MsixZipWriter, ZIP_METHOD_DEFLATED, ZIP_METHOD_STORED};
@@ -9,13 +9,15 @@ use super::read_bounded_stream;
 use crate::mrm::MrmPriPackageBuilder;
 use crate::security::{compute_authenticode_envelope_with_tsa, AuthenticodeDigests};
 use anyhow::{ensure, Context, Result};
-use crorust_common::crypto::cms::{strip_der_tlv_header, TsaTransportCallback};
-use crorust_common::crypto::identity_keypair::X509RdnSequence;
+use crorust_common::crypto::cms::TsaTransportCallback;
+use crorust_common::crypto::identity_keypair::{
+    extract_x509_name_rdns_from_cert_der, X509RdnSequence,
+};
 use crorust_common::identity_keypair::DEFAULT_DEBUG_PEM;
 use crorust_common::{
-    atomic_replace_file, extract_x509_name_rdns, normalize_zip_entry_path,
-    rdns_match_windows_publisher, unique_temp_path, walk_contained_files, ArchiveEntryOptions,
-    ArchiveExtractionLimits, BuildWarning, ExtractionLimitTracker, IdentityKeypair,
+    atomic_replace_file, normalize_zip_entry_path, rdns_match_windows_publisher,
+    synthesize_transparent_png, unique_temp_path, walk_contained_files, ArchiveEntryOptions,
+    ArchiveExtractionLimits, BuildWarning, ExtractionLimitTracker, FilterType, IdentityKeypair,
     PackageOutputDescriptor, TempPathGuard,
 };
 use std::collections::{BTreeMap, HashSet};
@@ -23,8 +25,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use zip::ZipArchive;
 
-pub const DEBUG_PEM: &str = DEFAULT_DEBUG_PEM;
-pub const EMBEDDED_DEBUG_CERTIFICATE_PEM: &str = DEBUG_PEM;
+pub const EMBEDDED_DEBUG_CERTIFICATE_PEM: &str = DEFAULT_DEBUG_PEM;
 
 const OPC_CONTENT_TYPES_PART: &str = "[Content_Types].xml";
 const PACKAGE_MANIFEST_PART: &str = "AppxManifest.xml";
@@ -112,6 +113,7 @@ pub struct WindowsPackageContainer {
     content_types: OpcContentTypesBuilder,
     block_map: MsixBlockMapBuilder,
     digest_algorithm: MsixDigestAlgorithm,
+    axci_digest: Option<Vec<u8>>,
     icon_variants: Vec<IconVariantGroup>,
     has_pri: bool,
     #[cfg(feature = "experimental-mrm")]
@@ -139,7 +141,12 @@ impl WindowsPackageContainer {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent_dir)?;
+        std::fs::create_dir_all(parent_dir).with_context(|| {
+            format!(
+                "Failed to create MSIX output directory `{}`",
+                parent_dir.display()
+            )
+        })?;
         let staging_path = unique_temp_path(parent_dir, ".msix-stage");
         let staging_guard = TempPathGuard::new(staging_path.clone());
         let zip = MsixZipWriter::create_with_algorithm(&staging_path, digest_algorithm)?;
@@ -152,6 +159,7 @@ impl WindowsPackageContainer {
             content_types: OpcContentTypesBuilder::default(),
             block_map: MsixBlockMapBuilder::new_with_algorithm(digest_algorithm),
             digest_algorithm,
+            axci_digest: None,
             icon_variants: Vec::new(),
             has_pri: false,
             #[cfg(feature = "experimental-mrm")]
@@ -211,7 +219,7 @@ impl WindowsPackageContainer {
                     target_width: target_w,
                     target_height: target_h,
                     scaled_size: scaled_w.min(scaled_h),
-                    filter: image::imageops::FilterType::Lanczos3,
+                    filter: FilterType::Lanczos3,
                 };
 
                 jobs.push((relative_dest, preset.slot_name, scale_int));
@@ -308,6 +316,12 @@ impl WindowsPackageContainer {
             !is_reserved_msix_part(&zip_name),
             "Cannot overwrite synthesized MSIX metadata part `{zip_name}` via embed_file"
         );
+        let is_code_integrity = zip_name.eq_ignore_ascii_case(CODE_INTEGRITY_PART);
+        let zip_name = if is_code_integrity {
+            CODE_INTEGRITY_PART.to_string()
+        } else {
+            zip_name
+        };
         let norm_path = Path::new(&zip_name);
         if norm_path == Path::new("resources.pri") {
             self.has_pri = true;
@@ -315,12 +329,30 @@ impl WindowsPackageContainer {
         self.content_types.register_path(norm_path);
         let mut src = File::open(source)
             .with_context(|| format!("Failed opening MSIX payload file `{}`", source.display()))?;
+        let compress = self.compress && opts == ArchiveEntryOptions::Compressed;
+        if is_code_integrity {
+            ensure!(
+                self.axci_digest.is_none(),
+                "Duplicate MSIX CodeIntegrity.cat entry via embed_file"
+            );
+            let ci_bytes =
+                read_bounded_stream(&mut src, CODE_INTEGRITY_PART, MAX_CODE_INTEGRITY_BYTES)?;
+            self.axci_digest = Some(self.digest_algorithm.hash_bytes(&ci_bytes));
+            let zip = self.zip.as_mut().context("MSIX archive sink is closed")?;
+            return write_msix_entry(
+                zip,
+                CODE_INTEGRITY_PART,
+                &ci_bytes,
+                compress,
+                self.digest_algorithm,
+                None,
+            );
+        }
         let known_len = src
             .metadata()
             .with_context(|| format!("Failed reading metadata for `{}`", source.display()))?
             .len();
         let zip = self.zip.as_mut().context("MSIX archive sink is closed")?;
-        let compress = self.compress && opts == ArchiveEntryOptions::Compressed;
         let (uncompressed_size, lfh_size, blocks) = zip.write_streamed_entry_with_len(
             &zip_name,
             &mut src,
@@ -345,13 +377,39 @@ impl WindowsPackageContainer {
             !is_reserved_msix_part(&zip_name),
             "Cannot overwrite synthesized MSIX metadata part `{zip_name}` via add_data"
         );
+        let is_code_integrity = zip_name.eq_ignore_ascii_case(CODE_INTEGRITY_PART);
+        let zip_name = if is_code_integrity {
+            CODE_INTEGRITY_PART.to_string()
+        } else {
+            zip_name
+        };
         let norm_path = Path::new(&zip_name);
         if norm_path == Path::new("resources.pri") {
             self.has_pri = true;
         }
         self.content_types.register_path(norm_path);
-        let zip = self.zip.as_mut().context("MSIX archive sink is closed")?;
         let compress = self.compress && opts == ArchiveEntryOptions::Compressed;
+        if is_code_integrity {
+            ensure!(
+                self.axci_digest.is_none(),
+                "Duplicate MSIX CodeIntegrity.cat entry via add_data"
+            );
+            ensure!(
+                data.len() as u64 <= MAX_CODE_INTEGRITY_BYTES,
+                "{CODE_INTEGRITY_PART} exceeds maximum allowed size ({MAX_CODE_INTEGRITY_BYTES} bytes)"
+            );
+            self.axci_digest = Some(self.digest_algorithm.hash_bytes(data));
+            let zip = self.zip.as_mut().context("MSIX archive sink is closed")?;
+            return write_msix_entry(
+                zip,
+                CODE_INTEGRITY_PART,
+                data,
+                compress,
+                self.digest_algorithm,
+                None,
+            );
+        }
+        let zip = self.zip.as_mut().context("MSIX archive sink is closed")?;
         write_msix_entry(
             zip,
             &zip_name,
@@ -484,9 +542,8 @@ impl WindowsPackageContainer {
         // Fail fast if the signer's required HashMethod disagrees with how the block map was built.
         let _ = self.digest_algorithm.cms_signing_algorithm(&signing_key)?;
 
-        let cert_subject = &signing_key.x509_certificate().tbs_certificate.subject;
-        let cert_dn = format_windows_x500_dn(cert_subject);
-        let cert_rdns = extract_x509_name_rdns(cert_subject);
+        let cert_rdns = extract_x509_name_rdns_from_cert_der(signing_key.leaf_certificate_der())?;
+        let cert_dn = format_windows_x500_dn_from_rdns(&cert_rdns);
         match self.manifest.identity.publisher {
             Some(ref declared_publisher) => {
                 let matched = rdns_match_windows_publisher(&cert_rdns, declared_publisher)
@@ -552,7 +609,7 @@ impl WindowsPackageContainer {
             alg,
             bm_digest,
             ct_digest,
-            None,
+            self.axci_digest,
             tsa_client,
         )?;
         atomic_replace_file(&self.staging_path, &self.path)?;
@@ -597,18 +654,25 @@ impl WindowsPackageContainer {
             }
         };
         let alg = MsixDigestAlgorithm::from_signer(&signing_key);
-        let cert_subject = &signing_key.x509_certificate().tbs_certificate.subject;
-        let cert_dn = format_windows_x500_dn(cert_subject);
-        let cert_rdns = extract_x509_name_rdns(cert_subject);
+        let cert_rdns = extract_x509_name_rdns_from_cert_der(signing_key.leaf_certificate_der())?;
+        let cert_dn = format_windows_x500_dn_from_rdns(&cert_rdns);
 
-        let parent_dir = msix_path.parent().unwrap_or_else(|| Path::new("."));
+        let parent_dir = msix_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let staging_path = unique_temp_path(parent_dir, ".msix-repack");
         let mut staging_guard = TempPathGuard::new(staging_path.clone());
         let (sha256_hex, file_size_bytes) = {
             let src_file = File::open(msix_path).with_context(|| {
                 format!("Failed to open existing MSIX `{}`", msix_path.display())
             })?;
-            let mut archive = ZipArchive::new(src_file)?;
+            let mut archive = ZipArchive::new(src_file).with_context(|| {
+                format!(
+                    "Failed to open existing MSIX `{}` as ZIP archive",
+                    msix_path.display()
+                )
+            })?;
             let mut tracker = ExtractionLimitTracker::new(ArchiveExtractionLimits::DEFAULT);
             tracker.check_entry_count(archive.len(), "MSIX repackage")?;
             let mut new_zip = MsixZipWriter::create_with_algorithm(&staging_path, alg)?;
@@ -662,10 +726,7 @@ impl WindowsPackageContainer {
                         ct_bytes.len() as u64,
                         "MSIX repackage [Content_Types].xml",
                     )?;
-                    let ct_str = std::str::from_utf8(&ct_bytes)
-                        .context("[Content_Types].xml is not valid UTF-8")?;
-                    let existing_ct: OpcContentTypesManifest = quick_xml::de::from_str(ct_str)
-                        .context("Failed parsing existing [Content_Types].xml")?;
+                    let existing_ct = OpcContentTypesManifest::from_xml(&ct_bytes)?;
                     content_types.seed_from_manifest(&existing_ct);
                     continue;
                 }
@@ -682,34 +743,42 @@ impl WindowsPackageContainer {
                 );
                 tracker.record_entry(&name)?;
 
+                let is_manifest = name.eq_ignore_ascii_case(PACKAGE_MANIFEST_PART);
+                let is_code_integrity = name.eq_ignore_ascii_case(CODE_INTEGRITY_PART);
+                let written_name = if is_manifest {
+                    PACKAGE_MANIFEST_PART
+                } else if is_code_integrity {
+                    CODE_INTEGRITY_PART
+                } else {
+                    name.as_str()
+                };
                 let mut entry = archive.by_index(i)?;
-                let entry_path = Path::new(&name);
+                let entry_path = Path::new(written_name);
                 content_types.register_path(entry_path);
-                let (uncompressed_size, lfh_size, blocks) =
-                    if name.eq_ignore_ascii_case(PACKAGE_MANIFEST_PART) {
-                        let manifest_bytes = read_bounded_stream(
-                            &mut entry,
-                            PACKAGE_MANIFEST_PART,
-                            MAX_APPX_MANIFEST_BYTES,
-                        )?;
-                        validate_appx_manifest_publisher(&manifest_bytes, &cert_rdns, &cert_dn)?;
-                        saw_appx_manifest = true;
-                        let mut cursor = std::io::Cursor::new(&manifest_bytes);
-                        new_zip.write_streamed_entry(&name, &mut cursor, compress, alg, true)?
-                    } else if name.eq_ignore_ascii_case(CODE_INTEGRITY_PART) {
-                        let ci_bytes = read_bounded_stream(
-                            &mut entry,
-                            CODE_INTEGRITY_PART,
-                            MAX_CODE_INTEGRITY_BYTES,
-                        )?;
-                        axci_digest = Some(alg.hash_bytes(&ci_bytes));
-                        let mut cursor = std::io::Cursor::new(&ci_bytes);
-                        new_zip.write_streamed_entry(&name, &mut cursor, compress, alg, false)?
-                    } else {
-                        new_zip.write_streamed_entry(&name, &mut entry, compress, alg, true)?
-                    };
-                tracker.record_bytes(uncompressed_size, &name)?;
-                if name.eq_ignore_ascii_case(CODE_INTEGRITY_PART) {
+                let (uncompressed_size, lfh_size, blocks) = if is_manifest {
+                    let manifest_bytes = read_bounded_stream(
+                        &mut entry,
+                        PACKAGE_MANIFEST_PART,
+                        MAX_APPX_MANIFEST_BYTES,
+                    )?;
+                    validate_appx_manifest_publisher(&manifest_bytes, &cert_rdns, &cert_dn)?;
+                    saw_appx_manifest = true;
+                    let mut cursor = std::io::Cursor::new(&manifest_bytes);
+                    new_zip.write_streamed_entry(written_name, &mut cursor, compress, alg, true)?
+                } else if is_code_integrity {
+                    let ci_bytes = read_bounded_stream(
+                        &mut entry,
+                        CODE_INTEGRITY_PART,
+                        MAX_CODE_INTEGRITY_BYTES,
+                    )?;
+                    axci_digest = Some(alg.hash_bytes(&ci_bytes));
+                    let mut cursor = std::io::Cursor::new(&ci_bytes);
+                    new_zip.write_streamed_entry(written_name, &mut cursor, compress, alg, false)?
+                } else {
+                    new_zip.write_streamed_entry(written_name, &mut entry, compress, alg, true)?
+                };
+                tracker.record_bytes(uncompressed_size, written_name)?;
+                if is_code_integrity {
                     continue;
                 }
                 if compress && uncompressed_size > 0 {
@@ -725,48 +794,55 @@ impl WindowsPackageContainer {
             }
 
             for (src_path, norm) in normalized_updates {
-                let entry_path = Path::new(&norm);
+                let is_manifest = norm.eq_ignore_ascii_case(PACKAGE_MANIFEST_PART);
+                let is_code_integrity = norm.eq_ignore_ascii_case(CODE_INTEGRITY_PART);
+                let written_name = if is_manifest {
+                    PACKAGE_MANIFEST_PART
+                } else if is_code_integrity {
+                    CODE_INTEGRITY_PART
+                } else {
+                    norm.as_str()
+                };
+                let entry_path = Path::new(written_name);
                 content_types.register_path(entry_path);
                 let mut src = File::open(src_path).with_context(|| {
                     format!("Failed opening replacement binary `{}`", src_path.display())
                 })?;
-                let is_code_integrity = norm.eq_ignore_ascii_case(CODE_INTEGRITY_PART);
-                let (uncompressed_size, lfh_size, blocks) =
-                    if norm.eq_ignore_ascii_case(PACKAGE_MANIFEST_PART) {
-                        let manifest_bytes = read_bounded_stream(
-                            &mut src,
-                            PACKAGE_MANIFEST_PART,
-                            MAX_APPX_MANIFEST_BYTES,
-                        )?;
-                        validate_appx_manifest_publisher(&manifest_bytes, &cert_rdns, &cert_dn)?;
-                        saw_appx_manifest = true;
-                        let mut cursor = std::io::Cursor::new(&manifest_bytes);
-                        new_zip.write_streamed_entry(&norm, &mut cursor, compress, alg, true)?
-                    } else if is_code_integrity {
-                        let ci_bytes = read_bounded_stream(
-                            &mut src,
-                            CODE_INTEGRITY_PART,
-                            MAX_CODE_INTEGRITY_BYTES,
-                        )?;
-                        axci_digest = Some(alg.hash_bytes(&ci_bytes));
-                        let mut cursor = std::io::Cursor::new(&ci_bytes);
-                        new_zip.write_streamed_entry(&norm, &mut cursor, compress, alg, false)?
-                    } else {
-                        let known_len = src
-                            .metadata()
-                            .with_context(|| {
-                                format!("Failed reading metadata for `{}`", src_path.display())
-                            })?
-                            .len();
-                        new_zip.write_streamed_entry_with_len(
-                            &norm,
-                            &mut src,
-                            Some(known_len),
-                            compress,
-                            alg,
-                            true,
-                        )?
-                    };
+                let (uncompressed_size, lfh_size, blocks) = if is_manifest {
+                    let manifest_bytes = read_bounded_stream(
+                        &mut src,
+                        PACKAGE_MANIFEST_PART,
+                        MAX_APPX_MANIFEST_BYTES,
+                    )?;
+                    validate_appx_manifest_publisher(&manifest_bytes, &cert_rdns, &cert_dn)?;
+                    saw_appx_manifest = true;
+                    let mut cursor = std::io::Cursor::new(&manifest_bytes);
+                    new_zip.write_streamed_entry(written_name, &mut cursor, compress, alg, true)?
+                } else if is_code_integrity {
+                    let ci_bytes = read_bounded_stream(
+                        &mut src,
+                        CODE_INTEGRITY_PART,
+                        MAX_CODE_INTEGRITY_BYTES,
+                    )?;
+                    axci_digest = Some(alg.hash_bytes(&ci_bytes));
+                    let mut cursor = std::io::Cursor::new(&ci_bytes);
+                    new_zip.write_streamed_entry(written_name, &mut cursor, compress, alg, false)?
+                } else {
+                    let known_len = src
+                        .metadata()
+                        .with_context(|| {
+                            format!("Failed reading metadata for `{}`", src_path.display())
+                        })?
+                        .len();
+                    new_zip.write_streamed_entry_with_len(
+                        written_name,
+                        &mut src,
+                        Some(known_len),
+                        compress,
+                        alg,
+                        true,
+                    )?
+                };
                 if is_code_integrity {
                     continue;
                 }
@@ -881,16 +957,20 @@ pub fn format_windows_x500_rdn_value(raw: &str) -> String {
     }
 }
 
-/// Formats an X.509 `Name` into the canonical Windows `CertNameToStrW(CERT_X500_NAME_STR)`
-/// string expected by `AppxManifest.xml`'s `Identity/@Publisher` attribute.
-pub fn format_windows_x500_dn(name: &rasn_pkix::Name) -> String {
-    let rasn_pkix::Name::RdnSequence(rdns) = name;
+/// Formats an X.509 certificate Subject `Name` (parsed from raw DER certificate bytes) into
+/// the canonical Windows `CertNameToStrW(CERT_X500_NAME_STR)` string expected by
+/// `AppxManifest.xml`'s `Identity/@Publisher` attribute.
+pub fn format_windows_x500_dn_from_cert_der(cert_der: &[u8]) -> Result<String> {
+    let rdns = extract_x509_name_rdns_from_cert_der(cert_der)?;
+    Ok(format_windows_x500_dn_from_rdns(&rdns))
+}
+
+fn format_windows_x500_dn_from_rdns(rdns: &[Vec<(Vec<u32>, String)>]) -> String {
     let mut parts = Vec::new();
-    for rdn in rdns.iter().rev() {
+    for rdn in rdns {
         let mut rdn_attrs = Vec::new();
-        for atv in rdn.to_vec() {
-            let oid_arcs: &[u32] = atv.r#type.as_ref();
-            let attr_key = match oid_arcs {
+        for (oid_arcs, raw_val) in rdn {
+            let attr_key = match oid_arcs.as_slice() {
                 [2, 5, 4, 3] => "CN".to_string(),
                 [2, 5, 4, 5] => "SERIALNUMBER".to_string(),
                 [2, 5, 4, 10] => "O".to_string(),
@@ -910,8 +990,7 @@ pub fn format_windows_x500_dn(name: &rasn_pkix::Name) -> String {
                         .join(".")
                 ),
             };
-            let raw_val = decode_directory_string(atv.value.as_bytes());
-            let quoted = format_windows_x500_rdn_value(&raw_val);
+            let quoted = format_windows_x500_rdn_value(raw_val);
             rdn_attrs.push(format!("{attr_key}={quoted}"));
         }
         if !rdn_attrs.is_empty() {
@@ -919,23 +998,6 @@ pub fn format_windows_x500_dn(name: &rasn_pkix::Name) -> String {
         }
     }
     parts.join(", ")
-}
-
-fn decode_directory_string(der: &[u8]) -> String {
-    if let Ok(body) = strip_der_tlv_header(der) {
-        if der.first() == Some(&0x1E) && body.len() % 2 == 0 {
-            let u16s: Vec<u16> = body
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_be_bytes(*c))
-                .collect();
-            return String::from_utf16_lossy(&u16s);
-        }
-        String::from_utf8_lossy(body).into_owned()
-    } else {
-        String::from_utf8_lossy(der).into_owned()
-    }
 }
 
 fn write_msix_entry(
@@ -950,7 +1012,7 @@ fn write_msix_entry(
     // Per Microsoft MakeAppx/MSIX rules, 0-byte files have zero <Block> entries in
     // AppxBlockMap.xml and must be stored uncompressed (comp=0) rather than deflated (comp=2).
     if compress && !data.is_empty() {
-        let (deflated, crc32, blocks) = deflate_blocks_sync_flush_with_algorithm(data, algorithm)?;
+        let (deflated, crc32, blocks) = deflate_blocks_full_flush_with_algorithm(data, algorithm)?;
         let lfh_size = archive.write_raw_entry(
             zip_name,
             ZIP_METHOD_DEFLATED,
@@ -1009,14 +1071,6 @@ fn sign_and_finish_writer(
     )?;
     let (_file, sha256_hex, file_size_bytes) = writer.finish_into_file_with_digest()?;
     Ok((sha256_hex, file_size_bytes))
-}
-
-fn synthesize_transparent_png(width: u32, height: u32) -> Result<Vec<u8>> {
-    let img = image::RgbaImage::new(width, height);
-    let mut buf = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-        .context("Failed encoding fallback transparent PNG for MSIX logo")?;
-    Ok(buf)
 }
 
 #[cfg(test)]

@@ -22,24 +22,6 @@ pub struct FileMetadataStamp {
     pub sha256: String,
 }
 
-impl FileMetadataStamp {
-    #[cfg(test)]
-    pub fn from_metadata_and_hash(meta: &std::fs::Metadata, hash: String) -> Self {
-        let size = meta.len();
-        let mtime_nanos = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
-            .unwrap_or(0);
-        Self {
-            size,
-            mtime_nanos,
-            sha256: hash,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackagingStamp {
     pub config_hash: String,
@@ -119,8 +101,6 @@ impl PackagingStamp {
         self.icon.as_ref()
     }
 
-    pub const FILE_NAME: &'static str = ".packaging_stamp.toml";
-
     pub fn file_name_for_format(format: impl std::fmt::Display) -> String {
         format!(".packaging_stamp.{format}.toml")
     }
@@ -156,11 +136,10 @@ impl PackagingStamp {
         std::fs::create_dir_all(parent)?;
         let toml_str = toml::to_string_pretty(self)?;
         let tmp_path = crorust_common::unique_temp_path(parent, "stamp");
+        let mut guard = crorust_common::TempPathGuard::new(tmp_path.clone());
         std::fs::write(&tmp_path, toml_str.as_bytes())?;
-        if let Err(err) = crorust_common::atomic_replace_file(&tmp_path, stamp_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err);
-        }
+        crorust_common::atomic_replace_file(&tmp_path, stamp_path)?;
+        guard.disarm();
         Ok(())
     }
 
@@ -200,135 +179,6 @@ impl PackagingStamp {
         } else {
             IncrementalDecision::FastPathBinaryOnly
         }
-    }
-}
-
-#[cfg(test)]
-/// Inputs for a cacheable packaging step managed by [`PackagingCache`].
-pub struct PackagingRecipe<'a> {
-    /// Path to the persisted `.packaging_stamp*.toml` file.
-    pub stamp_path: &'a Path,
-    /// Serialized configuration bytes included in `PackagingStamp::config_hash`.
-    pub config_bytes: &'a [u8],
-    /// Optional application icon path.
-    pub icon_path: Option<&'a Path>,
-    /// Asset directories or files tracked by the stamp.
-    pub asset_roots: &'a [PathBuf],
-    /// Compiled binary or library paths tracked by the stamp.
-    pub binary_paths: &'a [PathBuf],
-    /// Optional Android DEX hash.
-    pub android_dex_hash: Option<String>,
-    /// Final output artifact or directory whose existence is required for cache reuse.
-    pub output_artifact: &'a Path,
-    /// Optional `(staging_dir, sentinel_file_name)` pair (e.g. `(appdir, ".appdir.complete")`).
-    /// When present, `FastPathBinaryOnly` is downgraded to `FullRebuild` if the sentinel is missing,
-    /// and the sentinel file is written after a successful build.
-    pub staging_sentinel: Option<(&'a Path, &'a str)>,
-}
-
-#[cfg(test)]
-/// Outcome returned by [`PackagingCache::execute_or_reuse`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackagingExecutionResult {
-    pub decision: IncrementalDecision,
-    pub stamp: PackagingStamp,
-    pub reused_cache: bool,
-}
-
-#[cfg(test)]
-/// Centralized incremental packaging cache and atomic artifact promotion manager.
-///
-/// Lock ordering invariant: whenever a code path holds both toolchain locks and
-/// packaging locks, it must always acquire toolchain locks before packaging locks.
-#[derive(Clone, Debug)]
-pub struct PackagingCache {
-    root_dir: PathBuf,
-}
-
-#[cfg(test)]
-impl PackagingCache {
-    pub fn new(root_dir: PathBuf) -> Self {
-        Self { root_dir }
-    }
-
-    pub fn root_dir(&self) -> &Path {
-        &self.root_dir
-    }
-
-    /// Evaluates incremental state for `recipe`, skips `build_fn` on `SkipAll`,
-    /// otherwise runs `build_fn`, atomically promotes `staging_output` (if provided)
-    /// to `recipe.output_artifact`, writes any configured staging sentinel, and saves the stamp.
-    pub fn execute_or_reuse<F>(
-        &self,
-        recipe: &PackagingRecipe<'_>,
-        staging_output: Option<&Path>,
-        build_fn: F,
-    ) -> Result<PackagingExecutionResult>
-    where
-        F: FnOnce(IncrementalDecision, &PackagingStamp) -> Result<()>,
-    {
-        let prev_stamp = PackagingStamp::load(recipe.stamp_path);
-        let current_stamp = PackagingStamp::compute_incremental(
-            recipe.config_bytes,
-            recipe.icon_path,
-            recipe.asset_roots,
-            recipe.binary_paths,
-            recipe.android_dex_hash.clone(),
-            prev_stamp.as_ref(),
-        )?;
-
-        let mut decision = current_stamp.evaluate(prev_stamp.as_ref(), recipe.output_artifact);
-        if decision == IncrementalDecision::FastPathBinaryOnly {
-            if let Some((staging_dir, sentinel_name)) = recipe.staging_sentinel {
-                if !staging_dir.join(sentinel_name).is_file() {
-                    decision = IncrementalDecision::FullRebuild;
-                }
-            }
-        }
-
-        if decision == IncrementalDecision::SkipAll {
-            return Ok(PackagingExecutionResult {
-                decision,
-                stamp: current_stamp,
-                reused_cache: true,
-            });
-        }
-
-        build_fn(decision, &current_stamp)?;
-
-        if let Some(staged) = staging_output {
-            if staged != recipe.output_artifact {
-                crate::download::atomic::atomic_rename_with_backoff(staged, recipe.output_artifact)
-                    .with_context(|| {
-                        format!(
-                            "Failed promoting staged artifact {} -> {}",
-                            staged.display(),
-                            recipe.output_artifact.display()
-                        )
-                    })?;
-            }
-        }
-
-        if let Some((staging_dir, sentinel_name)) = recipe.staging_sentinel {
-            if staging_dir.is_dir() {
-                std::fs::write(staging_dir.join(sentinel_name), b"complete\n").with_context(
-                    || {
-                        format!(
-                            "Failed writing staging sentinel {}",
-                            staging_dir.join(sentinel_name).display()
-                        )
-                    },
-                )?;
-            }
-        }
-
-        current_stamp.save(recipe.stamp_path)?;
-
-        Ok(PackagingExecutionResult {
-            decision,
-            stamp: current_stamp,
-            reused_cache: false,
-        })
     }
 }
 
@@ -618,7 +468,7 @@ mod tests {
     #[test]
     fn test_packaging_stamp_toml_roundtrip() {
         let temp = TempDir::new().unwrap();
-        let stamp_path = temp.path().join(PackagingStamp::FILE_NAME);
+        let stamp_path = temp.path().join(PackagingStamp::file_name_for_format("apk"));
 
         let mut stamp = PackagingStamp {
             config_hash: "test_config_hash_12345".to_string(),
@@ -749,71 +599,5 @@ mod tests {
             stamp1.sha256, stamp2.sha256,
             "editing symlink target in place must invalidate hash_file_entry"
         );
-    }
-
-    #[test]
-    fn test_packaging_cache_execute_or_reuse_promotes_and_respects_sentinel() {
-        let temp = TempDir::new().unwrap();
-        let cache = PackagingCache::new(temp.path().to_path_buf());
-        let stamp_path = temp.path().join(".packaging_stamp.appimage.toml");
-        let bin = temp.path().join("app");
-        let staging_dir = temp.path().join("app.AppDir");
-        let staged_file = temp.path().join("app.AppImage.part");
-        let output_file = temp.path().join("app.AppImage");
-        std::fs::create_dir_all(&staging_dir).unwrap();
-        std::fs::write(&bin, b"binary-v1").unwrap();
-
-        let recipe = PackagingRecipe {
-            stamp_path: &stamp_path,
-            config_bytes: b"cfg-v1",
-            icon_path: None,
-            asset_roots: &[],
-            binary_paths: std::slice::from_ref(&bin),
-            android_dex_hash: None,
-            output_artifact: &output_file,
-            staging_sentinel: Some((&staging_dir, ".appdir.complete")),
-        };
-
-        let mut build_calls = 0usize;
-        let res1 = cache
-            .execute_or_reuse(&recipe, Some(&staged_file), |decision, _| {
-                build_calls += 1;
-                assert_eq!(decision, IncrementalDecision::FullRebuild);
-                std::fs::write(&staged_file, b"appimage-v1")?;
-                Ok(())
-            })
-            .unwrap();
-        assert!(!res1.reused_cache);
-        assert_eq!(build_calls, 1);
-        assert!(output_file.is_file());
-        assert!(!staged_file.exists());
-        assert!(staging_dir.join(".appdir.complete").is_file());
-
-        // Second run with unchanged inputs must reuse cache and skip build_fn.
-        let res2 = cache
-            .execute_or_reuse(&recipe, Some(&staged_file), |_, _| {
-                build_calls += 1;
-                Ok(())
-            })
-            .unwrap();
-        assert!(res2.reused_cache);
-        assert_eq!(res2.decision, IncrementalDecision::SkipAll);
-        assert_eq!(build_calls, 1);
-
-        // Removing the staging sentinel downgrades FastPathBinaryOnly to FullRebuild.
-        std::fs::write(&bin, b"binary-v2").unwrap();
-        std::fs::remove_file(staging_dir.join(".appdir.complete")).unwrap();
-        let res3 = cache
-            .execute_or_reuse(&recipe, Some(&staged_file), |decision, _| {
-                build_calls += 1;
-                assert_eq!(decision, IncrementalDecision::FullRebuild);
-                std::fs::write(&staged_file, b"appimage-v2")?;
-                Ok(())
-            })
-            .unwrap();
-        assert!(!res3.reused_cache);
-        assert_eq!(build_calls, 2);
-        assert_eq!(std::fs::read(&output_file).unwrap(), b"appimage-v2");
-        assert!(staging_dir.join(".appdir.complete").is_file());
     }
 }

@@ -127,9 +127,12 @@ pub fn is_default_debug_cert_der(cert_der: &[u8]) -> bool {
     Sha256::digest(cert_der) == Sha256::digest(debug_cert)
 }
 
-/// Normalizes a SHA-256 hex fingerprint by trimming whitespace and stripping `:` separators.
+/// Uppercases hex digits and strips `:`, `-`, and ASCII whitespace.
 pub fn normalize_hex_fingerprint(fp: &str) -> String {
-    fp.trim().chars().filter(|c| *c != ':').collect()
+    fp.chars()
+        .filter(|c| !matches!(c, ':' | '-') && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
 }
 
 /// Returns `true` if `actual_hex` matches any entry in `allowed` after colon/case normalization.
@@ -164,6 +167,11 @@ pub(crate) fn strip_minimal_der_non_negative_int<'a>(
 /// Explicit policies (`PinnedFingerprints` and `X509TrustStore`) always run BEFORE falling back
 /// to [`is_default_debug_cert_der`], so pinning a debug certificate explicitly yields
 /// `TrustStatus::Trusted`, while an unpinned/untrusted debug certificate reports `TrustStatus::DebugKey`.
+///
+/// # Security Precondition
+/// This function does **not** enforce `require_publisher_match` (such as MSIX
+/// `AppxManifest.xml` `Identity/@Publisher` DN equality). Callers that support publisher binding
+/// must verify the subject DN against the package manifest separately after chain evaluation.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_x509_trust_policy(
     leaf_der: &[u8],
@@ -302,21 +310,43 @@ pub fn verify_x509_chain_with_ekus(
     let leaf_cert = rasn::der::decode::<Certificate>(leaf_der)
         .map_err(|err| anyhow::anyhow!("Failed decoding leaf X.509 certificate: {err}"))?;
 
-    let mut roots: Vec<(Certificate, Vec<u8>)> = Vec::new();
+    struct PrecomputedCert {
+        cert: Certificate,
+        der: Vec<u8>,
+        subject_der: Vec<u8>,
+        sha256: [u8; 32],
+    }
+
+    let mut roots: Vec<PrecomputedCert> = Vec::new();
     for root_bytes in roots_pem {
         for der in parse_pem_or_der_certs(root_bytes)? {
-            let parsed = rasn::der::decode::<Certificate>(&der)
+            let cert = rasn::der::decode::<Certificate>(&der)
                 .map_err(|err| anyhow::anyhow!("Failed decoding root X.509 certificate: {err}"))?;
-            roots.push((parsed, der));
+            let subject_der = rasn::der::encode(&cert.tbs_certificate.subject)
+                .map_err(|err| anyhow::anyhow!("Failed encoding root subject: {err}"))?;
+            let sha256: [u8; 32] = Sha256::digest(&der).into();
+            roots.push(PrecomputedCert {
+                cert,
+                der,
+                subject_der,
+                sha256,
+            });
         }
     }
     anyhow::ensure!(!roots.is_empty(), "No valid root X.509 certificates parsed");
 
-    let mut intermediates: Vec<(Certificate, Vec<u8>)> =
-        Vec::with_capacity(intermediates_der.len());
+    let mut intermediates: Vec<PrecomputedCert> = Vec::with_capacity(intermediates_der.len());
     for der in intermediates_der {
-        if let Ok(parsed) = rasn::der::decode::<Certificate>(der) {
-            intermediates.push((parsed, der.clone()));
+        if let Ok(cert) = rasn::der::decode::<Certificate>(der) {
+            if let Ok(subject_der) = rasn::der::encode(&cert.tbs_certificate.subject) {
+                let sha256: [u8; 32] = Sha256::digest(der).into();
+                intermediates.push(PrecomputedCert {
+                    cert,
+                    der: der.clone(),
+                    subject_der,
+                    sha256,
+                });
+            }
         }
     }
 
@@ -332,11 +362,10 @@ pub fn verify_x509_chain_with_ekus(
     // Build chain: [leaf, intermediate_1, ..., root]
     let mut chain: Vec<(Certificate, Vec<u8>)> = vec![(leaf_cert, leaf_der.to_vec())];
     let mut visited_hashes: HashSet<[u8; 32]> = HashSet::new();
-    visited_hashes.insert(Sha256::digest(leaf_der).into());
+    let leaf_hash: [u8; 32] = Sha256::digest(leaf_der).into();
+    visited_hashes.insert(leaf_hash);
 
-    let leaf_is_root = roots
-        .iter()
-        .any(|(_, r_der)| Sha256::digest(r_der) == Sha256::digest(leaf_der));
+    let leaf_is_root = roots.iter().any(|r| r.sha256 == leaf_hash);
 
     if !leaf_is_root {
         const MAX_CHAIN_DEPTH: usize = 10;
@@ -347,8 +376,8 @@ pub fn verify_x509_chain_with_ekus(
         #[allow(clippy::too_many_arguments)]
         fn dfs_trust_path(
             chain: &mut Vec<(Certificate, Vec<u8>)>,
-            roots: &[(Certificate, Vec<u8>)],
-            intermediates: &[(Certificate, Vec<u8>)],
+            roots: &[PrecomputedCert],
+            intermediates: &[PrecomputedCert],
             visited_hashes: &mut HashSet<[u8; 32]>,
             visits: &mut usize,
             required_eku_oids: Option<&[&[u32]]>,
@@ -367,21 +396,19 @@ pub fn verify_x509_chain_with_ekus(
             let current_issuer_der = rasn::der::encode(&current_cert.tbs_certificate.issuer)
                 .map_err(|err| anyhow::anyhow!("Failed encoding certificate issuer: {err}"))?;
 
-            for (root_cert, root_der) in roots {
-                let root_subj_der = rasn::der::encode(&root_cert.tbs_certificate.subject)
-                    .map_err(|err| anyhow::anyhow!("Failed encoding root subject: {err}"))?;
+            for root in roots {
                 let mut branch_diags = Vec::new();
-                if root_subj_der == current_issuer_der
+                if root.subject_der == current_issuer_der
                     && verify_cert_signature(
                         &current_cert,
                         &current_der,
-                        root_cert,
+                        &root.cert,
                         false,
                         &mut branch_diags,
                     )
                     .is_ok()
                 {
-                    chain.push((root_cert.clone(), root_der.clone()));
+                    chain.push((root.cert.clone(), root.der.clone()));
                     match validate_resolved_chain(
                         chain,
                         false,
@@ -403,28 +430,23 @@ pub fn verify_x509_chain_with_ekus(
                 }
             }
 
-            for (inter_cert, inter_der) in intermediates {
-                let inter_hash: [u8; 32] = Sha256::digest(inter_der).into();
-                if visited_hashes.contains(&inter_hash) {
+            for inter in intermediates {
+                if visited_hashes.contains(&inter.sha256) {
                     continue;
                 }
-                let inter_subj_der = rasn::der::encode(&inter_cert.tbs_certificate.subject)
-                    .map_err(|err| {
-                        anyhow::anyhow!("Failed encoding intermediate subject: {err}")
-                    })?;
                 let mut sig_diags = Vec::new();
-                if inter_subj_der == current_issuer_der
+                if inter.subject_der == current_issuer_der
                     && verify_cert_signature(
                         &current_cert,
                         &current_der,
-                        inter_cert,
+                        &inter.cert,
                         false,
                         &mut sig_diags,
                     )
                     .is_ok()
                 {
-                    visited_hashes.insert(inter_hash);
-                    chain.push((inter_cert.clone(), inter_der.clone()));
+                    visited_hashes.insert(inter.sha256);
+                    chain.push((inter.cert.clone(), inter.der.clone()));
                     if dfs_trust_path(
                         chain,
                         roots,
@@ -441,7 +463,7 @@ pub fn verify_x509_chain_with_ekus(
                         return Ok(true);
                     }
                     chain.pop();
-                    visited_hashes.remove(&inter_hash);
+                    visited_hashes.remove(&inter.sha256);
                 }
             }
 
@@ -555,6 +577,12 @@ fn validate_resolved_chain(
 
         // 4. BasicConstraints
         let bc = parse_basic_constraints(cert)?;
+        if is_leaf && !leaf_is_root && bc.is_some_and(|(ca_flag, _)| ca_flag) {
+            bail!(
+                "End-entity leaf certificate '{}' must not have BasicConstraints cA=true",
+                format_x509_name_rfc4514(&cert.tbs_certificate.subject)
+            );
+        }
         if is_ca {
             let (ca_flag, path_len) = bc.with_context(|| {
                 format!(
@@ -660,7 +688,7 @@ fn parse_pem_or_der_certs(bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
                 .context("Failed parsing PEM root certificates")?
                 .into_iter()
                 .filter(|(tag, _)| tag == "CERTIFICATE")
-                .map(|(_, contents)| contents)
+                .map(|(_, contents)| contents.to_vec())
                 .collect();
             return Ok(certs);
         }
@@ -744,6 +772,12 @@ fn verify_cert_signature(
         bail!("Rejected weak MD5-with-RSA X.509 signature");
     }
 
+    let issuer_spki_alg_oid: &[u32] = issuer
+        .tbs_certificate
+        .subject_public_key_info
+        .algorithm
+        .algorithm
+        .as_ref();
     let issuer_spki_der = rasn::der::encode(&issuer.tbs_certificate.subject_public_key_info)
         .map_err(|err| anyhow::anyhow!("Failed encoding issuer SPKI DER: {err}"))?;
     let issuer_pub_raw = issuer
@@ -756,6 +790,10 @@ fn verify_cert_signature(
         if !allow_legacy_sha1_root_only {
             bail!("Rejected weak SHA-1-with-RSA X.509 signature");
         }
+        anyhow::ensure!(
+            issuer_spki_alg_oid == OID_RSA_ENCRYPTION,
+            "Issuer SPKI algorithm OID {issuer_spki_alg_oid:?} does not match rsaEncryption for SHA-1 RSA signature"
+        );
         diagnostics.push(format!(
             "Legacy SHA-1 signature accepted on X.509 root anchor '{}'",
             format_x509_name_rfc4514(&cert.tbs_certificate.subject)
@@ -773,6 +811,10 @@ fn verify_cert_signature(
         sig_oid,
         OID_ECDSA_WITH_SHA256 | OID_ECDSA_WITH_SHA384 | OID_ECDSA_WITH_SHA512
     ) {
+        anyhow::ensure!(
+            issuer_spki_alg_oid == OID_EC_PUBLIC_KEY,
+            "Issuer SPKI algorithm OID {issuer_spki_alg_oid:?} does not match id-ecPublicKey for ECDSA signature"
+        );
         let issuer_curve_oid = issuer
             .tbs_certificate
             .subject_public_key_info
@@ -1734,5 +1776,175 @@ mod tests {
             ),
             TrustStatus::DebugKey
         );
+    }
+
+    #[test]
+    fn test_rejects_leaf_ca_true_and_handles_self_issued_pathlen_and_spki_mismatch() -> Result<()> {
+        use test_pki::{
+            build_signed_x509_cert, encode_extension, encode_x509_name_cn,
+            generate_p256_pkcs8_and_spki,
+        };
+
+        let (root_key, root_spki) = generate_p256_pkcs8_and_spki()?;
+        let (inter_key, inter_spki) = generate_p256_pkcs8_and_spki()?;
+        let (roll_key, roll_spki) = generate_p256_pkcs8_and_spki()?;
+        let (leaf_key, leaf_spki) = generate_p256_pkcs8_and_spki()?;
+        let (_leaf2_key, leaf2_spki) = generate_p256_pkcs8_and_spki()?;
+
+        let root_name = encode_x509_name_cn("PathLen Root")?;
+        let inter_name = encode_x509_name_cn("PathLen Inter")?;
+        let leaf_name = encode_x509_name_cn("PathLen Leaf")?;
+
+        let ca_no_limit = vec![
+            encode_extension(&[2, 5, 29, 19], true, &[0x30, 0x03, 0x01, 0x01, 0xFF])?,
+            encode_extension(&[2, 5, 29, 15], true, &[0x03, 0x02, 0x01, 0x06])?,
+        ];
+        // pathLenConstraint = 0
+        let ca_pathlen_0 = vec![
+            encode_extension(
+                &[2, 5, 29, 19],
+                true,
+                &[0x30, 0x06, 0x01, 0x01, 0xFF, 0x02, 0x01, 0x00],
+            )?,
+            encode_extension(&[2, 5, 29, 15], true, &[0x03, 0x02, 0x01, 0x06])?,
+        ];
+        let root_der = build_signed_x509_cert(
+            1,
+            &root_name,
+            &root_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &root_spki,
+            &ca_no_limit,
+            &root_key,
+        )?;
+        let root_pem = super::super::encode_pem_block("CERTIFICATE", &root_der).into_bytes();
+        let check_time = UNIX_EPOCH + Duration::from_secs(1_767_225_600); // 2026-01-01
+
+        // 1. Non-root leaf carrying BasicConstraints cA=true must be rejected.
+        let ca_leaf_der = build_signed_x509_cert(
+            2,
+            &root_name,
+            &leaf_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &leaf_spki,
+            &ca_no_limit,
+            &root_key,
+        )?;
+        let err = verify_x509_chain_with_ekus(
+            &ca_leaf_der,
+            &[],
+            std::slice::from_ref(&root_pem),
+            None,
+            Some(check_time),
+            Duration::from_secs(60),
+            false,
+        )
+        .expect_err("non-root leaf with cA=true must be rejected");
+        assert!(err.to_string().contains("cA=true"), "got: {err:#}");
+
+        // 2. Self-issued rollover intermediate does NOT consume pathLenConstraint=0.
+        let inter_der = build_signed_x509_cert(
+            3,
+            &root_name,
+            &inter_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &inter_spki,
+            &ca_pathlen_0,
+            &root_key,
+        )?;
+        let self_issued_inter = build_signed_x509_cert(
+            4,
+            &inter_name,
+            &inter_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &roll_spki,
+            &ca_pathlen_0,
+            &inter_key,
+        )?;
+        let ee_via_rollover = build_signed_x509_cert(
+            5,
+            &inter_name,
+            &leaf_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &leaf2_spki,
+            &[],
+            &roll_key,
+        )?;
+        verify_x509_chain_with_ekus(
+            &ee_via_rollover,
+            &[self_issued_inter, inter_der.clone()],
+            std::slice::from_ref(&root_pem),
+            None,
+            Some(check_time),
+            Duration::from_secs(60),
+            false,
+        )
+        .expect("self-issued rollover intermediate must not consume pathLenConstraint");
+
+        // 3. Regular (non-self-issued) intermediate below pathLenConstraint=0 MUST be rejected.
+        let sub_name = encode_x509_name_cn("PathLen SubInter")?;
+        let sub_inter = build_signed_x509_cert(
+            6,
+            &inter_name,
+            &sub_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &roll_spki,
+            &ca_pathlen_0,
+            &inter_key,
+        )?;
+        let ee_via_sub = build_signed_x509_cert(
+            7,
+            &sub_name,
+            &leaf_name,
+            b"240101000000Z",
+            b"350101000000Z",
+            &leaf2_spki,
+            &[],
+            &roll_key,
+        )?;
+        let err_pl = verify_x509_chain_with_ekus(
+            &ee_via_sub,
+            &[sub_inter, inter_der],
+            &[root_pem],
+            None,
+            Some(check_time),
+            Duration::from_secs(60),
+            false,
+        )
+        .expect_err("non-self-issued intermediate must violate pathLenConstraint=0");
+        assert!(
+            err_pl.to_string().contains("pathLenConstraint"),
+            "got: {err_pl:#}"
+        );
+
+        // 4. Mismatched issuer SPKI OID (RSA signature OID verified against EC key) rejected.
+        let mut cert_parsed = rasn::der::decode::<Certificate>(&ca_leaf_der).unwrap();
+        let fake_rsa_issuer = {
+            let mut c = rasn::der::decode::<Certificate>(&root_der).unwrap();
+            c.tbs_certificate.signature = rasn_pkix::AlgorithmIdentifier {
+                algorithm: rasn::types::ObjectIdentifier::new_unchecked(OID_SHA256_WITH_RSA.into()),
+                parameters: None,
+            };
+            c
+        };
+        cert_parsed.tbs_certificate.signature = fake_rsa_issuer.tbs_certificate.signature.clone();
+        cert_parsed.signature_algorithm = fake_rsa_issuer.tbs_certificate.signature.clone();
+        let mut diags = Vec::new();
+        assert!(verify_cert_signature(
+            &cert_parsed,
+            &ca_leaf_der,
+            &fake_rsa_issuer,
+            false,
+            &mut diags
+        )
+        .is_err());
+        let _ = leaf_key;
+        Ok(())
     }
 }

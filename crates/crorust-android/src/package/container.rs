@@ -266,19 +266,21 @@ fn assemble_apk_canonical(
     )?;
 
     for (idx, dex) in spec.dex_inputs.iter().enumerate() {
+        let default_name = if idx == 0 {
+            "classes.dex".to_string()
+        } else {
+            format!("classes{}.dex", idx + 1)
+        };
         match dex {
-            AndroidPayloadSource::File(path) => apk.bundle_dex(path)?,
+            AndroidPayloadSource::File(path) => {
+                apk.add_file_at(
+                    path,
+                    Path::new(&default_name),
+                    ArchiveEntryOptions::Aligned(ANDROID_DEX_ALIGNMENT as u16),
+                )?;
+            }
             AndroidPayloadSource::Bytes { name, data } => {
-                let dest_name = if name.is_empty() {
-                    if idx == 0 {
-                        "classes.dex".to_string()
-                    } else {
-                        format!("classes{}.dex", idx + 1)
-                    }
-                } else {
-                    validate_single_path_segment(name, "DEX filename")?;
-                    name.clone()
-                };
+                let dest_name = normalize_dex_entry_name(idx, name, &default_name)?;
                 apk.add_raw_file(
                     Path::new(&dest_name),
                     ArchiveEntryOptions::Aligned(ANDROID_DEX_ALIGNMENT as u16),
@@ -367,6 +369,26 @@ fn assemble_apk_canonical(
     apk.finalize_apk_with_options(spec.signing_options)
 }
 
+fn normalize_dex_entry_name(idx: usize, provided: &str, default_name: &str) -> Result<String> {
+    if provided.is_empty() {
+        return Ok(default_name.to_string());
+    }
+    validate_single_path_segment(provided, "DEX filename")?;
+    if idx > 0 {
+        if let Some(num_str) = provided
+            .strip_prefix("classes")
+            .and_then(|s| s.strip_suffix(".dex"))
+        {
+            if let Ok(n) = num_str.parse::<usize>() {
+                if n >= 2 && n == idx + 1 {
+                    return Ok(provided.to_string());
+                }
+            }
+        }
+    }
+    Ok(default_name.to_string())
+}
+
 fn add_aab_assets_recursive(aab: &mut Aab, base_dir: &Path) -> Result<()> {
     for entry in crorust_common::walk_contained_files(base_dir)? {
         aab.add_asset(&entry.canonical_source, &entry.relative_path)?;
@@ -395,14 +417,15 @@ fn assemble_aab_canonical(
     let table = framework_table.unwrap_or(&fallback_catalog);
 
     for (idx, dex) in spec.dex_inputs.iter().enumerate() {
+        let default_name = if idx == 0 {
+            "classes.dex".to_string()
+        } else {
+            format!("classes{}.dex", idx + 1)
+        };
         match dex {
             AndroidPayloadSource::File(path) => aab.add_dex(path, idx)?,
-            AndroidPayloadSource::Bytes { data, .. } => {
-                let dex_name = if idx == 0 {
-                    "classes.dex".to_string()
-                } else {
-                    format!("classes{}.dex", idx + 1)
-                };
+            AndroidPayloadSource::Bytes { name, data } => {
+                let dex_name = normalize_dex_entry_name(idx, name, &default_name)?;
                 aab.add_resource_bytes(Path::new(&format!("dex/{dex_name}")), data.to_vec())?;
             }
         }

@@ -1,7 +1,7 @@
 mod common;
 
 use anyhow::Result;
-use crorust_apple::{create_disk_image, create_ipa, AppleBundleContainer, DarwinPropertyList};
+use crorust_apple::{create_disk_image, create_ipa, AppBundleDirector, DarwinPropertyList};
 use image::{ImageBuffer, Rgba};
 use std::fs::File;
 use zip::ZipArchive;
@@ -19,8 +19,8 @@ fn test_macos_icns_contains_1024_ic10_retina_icon() -> Result<()> {
         bundle_identifier: Some("com.example.retina".to_string()),
         ..Default::default()
     };
-    let mut bundle = AppleBundleContainer::new(dir.path(), plist)?;
-    bundle.attach_application_icon(&icon_path)?;
+    let mut bundle = AppBundleDirector::new(dir.path(), plist)?;
+    bundle.rasterize_and_attach_icon(&icon_path)?;
 
     let icns_path = bundle
         .bundle_appdir()
@@ -220,8 +220,8 @@ fn test_provisioning_profile_adhoc_vs_dev_and_macos_placement() -> Result<()> {
         requires_ios: Some(true),
         ..Default::default()
     };
-    let mut ios_bundle = AppleBundleContainer::new(dir.path(), ios_plist)?;
-    ios_bundle.install_provisioning_profile(&adhoc_cms)?;
+    let mut ios_bundle = AppBundleDirector::new(dir.path(), ios_plist)?;
+    ios_bundle.write_embedded_provisioning_profile(&adhoc_cms)?;
     assert!(
         !ios_bundle.is_development(),
         "Ad-Hoc profile with ProvisionedDevices but get-task-allow=false must NOT be classified as development"
@@ -244,8 +244,8 @@ fn test_provisioning_profile_adhoc_vs_dev_and_macos_placement() -> Result<()> {
         bundle_identifier: Some("com.example.macdev".to_string()),
         ..Default::default()
     };
-    let mut macos_bundle = AppleBundleContainer::new(dir.path(), macos_plist)?;
-    macos_bundle.install_provisioning_profile(&macos_cms)?;
+    let mut macos_bundle = AppBundleDirector::new(dir.path(), macos_plist)?;
+    macos_bundle.write_embedded_provisioning_profile(&macos_cms)?;
     assert!(macos_bundle.is_development());
     assert!(macos_bundle
         .bundle_appdir()
@@ -268,9 +268,9 @@ fn build_signed_test_macos_bundle(dir: &std::path::Path, name: &str) -> Result<s
         min_macos_version: Some("11.0".to_string()),
         ..Default::default()
     };
-    let mut bundle = AppleBundleContainer::new(dir, plist)?;
-    bundle.stage_executable_binary(&exe_path)?;
-    bundle.finalize_bundle(Some(
+    let mut bundle = AppBundleDirector::new(dir, plist)?;
+    bundle.stage_bundle_executable(&exe_path)?;
+    bundle.seal_and_sign(Some(
         crorust_common::IdentityKeypair::debug_identity().clone(),
     ))?;
     Ok(bundle.bundle_appdir().to_path_buf())
@@ -308,14 +308,9 @@ fn test_verify_bundle_rejects_standalone_macho_missing_special_slots() -> Result
     let standalone_exe = app_dir.join("Contents/MacOS/app_bin");
     std::fs::write(&standalone_exe, minimal_macho64_fixture(2))?;
     let signer = crorust_common::IdentityKeypair::debug_identity();
-    let opts = crorust_apple::codesign::macho::MachoSignOptions {
-        identifier: "com.example.sec",
-        signer: Some(signer),
-        hardened_runtime: true,
-        info_plist_bytes: None,
-        code_resources_bytes: None,
-        entitlements: None,
-    };
+    let opts = crorust_apple::codesign::macho::MachoSignOptions::new("com.example.sec")
+        .with_signer(Some(signer))
+        .with_hardened_runtime(true);
     crorust_apple::codesign::macho::sign_macho_file(&standalone_exe, &opts, None)?;
 
     let err = crorust_apple::verify_bundle(
@@ -382,14 +377,9 @@ fn test_dual_signed_slot0_and_slot_0x1000_cms_roundtrip_and_rejects_missing_sign
 
     let signer = crorust_common::IdentityKeypair::debug_identity();
     let macho = minimal_macho64_fixture(2);
-    let opts = MachoSignOptions {
-        identifier: "com.example.dual",
-        signer: Some(signer),
-        hardened_runtime: true,
-        info_plist_bytes: None,
-        code_resources_bytes: None,
-        entitlements: None,
-    };
+    let opts = MachoSignOptions::new("com.example.dual")
+        .with_signer(Some(signer))
+        .with_hardened_runtime(true);
     let (mut signed_macho, _) = sign_macho_bytes(&macho, &opts, None)?;
     let (dataoff, old_sig_len, sha256_cd, req_blob) = {
         let mach = MachFile::parse(&signed_macho)?;

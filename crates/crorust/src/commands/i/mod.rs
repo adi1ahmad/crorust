@@ -123,16 +123,34 @@ pub fn run_system_i_check(args: &IArgs) -> Result<()> {
             dir.join("manifest.toml")
         };
         if m.is_file() {
-            crate::config::ManifestConfig::parse_file(&m).ok()
+            match crate::config::ManifestConfig::parse_file(&m) {
+                Ok(cfg) => Some(cfg),
+                Err(err) => {
+                    tracing::warn!(
+                        path = %m.display(),
+                        error = %err,
+                        "Ignoring malformed manifest.toml during `crorust i`"
+                    );
+                    None
+                }
+            }
         } else {
             let cargo_path = if dir.is_file() {
                 dir.parent().unwrap_or(Path::new(".")).join("Cargo.toml")
             } else {
                 dir.join("Cargo.toml")
             };
-            crate::config::ManifestConfig::parse_cargo_metadata(&cargo_path)
-                .ok()
-                .flatten()
+            match crate::config::ManifestConfig::parse_cargo_metadata(&cargo_path) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %cargo_path.display(),
+                        error = %err,
+                        "Ignoring malformed Cargo.toml metadata during `crorust i`"
+                    );
+                    None
+                }
+            }
         }
     });
 

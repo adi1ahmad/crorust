@@ -51,7 +51,7 @@ flowchart TD
 - **Bounded-Memory Streaming Hasher**: Calculates SHA-256 digests in 128 KiB NVMe cluster-aligned chunks, keeping peak RAM consumption strictly below 128 KiB even when processing multi-gigabyte distribution packages.
 - **Thread-Safe Raster Resizer**: High-throughput bitmap scaling powered by Rayon and `std::sync::OnceLock<DynamicImage>`, avoiding image re-decoding across batch icon generation.
 - **Cross-Platform Process Dispatch**: Resolves Windows batch scripts (`.bat` / `.cmd`) and executes via direct `Command::new`, preserving Rust std's CVE-2024-24576 argument escaping.
-- **Unified Pure-Rust Cryptography (`crypto`)**: Multi-algorithm RSA and ECDSA (P-256/P-384 with SEC1 PEM auto-wrapping) `IdentityKeypair`, canonical RFC 5652 & PKCS#7 v1.5 DER `SET OF`-sorted `cms` engine, BER `.mobileprovision` payload decoder, RFC 3161 TSA client/encoder, X.509/PKCS#10 CSR + RSA-2048 keygen, and ES256/HMAC-SHA256 primitives.
+- **Unified Pure-Rust Cryptography (`crypto`)**: Multi-algorithm RSA and ECDSA (P-256/P-384 with SEC1 PEM auto-wrapping) `IdentityKeypair`, canonical RFC 5652 & PKCS#7 v1.5 DER `SET OF`-sorted `cms` engine, BER `.mobileprovision` payload decoder, RFC 3161 TSA client/encoder, X.509/PKCS#10 CSR builder, and ES256/HMAC-SHA256 primitives.
 - **Zip Slip Defense**: Archive extraction routines enforcing strict canonical path containment and safe symlink resolution.
 
 ---

@@ -893,7 +893,7 @@ pub fn find_sha256_codedirectory(entries: &[(u32, Vec<u8>)]) -> Option<&[u8]> {
         .map(|(_, blob)| blob.as_slice())
 }
 
-/// Validates the `v0.0.3` SHA-256-only `CS_CodeDirectory` deployment floor:
+/// Validates the SHA-256-only `CS_CodeDirectory` deployment floor:
 /// macOS >= 10.15 and iOS >= 11.0.
 pub fn ensure_sha256_deployment_floor(
     min_macos_version: Option<&str>,

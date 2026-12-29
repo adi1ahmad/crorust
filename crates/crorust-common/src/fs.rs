@@ -123,11 +123,31 @@ impl CaseFoldCache {
             Some(entries) => entries,
             None => {
                 // Perform directory I/O outside the mutex so concurrent threads never serialize on disk.
+                let read_dir = match std::fs::read_dir(dir) {
+                    Ok(rd) => rd,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(err) => {
+                        tracing::warn!(
+                            "Failed reading directory `{}` for case-fold lookup: {err}",
+                            dir.display()
+                        );
+                        return None;
+                    }
+                };
                 let mut entries = Vec::new();
-                if let Ok(read_dir) = std::fs::read_dir(dir) {
-                    for entry in read_dir.flatten() {
-                        if let Ok(name) = entry.file_name().into_string() {
-                            entries.push(name);
+                for entry in read_dir {
+                    match entry {
+                        Ok(entry) => {
+                            if let Ok(name) = entry.file_name().into_string() {
+                                entries.push(name);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Failed reading directory entry in `{}` for case-fold lookup: {err}",
+                                dir.display()
+                            );
+                            return None;
                         }
                     }
                 }

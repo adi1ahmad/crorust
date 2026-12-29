@@ -294,18 +294,20 @@ fn decode_oid_der(oid_tlv: &[u8]) -> Result<Vec<u32>> {
 // ── CS_RequirementsSet Binary VM Encoder ──────────────────────────────────────
 
 /// Appends a 4-byte-padded big-endian data operand used by Apple's `CS_Requirements` VM.
-pub fn push_req_data(out: &mut Vec<u8>, data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+pub fn push_req_data(out: &mut Vec<u8>, data: &[u8]) -> Result<()> {
+    let len = u32::try_from(data.len()).context("requirement data exceeds u32")?;
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(data);
     let pad = (4 - (data.len() % 4)) % 4;
     out.extend(std::iter::repeat_n(0u8, pad));
+    Ok(())
 }
 
-fn encode_op_ident(identifier: &str) -> Vec<u8> {
+fn encode_op_ident(identifier: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(&OP_IDENT.to_be_bytes());
-    push_req_data(&mut out, identifier.as_bytes());
-    out
+    push_req_data(&mut out, identifier.as_bytes())?;
+    Ok(out)
 }
 
 fn encode_op_and(lhs: &[u8], rhs: &[u8]) -> Vec<u8> {
@@ -316,14 +318,14 @@ fn encode_op_and(lhs: &[u8], rhs: &[u8]) -> Vec<u8> {
     out
 }
 
-fn encode_op_cert_field_equal(cert_slot: i32, field_name: &str, expected: &str) -> Vec<u8> {
+fn encode_op_cert_field_equal(cert_slot: i32, field_name: &str, expected: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(&OP_CERT_FIELD.to_be_bytes());
     out.extend_from_slice(&cert_slot.to_be_bytes());
-    push_req_data(&mut out, field_name.as_bytes());
+    push_req_data(&mut out, field_name.as_bytes())?;
     out.extend_from_slice(&MATCH_EQUAL.to_be_bytes());
-    push_req_data(&mut out, expected.as_bytes());
-    out
+    push_req_data(&mut out, expected.as_bytes())?;
+    Ok(out)
 }
 
 fn encode_op_cert_generic_exists(cert_slot: i32, oid_arcs: &[u32]) -> Result<Vec<u8>> {
@@ -333,7 +335,7 @@ fn encode_op_cert_generic_exists(cert_slot: i32, oid_arcs: &[u32]) -> Result<Vec
     let mut out = Vec::new();
     out.extend_from_slice(&OP_CERT_GENERIC.to_be_bytes());
     out.extend_from_slice(&cert_slot.to_be_bytes());
-    push_req_data(&mut out, oid_val);
+    push_req_data(&mut out, oid_val)?;
     out.extend_from_slice(&MATCH_EXISTS.to_be_bytes());
     Ok(out)
 }
@@ -388,7 +390,7 @@ pub fn build_designated_requirement(
     };
 
     let cert_info = parse_x509_cert_info(signer.leaf_certificate_der())?;
-    let ident_expr = encode_op_ident(identifier);
+    let ident_expr = encode_op_ident(identifier)?;
     let escaped_id = identifier.replace('\\', "\\\\").replace('"', "\\\"");
 
     if cert_info.is_developer_id_application() {
@@ -400,7 +402,7 @@ pub fn build_designated_requirement(
         let anchor = OP_APPLE_GENERIC_ANCHOR.to_be_bytes();
         let devid_ca = encode_op_cert_generic_exists(1, OID_APPLE_DEV_ID_CA)?;
         let devid_leaf = encode_op_cert_generic_exists(0, OID_APPLE_DEV_ID_APPLICATION)?;
-        let ou_match = encode_op_cert_field_equal(0, "subject.OU", team_id);
+        let ou_match = encode_op_cert_field_equal(0, "subject.OU", team_id)?;
 
         let rhs = encode_op_and(&devid_leaf, &ou_match);
         let rhs = encode_op_and(&devid_ca, &rhs);
@@ -416,7 +418,7 @@ pub fn build_designated_requirement(
     if cert_info.is_apple_wwdr_leaf() {
         if let Some(cn) = cert_info.subject_cn.as_deref().filter(|s| !s.is_empty()) {
             let anchor = OP_APPLE_GENERIC_ANCHOR.to_be_bytes();
-            let cn_match = encode_op_cert_field_equal(0, "subject.CN", cn);
+            let cn_match = encode_op_cert_field_equal(0, "subject.CN", cn)?;
             let wwdr_ca = encode_op_cert_generic_exists(1, OID_APPLE_WWDR_CA)?;
 
             let rhs = encode_op_and(&cn_match, &wwdr_ca);
@@ -433,7 +435,7 @@ pub fn build_designated_requirement(
 
     // Generic / self-signed certificate (e.g. local development / test identity).
     if let Some(cn) = cert_info.subject_cn.as_deref().filter(|s| !s.is_empty()) {
-        let cn_match = encode_op_cert_field_equal(0, "subject.CN", cn);
+        let cn_match = encode_op_cert_field_equal(0, "subject.CN", cn)?;
         let expr = encode_op_and(&ident_expr, &cn_match);
         let escaped_cn = cn.replace('\\', "\\\\").replace('"', "\\\"");
         let human = format!(
@@ -454,14 +456,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_cs_requirements_vm_4byte_padding() {
+    fn test_cs_requirements_vm_4byte_padding() -> Result<()> {
         let mut buf = Vec::new();
-        push_req_data(&mut buf, b"abc");
+        push_req_data(&mut buf, b"abc")?;
         assert_eq!(buf, vec![0, 0, 0, 3, b'a', b'b', b'c', 0]);
 
         let mut buf4 = Vec::new();
-        push_req_data(&mut buf4, b"abcd");
+        push_req_data(&mut buf4, b"abcd")?;
         assert_eq!(buf4, vec![0, 0, 0, 4, b'a', b'b', b'c', b'd']);
+        Ok(())
     }
 
     #[test]

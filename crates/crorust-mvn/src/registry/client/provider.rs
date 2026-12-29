@@ -2,31 +2,50 @@ use super::{is_not_found_error, Download, RepositoryClient};
 use crate::model::coordinate::{MavenCoordinates, RemoteArtifactRef, SemverVersion};
 use crate::model::dependency::{DependencyExclusion, DependencyRequirement, DependencyScopeKind};
 use anyhow::Result;
-use pubgrub::range::Range;
-use pubgrub::solver::{Dependencies, DependencyProvider};
-use std::borrow::Borrow;
+use pubgrub::{
+    Dependencies, DependencyConstraints, DependencyProvider, PackageResolutionStatistics, Ranges,
+};
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::error::Error;
+use std::ops::Bound;
 use std::str::FromStr;
 
-fn parse_gradle_reject_range(raw: &str) -> Result<Range<SemverVersion>> {
+fn parse_gradle_reject_range(raw: &str) -> Result<Ranges<SemverVersion>> {
     let trimmed = raw.trim();
     if trimmed == "+" {
-        return Ok(Range::any());
+        return Ok(Ranges::full());
     }
     if trimmed.starts_with('[') || trimmed.starts_with('(') || trimmed.starts_with(']') {
-        return crate::interval::parse_version_constraint(trimmed);
+        return Ok(crate::interval::parse_version_constraint(trimmed)?.0);
     }
     let v = SemverVersion::from_str(trimmed)?;
-    Ok(Range::exact(v))
+    Ok(Ranges::singleton(v))
+}
+
+#[derive(Debug)]
+pub(super) struct SolverError(anyhow::Error);
+
+impl std::fmt::Display for SolverError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl Error for SolverError {}
+
+impl From<anyhow::Error> for SolverError {
+    fn from(err: anyhow::Error) -> Self {
+        Self(err)
+    }
 }
 
 /// Inserts `(pkg, range)` into `deps`, intersecting with any existing range for `pkg` instead of
 /// silently overwriting earlier constraints when duplicate coordinates appear in a POM or manifest.
 pub(super) fn insert_or_intersect_dep<P: Eq + std::hash::Hash>(
-    deps: &mut pubgrub::solver::DependencyConstraints<P, SemverVersion>,
+    deps: &mut HashMap<P, Ranges<SemverVersion>>,
     pkg: P,
-    range: Range<SemverVersion>,
+    range: Ranges<SemverVersion>,
 ) {
     if let Some(existing) = deps.get_mut(&pkg) {
         *existing = existing.intersection(&range);
@@ -92,7 +111,7 @@ impl<D: Download> RepositoryClient<D> {
         &self,
         root_coord: &MavenCoordinates,
         root_ver: &SemverVersion,
-        solution: &pubgrub::type_aliases::SelectedDependencies<MavenCoordinates, SemverVersion>,
+        solution: &HashMap<MavenCoordinates, SemverVersion>,
     ) -> Result<HashMap<MavenCoordinates, (DependencyScopeKind, BTreeSet<Option<String>>)>> {
         let outgoing =
             |coord: &MavenCoordinates, ver: &SemverVersion| -> Result<Vec<DependencyRequirement>> {
@@ -110,8 +129,8 @@ impl<D: Download> RepositoryClient<D> {
         let mut requested_classifiers: HashMap<MavenCoordinates, BTreeSet<Option<String>>> =
             HashMap::new();
         if !self
-            .pinned_dependencies
-            .contains_key(&(root_coord.clone(), root_ver.clone()))
+            .pinned_keys
+            .contains(&(root_coord.clone(), root_ver.clone()))
         {
             runtime_reachable.insert(root_coord.clone());
             requested_classifiers
@@ -218,11 +237,11 @@ impl<D: Download> RepositoryClient<D> {
     pub(super) fn versions(
         &self,
         package: &MavenCoordinates,
-        constraint_range: &Range<SemverVersion>,
+        constraint_range: &Ranges<SemverVersion>,
     ) -> Result<Vec<SemverVersion>> {
         let mut pinned_versions: Vec<SemverVersion> = self
-            .pinned_dependencies
-            .keys()
+            .pinned_keys
+            .iter()
             .filter(|(coord, ver)| coord == package && constraint_range.contains(ver))
             .map(|(_, ver)| ver.clone())
             .collect();
@@ -259,8 +278,8 @@ impl<D: Download> RepositoryClient<D> {
                     return Err(err);
                 }
                 tracing::debug!("Metadata not found for {}: {err}", package);
-                match constraint_range.lowest_version() {
-                    Some(v) if !v.is_lowest() && !v.is_bumped() => Ok(vec![v.clone()]),
+                match constraint_range.bounding_range() {
+                    Some((Bound::Included(v), _)) => Ok(vec![v.clone()]),
                     _ => Err(err),
                 }
             }
@@ -268,99 +287,59 @@ impl<D: Download> RepositoryClient<D> {
     }
 }
 
-impl<D: Download> DependencyProvider<SolverPackage, SemverVersion>
-    for ExclusionAwareProvider<'_, D>
-{
-    fn choose_package_version<T: Borrow<SolverPackage>, U: Borrow<Range<SemverVersion>>>(
+impl<D: Download> DependencyProvider for ExclusionAwareProvider<'_, D> {
+    type P = SolverPackage;
+    type V = SemverVersion;
+    type VS = Ranges<SemverVersion>;
+    type Priority = Reverse<usize>;
+    type M = String;
+    type Err = SolverError;
+
+    fn prioritize(
         &self,
-        potential_packages: impl Iterator<Item = (T, U)>,
-    ) -> Result<(T, Option<SemverVersion>), Box<dyn Error>> {
-        let collected: Vec<(T, U)> = potential_packages.collect();
-
-        // Concurrently prefetch missing metadata descriptors for non-virtual candidates.
-        let mut seen_prefetch: HashSet<&MavenCoordinates> = HashSet::new();
-        let missing_candidates: Vec<&MavenCoordinates> = collected
-            .iter()
-            .filter_map(|(pkg, _)| match pkg.borrow() {
-                SolverPackage::VersionLock(_) => None,
-                other => Some(other.coord()),
-            })
-            .filter(|coord| {
-                seen_prefetch.insert(*coord)
-                    && !self
-                        .client
-                        .pinned_dependencies
-                        .keys()
-                        .any(|(c, _)| c == *coord)
-                    && self
-                        .client
-                        .safe_cache_path(&coord.file_name())
-                        .map(|p| !p.exists())
-                        .unwrap_or(false)
-            })
-            .collect();
-
-        if missing_candidates.len() > 1 {
-            use rayon::prelude::*;
-            missing_candidates.par_iter().for_each(|pkg| {
-                if let Err(err) = self.client.metadata(pkg) {
-                    tracing::debug!(
-                        package = %pkg,
-                        error = %err,
-                        "Maven metadata prefetch failed (will retry if required)"
-                    );
-                }
-            });
+        package: &Self::P,
+        range: &Self::VS,
+        _package_conflicts_counts: &PackageResolutionStatistics,
+    ) -> Self::Priority {
+        if matches!(package, SolverPackage::VersionLock(_)) {
+            return Reverse(0);
         }
-
-        let mut best_selection: Option<(_, Vec<_>)> = None;
-        for (pkg, range) in collected {
-            let available = match pkg.borrow() {
-                SolverPackage::VersionLock(coord) => {
-                    let r = range.borrow();
-                    if let Some(v) = r.lowest_version() {
-                        if !v.is_lowest() && !v.is_bumped() && r.contains(&v) {
-                            vec![v]
-                        } else {
-                            self.client.versions(coord, r)?
-                        }
-                    } else {
-                        Vec::new()
-                    }
-                }
-                other => self.client.versions(other.coord(), range.borrow())?,
-            };
-            if let Some((_, ref prior)) = best_selection {
-                if prior.len() < available.len() {
-                    continue;
-                }
-            }
-            let can_short_circuit = available.len() < 2;
-            best_selection = Some((pkg, available));
-            if can_short_circuit {
-                break;
-            }
+        let coord = package.coord();
+        match self.client.versions(coord, range) {
+            Ok(candidates) => Reverse(candidates.len()),
+            // Surface fetch errors immediately in `choose_version` rather than hiding them.
+            Err(_) => Reverse(1),
         }
+    }
 
-        let (chosen_pkg, version_list) = best_selection
-            .ok_or_else(|| anyhow::anyhow!("No packages provided in candidate iteration"))?;
-        let primary_version = version_list.into_iter().next();
-        Ok((chosen_pkg, primary_version))
+    fn choose_version(
+        &self,
+        package: &Self::P,
+        range: &Self::VS,
+    ) -> Result<Option<Self::V>, Self::Err> {
+        let available = match package {
+            SolverPackage::VersionLock(coord) => match range.bounding_range() {
+                Some((Bound::Included(v), _)) if range.contains(v) => vec![v.clone()],
+                Some(_) => self.client.versions(coord, range)?,
+                None => Vec::new(),
+            },
+            other => self.client.versions(other.coord(), range)?,
+        };
+        Ok(available.into_iter().next())
     }
 
     fn get_dependencies(
         &self,
-        package: &SolverPackage,
-        version: &SemverVersion,
-    ) -> Result<Dependencies<SolverPackage, SemverVersion>, Box<dyn Error>> {
+        package: &Self::P,
+        version: &Self::V,
+    ) -> Result<Dependencies<Self::P, Self::VS, Self::M>, Self::Err> {
         if matches!(package, SolverPackage::VersionLock(_)) {
-            return Ok(Dependencies::Known(Default::default()));
+            return Ok(Dependencies::Available(Default::default()));
         }
 
         let coord = package.coord();
         let inherited_exclusions = package.active_exclusions();
-        let mut deps: pubgrub::solver::DependencyConstraints<SolverPackage, SemverVersion> =
-            Default::default();
+        let mut deps: HashMap<SolverPackage, Ranges<SemverVersion>> = Default::default();
 
         // Bind every exclusion view of `coord` to a single unified version via `VersionLock`.
         let is_pinned = self
@@ -370,7 +349,7 @@ impl<D: Download> DependencyProvider<SolverPackage, SemverVersion>
         if !is_pinned {
             deps.insert(
                 SolverPackage::VersionLock(coord.clone()),
-                Range::exact(version.clone()),
+                Ranges::singleton(version.clone()),
             );
         }
 
@@ -393,7 +372,7 @@ impl<D: Download> DependencyProvider<SolverPackage, SemverVersion>
                     let msg = format!("POM descriptor not found for {coord} {version}: {err}");
                     tracing::warn!("{msg}");
                     self.client.push_warning("MVN_POM_NOT_FOUND", msg, None);
-                    return Ok(Dependencies::Known(deps));
+                    return Ok(Dependencies::Available(deps.into_iter().collect()));
                 }
             }
         };
@@ -431,7 +410,7 @@ impl<D: Download> DependencyProvider<SolverPackage, SemverVersion>
             }
 
             let mut range = match dep.range() {
-                Ok(r) => r,
+                Ok(r) => r.0,
                 Err(err) => {
                     let msg = format!(
                         "Skipping dependency {:?} with invalid range: {err}",
@@ -446,7 +425,7 @@ impl<D: Download> DependencyProvider<SolverPackage, SemverVersion>
             for rej in &dep.rejects {
                 match parse_gradle_reject_range(rej) {
                     Ok(rejected) => {
-                        range = range.intersection(&rejected.negate());
+                        range = range.intersection(&rejected.complement());
                     }
                     Err(err) => {
                         let msg = format!(
@@ -470,6 +449,9 @@ impl<D: Download> DependencyProvider<SolverPackage, SemverVersion>
             insert_or_intersect_dep(&mut deps, child_pkg, range);
         }
 
-        Ok(Dependencies::Known(deps))
+        Ok(Dependencies::Available(
+            deps.into_iter()
+                .collect::<DependencyConstraints<SolverPackage, Ranges<SemverVersion>>>(),
+        ))
     }
 }

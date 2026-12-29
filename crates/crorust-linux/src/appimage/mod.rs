@@ -237,7 +237,7 @@ impl DesktopEntrySpec {
     pub fn for_app(name: &str) -> Self {
         Self {
             application_name: name.to_string(),
-            binary_entrypoint: format!("{} %u", escape_desktop_exec_token(name)),
+            binary_entrypoint: name.to_string(),
             icon_name: name.to_string(),
             spec_version: "1.0".to_string(),
             categories: "Utility;".to_string(),
@@ -252,13 +252,13 @@ impl DesktopEntrySpec {
              Type=Application\n\
              Terminal={term}\n\
              Name={name}\n\
-             Exec={exec}\n\
+             Exec={exec} %u\n\
              Icon={icon}\n\
              Categories={cat}\n",
             ver = escape_desktop_string(&self.spec_version),
             term = self.terminal,
             name = escape_desktop_string(&self.application_name),
-            exec = escape_desktop_string(&self.binary_entrypoint),
+            exec = escape_desktop_exec_token(&self.binary_entrypoint),
             icon = escape_desktop_string(&self.icon_name),
             cat = escape_desktop_string(&self.categories),
         )
@@ -266,7 +266,6 @@ impl DesktopEntrySpec {
 }
 
 pub struct AppImageContainerBuilder {
-    build_root: PathBuf,
     bundle_directory: PathBuf,
     final_appdir: PathBuf,
     is_staged: bool,
@@ -394,7 +393,6 @@ impl AppImageContainerBuilder {
             )
         })?;
         Ok(Self {
-            build_root: build_root.to_path_buf(),
             bundle_directory: staging_dir,
             final_appdir,
             is_staged: true,
@@ -410,7 +408,6 @@ impl AppImageContainerBuilder {
             format!("Failed creating or opening AppDir at {}", appdir.display())
         })?;
         Ok(Self {
-            build_root: build_root.to_path_buf(),
             bundle_directory: appdir.clone(),
             final_appdir: appdir,
             is_staged: false,
@@ -423,72 +420,70 @@ impl AppImageContainerBuilder {
     /// per-path mutex so concurrent builders never observe or overwrite a half-populated AppDir.
     /// Cross-process callers should also wrap this in `crorust_common::with_file_lock`.
     pub fn commit_staged(&mut self) -> Result<()> {
+        let dest = self.final_appdir.clone();
+        self.commit_staged_to(&dest)
+    }
+
+    pub(crate) fn commit_staged_to(&mut self, destination: &Path) -> Result<()> {
         if !self.is_staged {
             return Ok(());
         }
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex, OnceLock, Weak};
-
-        static APPDIR_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
-        let canon_parent = self
-            .final_appdir
+        let parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .and_then(|p| dunce::canonicalize(p).ok())
-            .unwrap_or_else(|| self.build_root.clone());
-        let lock_key = match self.final_appdir.file_name() {
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Failed creating parent directory for AppDir `{}`",
+                destination.display()
+            )
+        })?;
+        let canon_parent = dunce::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let lock_key = match destination.file_name() {
             Some(name) => canon_parent.join(name),
-            None => self.final_appdir.clone(),
+            None => destination.to_path_buf(),
         };
-        let lock_map = APPDIR_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-        let per_path_lock = {
-            let mut map = lock_map.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, weak| weak.strong_count() > 0);
-            if let Some(existing) = map.get(&lock_key).and_then(Weak::upgrade) {
-                existing
-            } else {
-                let fresh = Arc::new(Mutex::new(()));
-                map.insert(lock_key, Arc::downgrade(&fresh));
-                fresh
-            }
-        };
+        let per_path_lock = crorust_common::lock::in_process_lock_for(&lock_key);
         let _guard = per_path_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let staged_dir = &self.bundle_directory;
-        let final_appdir = &self.final_appdir;
-        let build_root = &self.build_root;
 
-        if std::fs::symlink_metadata(final_appdir).is_ok() {
-            let backup = crorust_common::unique_temp_path(build_root, ".appdir-old");
-            std::fs::rename(final_appdir, &backup).with_context(|| {
+        if let Ok(meta) = std::fs::symlink_metadata(destination) {
+            let backup = crorust_common::unique_temp_path(parent, ".appdir-old");
+            std::fs::rename(destination, &backup).with_context(|| {
                 format!(
                     "Failed moving existing AppDir `{}` to backup `{}`",
-                    final_appdir.display(),
+                    destination.display(),
                     backup.display()
                 )
             })?;
-            if let Err(err) = std::fs::rename(staged_dir, final_appdir) {
-                let _ = std::fs::rename(&backup, final_appdir);
+            if let Err(err) = std::fs::rename(staged_dir, destination) {
+                let _ = std::fs::rename(&backup, destination);
                 return Err(err).with_context(|| {
                     format!(
                         "Failed renaming staged AppDir `{}` into `{}`",
                         staged_dir.display(),
-                        final_appdir.display()
+                        destination.display()
                     )
                 });
             }
-            let _ = std::fs::remove_dir_all(&backup);
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let _ = std::fs::remove_dir_all(&backup);
+            } else {
+                let _ = std::fs::remove_file(&backup);
+            }
         } else {
-            std::fs::rename(staged_dir, final_appdir).with_context(|| {
+            std::fs::rename(staged_dir, destination).with_context(|| {
                 format!(
                     "Failed renaming staged AppDir `{}` into `{}`",
                     staged_dir.display(),
-                    final_appdir.display()
+                    destination.display()
                 )
             })?;
         }
 
-        self.bundle_directory = self.final_appdir.clone();
+        self.bundle_directory = destination.to_path_buf();
+        self.final_appdir = destination.to_path_buf();
         self.is_staged = false;
         Ok(())
     }
@@ -724,14 +719,25 @@ impl AppImageContainerBuilder {
         compression: SquashfsCompression,
         preserve_squashfs: bool,
     ) -> Result<()> {
-        let staging_parent = self
-            .bundle_directory
+        let canon_bundle_dir = dunce::canonicalize(&self.bundle_directory).with_context(|| {
+            format!(
+                "Failed canonicalizing AppDir `{}` for mksquashfs",
+                self.bundle_directory.display()
+            )
+        })?;
+        let raw_staging_parent = canon_bundle_dir
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .context("AppDir has no valid parent folder")?;
+        let staging_parent = dunce::canonicalize(raw_staging_parent).with_context(|| {
+            format!(
+                "Failed canonicalizing mksquashfs staging parent `{}`",
+                raw_staging_parent.display()
+            )
+        })?;
 
         let intermediate_squashfs =
-            crorust_common::unique_temp_path(staging_parent, ".appimage-squashfs");
+            crorust_common::unique_temp_path(&staging_parent, ".appimage-squashfs");
         let mut cleanup_guard = crorust_common::TempPathGuard::new(intermediate_squashfs);
 
         if preserve_squashfs {
@@ -757,7 +763,7 @@ impl AppImageContainerBuilder {
         // `SquashfsBackend::PureRust`'s `mtime: 0`.
         let execution = crorust_common::create_platform_command(&mksquashfs_exe)
             .env_remove("SOURCE_DATE_EPOCH")
-            .arg(&self.bundle_directory)
+            .arg(&canon_bundle_dir)
             .arg(cleanup_guard.path())
             .arg("-comp")
             .arg(comp_flag)
@@ -1120,8 +1126,14 @@ mod tests {
             "Name newline must be escaped as a literal \\n: {rendered}"
         );
         assert!(
-            rendered.contains("Exec=\"My App\\\\nExec=evil\" %u"),
-            "Exec newline must be escaped and the token quoted: {rendered}"
+            rendered.contains("Exec=\"My App\\nExec=evil\" %u"),
+            "Exec newline must be escaped once and the token quoted: {rendered}"
+        );
+
+        let quoted = DesktopEntrySpec::for_app("foo\"bar").serialize_to_string();
+        assert!(
+            quoted.contains("Exec=\"foo\\\"bar\" %u"),
+            "Exec double-quote must be escaped once without double-escaping: {quoted}"
         );
     }
 

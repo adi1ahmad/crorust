@@ -642,6 +642,12 @@ PY
     run_step "T1" "Verify workspace publish metadata (cargo publish --dry-run)" \
         bash -c "set -euo pipefail; rm -rf '${WORKSPACE_ROOT}/.cache/target/publish-verify'; CARGO_TARGET_DIR='${WORKSPACE_ROOT}/.cache/target/publish-verify' cargo publish --workspace --dry-run --locked --allow-dirty"
 
+    run_step "T1" "Clippy --workspace --all-targets (default features)" \
+        cargo clippy --workspace --all-targets --locked -- -D warnings
+
+    run_step "T1" "crorust-common feature-subset tests" \
+        bash -c 'set -euo pipefail; cargo test -p crorust-common --no-default-features --features tar,lock --locked; cargo test -p crorust-common --no-default-features --features archive,crypto,elf --locked; cargo test -p crorust-common --no-default-features --features serde --locked'
+
     run_step "T1" "Clippy --no-default-features (crorust, crorust-common, crorust-windows)" \
         cargo clippy -p crorust -p crorust-common -p crorust-windows --no-default-features --locked -- -D warnings
 
@@ -687,11 +693,11 @@ PY
         return 1
     fi
 
-    if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q "^1\.90"; then
-        run_step "T1" "MSRV 1.90 workspace check" \
-            cargo +1.90 check --workspace --all-targets --all-features --locked
+    if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q "^1\.92"; then
+        run_step "T1" "MSRV 1.92 workspace check" \
+            cargo +1.92 check --workspace --all-targets --all-features --locked
     else
-        log_warn "Rust 1.90 toolchain not installed; skipping MSRV 1.90 check (run 'rustup toolchain install 1.90')."
+        log_warn "Rust 1.92 toolchain not installed; skipping MSRV 1.92 check (run 'rustup toolchain install 1.92')."
     fi
 
     if command -v nix >/dev/null 2>&1; then

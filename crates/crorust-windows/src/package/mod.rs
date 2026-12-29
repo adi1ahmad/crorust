@@ -6,7 +6,7 @@ pub(crate) mod msix_zip;
 pub mod opc;
 
 pub use block_map::{
-    deflate_blocks_sync_flush, deflate_blocks_sync_flush_with_algorithm, BlockRecord,
+    deflate_blocks_full_flush, deflate_blocks_full_flush_with_algorithm, BlockRecord,
     MsixBlockMapBuilder, MsixBlockMapDescriptor, MsixDigestAlgorithm, BLOCK_SIZE,
     SHA256_HASH_METHOD, SHA384_HASH_METHOD,
 };
@@ -17,7 +17,7 @@ pub use manifest::{
     PackageIdentityDescriptor, TargetPlatformFamilyConstraint, WindowsPackageManifestDocument,
 };
 pub use msix_container::{
-    format_windows_x500_dn, format_windows_x500_rdn_value, WindowsPackageContainer, DEBUG_PEM,
+    format_windows_x500_dn_from_cert_der, format_windows_x500_rdn_value, WindowsPackageContainer,
     EMBEDDED_DEBUG_CERTIFICATE_PEM,
 };
 pub use msix_packager::{

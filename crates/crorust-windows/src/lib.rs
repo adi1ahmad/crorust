@@ -62,20 +62,20 @@ pub use crorust_common::DEFAULT_DEBUG_PEM as EMBEDDED_DEBUG_CERTIFICATE_PEM;
 pub use mrm::{AssetVariantRecord, MrmPriPackage, MrmPriPackageBuilder};
 pub use package::{
     assemble_windows_package, assemble_windows_package_unified,
-    assemble_windows_package_with_options, extract_appx_manifest_publisher, format_windows_x500_dn,
-    format_windows_x500_rdn_value, repackage_windows_binaries, BlockRecord,
-    ManifestApplicationCollection, ManifestApplicationEntry, ManifestCapability,
-    ManifestDependencyCollection, ManifestResourceCollection, ManifestResourceLanguage,
-    ManifestVisualElements, MsixBlockMapBuilder, MsixBlockMapDescriptor, MsixDigestAlgorithm,
-    OpcContentTypesBuilder, OpcContentTypesManifest, PackageDisplayProperties,
-    PackageIdentityDescriptor, PackageOutputDescriptor, TargetPlatformFamilyConstraint,
-    UnifiedWindowsPackageSpec, WindowsPackageContainer, WindowsPackageManifestDocument,
-    WindowsPackageOptions, WindowsPackageSpec, WindowsPayloadEntry, WindowsRepackageSpec,
-    BLOCK_SIZE, DEBUG_PEM, SHA256_HASH_METHOD, SHA384_HASH_METHOD,
+    assemble_windows_package_with_options, extract_appx_manifest_publisher,
+    format_windows_x500_dn_from_cert_der, format_windows_x500_rdn_value,
+    repackage_windows_binaries, BlockRecord, ManifestApplicationCollection,
+    ManifestApplicationEntry, ManifestCapability, ManifestDependencyCollection,
+    ManifestResourceCollection, ManifestResourceLanguage, ManifestVisualElements,
+    MsixBlockMapBuilder, MsixBlockMapDescriptor, MsixDigestAlgorithm, OpcContentTypesBuilder,
+    OpcContentTypesManifest, PackageDisplayProperties, PackageIdentityDescriptor,
+    PackageOutputDescriptor, TargetPlatformFamilyConstraint, UnifiedWindowsPackageSpec,
+    WindowsPackageContainer, WindowsPackageManifestDocument, WindowsPackageOptions,
+    WindowsPackageSpec, WindowsPayloadEntry, WindowsRepackageSpec, BLOCK_SIZE, SHA256_HASH_METHOD,
+    SHA384_HASH_METHOD,
 };
 pub use security::{
     compute_authenticode_envelope, compute_authenticode_envelope_with_tsa,
-    parse_authenticode_signature, read_p7x_from_archive, verify_msix_authenticity,
-    verify_msix_authenticity_reader, verify_msix_integrity, verify_msix_integrity_reader,
-    AuthenticodeDigests,
+    parse_authenticode_signature, verify_msix_authenticity, verify_msix_authenticity_reader,
+    verify_msix_integrity, verify_msix_integrity_reader, AuthenticodeDigests,
 };

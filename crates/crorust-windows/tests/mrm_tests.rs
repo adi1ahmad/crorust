@@ -759,3 +759,15 @@ fn test_mrm_pri_parse_budget_charges_hschemaex() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn test_mrm_add_asset_scale_variants_handles_non_ascii_scope() {
+    let mut builder = MrmPriPackageBuilder::new("Contoso.Utf8");
+    // Multi-byte UTF-8 character straddling byte index 6 must never panic.
+    builder.add_asset_scale_variants("café/α", "logo.png", &[(100, "logo.png".into())]);
+    // ASCII prefix stripping stays case-insensitive.
+    builder.add_asset_scale_variants("fIlEs/Sub", "icon.png", &[(200, "icon.png".into())]);
+    let pri = builder.finish().expect("finish pri");
+    assert!(pri.resources.contains_key("Files/café/α/logo.png"));
+    assert!(pri.resources.contains_key("Files/Sub/icon.png"));
+}

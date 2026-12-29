@@ -24,7 +24,7 @@ fn test_streaming_apk_v2_signing_and_verification() -> Result<()> {
             ArchiveEntryOptions::Aligned(4096),
             &large_payload,
         )?;
-        zip.finish()?;
+        zip.finalize_archive()?;
     }
 
     let signer = IdentityKeypair::new(PEM)?;
@@ -45,7 +45,7 @@ fn test_streaming_apk_digest_multi_chunk_boundaries() -> Result<()> {
     let mut buffer = Cursor::new(vec![0x7au8; 18 * 1024 * 1024]);
     let sb_start = 14 * 1024 * 1024;
     let cd_start = 16 * 1024 * 1024;
-    let eocd_start = 17 * 1024 * 1024;
+    let eocd_start = 18 * 1024 * 1024 - 22;
 
     let root_digest = crorust_android::package::authenticity::compute_apk_digest_parallel(
         &mut buffer,
@@ -70,7 +70,7 @@ fn test_sign_apk_overwrites_existing_file() -> Result<()> {
             ArchiveEntryOptions::Compressed,
             b"<manifest></manifest>",
         )?;
-        zip.finish()?;
+        zip.finalize_archive()?;
     }
 
     let signer1 = IdentityKeypair::new(PEM)?;

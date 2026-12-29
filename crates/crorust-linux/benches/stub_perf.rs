@@ -1,9 +1,10 @@
 use backhand::{FilesystemReader, InnerNode};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use crorust_linux::{
     AppImageContainerBuilder, AppImageOptions, SquashfsBackend, SquashfsCompression, RUNTIME_X86_64,
 };
 use std::fs::File;
+use std::hint::black_box;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
 use std::str::FromStr;

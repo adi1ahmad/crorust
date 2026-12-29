@@ -209,10 +209,16 @@ pub(super) fn ensure_rustup_targets(triples: &[&str]) -> Result<Vec<String>> {
         return Ok(vec![]);
     }
 
-    let output = Command::new("rustup")
+    let output = crorust_common::create_platform_command("rustup")
         .args(["target", "list", "--installed"])
         .output()
         .context("Failed to run `rustup target list --installed`")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "`rustup target list --installed` failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
 
     let installed: HashSet<String> = String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -223,7 +229,7 @@ pub(super) fn ensure_rustup_targets(triples: &[&str]) -> Result<Vec<String>> {
     for &triple in triples {
         if !installed.contains(triple) {
             eprintln!("  [i --fix] Installing missing Rust target `{triple}`...");
-            let status = Command::new("rustup")
+            let status = crorust_common::create_platform_command("rustup")
                 .args(["target", "add", triple])
                 .stdout(std::process::Stdio::from(std::io::stderr()))
                 .status()
@@ -247,10 +253,16 @@ pub(super) fn ensure_rustup_components(components: &[&str]) -> Result<Vec<String
         return Ok(vec![]);
     }
 
-    let output = Command::new("rustup")
+    let output = crorust_common::create_platform_command("rustup")
         .args(["component", "list", "--installed"])
         .output()
         .context("Failed to run `rustup component list --installed`")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "`rustup component list --installed` failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
 
     let installed: HashSet<String> = String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -261,7 +273,7 @@ pub(super) fn ensure_rustup_components(components: &[&str]) -> Result<Vec<String
     for &comp in components {
         if !installed.iter().any(|c| c.starts_with(comp)) {
             eprintln!("  [i --fix] Installing missing Rustup component `{comp}`...");
-            let status = Command::new("rustup")
+            let status = crorust_common::create_platform_command("rustup")
                 .args(["component", "add", comp])
                 .stdout(std::process::Stdio::from(std::io::stderr()))
                 .status()
@@ -424,7 +436,7 @@ pub(super) fn provision_managed_tools(
         if let Some(kotlin) = ToolCatalog::get_kotlinc("2.1.0") {
             provision_artifact_with_verification(&mgr, &kotlin, "Kotlin Compiler", &mut report);
         }
-        if let Some(r8) = ToolCatalog::get_r8("9.5.26") {
+        if let Some(r8) = ToolCatalog::get_r8(crate::toolchain::catalog::DEFAULT_R8_VERSION) {
             provision_artifact_with_verification(&mgr, &r8, "Android D8/R8 Dexer", &mut report);
         }
         if let Some(pt) = ToolCatalog::get_platform_tools(host_platform) {
@@ -440,7 +452,9 @@ pub(super) fn provision_managed_tools(
                 provision_artifact_with_verification(&mgr, &gradle, "Gradle 8.7", &mut report);
             }
         }
-        if let Some(desugar) = ToolCatalog::get_desugar_jdk_libs("2.1.4") {
+        if let Some(desugar) = ToolCatalog::get_desugar_jdk_libs(
+            crate::toolchain::catalog::DEFAULT_DESUGAR_VERSION,
+        ) {
             provision_artifact_with_verification(
                 &mgr,
                 &desugar,
@@ -448,7 +462,9 @@ pub(super) fn provision_managed_tools(
                 &mut report,
             );
         }
-        if let Some(desugar_cfg) = ToolCatalog::get_desugar_jdk_libs_config("2.1.4") {
+        if let Some(desugar_cfg) = ToolCatalog::get_desugar_jdk_libs_config(
+            crate::toolchain::catalog::DEFAULT_DESUGAR_VERSION,
+        ) {
             provision_artifact_with_verification(
                 &mgr,
                 &desugar_cfg,

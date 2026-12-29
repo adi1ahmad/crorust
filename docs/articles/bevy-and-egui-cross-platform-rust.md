@@ -4,7 +4,7 @@
 
 Getting a Bevy window running on desktop with `cargo run` takes a minute. Wiring up Android `GameActivity`, NDK linkers, Gradle configs, iOS bundles, and WebGL2 asset loading usually takes the rest of the weekend before you write any game logic.
 
-[`crorust`](https://crorust.com) (`v0.0.4`, stable Rust `1.90+`) includes two `MIT-0` starters built on plain upstream crates (no engine forks) that share one `manifest.toml` across Android, iOS, macOS, Windows, Linux, and Web:
+[`crorust`](https://crorust.com) (`v0.0.4`, stable Rust `1.92+`) includes two `MIT-0` starters built on plain upstream crates (no engine forks) that share one `manifest.toml` across Android, iOS, macOS, Windows, Linux, and Web:
 
 - **`--template bevy`:** `bevy = "0.20"` + `wgpu` with Android `GameActivity` (`#[bevy_main]`), iOS, desktop, and WebGL2 pre-configured.
 - **`--template minimal`** (default, bundled offline inside the CLI): `egui` / `eframe 0.36.2` + `wgpu` for editors, utilities, and dashboards.

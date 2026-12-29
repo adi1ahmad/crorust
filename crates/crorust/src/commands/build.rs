@@ -34,6 +34,7 @@ fn verification_action(
     }
 }
 
+/// Builds the target artifact for `env` using default process services.
 pub fn build(env: &SessionExecutionContext) -> Result<()> {
     let plan = env.build_plan();
     let services = BuildServices::new(env)?;
@@ -41,21 +42,13 @@ pub fn build(env: &SessionExecutionContext) -> Result<()> {
     Ok(())
 }
 
+/// Builds and packages the target artifact for `env` and `plan` using caller-supplied `services`.
 pub fn build_with_services(
     env: &SessionExecutionContext,
     plan: &BuildPlan,
     services: &BuildServices,
 ) -> Result<PackagingReport> {
     crate::packaging::enforce_release_signing_policy(env.build_target())?;
-    if plan.platform == TargetPlatform::Linux
-        && plan.format == crate::core::target::PackageFormat::Appimage
-        && env.manifest_config().linux_platform_config().compression
-            == Some(crorust_linux::SquashfsCompression::Xz)
-    {
-        anyhow::bail!(
-            "SquashFS XZ compression (`[linux] compression = \"xz\"`) is not supported by the pure-Rust FUSE-free AppImage runtime; use `\"gzip\"` (the default)."
-        );
-    }
 
     let platform_dir = env.target_platform_dir();
     std::fs::create_dir_all(&platform_dir)?;

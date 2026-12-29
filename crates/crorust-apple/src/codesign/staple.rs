@@ -16,11 +16,6 @@ pub const KOLY_SIZE: usize = 512;
 pub const KOLY_SIG_OFFSET_POS: usize = 296;
 pub const KOLY_SIG_SIZE_POS: usize = 304;
 
-/// Upper bound on embedded DMG `CS_SuperBlob` size (64 MiB) to prevent OOM DoS
-/// from malformed `koly` trailers.
-#[cfg(test)]
-const MAX_DMG_SUPERBLOB_SIZE: u64 = 64 * 1024 * 1024;
-
 fn parse_s8ch_cdhashes(inner: &[u8]) -> Result<Vec<[u8; 20]>> {
     anyhow::ensure!(
         inner.len() >= 16 && &inner[0..4] == b"s8ch",
@@ -70,21 +65,11 @@ pub fn validate_cloudkit_cms_ticket_for_cdhash(
     Ok(())
 }
 
-pub(crate) fn ticket_contains_cdhash(
+/// Validates a CloudKit CMS notarization ticket against an optional set of expected 20-byte
+/// CDHashes (all must be present) and evaluates signer authenticity under `policy` (`ADR-0003`).
+pub(crate) fn validate_cloudkit_cms_ticket_with_policy_multi(
     ticket_bytes: &[u8],
-    expected_cdhash_20: &[u8; 20],
-) -> Result<bool> {
-    let inner = crorust_common::crypto::cms::extract_cms_ber_encapsulated_content(ticket_bytes)
-        .context("CloudKit ticket is not a valid CMS SignedData envelope")?;
-    let hashes = parse_s8ch_cdhashes(&inner)?;
-    Ok(hashes.iter().any(|h| h == expected_cdhash_20))
-}
-
-/// Validates a CloudKit CMS notarization ticket against an optional 20-byte CDHash and
-/// evaluates signer authenticity under `policy` (`ADR-0003`).
-pub fn validate_cloudkit_cms_ticket_with_policy(
-    ticket_bytes: &[u8],
-    expected_cdhash_20: Option<&[u8; 20]>,
+    expected_cdhashes_20: &[[u8; 20]],
     policy: &crorust_common::crypto::trust::TrustPolicy,
 ) -> Result<crorust_common::crypto::trust::VerificationReport> {
     use crorust_common::crypto::cms::verify_cms_signed_data_detailed;
@@ -100,10 +85,11 @@ pub fn validate_cloudkit_cms_ticket_with_policy(
     let inner = crorust_common::crypto::cms::extract_cms_ber_encapsulated_content(ticket_bytes)
         .context("CloudKit ticket is not a valid CMS SignedData envelope")?;
     let hashes = parse_s8ch_cdhashes(&inner)?;
-    if let Some(expected) = expected_cdhash_20 {
+    for expected in expected_cdhashes_20 {
         anyhow::ensure!(
             hashes.iter().any(|h| h == expected),
-            "CloudKit s8ch ticket payload does not contain artifact 20-byte CDHash"
+            "CloudKit stapled ticket does not cover Mach-O slice CDHash {}",
+            hex::encode(expected)
         );
     }
 
@@ -151,6 +137,17 @@ pub fn validate_cloudkit_cms_ticket_with_policy(
     })
 }
 
+/// Validates a CloudKit CMS notarization ticket against an optional 20-byte CDHash and
+/// evaluates signer authenticity under `policy` (`ADR-0003`).
+pub fn validate_cloudkit_cms_ticket_with_policy(
+    ticket_bytes: &[u8],
+    expected_cdhash_20: Option<&[u8; 20]>,
+    policy: &crorust_common::crypto::trust::TrustPolicy,
+) -> Result<crorust_common::crypto::trust::VerificationReport> {
+    let slice: Vec<[u8; 20]> = expected_cdhash_20.copied().into_iter().collect();
+    validate_cloudkit_cms_ticket_with_policy_multi(ticket_bytes, &slice, policy)
+}
+
 fn extract_and_verify_cloudkit_ticket_payload(ticket_bytes: &[u8]) -> Result<Vec<u8>> {
     anyhow::ensure!(
         ticket_bytes.first() == Some(&0x30),
@@ -169,18 +166,28 @@ fn extract_and_verify_cloudkit_ticket_payload(ticket_bytes: &[u8]) -> Result<Vec
 
 /// Staples a validated CloudKit notarization ticket to a macOS `.app` bundle at
 /// `<app_dir>/Contents/CodeResources` using an atomic file replacement.
+/// For Universal binaries, every architecture slice's CDHash must appear in the ticket.
 pub fn staple_ticket_to_app(app_dir: &Path, ticket_bytes: &[u8]) -> Result<()> {
     anyhow::ensure!(
         app_dir.is_dir(),
         "Expected .app bundle directory at {}",
         app_dir.display()
     );
-    let cdhash_hex = extract_cdhash_20_hex(app_dir)?;
-    let cdhash_bytes = hex::decode(&cdhash_hex)?;
-    let expected_cdhash: [u8; 20] = cdhash_bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("Invalid 20-byte CDHash"))?;
-    validate_cloudkit_cms_ticket_for_cdhash(ticket_bytes, &expected_cdhash)?;
+    let expected_cdhashes = extract_all_cdhashes_20(app_dir)?;
+    anyhow::ensure!(
+        !expected_cdhashes.is_empty(),
+        "No SHA-256 CS_CodeDirectory CDHash found in {}",
+        app_dir.display()
+    );
+    let inner = extract_and_verify_cloudkit_ticket_payload(ticket_bytes)?;
+    let ticket_hashes = parse_s8ch_cdhashes(&inner)?;
+    for expected in &expected_cdhashes {
+        anyhow::ensure!(
+            ticket_hashes.iter().any(|h| h == expected),
+            "CloudKit s8ch ticket payload does not contain slice 20-byte CDHash {}",
+            hex::encode(expected)
+        );
+    }
 
     let contents_dir = app_dir.join("Contents");
     let contents_meta = std::fs::symlink_metadata(&contents_dir).with_context(|| {
@@ -306,6 +313,40 @@ pub fn staple_ticket_to_dmg(dmg_path: &Path, ticket_bytes: &[u8]) -> Result<()> 
     Ok(())
 }
 
+/// Extracts the 20-byte truncated SHA-256 CDHash of **every** architecture slice in a signed
+/// macOS `.app` bundle, `.dmg` disk image, or thin/Universal Mach-O binary.
+pub fn extract_all_cdhashes_20(artifact_path: &Path) -> Result<Vec<[u8; 20]>> {
+    let superblobs = if artifact_path.is_dir() {
+        let exe_path = resolve_bundle_main_executable(artifact_path)?;
+        crate::codesign::macho::extract_all_superblobs_from_macho_file(&exe_path).with_context(
+            || {
+                format!(
+                    "Failed extracting superblobs from main bundle executable: {}",
+                    exe_path.display()
+                )
+            },
+        )?
+    } else {
+        extract_all_superblobs_from_file(artifact_path)?
+    };
+
+    let mut out = Vec::with_capacity(superblobs.len());
+    for (idx, sb) in superblobs.iter().enumerate() {
+        let entries = parse_superblob(sb)?;
+        let cd_blob = find_sha256_codedirectory(&entries).with_context(|| {
+            format!(
+                "No SHA-256 CS_CodeDirectory found in {} (slice {idx})",
+                artifact_path.display()
+            )
+        })?;
+        let digest = Sha256::digest(cd_blob);
+        let mut cdhash = [0u8; 20];
+        cdhash.copy_from_slice(&digest[..20]);
+        out.push(cdhash);
+    }
+    Ok(out)
+}
+
 /// Extracts the 20-byte truncated SHA-256 CDHash (as 40 lowercase hex characters)
 /// from a signed macOS `.app` bundle, `.dmg` disk image, or Mach-O binary.
 /// Used to query Apple CloudKit at `2/2/<cdhash_20_hex>`.
@@ -383,17 +424,11 @@ fn resolve_bundle_main_executable(app_dir: &Path) -> Result<std::path::PathBuf> 
         plist_path.display()
     );
 
-    let file = File::open(&plist_path)
-        .with_context(|| format!("Failed opening Info.plist at {}", plist_path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(16 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("Failed reading Info.plist at {}", plist_path.display()))?;
-    anyhow::ensure!(
-        bytes.len() <= 16 * 1024 * 1024,
-        "Info.plist at {} exceeds 16 MiB safety limit",
-        plist_path.display()
-    );
+    let bytes = crate::codesign::bundle::read_file_bounded(
+        &plist_path,
+        crate::plist::property_list::MAX_PLIST_BYTES,
+    )
+    .with_context(|| format!("Failed reading Info.plist at {}", plist_path.display()))?;
     let val: plist::Value = plist::from_bytes(&bytes)
         .with_context(|| format!("Failed parsing Info.plist at {}", plist_path.display()))?;
     let exe_name = val
@@ -417,6 +452,24 @@ fn resolve_bundle_main_executable(app_dir: &Path) -> Result<std::path::PathBuf> 
         exe_path.display()
     );
     Ok(exe_path)
+}
+
+fn extract_all_superblobs_from_file(path: &Path) -> Result<Vec<Vec<u8>>> {
+    let mut file =
+        File::open(path).with_context(|| format!("Failed opening artifact: {}", path.display()))?;
+    let file_len = file.metadata()?.len();
+
+    if file_len >= KOLY_SIZE as u64 {
+        let mut magic = [0u8; 4];
+        file.seek(SeekFrom::End(-(KOLY_SIZE as i64)))?;
+        file.read_exact(&mut magic)?;
+        if &magic == b"koly" {
+            let (_, _, sb) = read_dmg_signature_region(&mut file, file_len, path)?;
+            return Ok(vec![sb]);
+        }
+    }
+
+    crate::codesign::macho::extract_all_superblobs_from_macho_file(path)
 }
 
 fn extract_superblob_from_file(path: &Path) -> Result<Vec<u8>> {
@@ -576,7 +629,6 @@ mod tests {
         macho[32..36].copy_from_slice(&0x1du32.to_le_bytes());
         macho[36..40].copy_from_slice(&16u32.to_le_bytes());
         macho[40..44].copy_from_slice(&dataoff.to_le_bytes());
-        macho[44..48].copy_from_slice(&(sb.len() as u32).to_be_bytes()); // wait: LE!
         macho[44..48].copy_from_slice(&(sb.len() as u32).to_le_bytes());
         macho[dataoff as usize..].copy_from_slice(&sb);
         std::fs::write(macos_dir.join("demo_bin"), &macho)?;
@@ -604,8 +656,6 @@ mod tests {
 
         assert_eq!(extract_cdhash_20_hex(&dmg_path)?, expected_cdhash);
 
-        let mut payload1 = make_s8ch_payload(&[cdhash]);
-        payload1.extend_from_slice(&vec![0x11u8; 400]); // longer ticket? No, s8ch length must match count!
         let hashes_many: Vec<[u8; 20]> = std::iter::repeat_n(cdhash, 25).collect();
         let ticket1 = make_mock_cloudkit_cms_ticket(&make_s8ch_payload(&hashes_many));
         staple_ticket_to_dmg(&dmg_path, &ticket1)?;
@@ -651,7 +701,7 @@ mod tests {
         koly[8..12].copy_from_slice(&(KOLY_SIZE as u32).to_be_bytes());
         koly[KOLY_SIG_OFFSET_POS..KOLY_SIG_OFFSET_POS + 8].copy_from_slice(&16u64.to_be_bytes());
         koly[KOLY_SIG_SIZE_POS..KOLY_SIG_SIZE_POS + 8]
-            .copy_from_slice(&(MAX_DMG_SUPERBLOB_SIZE + 1).to_be_bytes());
+            .copy_from_slice(&(crate::dmg::MAX_DMG_SUPERBLOB_SIZE + 1).to_be_bytes());
         dmg.extend_from_slice(&koly);
         std::fs::write(&dmg_path, &dmg)?;
 

@@ -316,12 +316,11 @@ impl PlatformPackager for WindowsPackager {
                                     .iter()
                                     .map(|(p, s)| (p.as_path(), s.clone()))
                                     .collect();
-                                let repack_spec = WindowsRepackageSpec {
-                                    msix_path: &out,
-                                    updated_binaries: &binaries_slice,
-                                    signing_identity: signing.identity.as_ref(),
-                                    compress: target.optimization_profile() != TargetOpt::Debug,
-                                };
+                                let mut repack_spec =
+                                    WindowsRepackageSpec::new(&out, &binaries_slice);
+                                repack_spec.signing_identity = signing.identity.as_ref();
+                                repack_spec.compress =
+                                    target.optimization_profile() != TargetOpt::Debug;
                                 repackage_windows_binaries(&repack_spec, tsa_ref)?
                             }
                             IncrementalDecision::FullRebuild => {
@@ -351,20 +350,16 @@ impl PlatformPackager for WindowsPackager {
                                 }
                                 let asset_dir_refs: Vec<&Path> =
                                     asset_roots.iter().map(|p| p.as_path()).collect();
-                                let spec = UnifiedWindowsPackageSpec {
-                                    manifest,
-                                    payload_files: &[],
-                                    streaming_files: &streaming_files,
-                                    assets_dirs: &asset_dir_refs,
-                                    icon_path: env.app_icon_path(),
-                                    icon_cache_dir: Some(&icon_cache_dir),
-                                    resource_index: None,
-                                    target_arch: Some(msix_arch),
-                                    default_executable: Some(&exe_name),
-                                    release_mode: target.optimization_profile() != TargetOpt::Debug,
-                                    signing_identity: signing.identity.as_ref(),
-                                    output_path: &out,
-                                };
+                                let mut spec = UnifiedWindowsPackageSpec::new(manifest, &out);
+                                spec.streaming_files = &streaming_files;
+                                spec.assets_dirs = &asset_dir_refs;
+                                spec.icon_path = env.app_icon_path();
+                                spec.icon_cache_dir = Some(&icon_cache_dir);
+                                spec.target_arch = Some(msix_arch);
+                                spec.default_executable = Some(&exe_name);
+                                spec.release_mode =
+                                    target.optimization_profile() != TargetOpt::Debug;
+                                spec.signing_identity = signing.identity.as_ref();
                                 assemble_windows_package_unified(&spec, tsa_ref)?
                             }
                         };
@@ -412,9 +407,9 @@ impl PlatformPackager for WindowsPackager {
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("msix"))
         {
-            // read_p7x_from_archive parses the CMS blob and cross-checks the
+            // verify_msix_integrity parses the CMS blob and cross-checks the
             // embedded digests against the actual ZIP contents.
-            crorust_windows::read_p7x_from_archive(artifact).with_context(|| {
+            crorust_windows::verify_msix_integrity(artifact).with_context(|| {
                 format!(
                     "MSIX package `{}` has a missing or invalid AppxSignature.p7x",
                     artifact.display()

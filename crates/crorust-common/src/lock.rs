@@ -8,7 +8,9 @@ use crate::path::normalize_for_containment;
 
 static IN_PROCESS_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
 
-fn in_process_lock_for(path: &Path) -> Arc<Mutex<()>> {
+/// Returns a process-wide mutex keyed by containment-normalized canonical path.
+/// Dead `Weak` entries are pruned on every insertion.
+pub fn in_process_lock_for(path: &Path) -> Arc<Mutex<()>> {
     let canonical_key = normalize_for_containment(path).into_owned();
     let map_mutex = IN_PROCESS_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
