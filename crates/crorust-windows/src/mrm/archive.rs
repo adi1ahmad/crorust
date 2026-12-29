@@ -342,6 +342,10 @@ impl MrmPriPackage {
             .checked_add(toc_bytes)
             .context("MRM PRI TOC end overflow")?;
         ensure!(
+            section_data_offset % 8 == 0,
+            "MRM PRI section_data_offset ({section_data_offset}) is not 8-byte aligned"
+        );
+        ensure!(
             toc_end <= section_data_offset as usize
                 && (section_data_offset as usize) <= trailer_pos,
             "MRM PRI TOC/section_data_offset out of bounds"
@@ -350,10 +354,12 @@ impl MrmPriPackage {
         // Read Section TOC
         let mut sections: BTreeMap<[u8; 16], &[u8]> = BTreeMap::new();
         let mut section_ranges: Vec<(usize, usize)> = Vec::with_capacity(section_count as usize);
+        let mut toc_ids: Vec<[u8; 16]> = Vec::with_capacity(section_count as usize);
         cur.seek(SeekFrom::Start(toc_offset as u64))?;
         for _ in 0..section_count {
             let mut sec_id = [0u8; 16];
             cur.read_exact(&mut sec_id)?;
+            toc_ids.push(sec_id);
             let _flags = cur.read_u16::<LittleEndian>()?;
             let _sec_flags = cur.read_u16::<LittleEndian>()?;
             let _qual = cur.read_u32::<LittleEndian>()?;
@@ -429,6 +435,20 @@ impl MrmPriPackage {
             );
         }
 
+        let check_section_ref = |idx: u16, expected_id: &[u8; 16], field: &str| -> Result<()> {
+            let actual = toc_ids.get(idx as usize).with_context(|| {
+                format!(
+                    "MRM PRI {field} index {idx} out of bounds (len {})",
+                    toc_ids.len()
+                )
+            })?;
+            ensure!(
+                actual == expected_id,
+                "MRM PRI {field} index {idx} points to wrong section type"
+            );
+            Ok(())
+        };
+
         // Validate [mrm_pridescex] header and section counts/indices.
         let desc_bytes = *sections
             .get(SECTION_PRI_DESCRIPTOR)
@@ -463,6 +483,10 @@ impl MrmPriPackage {
                     && data_idx < section_count,
                 "MRM PRI [mrm_pridescex] section index out of bounds"
             );
+            check_section_ref(schema_idx, SECTION_HSCHEMA, "pridescex.schema_idx")?;
+            check_section_ref(decn_idx, SECTION_DECISION_INFO, "pridescex.decn_idx")?;
+            check_section_ref(rmap_idx, SECTION_RESOURCE_MAP, "pridescex.rmap_idx")?;
+            check_section_ref(data_idx, SECTION_DATA_ITEM, "pridescex.data_idx")?;
         }
 
         // Parse [mrm_hschemaex]
@@ -496,6 +520,13 @@ impl MrmPriPackage {
         }
         let nul = hcur.read_u16::<LittleEndian>()?;
         ensure!(nul == 0, "MRM PRI package identity missing NUL terminator");
+        budget
+            .charge(
+                pkg_u16.len().saturating_mul(2),
+                0,
+                "PRI schema package name",
+            )
+            .context("MRM PRI decoded schema memory exceeds amplification cap")?;
         let package_identity = String::from_utf16(&pkg_u16)?;
 
         ensure!(
@@ -525,7 +556,11 @@ impl MrmPriPackage {
             }
             let nul = hcur.read_u16::<LittleEndian>()?;
             ensure!(nul == 0, "MRM PRI resource name missing NUL terminator");
-            res_names.push(String::from_utf16(&u16buf)?);
+            let decoded_name = String::from_utf16(&u16buf)?;
+            budget
+                .charge(decoded_name.len(), 24, "PRI schema resource name")
+                .context("MRM PRI decoded schema memory exceeds amplification cap")?;
+            res_names.push(decoded_name);
         }
 
         // Parse [mrm_decn_info]
@@ -547,6 +582,9 @@ impl MrmPriPackage {
         for _ in 0..num_quals {
             let _qtype = dcur.read_u16::<LittleEndian>()?;
             let _prio = dcur.read_u16::<LittleEndian>()?;
+            budget
+                .charge(4, 0, "PRI scale qualifier")
+                .context("MRM PRI decoded decision info memory exceeds amplification cap")?;
             scales.push(dcur.read_u32::<LittleEndian>()?);
         }
 
@@ -614,8 +652,10 @@ impl MrmPriPackage {
             .get(SECTION_RESOURCE_MAP)
             .context("MRM PRI missing [mrm_res_map2_] section")?;
         let mut rcur = Cursor::new(rm_bytes);
-        let _schema_idx = rcur.read_u16::<LittleEndian>()?;
-        let _decn_idx = rcur.read_u16::<LittleEndian>()?;
+        let rm_schema_idx = rcur.read_u16::<LittleEndian>()?;
+        let rm_decn_idx = rcur.read_u16::<LittleEndian>()?;
+        check_section_ref(rm_schema_idx, SECTION_HSCHEMA, "res_map2.schema_idx")?;
+        check_section_ref(rm_decn_idx, SECTION_DECISION_INFO, "res_map2.decn_idx")?;
         let map_count = rcur.read_u32::<LittleEndian>()? as usize;
         ensure!(
             map_count.checked_mul(4).is_some_and(|need| {

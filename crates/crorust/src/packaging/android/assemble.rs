@@ -38,8 +38,6 @@ pub(crate) fn repackage_fast_path(
     out: &Path,
     mut libraries: Vec<(AndroidAbi, PathBuf)>,
     signing: &SigningMaterial,
-    stamp: &PackagingStamp,
-    stamp_path: &Path,
 ) -> Result<PackageOutputDescriptor> {
     tracing::debug!(
         "Fast-path Android repackaging: cloning non-lib APK entries and updating native libraries"
@@ -116,7 +114,6 @@ pub(crate) fn repackage_fast_path(
         alignment: crorust_android::ANDROID_SO_ALIGNMENT,
     };
     let desc = crorust_android::repackage_android_libraries(&spec)?;
-    stamp.save(stamp_path)?;
     Ok(desc)
 }
 
@@ -146,7 +143,7 @@ pub(crate) fn assemble_full_package(
     bundle: CompiledBytecodeBundle,
     signing: &SigningMaterial,
     prev_stamp: &PackagingStamp,
-) -> Result<PackageOutputDescriptor> {
+) -> Result<(PackageOutputDescriptor, PackagingStamp)> {
     let CompiledBytecodeBundle {
         resolved_deps,
         dex_paths,
@@ -259,7 +256,6 @@ pub(crate) fn assemble_full_package(
         resource_inputs: &resource_inputs,
         assets_dirs: &asset_dir_refs,
         resource_symbols: resource_symbols.as_ref(),
-        resource_tree_ir: resource_tree_ir.as_ref(),
         android_jar: Some(android_jar.as_path()),
         framework_table: None,
         icon_path: env.app_icon_path(),
@@ -272,24 +268,24 @@ pub(crate) fn assemble_full_package(
     let mut desc = crorust_android::assemble_android_package_full(&spec)?;
     desc.warnings.extend(maven_warnings);
 
-    if format == AndroidOutputFormat::Apk {
+    let effective_stamp = if !env.build_target().is_android_gradle_enabled() {
         let unpacked_aars_dir = ctx.platform_dir.join("unpacked_aars");
         let final_r_concat = collect_unpacked_r_symbols(&unpacked_aars_dir)?;
         let lib_paths = collect_android_stamp_lib_paths(env, ctx, &unpacked_aars_dir)?;
         let final_dex_stamp = compute_android_bytecode_stamp(env, &final_r_concat)?;
-        let post_stamp = PackagingStamp::compute_incremental(
+        PackagingStamp::compute_incremental(
             &ctx.config_bytes,
             env.app_icon_path(),
             &project_asset_roots,
             &lib_paths,
             Some(final_dex_stamp.fingerprint()?),
             Some(prev_stamp),
-        )?;
-        let stamp_path = ctx.platform_dir.join(PackagingStamp::FILE_NAME);
-        post_stamp.save(&stamp_path)?;
-    }
+        )?
+    } else {
+        prev_stamp.clone()
+    };
 
-    Ok(desc)
+    Ok((desc, effective_stamp))
 }
 
 /// Resolves the theme name to pass to `AndroidPackageContainer::bundle_resources_with_symbols`.

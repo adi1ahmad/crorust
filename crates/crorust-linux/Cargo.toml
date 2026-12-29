@@ -35,6 +35,7 @@ which.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+crorust-common = { workspace = true, features = ["test-fixtures"] }
 tempfile.workspace = true
 
 [[bench]]

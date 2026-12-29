@@ -153,7 +153,13 @@ fn main() {\n\
                 self.status_message = Some("Loaded Sample Markdown document".to_owned());
             }
 
-            if ui.small_button("🦀 Sample Rust Code").clicked() {
+            if ui
+                .small_button(format!(
+                    "{} Sample Rust Code",
+                    crate::ui::icons::UiIcon::Code.glyph()
+                ))
+                .clicked()
+            {
                 let rs_sample = b"// Entry point for ruxt cross-platform native app\n\
 use eframe::NativeOptions;\n\n\
 fn main() -> eframe::Result {\n\

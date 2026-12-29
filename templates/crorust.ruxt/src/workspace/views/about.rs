@@ -10,8 +10,10 @@ impl crate::Demo for About {
 
     fn show(&mut self, ui: &mut egui::Ui, open: &mut bool) {
         egui::Window::new(self.name())
-            .default_width(380.0)
-            .default_height(540.0)
+            .default_pos([64.0, 56.0])
+            .default_width(420.0)
+            .default_height(380.0)
+            .collapsible(false)
             .open(open)
             .resizable([true, true])
             .vscroll(true)
@@ -25,93 +27,170 @@ impl crate::Demo for About {
 
 impl crate::View for About {
     fn ui(&mut self, ui: &mut egui::Ui) {
-        use egui::special_emojis::{OS_APPLE, OS_LINUX, OS_WINDOWS};
+        let p = crate::site::views::content_pages::SitePalette::from_ui(ui);
+        let avail_w = ui.available_width();
 
         ui.vertical_centered(|ui| {
             ui.add_space(4.0);
-            ui.add(
-                egui::Image::new(egui::include_image!("../../../assets/ruxt-logo.svg"))
-                    .max_height(34.0)
-                    .tint(ui.visuals().strong_text_color()),
+            ui.horizontal(|ui| {
+                let total_w = 30.0 + 8.0 + 86.0;
+                ui.add_space(((ui.available_width() - total_w) * 0.5).max(0.0));
+                crate::ui::render_crow_emblem(ui, 30.0, false);
+                ui.add(
+                    egui::Image::new(egui::include_image!("../../../assets/ruxt-logo.svg"))
+                        .max_height(24.0)
+                        .tint(p.heading),
+                )
+                .on_hover_text("Classic inverted ruxt wordmark (White Pigeon edition)");
+            });
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("ruxt Showcase Template")
+                    .size(18.0)
+                    .strong()
+                    .color(p.heading),
             );
             ui.add_space(4.0);
-            ui.heading("crorust.ruxt");
-            ui.label(egui::RichText::new("Unified Cross-Platform Application Template").small());
+            egui::Frame::new()
+                .fill(p.surface_alt)
+                .stroke(egui::Stroke::new(1.0, p.border_soft))
+                .corner_radius(12.0)
+                .inner_margin(egui::Margin::symmetric(10, 3))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("winit 0.30 · egui 0.36 · wgpu 29")
+                            .size(11.0)
+                            .monospace()
+                            .color(p.muted),
+                    );
+                });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         ui.separator();
         ui.add_space(8.0);
 
-        ui.label(format!(
-            "crorust.ruxt is the reference GUI application template built with crorust (https://crorust.com). \
-            It compiles natively to {OS_APPLE} macOS, {OS_LINUX} Linux, {OS_WINDOWS} Windows, \
-            Android, iOS, and WebAssembly with zero external toolchain setup.",
-        ));
+        ui.label(
+            egui::RichText::new(
+                "ruxt is a cross-platform application starter template built with winit, egui, and wgpu.",
+            )
+            .strong()
+            .color(p.heading),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "This workspace is an interactive showcase to explore egui UI components and make it easy to test the framework across all 6 target platforms (Linux, macOS, Windows, Android, iOS, and WebAssembly).",
+            )
+            .color(p.text),
+        );
 
         ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new("Why crorust?")
-                .strong()
-                .color(ui.visuals().strong_text_color()),
-        );
-        ui.label(
-            "Traditional native development requires gigabytes of platform-specific toolchains: \
-            Xcode, Android Studio, Visual Studio, and Gradle wrappers. \
-            crorust replaces this with a single unified binary:",
-        );
 
-        ui.add_space(6.0);
-        ui.label("• Hermetic SDK Provisioning: Auto-fetches and verifies minimal NDK, JDK, and SDK sysroots.");
-        ui.label("• Direct LLVM Driving: Clang, LLD, and Cargo are driven directly via synthesized flags.");
-        ui.label("• Pure-Rust Packagers: In-tree crates build and sign .apk, .app, .msix, and .AppImage.");
-
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        ui.label(
-            egui::RichText::new("Build & Deploy Commands")
-                .strong()
-                .color(ui.visuals().strong_text_color()),
-        );
-
-        crate::rust_view_ui(
-            ui,
-            r#"# Build native packages without external SDKs
-crorust build --platform android
-crorust build --platform linux --appimage
-crorust build --platform windows --msix
-crorust build --platform macos --dmg
-
-# Run directly on connected hardware / simulators
-crorust run --device <device-id>"#
-                .trim(),
-        );
+        for (icon, text) in [
+            (
+                crate::ui::icons::UiIcon::Palette,
+                "20+ Live egui UI Components, Tables, Canvas & 3D Viewport",
+            ),
+            (
+                crate::ui::icons::UiIcon::BookOpen,
+                "7-Chapter Interactive Architecture Manual",
+            ),
+            (
+                crate::ui::icons::UiIcon::DeviceMobile,
+                "Unified Desktop, Mobile Touch & WebAssembly Runtime",
+            ),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(icon.glyph())
+                        .size(14.0)
+                        .color(p.accent_text),
+                );
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text).size(12.5).color(p.subtitle)).wrap(),
+                );
+            });
+            ui.add_space(3.0);
+        }
 
         ui.add_space(12.0);
-        ui.separator();
+
+        if ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new("🚀 Deploy This Template (Templates Guide) ➔")
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(p.accent)
+                .stroke(egui::Stroke::NONE)
+                .corner_radius(8.0)
+                .min_size(egui::vec2(avail_w, 40.0)),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(
+                    egui::Id::new("ruxt_workspace_nav_request"),
+                    Some(crate::content::LinkDest::Template(
+                        crate::content::TemplateSlug::Showcase,
+                    )),
+                );
+            });
+        }
+
         ui.add_space(8.0);
 
-        ui.heading("Links & Documentation");
-        links(ui);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new("🧩 All 7 Templates")
+                            .size(12.5)
+                            .strong()
+                            .color(p.heading),
+                    )
+                    .fill(p.surface_alt)
+                    .stroke(egui::Stroke::new(1.0, p.border_strong))
+                    .corner_radius(6.0)
+                    .min_size(egui::vec2(0.0, 34.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new("ruxt_workspace_nav_request"),
+                        Some(crate::content::LinkDest::TemplatesHub),
+                    );
+                });
+            }
+
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new("📦 Open Widget Showcase")
+                            .size(12.5)
+                            .strong()
+                            .color(p.heading),
+                    )
+                    .fill(p.surface_alt)
+                    .stroke(egui::Stroke::new(1.0, p.border_strong))
+                    .corner_radius(6.0)
+                    .min_size(egui::vec2(0.0, 34.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new("ruxt_workspace_open_window"),
+                        "📦 Widget Showcase",
+                    );
+                });
+            }
+        });
     }
-}
-
-fn links(ui: &mut egui::Ui) {
-    use egui::special_emojis::GITHUB;
-
-    ui.hyperlink_to(
-        format!("{GITHUB} crorust GitHub Repository"),
-        "https://github.com/adi1ahmad/crorust",
-    );
-    ui.hyperlink_to("🌐 crorust Documentation & Guides", "https://crorust.com");
-    ui.hyperlink_to(
-        "📦 crorust.ruxt Template Source",
-        "https://github.com/adi1ahmad/crorust/tree/main/templates/crorust.ruxt",
-    );
-    ui.hyperlink_to(
-        "🐛 Issue Tracker",
-        "https://github.com/adi1ahmad/crorust/issues",
-    );
 }

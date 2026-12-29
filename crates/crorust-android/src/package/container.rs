@@ -6,7 +6,7 @@ use crate::package::authenticity::{AndroidSigningScheme, ApkSigningOptions};
 use crate::package::boundary_align::{ANDROID_DEX_ALIGNMENT, ANDROID_SO_ALIGNMENT};
 use crate::resources::{
     compile_xml_resource_for_aab, compile_xml_resource_for_apk, crunch_nine_patch_png,
-    is_binary_axml, split_aapt_inline_attrs, ResourceCatalogTable, ResourceSymbols, ResourceTreeIr,
+    is_binary_axml, split_aapt_inline_attrs, ResourceCatalogTable, ResourceSymbols,
 };
 use crate::utils::AndroidAbi;
 use anyhow::{Context, Result};
@@ -64,7 +64,6 @@ pub struct AndroidFullPackageSpec<'a> {
     pub resource_inputs: &'a [AndroidResourceInput<'a>],
     pub assets_dirs: &'a [&'a Path],
     pub resource_symbols: Option<&'a ResourceSymbols>,
-    pub resource_tree_ir: Option<&'a ResourceTreeIr>,
     pub android_jar: Option<&'a Path>,
     pub framework_table: Option<&'a ResourceCatalogTable>,
     pub icon_path: Option<&'a Path>,
@@ -251,12 +250,19 @@ fn assemble_apk_canonical(
         apk.set_icon_cache_dir(cache_dir);
     }
 
-    let table = apk.bundle_resources_with_symbols_and_framework(
+    let mut overridden_paths = std::collections::BTreeSet::new();
+    for input in spec.resource_inputs {
+        let norm = crorust_common::normalize_zip_entry_path(Path::new(&input.archive_rel_path))?;
+        overridden_paths.insert(norm);
+    }
+
+    let table = apk.bundle_resources_with_symbols_framework_and_overrides(
         spec.icon_path,
         None,
         framework_table,
         spec.theme,
         spec.resource_symbols,
+        &overridden_paths,
     )?;
 
     for (idx, dex) in spec.dex_inputs.iter().enumerate() {
@@ -339,10 +345,23 @@ fn assemble_apk_canonical(
         }
     }
 
+    let mut staged_assets: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
     for assets_dir in spec.assets_dirs {
         if assets_dir.is_dir() {
-            apk.add_asset_with_dest(assets_dir, Path::new(""), ArchiveEntryOptions::Compressed)?;
+            for entry in crorust_common::walk_contained_files(assets_dir)? {
+                let dest = Path::new("assets").join(&entry.relative_path);
+                let norm = crorust_common::normalize_zip_entry_path(&dest)?;
+                staged_assets.insert(norm, entry.canonical_source);
+            }
         }
+    }
+    for (norm_dest, src_path) in staged_assets {
+        apk.add_file_at(
+            &src_path,
+            Path::new(&norm_dest),
+            ArchiveEntryOptions::Compressed,
+        )?;
     }
 
     apk.finalize_apk_with_options(spec.signing_options)
@@ -364,7 +383,7 @@ fn assemble_aab_canonical(
         aab.set_icon_cache_dir(cache_dir);
     }
     aab.add_bundle_config()?;
-    aab.add_manifest_with_symbols(spec.resource_symbols)?;
+    aab.add_manifest_with_symbols_and_framework(spec.resource_symbols, framework_table)?;
     aab.add_resources_with_framework(
         spec.icon_path,
         spec.resource_symbols,
@@ -468,7 +487,6 @@ pub fn assemble_android_package(spec: &AndroidPackageSpec<'_>) -> Result<Package
         resource_inputs: &[],
         assets_dirs: &assets_dirs,
         resource_symbols: spec.resource_catalog,
-        resource_tree_ir: None,
         android_jar: None,
         framework_table: None,
         icon_path: None,
@@ -575,7 +593,6 @@ mod tests {
             resource_inputs: &res_inputs,
             assets_dirs: &[],
             resource_symbols: Some(&symbols),
-            resource_tree_ir: None,
             android_jar: None,
             framework_table: None,
             icon_path: None,
@@ -621,7 +638,6 @@ mod tests {
             resource_inputs: &res_inputs,
             assets_dirs: &[],
             resource_symbols: Some(&symbols),
-            resource_tree_ir: None,
             android_jar: None,
             framework_table: None,
             icon_path: None,
@@ -694,6 +710,7 @@ mod tests {
             ),
         ] {
             let out = tmp.path().join(fname);
+            #[allow(deprecated)]
             assemble_android_package_full(&AndroidFullPackageSpec {
                 format: fmt,
                 manifest: &manifest,
@@ -702,7 +719,6 @@ mod tests {
                 resource_inputs: &[],
                 assets_dirs: &[safe_assets.as_path()],
                 resource_symbols: None,
-                resource_tree_ir: None,
                 android_jar: None,
                 framework_table: None,
                 icon_path: None,
@@ -735,7 +751,6 @@ mod tests {
                 resource_inputs: &[],
                 assets_dirs: &[evil_assets.as_path()],
                 resource_symbols: None,
-                resource_tree_ir: None,
                 android_jar: None,
                 framework_table: None,
                 icon_path: None,
@@ -751,6 +766,138 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_apk_dedup_explicit_mipmap_and_later_assets_override() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let icon_path = tmp.path().join("icon.png");
+        let mut icon_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(16, 16)).write_to(
+            &mut std::io::Cursor::new(&mut icon_bytes),
+            image::ImageFormat::Png,
+        )?;
+        std::fs::write(&icon_path, &icon_bytes)?;
+
+        let override_bytes = b"explicit-mipmap-override-bytes";
+        let override_path = tmp.path().join("override_icon.png");
+        std::fs::write(&override_path, override_bytes)?;
+
+        let assets_1 = tmp.path().join("assets_lib");
+        let assets_2 = tmp.path().join("assets_app");
+        std::fs::create_dir_all(&assets_1)?;
+        std::fs::create_dir_all(&assets_2)?;
+        std::fs::write(assets_1.join("config.json"), b"lib-v1")?;
+        std::fs::write(assets_2.join("config.json"), b"app-v2")?;
+
+        let manifest = AndroidXmlManifestDescriptor {
+            package: Some("com.example.dedup".to_string()),
+            application: AndroidApplicationDescriptor {
+                activities: vec![crate::manifest::ActivityComponentDescriptor {
+                    name: Some(".MainActivity".to_string()),
+                    exported: Some(true),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let signing = ApkSigningOptions {
+            primary_signer: Some(IdentityKeypair::test_ecdsa_p256_identity()),
+            min_sdk: 24,
+            scheme: AndroidSigningScheme::Auto,
+            ..Default::default()
+        };
+        let out_apk = tmp.path().join("dedup.apk");
+        let res_inputs = [AndroidResourceInput {
+            archive_rel_path: "res/mipmap-xxxhdpi/icon.png".to_string(),
+            source_path: &override_path,
+            package_name: None,
+        }];
+        let spec = AndroidFullPackageSpec {
+            format: AndroidOutputFormat::Apk,
+            manifest: &manifest,
+            dex_inputs: &[],
+            native_libraries: &[],
+            resource_inputs: &res_inputs,
+            assets_dirs: &[assets_1.as_path(), assets_2.as_path()],
+            resource_symbols: None,
+            android_jar: None,
+            framework_table: None,
+            icon_path: Some(&icon_path),
+            icon_cache_dir: None,
+            theme: None,
+            signing_options: &signing,
+            output_path: &out_apk,
+        };
+        assemble_android_package_full(&spec)?;
+
+        crate::package::verify_apk_signature(&out_apk)?;
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&out_apk)?)?;
+        let mipmap_count = zip
+            .file_names()
+            .filter(|n| matches!(n.as_deref(), Ok("res/mipmap-xxxhdpi/icon.png")))
+            .count();
+        let asset_count = zip
+            .file_names()
+            .filter(|n| matches!(n.as_deref(), Ok("assets/config.json")))
+            .count();
+        assert_eq!(mipmap_count, 1);
+        assert_eq!(asset_count, 1);
+
+        let mut got_mipmap = Vec::new();
+        zip.by_name("res/mipmap-xxxhdpi/icon.png")?
+            .read_to_end(&mut got_mipmap)?;
+        assert_eq!(got_mipmap, override_bytes);
+
+        let mut got_asset = Vec::new();
+        zip.by_name("assets/config.json")?
+            .read_to_end(&mut got_asset)?;
+        assert_eq!(got_asset, b"app-v2");
+        Ok(())
+    }
+
+    #[test]
+    fn test_repackage_libs_rejects_duplicate_zip_cd_entries() -> Result<()> {
+        use std::io::Write;
+        let tmp = tempfile::tempdir()?;
+        let mut raw = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut raw);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("classes.dex", opts)?;
+            w.write_all(b"real")?;
+            w.start_file("classes.dax", opts)?;
+            w.write_all(b"dup")?;
+            w.finish()?;
+        }
+        let mut patched = raw.into_inner();
+        for i in 0..patched.len().saturating_sub(11) {
+            if &patched[i..i + 11] == b"classes.dax" {
+                patched[i..i + 11].copy_from_slice(b"classes.dex");
+            }
+        }
+        let apk_path = tmp.path().join("dup_repack.apk");
+        std::fs::write(&apk_path, patched)?;
+
+        let signing = ApkSigningOptions {
+            primary_signer: Some(IdentityKeypair::test_ecdsa_p256_identity()),
+            min_sdk: 24,
+            scheme: AndroidSigningScheme::Auto,
+            ..Default::default()
+        };
+        let err = repackage_android_libraries(&AndroidRepackageSpec {
+            apk_path: &apk_path,
+            native_libraries: &[],
+            signing_options: &signing,
+            alignment: 16384,
+        })
+        .expect_err("duplicate ZIP CD entry must be rejected by repackage_libs_with_options");
+        assert!(
+            err.to_string().to_lowercase().contains("duplicate"),
+            "unexpected error: {err:#}"
+        );
         Ok(())
     }
 }

@@ -313,6 +313,7 @@ impl MsixZipWriter {
                 // Entry exceeded 4 MiB: flush placeholder LFH + buffered bytes to disk,
                 // free the buffer, and stream remaining chunks directly.
                 spilled_to_disk = true;
+                self.axpc_dirty = true;
                 let placeholder_lfh = serialize_local_file_header(method, 0, 0, 0, name_len)?;
                 self.file.write_all(&placeholder_lfh)?;
                 self.file.write_all(name_bytes)?;

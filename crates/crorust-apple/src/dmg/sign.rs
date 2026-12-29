@@ -152,7 +152,11 @@ pub fn sign_udif_dmg(
         let mut writer = BufWriter::with_capacity(STREAM_CHUNK_SIZE, out_file);
         file.seek(SeekFrom::Start(0))?;
         let mut limited = (&mut file).take(sig_offset);
-        std::io::copy(&mut limited, &mut writer)?;
+        let copied = std::io::copy(&mut limited, &mut writer)?;
+        anyhow::ensure!(
+            copied == sig_offset,
+            "Short read while copying DMG payload prefix ({copied} of {sig_offset} bytes)"
+        );
         writer.write_all(&superblob)?;
         writer.write_all(&koly)?;
         let out_file = writer

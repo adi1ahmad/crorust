@@ -18,7 +18,7 @@ use crorust_common::{
     PackageOutputDescriptor, RasterResizer, TempPathGuard, TransformConstraint,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -79,6 +79,7 @@ pub struct AndroidPackageContainer {
     zip: BoundaryZipArchive,
     icon_cache_dir: Option<PathBuf>,
     entry_digests: BTreeMap<String, [u8; 32]>,
+    seen_entries: BTreeSet<String>,
 }
 
 impl AndroidPackageContainer {
@@ -109,7 +110,12 @@ impl AndroidPackageContainer {
             zip,
             icon_cache_dir: None,
             entry_digests: BTreeMap::new(),
+            seen_entries: BTreeSet::new(),
         })
+    }
+
+    fn mark_entry_emitted(&mut self, normalized_path: &str) -> bool {
+        self.seen_entries.insert(normalized_path.to_string())
     }
 
     fn record_bytes_digest(&mut self, dest: &Path, data: &[u8]) -> Result<()> {
@@ -129,6 +135,10 @@ impl AndroidPackageContainer {
         options: ArchiveEntryOptions,
     ) -> Result<()> {
         let name = normalize_zip_entry_path(dest)?;
+        anyhow::ensure!(
+            self.mark_entry_emitted(&name),
+            "Duplicate APK entry path `{name}`"
+        );
         if is_jar_signature_file(&name) {
             self.zip.add_file(src, dest, options)?;
         } else {
@@ -174,6 +184,25 @@ impl AndroidPackageContainer {
         theme: Option<&str>,
         symbols: Option<&ResourceSymbols>,
     ) -> Result<ResourceCatalogTable> {
+        self.bundle_resources_with_symbols_framework_and_overrides(
+            icon,
+            android,
+            framework_table,
+            theme,
+            symbols,
+            &BTreeSet::new(),
+        )
+    }
+
+    pub(crate) fn bundle_resources_with_symbols_framework_and_overrides(
+        &mut self,
+        icon: Option<&Path>,
+        android: Option<&Path>,
+        framework_table: Option<&ResourceCatalogTable>,
+        theme: Option<&str>,
+        symbols: Option<&ResourceSymbols>,
+        overridden_paths: &BTreeSet<String>,
+    ) -> Result<ResourceCatalogTable> {
         let mut table = ResourceCatalogTable::default();
         if let Some(fw) = framework_table {
             table.merge_from(fw);
@@ -194,6 +223,10 @@ impl AndroidPackageContainer {
 
         let mut buf = Vec::new();
         res_chunk.write(&mut buf)?;
+        anyhow::ensure!(
+            self.mark_entry_emitted("resources.arsc"),
+            "Duplicate APK entry path `resources.arsc`"
+        );
         self.zip.create_file(
             Path::new("resources.arsc"),
             ArchiveEntryOptions::Aligned(4),
@@ -204,28 +237,39 @@ impl AndroidPackageContainer {
         table.import_chunk(&res_chunk);
 
         if let Some(path) = icon {
-            let mut scaler = RasterResizer::open(path)?;
-            if let Some(cache_dir) = &self.icon_cache_dir {
-                scaler.set_cache_dir(Some(cache_dir.clone()));
-            }
-            scaler.optimize();
-
             let mipmap = compile_mipmap_resources(&package, "icon")?;
-            let variant_specs: Vec<(String, TransformConstraint)> = mipmap
-                .variants()
-                .map(|(name, size)| (name, TransformConstraint::new(size)))
-                .collect();
+            let mut variant_specs: Vec<(String, TransformConstraint)> = Vec::new();
+            for (name, size) in mipmap.variants() {
+                let norm = normalize_zip_entry_path(Path::new(&name))?;
+                if !overridden_paths.contains(&norm) {
+                    variant_specs.push((name, TransformConstraint::new(size)));
+                }
+            }
 
-            let constraints: Vec<TransformConstraint> = variant_specs.iter().map(|v| v.1).collect();
-            let rendered_images = scaler.render_batch_parallel(&constraints)?;
+            if !variant_specs.is_empty() {
+                let mut scaler = RasterResizer::open(path)?;
+                if let Some(cache_dir) = &self.icon_cache_dir {
+                    scaler.set_cache_dir(Some(cache_dir.clone()));
+                }
+                scaler.optimize();
 
-            for ((name, _), (_, png_bytes)) in variant_specs.into_iter().zip(rendered_images) {
-                self.zip.create_file(
-                    Path::new(&name),
-                    ArchiveEntryOptions::Aligned(4),
-                    &png_bytes,
-                )?;
-                self.record_bytes_digest(Path::new(&name), &png_bytes)?;
+                let constraints: Vec<TransformConstraint> =
+                    variant_specs.iter().map(|v| v.1).collect();
+                let rendered_images = scaler.render_batch_parallel(&constraints)?;
+
+                for ((name, _), (_, png_bytes)) in variant_specs.into_iter().zip(rendered_images) {
+                    let norm = normalize_zip_entry_path(Path::new(&name))?;
+                    anyhow::ensure!(
+                        self.mark_entry_emitted(&norm),
+                        "Duplicate APK entry path `{norm}`"
+                    );
+                    self.zip.create_file(
+                        Path::new(&name),
+                        ArchiveEntryOptions::Aligned(4),
+                        &png_bytes,
+                    )?;
+                    self.record_bytes_digest(Path::new(&name), &png_bytes)?;
+                }
             }
             self.manifest.application.icon = Some("@mipmap/icon".into());
         }
@@ -239,6 +283,10 @@ impl AndroidPackageContainer {
         buf.clear();
         manifest_chunk.write(&mut buf)?;
 
+        anyhow::ensure!(
+            self.mark_entry_emitted("AndroidManifest.xml"),
+            "Duplicate APK entry path `AndroidManifest.xml`"
+        );
         self.zip.create_file(
             Path::new("AndroidManifest.xml"),
             ArchiveEntryOptions::Compressed,
@@ -255,6 +303,11 @@ impl AndroidPackageContainer {
         options: ArchiveEntryOptions,
         data: &[u8],
     ) -> Result<()> {
+        let name = normalize_zip_entry_path(dest)?;
+        anyhow::ensure!(
+            self.mark_entry_emitted(&name),
+            "Duplicate APK entry path `{name}`"
+        );
         self.zip.create_file(dest, options, data)?;
         self.record_bytes_digest(dest, data)?;
         Ok(())
@@ -287,6 +340,7 @@ impl AndroidPackageContainer {
             add_directory_recursive(
                 &mut self.zip,
                 &mut self.entry_digests,
+                &mut self.seen_entries,
                 path,
                 &target_in_apk,
                 options,
@@ -401,8 +455,9 @@ impl AndroidPackageContainer {
         );
         let staging_path = staging_guard.path().to_path_buf();
         {
-            let src_file = std::fs::File::open(apk_path)
+            let mut src_file = std::fs::File::open(apk_path)
                 .with_context(|| format!("Failed to open existing APK `{}`", apk_path.display()))?;
+            crate::package::jar_sign::reject_duplicate_zip_cd_entries(&mut src_file)?;
             let mut archive = zip::ZipArchive::new(src_file).with_context(|| {
                 format!(
                     "Failed parsing existing APK `{}` as ZIP",
@@ -764,6 +819,7 @@ pub(crate) fn stream_file_into_zip_with_sha256(
 fn add_directory_recursive(
     zip: &mut BoundaryZipArchive,
     entry_digests: &mut BTreeMap<String, [u8; 32]>,
+    seen_entries: &mut BTreeSet<String>,
     root: &Path,
     target_base: &Path,
     options: ArchiveEntryOptions,
@@ -771,6 +827,10 @@ fn add_directory_recursive(
     for entry in crorust_common::walk_contained_files(root)? {
         let full_dest = target_base.join(&entry.relative_path);
         let norm = normalize_zip_entry_path(&full_dest)?;
+        anyhow::ensure!(
+            seen_entries.insert(norm.clone()),
+            "Duplicate APK entry path `{norm}`"
+        );
         if is_jar_signature_file(&norm) {
             zip.add_file(&entry.canonical_source, &full_dest, options)?;
         } else {

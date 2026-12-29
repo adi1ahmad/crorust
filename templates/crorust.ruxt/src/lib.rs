@@ -1,6 +1,8 @@
 #![recursion_limit = "256"]
 
 pub mod app;
+pub mod content;
+pub mod diagrams;
 pub mod manual;
 pub mod markdown;
 pub mod navigation;
@@ -27,16 +29,74 @@ pub(crate) fn seconds_since_midnight() -> f64 {
 }
 
 pub fn rust_view_ui(ui: &mut egui::Ui, code: &str) {
+    let p = crate::site::views::content_pages::SitePalette::from_ui(ui);
     let language = "rs";
     let theme = egui_extras::syntax_highlighting::CodeTheme::from_memory(ui.ctx(), ui.style());
-    let max_w = ui.available_width();
     let scroll_id = ui.auto_id_with(code);
-    egui::ScrollArea::horizontal()
-        .id_salt(scroll_id)
-        .auto_shrink([false, false])
-        .max_width(max_w)
+    let copy_id = ui.auto_id_with(("rust_copy", code));
+    let now = ui.ctx().input(|i| i.time);
+    let copied_at = ui.data(|d| d.get_temp::<f64>(copy_id));
+    let is_copied = copied_at.is_some_and(|t| now - t < 2.0);
+    if is_copied {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(200));
+    }
+
+    egui::Frame::new()
+        .fill(p.bg_subtle)
+        .stroke(egui::Stroke::new(1.0, p.border))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            egui_extras::syntax_highlighting::code_view_ui(ui, &theme, code, language);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("rust")
+                        .monospace()
+                        .size(11.0)
+                        .color(p.muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn_txt = if is_copied {
+                        egui::RichText::new(format!(
+                            "{} Copied",
+                            crate::ui::icons::UiIcon::Check.glyph()
+                        ))
+                        .size(11.0)
+                        .strong()
+                        .color(p.emerald)
+                    } else {
+                        egui::RichText::new(format!(
+                            "{} Copy",
+                            crate::ui::icons::UiIcon::Copy.glyph()
+                        ))
+                        .size(11.0)
+                        .color(p.muted)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(btn_txt)
+                                .fill(p.surface)
+                                .stroke(egui::Stroke::new(1.0, p.border))
+                                .corner_radius(5.0),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(code.to_owned());
+                        ui.data_mut(|d| d.insert_temp(copy_id, now));
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            let max_w = ui.available_width();
+            egui::ScrollArea::horizontal()
+                .id_salt(scroll_id)
+                .auto_shrink([false, false])
+                .max_width(max_w)
+                .show(ui, |ui| {
+                    egui_extras::syntax_highlighting::code_view_ui(ui, &theme, code, language);
+                });
         });
 }
 

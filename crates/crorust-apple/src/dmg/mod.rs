@@ -106,6 +106,13 @@ impl ParsedKolyTrailer {
                 "DMG code signature region ({sig_offset}..{sig_end}) must abut koly trailer at {trailer_start}"
             );
             if xml_len > 0 {
+                let data_end = data_fork_off
+                    .checked_add(data_fork_len)
+                    .context("DMG dataForkOffset + dataForkLength overflow")?;
+                anyhow::ensure!(
+                    xml_offset >= data_end,
+                    "DMG xml ({xml_offset}) overlaps data fork (ends at {data_end})"
+                );
                 let xml_end = xml_offset
                     .checked_add(xml_len)
                     .context("DMG xmlOffset + xmlLength overflow")?;
@@ -361,39 +368,39 @@ pub fn verify_dmg_authenticity_reader<R: Read + Seek>(
     let code_limit_u64 = cd.code_limit;
     if code_limit_u64 == 0 {
         anyhow::ensure!(
-            cd.code_slot_hashes.is_empty(),
+            cd.n_code_slots == 0,
             "DMG CS_CodeDirectory records {} code slots for an empty codeLimit",
-            cd.code_slot_hashes.len()
+            cd.n_code_slots
         );
     } else if cd.page_size_shift == 0 {
         anyhow::ensure!(
-            cd.code_slot_hashes.len() == 1,
+            cd.n_code_slots == 1,
             "DMG unpaged CS_CodeDirectory must record exactly one code slot, found {}",
-            cd.code_slot_hashes.len()
+            cd.n_code_slots
         );
         let mut hasher = Sha256::new();
         stream_hash_into(&mut file, code_limit_u64, &mut hasher)?;
         let actual = hasher.finalize();
         anyhow::ensure!(
-            cd.code_slot_hashes[0].as_slice() == actual.as_slice(),
+            cd.code_slot_hash(0) == Some(actual.as_slice()),
             "DMG code slot 0 SHA-256 hash mismatch (DMG payload tampering detected)"
         );
     } else {
         let page_size = 1u64 << cd.page_size_shift;
         let expected_slots = code_limit_u64.div_ceil(page_size);
         anyhow::ensure!(
-            cd.code_slot_hashes.len() as u64 == expected_slots,
+            u64::from(cd.n_code_slots) == expected_slots,
             "DMG CS_CodeDirectory code slot count mismatch: expected {expected_slots}, recorded {}",
-            cd.code_slot_hashes.len()
+            cd.n_code_slots
         );
         let mut remaining = code_limit_u64;
-        for (page_idx, recorded) in cd.code_slot_hashes.iter().enumerate() {
+        for (page_idx, recorded) in cd.code_slot_hashes().enumerate() {
             let page_len = remaining.min(page_size);
             let mut hasher = Sha256::new();
             stream_hash_into(&mut file, page_len, &mut hasher)?;
             let actual = hasher.finalize();
             anyhow::ensure!(
-                recorded.as_slice() == actual.as_slice(),
+                recorded == actual.as_slice(),
                 "DMG code slot {page_idx} SHA-256 hash mismatch (DMG payload tampering detected)"
             );
             remaining -= page_len;
@@ -469,7 +476,9 @@ pub fn verify_dmg_authenticity_reader<R: Read + Seek>(
         if matches!(policy, TrustPolicy::X509TrustStore { .. }) {
             report.merge_subreport("cloudkit-ticket", tr);
         } else {
-            report.diagnostics.extend(tr.diagnostics);
+            for diag in tr.diagnostics {
+                report.diagnostics.push(format!("[cloudkit-ticket] {diag}"));
+            }
         }
     }
     Ok(report)

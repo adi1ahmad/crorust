@@ -204,15 +204,23 @@ pub fn encode_manifest_xml(manifest: &AndroidXmlManifestDescriptor) -> Result<Ve
 
 struct ProtoManifestVisitor<'a> {
     symbols: Option<&'a ResourceSymbols>,
+    framework_table: Option<&'a ResourceCatalogTable>,
+    fallback_empty_table: ResourceCatalogTable,
     has_icon: bool,
     stack: Vec<ProtoWriter>,
     root: Option<ProtoWriter>,
 }
 
 impl<'a> ProtoManifestVisitor<'a> {
-    fn new(symbols: Option<&'a ResourceSymbols>, has_icon: bool) -> Self {
+    fn new(
+        symbols: Option<&'a ResourceSymbols>,
+        framework_table: Option<&'a ResourceCatalogTable>,
+        has_icon: bool,
+    ) -> Self {
         Self {
             symbols,
+            framework_table,
+            fallback_empty_table: ResourceCatalogTable::default(),
             has_icon,
             stack: Vec::new(),
             root: None,
@@ -253,11 +261,11 @@ impl ManifestDomVisitor for ProtoManifestVisitor<'_> {
                 if let Some(res_id) = attr.resource_id {
                     proto_attr.write_uint32(5, res_id);
                 }
-                let table = ResourceCatalogTable::default();
+                let active_framework = self.framework_table.unwrap_or(&self.fallback_empty_table);
                 if let Some(compiled) = build_compiled_item_for_attr(
                     attr.name,
                     attr.value.as_ref(),
-                    &table,
+                    active_framework,
                     self.symbols,
                     self.has_icon,
                 ) {
@@ -292,10 +300,18 @@ pub fn encode_manifest_xml_with_symbols(
     manifest: &AndroidXmlManifestDescriptor,
     symbols: Option<&ResourceSymbols>,
 ) -> Result<Vec<u8>> {
+    encode_manifest_xml_with_symbols_and_framework(manifest, symbols, None)
+}
+
+pub fn encode_manifest_xml_with_symbols_and_framework(
+    manifest: &AndroidXmlManifestDescriptor,
+    symbols: Option<&ResourceSymbols>,
+    framework_table: Option<&ResourceCatalogTable>,
+) -> Result<Vec<u8>> {
     let mut resolved = manifest.clone();
     crate::manifest::merger::resolve_base_placeholders(&mut resolved);
     let has_icon = resolved.application.icon.is_some();
-    let mut visitor = ProtoManifestVisitor::new(symbols, has_icon);
+    let mut visitor = ProtoManifestVisitor::new(symbols, framework_table, has_icon);
     resolved.visit_dom(ManifestDomOptions::aab_proto(), &mut visitor)?;
     let root_elem = visitor
         .root
@@ -421,7 +437,7 @@ pub fn encode_xml_resource_proto(
                 res_table.lookup_attribute_id(&local).unwrap_or(0)
             } else if is_app_res_ns {
                 symbols
-                    .and_then(|s| s.id_map.get(&("attr".to_string(), local.clone())).copied())
+                    .and_then(|s| s.get_attribute_id(&local))
                     .unwrap_or(0)
             } else {
                 0
@@ -524,4 +540,115 @@ fn build_compiled_item_for_resource_xml_attr(
         return None;
     }
     build_compiled_item_for_attr(local_name, val, res_table, symbols, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{AndroidApplicationDescriptor, AndroidXmlManifestDescriptor};
+
+    #[test]
+    fn test_encode_xml_resource_proto_uses_get_attribute_id() -> Result<()> {
+        let mut symbols = ResourceSymbols::default();
+        symbols
+            .id_map
+            .insert(("attr".to_string(), "foo_bar".to_string()), 0x7f04_0123);
+        let xml =
+            r#"<View xmlns:app="http://schemas.android.com/apk/res-auto" app:foo.bar="hello"/>"#;
+        let table = ResourceCatalogTable::default();
+        let proto_bytes = encode_xml_resource_proto(xml, &table, Some(&symbols))?;
+
+        // XmlAttribute.resource_id = field 5 (tag 0x28), varint(0x7f04_0123)
+        let expected_tag_and_id = [0x28, 0xa3, 0x82, 0x90, 0xf8, 0x07];
+        assert!(
+            proto_bytes
+                .windows(expected_tag_and_id.len())
+                .any(|w| w == expected_tag_and_id),
+            "expected encoded proto to contain attr resource_id 0x7f040123 via get_attribute_id"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_encode_manifest_xml_threads_framework_table() -> Result<()> {
+        use crate::protocol::chunks::{
+            AndroidChunk, ResourcePackageHeader, ResourceTableEntry, ResourceTableValue,
+            ResourceTypeHeader,
+        };
+        let fw_pkg = AndroidChunk::TablePackage(
+            ResourcePackageHeader {
+                package_id: 0x01,
+                package_name: "android".to_string(),
+                type_strings_offset: 0,
+                last_public_type_id: 0,
+                key_strings_offset: 0,
+                last_public_key_id: 0,
+                type_id_offset_val: 0,
+            },
+            vec![
+                AndroidChunk::StringPool(vec!["string".to_string()], Vec::new()),
+                AndroidChunk::StringPool(vec!["custom_fw_label".to_string()], Vec::new()),
+                AndroidChunk::TableType(
+                    ResourceTypeHeader {
+                        type_id_number: 1,
+                        configuration_flags: 0,
+                        reserved_word: 0,
+                        total_entry_count: 1,
+                        entries_byte_offset: 0,
+                        config_payload: Vec::new(),
+                    },
+                    vec![0],
+                    vec![Some(ResourceTableEntry {
+                        entry_byte_size: 8,
+                        entry_flags: 0,
+                        key_string_index: 0,
+                        table_value: ResourceTableValue::Simple(
+                            crate::protocol::chunks::TypedResourceValue {
+                                struct_byte_size: 8,
+                                padding_zero: 0,
+                                data_type_tag:
+                                    crate::protocol::chunk_stream::ResourceValueType::IntDec as u8,
+                                data_payload: 1,
+                            },
+                        ),
+                    })],
+                ),
+            ],
+        );
+        let mut fw_table = ResourceCatalogTable::default();
+        fw_table.import_chunk(&AndroidChunk::Table(1, vec![fw_pkg]));
+        let expected_id = 0x0101_0000u32;
+
+        let manifest = AndroidXmlManifestDescriptor {
+            package: Some("com.example.fw".to_string()),
+            application: AndroidApplicationDescriptor {
+                label: Some("@android:string/custom_fw_label".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let with_fw =
+            encode_manifest_xml_with_symbols_and_framework(&manifest, None, Some(&fw_table))?;
+        let without_fw = encode_manifest_xml_with_symbols_and_framework(&manifest, None, None)?;
+        assert_ne!(
+            with_fw, without_fw,
+            "threading framework_table must compile @android:string/* references into compiled_item"
+        );
+
+        let expected_le = expected_id.to_le_bytes();
+        let mut varint = vec![0x10];
+        let mut v = expected_id;
+        while v >= 0x80 {
+            varint.push((v as u8 & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        varint.push(v as u8);
+        assert!(
+            with_fw.windows(varint.len()).any(|w| w == varint)
+                || with_fw.windows(4).any(|w| w == expected_le),
+            "expected framework resource id 0x{expected_id:08x} in compiled manifest proto"
+        );
+        Ok(())
+    }
 }

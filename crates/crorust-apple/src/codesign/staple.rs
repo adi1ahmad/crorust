@@ -70,6 +70,16 @@ pub fn validate_cloudkit_cms_ticket_for_cdhash(
     Ok(())
 }
 
+pub(crate) fn ticket_contains_cdhash(
+    ticket_bytes: &[u8],
+    expected_cdhash_20: &[u8; 20],
+) -> Result<bool> {
+    let inner = crorust_common::crypto::cms::extract_cms_ber_encapsulated_content(ticket_bytes)
+        .context("CloudKit ticket is not a valid CMS SignedData envelope")?;
+    let hashes = parse_s8ch_cdhashes(&inner)?;
+    Ok(hashes.iter().any(|h| h == expected_cdhash_20))
+}
+
 /// Validates a CloudKit CMS notarization ticket against an optional 20-byte CDHash and
 /// evaluates signer authenticity under `policy` (`ADR-0003`).
 pub fn validate_cloudkit_cms_ticket_with_policy(
@@ -78,9 +88,9 @@ pub fn validate_cloudkit_cms_ticket_with_policy(
     policy: &crorust_common::crypto::trust::TrustPolicy,
 ) -> Result<crorust_common::crypto::trust::VerificationReport> {
     use crorust_common::crypto::cms::verify_cms_signed_data_detailed;
+    use crorust_common::crypto::pki::parse_x509_certificate_summaries;
     use crorust_common::crypto::trust::{
-        is_default_debug_cert_der, verify_x509_chain, TrustPolicy, TrustStatus, VerificationReport,
-        VerifiedSigner,
+        evaluate_x509_trust_policy, TrustPolicy, VerificationReport, VerifiedSigner,
     };
 
     anyhow::ensure!(
@@ -100,59 +110,32 @@ pub fn validate_cloudkit_cms_ticket_with_policy(
     let cms_signer = verify_cms_signed_data_detailed(ticket_bytes, None, false)
         .context("CloudKit CMS ticket signature verification failed")?;
     let fp = hex::encode(Sha256::digest(&cms_signer.cert_der));
-    let mut diagnostics = Vec::new();
-    let trust_status = match policy {
-        TrustPolicy::IntegrityOnly => TrustStatus::IntegrityOnly,
-        TrustPolicy::PinnedFingerprints(allowed) => {
-            if allowed.iter().any(|a| a.eq_ignore_ascii_case(&fp)) {
-                TrustStatus::Trusted
-            } else if is_default_debug_cert_der(&cms_signer.cert_der) {
-                diagnostics.push("Ticket is signed with built-in CroRust debug key".into());
-                TrustStatus::DebugKey
-            } else {
-                diagnostics.push(format!("Ticket signer {fp} is not in PinnedFingerprints"));
-                TrustStatus::Untrusted
-            }
-        }
-        TrustPolicy::X509TrustStore {
-            roots_pem,
-            check_time,
-            clock_skew,
-            ..
-        } => {
-            let intermediates: &[Vec<u8>] = if cms_signer.chain_der.len() > 1 {
-                &cms_signer.chain_der[1..]
-            } else {
-                &[]
-            };
-            match verify_x509_chain(
-                &cms_signer.cert_der,
-                intermediates,
-                roots_pem,
-                None,
-                *check_time,
-                *clock_skew,
-                false,
-            ) {
-                Ok(diags) => {
-                    diagnostics.extend(diags);
-                    TrustStatus::Trusted
-                }
-                Err(err) => {
-                    diagnostics.push(format!("Ticket X.509 trust validation failed: {err:#}"));
-                    if is_default_debug_cert_der(&cms_signer.cert_der) {
-                        TrustStatus::DebugKey
-                    } else {
-                        TrustStatus::Untrusted
-                    }
-                }
-            }
-        }
-        TrustPolicy::PinnedOpenPgpKeys { .. } => {
-            diagnostics.push("OpenPGP policy is not applicable to CloudKit CMS tickets".into());
-            TrustStatus::Untrusted
-        }
+    let key_algorithm = parse_x509_certificate_summaries(&cms_signer.cert_der)
+        .ok()
+        .and_then(|mut s| s.pop())
+        .map(|s| s.key_algorithm)
+        .unwrap_or_else(|| "unknown".to_string());
+    let intermediates: Vec<Vec<u8>> = cms_signer
+        .chain_der
+        .iter()
+        .filter(|c| c.as_slice() != cms_signer.cert_der.as_slice())
+        .cloned()
+        .collect();
+    let effective_check_time = match policy {
+        TrustPolicy::X509TrustStore { check_time, .. } => *check_time,
+        _ => None,
     };
+    let mut diagnostics = Vec::new();
+    let trust_status = evaluate_x509_trust_policy(
+        &cms_signer.cert_der,
+        &intermediates,
+        policy,
+        None,
+        effective_check_time,
+        false,
+        true,
+        &mut diagnostics,
+    );
 
     Ok(VerificationReport {
         artifact_path: std::path::PathBuf::new(),
@@ -161,7 +144,7 @@ pub fn validate_cloudkit_cms_ticket_with_policy(
         signer: Some(VerifiedSigner {
             subject_dn: cms_signer.subject_dn,
             fingerprint_sha256: fp,
-            key_algorithm: "CMS".to_string(),
+            key_algorithm,
         }),
         timestamp: None,
         diagnostics,
@@ -200,13 +183,26 @@ pub fn staple_ticket_to_app(app_dir: &Path, ticket_bytes: &[u8]) -> Result<()> {
     validate_cloudkit_cms_ticket_for_cdhash(ticket_bytes, &expected_cdhash)?;
 
     let contents_dir = app_dir.join("Contents");
+    let contents_meta = std::fs::symlink_metadata(&contents_dir).with_context(|| {
+        format!(
+            "macOS .app bundle is missing Contents directory: {}",
+            contents_dir.display()
+        )
+    })?;
     anyhow::ensure!(
-        contents_dir.is_dir(),
-        "macOS .app bundle is missing Contents directory: {}",
+        !contents_meta.file_type().is_symlink() && contents_meta.is_dir(),
+        "macOS .app bundle Contents must be a regular directory (not a symlink): {}",
         contents_dir.display()
     );
 
     let dest = contents_dir.join("CodeResources");
+    if let Ok(dest_meta) = std::fs::symlink_metadata(&dest) {
+        anyhow::ensure!(
+            !dest_meta.file_type().is_symlink(),
+            "macOS .app bundle Contents/CodeResources must not be a symlink: {}",
+            dest.display()
+        );
+    }
     let tmp = crorust_common::unique_temp_path(&contents_dir, ".CodeResources.tmp");
     let mut guard = crorust_common::TempPathGuard::new(tmp.clone());
 
@@ -288,7 +284,8 @@ pub fn staple_ticket_to_dmg(dmg_path: &Path, ticket_bytes: &[u8]) -> Result<()> 
         writer.flush()?;
         writer.into_inner()?.sync_all()?;
     }
-    let _ = std::fs::set_permissions(&tmp, perms);
+    std::fs::set_permissions(&tmp, perms)
+        .with_context(|| format!("Failed setting permissions on {}", tmp.display()))?;
     // Release the source DMG handle before atomic replacement so Windows does not
     // reject renaming over an open file.
     drop(file);
@@ -365,9 +362,38 @@ fn read_dmg_signature_region(
 fn resolve_bundle_main_executable(app_dir: &Path) -> Result<std::path::PathBuf> {
     let (resource_root, plist_path, is_macos, _) =
         crate::codesign::bundle::resolve_bundle_root(app_dir)?;
+    if is_macos {
+        let contents_meta = std::fs::symlink_metadata(&resource_root).with_context(|| {
+            format!(
+                "Failed inspecting Contents directory at {}",
+                resource_root.display()
+            )
+        })?;
+        anyhow::ensure!(
+            !contents_meta.file_type().is_symlink() && contents_meta.is_dir(),
+            "Apple bundle Contents directory must not be a symlink: {}",
+            resource_root.display()
+        );
+    }
+    let plist_meta = std::fs::symlink_metadata(&plist_path)
+        .with_context(|| format!("Failed inspecting Info.plist at {}", plist_path.display()))?;
+    anyhow::ensure!(
+        !plist_meta.file_type().is_symlink() && plist_meta.is_file(),
+        "Apple bundle Info.plist must not be a symlink: {}",
+        plist_path.display()
+    );
 
-    let bytes = std::fs::read(&plist_path)
+    let file = File::open(&plist_path)
+        .with_context(|| format!("Failed opening Info.plist at {}", plist_path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
         .with_context(|| format!("Failed reading Info.plist at {}", plist_path.display()))?;
+    anyhow::ensure!(
+        bytes.len() <= 16 * 1024 * 1024,
+        "Info.plist at {} exceeds 16 MiB safety limit",
+        plist_path.display()
+    );
     let val: plist::Value = plist::from_bytes(&bytes)
         .with_context(|| format!("Failed parsing Info.plist at {}", plist_path.display()))?;
     let exe_name = val

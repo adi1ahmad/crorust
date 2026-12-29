@@ -51,7 +51,6 @@ pub(crate) struct TocMetadata {
 }
 
 enum PayloadHasher {
-    None,
     Sha1 {
         hasher: Sha1,
         expected_hex: String,
@@ -69,25 +68,22 @@ struct HashingReader<R: Read> {
 
 impl<R: Read> HashingReader<R> {
     fn new(inner: R, archived_checksum: Option<&(String, String)>) -> Result<Self> {
-        let hasher = match archived_checksum {
-            None => PayloadHasher::None,
-            Some((style, expected_hex)) => {
-                let s = style.to_ascii_lowercase();
-                match s.as_str() {
-                    "sha1" => PayloadHasher::Sha1 {
-                        hasher: Sha1::new(),
-                        expected_hex: expected_hex.clone(),
-                    },
-                    "sha256" => PayloadHasher::Sha256 {
-                        hasher: Sha256::new(),
-                        expected_hex: expected_hex.clone(),
-                    },
-                    other => {
-                        return Err(anyhow::Error::new(PkgSecurityError(format!(
-                            "Unsupported XAR <archived-checksum> style `{other}`"
-                        ))));
-                    }
-                }
+        let (style, expected_hex) = archived_checksum
+            .context("XAR TOC Payload entry is missing required <archived-checksum>")?;
+        let s = style.to_ascii_lowercase();
+        let hasher = match s.as_str() {
+            "sha1" => PayloadHasher::Sha1 {
+                hasher: Sha1::new(),
+                expected_hex: expected_hex.clone(),
+            },
+            "sha256" => PayloadHasher::Sha256 {
+                hasher: Sha256::new(),
+                expected_hex: expected_hex.clone(),
+            },
+            other => {
+                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                    "Unsupported XAR <archived-checksum> style `{other}`"
+                ))));
             }
         };
         Ok(Self { inner, hasher })
@@ -95,7 +91,6 @@ impl<R: Read> HashingReader<R> {
 
     fn verify_checksum(self) -> Result<()> {
         match self.hasher {
-            PayloadHasher::None => Ok(()),
             PayloadHasher::Sha1 {
                 hasher,
                 expected_hex,
@@ -129,7 +124,6 @@ impl<R: Read> Read for HashingReader<R> {
         let n = self.inner.read(buf)?;
         if n > 0 {
             match &mut self.hasher {
-                PayloadHasher::None => {}
                 PayloadHasher::Sha1 { hasher, .. } => hasher.update(&buf[..n]),
                 PayloadHasher::Sha256 { hasher, .. } => hasher.update(&buf[..n]),
             }
@@ -256,11 +250,12 @@ pub(crate) fn verify_xar_signature(pkg_path: &Path, trusted_roots_pem: &[u8]) ->
         )
         .context("XAR CMS SignedData verification over compressed TOC failed")?;
 
-        let mut intermediates: Vec<Vec<u8>> = if verified.chain_der.len() > 1 {
-            verified.chain_der[1..].to_vec()
-        } else {
-            Vec::new()
-        };
+        let mut intermediates: Vec<Vec<u8>> = verified
+            .chain_der
+            .iter()
+            .filter(|c| c.as_slice() != verified.cert_der.as_slice())
+            .cloned()
+            .collect();
         for cert in &xsig.cert_chain_der {
             if *cert != verified.cert_der && !intermediates.contains(cert) {
                 intermediates.push(cert.clone());
@@ -583,6 +578,13 @@ pub(crate) fn parse_payload_location_from_toc(xml: &str) -> Option<PayloadLocati
     parse_toc_metadata(xml).ok().and_then(|m| m.payload)
 }
 
+/// In-memory XAR TOC XML parser exposed for `cargo-fuzz` (`fuzz_apple_pkg`) and tests.
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
+pub fn parse_toc_metadata_for_fuzz(xml: &str) -> Result<()> {
+    let _ = parse_toc_metadata(xml)?;
+    Ok(())
+}
+
 pub(crate) fn parse_toc_metadata(xml: &str) -> Result<TocMetadata> {
     use quick_xml::events::Event;
     use quick_xml::Reader;
@@ -797,11 +799,10 @@ pub(crate) fn parse_toc_metadata(xml: &str) -> Result<TocMetadata> {
                         let cleaned: String =
                             text_buf.chars().filter(|c| !c.is_whitespace()).collect();
                         if !cleaned.is_empty() {
-                            if let Ok(der) =
-                                base64::engine::general_purpose::STANDARD.decode(&cleaned)
-                            {
-                                sig_state.cert_chain_der.push(der);
-                            }
+                            let der = base64::engine::general_purpose::STANDARD
+                                .decode(&cleaned)
+                                .context("Invalid base64 in XAR TOC <X509Certificate>")?;
+                            sig_state.cert_chain_der.push(der);
                         }
                         active = None;
                         text_buf.clear();

@@ -133,15 +133,11 @@ fn decode_packet(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
         } else {
             bail!("Unsupported partial-body OpenPGP packet length");
         };
-        ensure!(
-            input.len() >= hdr_len + body_len,
-            "Truncated OpenPGP packet body"
-        );
-        Ok((
-            tag,
-            &input[hdr_len..hdr_len + body_len],
-            &input[hdr_len + body_len..],
-        ))
+        let end = hdr_len
+            .checked_add(body_len)
+            .context("OpenPGP packet length overflow")?;
+        ensure!(input.len() >= end, "Truncated OpenPGP packet body");
+        Ok((tag, &input[hdr_len..end], &input[end..]))
     } else {
         // Old-format packet
         let tag = (hdr >> 2) & 0x0F;
@@ -164,15 +160,14 @@ fn decode_packet(input: &[u8]) -> Result<(u8, &[u8], &[u8])> {
             }
             _ => (1usize, input.len() - 1),
         };
+        let end = hdr_len
+            .checked_add(body_len)
+            .context("OpenPGP old-format packet length overflow")?;
         ensure!(
-            input.len() >= hdr_len + body_len,
+            input.len() >= end,
             "Truncated old-format OpenPGP packet body"
         );
-        Ok((
-            tag,
-            &input[hdr_len..hdr_len + body_len],
-            &input[hdr_len + body_len..],
-        ))
+        Ok((tag, &input[hdr_len..end], &input[end..]))
     }
 }
 
@@ -804,18 +799,54 @@ fn parse_subpackets(mut input: &[u8]) -> Result<Vec<(u8, bool, &[u8])>> {
             (5usize, len)
         };
         ensure!(len >= 1, "Empty OpenPGP signature subpacket");
+        let end = hdr_len
+            .checked_add(len)
+            .context("OpenPGP signature subpacket length overflow")?;
         ensure!(
-            input.len() >= hdr_len + len,
+            input.len() >= end,
             "Truncated OpenPGP signature subpacket body"
         );
         let raw_type = input[hdr_len];
         let critical = (raw_type & 0x80) != 0;
         let sub_type = raw_type & 0x7F;
-        let data = &input[hdr_len + 1..hdr_len + len];
+        let data = &input[hdr_len + 1..end];
         out.push((sub_type, critical, data));
-        input = &input[hdr_len + len..];
+        input = &input[end..];
     }
     Ok(out)
+}
+
+/// Parses and validates the structure and subpackets of an OpenPGP v4 Signature packet body.
+pub fn parse_v4_signature_packet_body(sig_body: &[u8]) -> Result<()> {
+    ensure!(
+        sig_body.len() >= 10,
+        "Truncated OpenPGP v4 signature packet body"
+    );
+    ensure!(
+        sig_body[0] == 4,
+        "Expected OpenPGP v4 signature packet (got v{})",
+        sig_body[0]
+    );
+    let hashed_len = u16::from_be_bytes([sig_body[4], sig_body[5]]) as usize;
+    let hdr_end = 6usize
+        .checked_add(hashed_len)
+        .context("OpenPGP v4 hashed subpacket length overflow")?;
+    ensure!(
+        sig_body.len() >= hdr_end + 2,
+        "Truncated OpenPGP v4 hashed subpackets"
+    );
+    let unhashed_len = u16::from_be_bytes([sig_body[hdr_end], sig_body[hdr_end + 1]]) as usize;
+    let left16_off = hdr_end
+        .checked_add(2)
+        .and_then(|v| v.checked_add(unhashed_len))
+        .context("OpenPGP v4 unhashed subpacket length overflow")?;
+    ensure!(
+        sig_body.len() >= left16_off + 2,
+        "Truncated OpenPGP v4 signature left16 prefix"
+    );
+    let _hashed = parse_subpackets(&sig_body[6..hdr_end])?;
+    let _unhashed = parse_subpackets(&sig_body[hdr_end + 2..left16_off])?;
+    Ok(())
 }
 
 /// Returns `true` if `appimage_path` carries non-empty `.sha256_sig` / `.sig_key` ELF sections.
@@ -823,29 +854,30 @@ fn parse_subpackets(mut input: &[u8]) -> Result<Vec<(u8, bool, &[u8])>> {
 pub fn appimage_has_embedded_signature(appimage_path: &Path) -> Result<bool> {
     let mut file = File::open(appimage_path)
         .with_context(|| format!("Failed opening AppImage `{}`", appimage_path.display()))?;
-    let sections = match locate_appimage_sig_sections(&mut file) {
-        Ok(s) => s,
-        Err(err) => {
-            let msg = err.to_string();
-            if msg.contains("is missing `.sha256_sig`")
-                || msg.contains("is missing `.sig_key`")
-                || msg.contains("has no ELF64 section header table")
-            {
-                return Ok(false);
-            }
-            return Err(err);
-        }
-    };
+    let file_len = file.metadata()?.len();
+    let layout =
+        crorust_path_policy::elf_squashfs::scan_elf64_appimage_layout(&mut file, file_len, false)
+            .map_err(anyhow::Error::msg)?;
+    if layout.sha256_sig.is_none() && layout.sig_key.is_none() {
+        return Ok(false);
+    }
 
-    let mut sig_raw = vec![0u8; sections.sha256_sig.size as usize];
-    file.seek(SeekFrom::Start(sections.sha256_sig.offset))?;
+    // At least one signature section exists: re-validate strictly so malformed/half-signed ELFs error.
+    let sections =
+        crorust_path_policy::elf_squashfs::scan_elf64_appimage_layout(&mut file, file_len, true)
+            .map_err(anyhow::Error::msg)?;
+    let sig_span = sections.sha256_sig.context("missing `.sha256_sig`")?;
+    let key_span = sections.sig_key.context("missing `.sig_key`")?;
+
+    let mut sig_raw = vec![0u8; sig_span.size as usize];
+    file.seek(SeekFrom::Start(sig_span.offset))?;
     file.read_exact(&mut sig_raw)?;
     if sig_raw.iter().any(|&b| b != 0) {
         return Ok(true);
     }
 
-    let mut key_raw = vec![0u8; sections.sig_key.size as usize];
-    file.seek(SeekFrom::Start(sections.sig_key.offset))?;
+    let mut key_raw = vec![0u8; key_span.size as usize];
+    file.seek(SeekFrom::Start(key_span.offset))?;
     file.read_exact(&mut key_raw)?;
     Ok(key_raw.iter().any(|&b| b != 0))
 }
@@ -979,6 +1011,17 @@ fn subpackets_match_self_issuer(
 pub fn verify_transferable_public_key_packets_raw(
     key_packets: &[u8],
 ) -> Result<VerifiedOpenPgpKey> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    verify_transferable_public_key_packets_raw_at(key_packets, now_unix)
+}
+
+pub fn verify_transferable_public_key_packets_raw_at(
+    key_packets: &[u8],
+    now_unix: u64,
+) -> Result<VerifiedOpenPgpKey> {
     let (key_tag, pubkey_body, mut key_rest) = decode_packet(key_packets)?;
     ensure!(
         key_tag == 6,
@@ -997,11 +1040,6 @@ pub fn verify_transferable_public_key_packets_raw(
         pubkey_body[4],
     ]);
 
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
     struct VerifiedSelfCert<'a> {
         uid_bytes: &'a [u8],
         created: u32,
@@ -1010,8 +1048,16 @@ pub fn verify_transferable_public_key_packets_raw(
         sig_expired_at: Option<u64>,
     }
 
+    struct VerifiedDirectKeySig {
+        created: u32,
+        key_expiration: Option<u32>,
+        key_flags: Option<u8>,
+        sig_expired_at: Option<u64>,
+    }
+
     let mut current_uid: Option<&[u8]> = None;
     let mut self_certs: Vec<VerifiedSelfCert<'_>> = Vec::new();
+    let mut direct_key_sigs: Vec<VerifiedDirectKeySig> = Vec::new();
     let mut uid_revocations: Vec<(&[u8], u32)> = Vec::new();
     let mut key_revoked = false;
     let mut policy_diagnostics = Vec::new();
@@ -1069,12 +1115,22 @@ pub fn verify_transferable_public_key_packets_raw(
                     0x20 => {
                         // Key revocation signature (RFC 4880 §5.2.1): 0x99 || pk || trailer
                         if sig_pub_alg != parsed_pubkey.pub_alg {
-                            continue;
+                            if matches!(issuer_match, SelfIssuerMatch::Absent) {
+                                continue;
+                            }
+                            bail!(
+                                "OpenPGP 0x20 key revocation algorithm ({sig_pub_alg}) does not match key algorithm ({})",
+                                parsed_pubkey.pub_alg
+                            );
                         }
                         let mut rev_created: Option<u32> = None;
                         for &(sub_type, critical, data) in &hashed_subs {
                             match sub_type {
                                 2 => {
+                                    ensure!(
+                                        rev_created.is_none(),
+                                        "Duplicate creation time subpacket (2) in 0x20 key revocation"
+                                    );
                                     ensure!(
                                         data.len() == 4,
                                         "Invalid creation time subpacket (2) in 0x20 key revocation"
@@ -1105,35 +1161,59 @@ pub fn verify_transferable_public_key_packets_raw(
                         hash_input.extend_from_slice(v4_sig_hdr);
                         hash_input.extend_from_slice(&[0x04, 0xFF]);
                         hash_input.extend_from_slice(&(v4_sig_hdr.len() as u32).to_be_bytes());
-                        if compute_left16(hash_alg, &hash_input).ok() == Some(expected_left16)
-                            && verify_openpgp_v4_sig_mpis(
-                                &parsed_pubkey,
-                                sig_pub_alg,
-                                hash_alg,
-                                &hash_input,
-                                sig_mpi_slice,
-                            )
-                            .is_ok()
-                        {
-                            let _created = rev_created.context(
-                                "OpenPGP 0x20 key revocation signature missing mandatory creation time subpacket (2)",
-                            )?;
-                            key_revoked = true;
-                            policy_diagnostics.push(format!(
-                                "OpenPGP public key `{}` has been revoked (0x20 key revocation)",
-                                hex::encode(fp)
-                            ));
-                        }
-                    }
-                    0x10..=0x13 | 0x30 => {
-                        let Some(uid_bytes) = current_uid else {
-                            continue;
+                        let actual_left16 = match compute_left16(hash_alg, &hash_input) {
+                            Ok(l16) => l16,
+                            Err(err) => {
+                                if matches!(issuer_match, SelfIssuerMatch::Absent) {
+                                    continue;
+                                }
+                                return Err(err).context(
+                                    "OpenPGP 0x20 key revocation hash computation failed",
+                                );
+                            }
                         };
-                        ensure!(
-                            sig_pub_alg == parsed_pubkey.pub_alg,
-                            "OpenPGP self-certification algorithm ({sig_pub_alg}) does not match key algorithm ({})",
-                            parsed_pubkey.pub_alg
-                        );
+                        if actual_left16 != expected_left16 {
+                            if matches!(issuer_match, SelfIssuerMatch::Absent) {
+                                continue;
+                            }
+                            bail!(
+                                "OpenPGP 0x20 key revocation left16 mismatch in public key block"
+                            );
+                        }
+                        if let Err(err) = verify_openpgp_v4_sig_mpis(
+                            &parsed_pubkey,
+                            sig_pub_alg,
+                            hash_alg,
+                            &hash_input,
+                            sig_mpi_slice,
+                        ) {
+                            if matches!(issuer_match, SelfIssuerMatch::Absent) {
+                                continue;
+                            }
+                            return Err(err).context(
+                                "OpenPGP 0x20 key revocation signature verification failed",
+                            );
+                        }
+                        let _created = rev_created.context(
+                            "OpenPGP 0x20 key revocation signature missing mandatory creation time subpacket (2)",
+                        )?;
+                        key_revoked = true;
+                        policy_diagnostics.push(format!(
+                            "OpenPGP public key `{}` has been revoked (0x20 key revocation)",
+                            hex::encode(fp)
+                        ));
+                    }
+                    0x1F => {
+                        // Direct-Key Signature (RFC 4880 §5.2.1): 0x99 || pk || trailer
+                        if sig_pub_alg != parsed_pubkey.pub_alg {
+                            if matches!(issuer_match, SelfIssuerMatch::Absent) {
+                                continue;
+                            }
+                            bail!(
+                                "OpenPGP 0x1F direct-key signature algorithm ({sig_pub_alg}) does not match key algorithm ({})",
+                                parsed_pubkey.pub_alg
+                            );
+                        }
 
                         let mut created: Option<u32> = None;
                         let mut sig_exp: Option<u32> = None;
@@ -1142,12 +1222,20 @@ pub fn verify_transferable_public_key_packets_raw(
                         for &(sub_type, critical, data) in &hashed_subs {
                             match sub_type {
                                 2 => {
+                                    ensure!(
+                                        created.is_none(),
+                                        "Duplicate creation time subpacket (2) in 0x1F direct-key signature"
+                                    );
                                     ensure!(data.len() == 4, "Invalid creation time subpacket (2)");
                                     created = Some(u32::from_be_bytes([
                                         data[0], data[1], data[2], data[3],
                                     ]));
                                 }
                                 3 => {
+                                    ensure!(
+                                        sig_exp.is_none(),
+                                        "Duplicate sig expiration subpacket (3) in 0x1F direct-key signature"
+                                    );
                                     ensure!(
                                         data.len() == 4,
                                         "Invalid sig expiration subpacket (3)"
@@ -1168,9 +1256,127 @@ pub fn verify_transferable_public_key_packets_raw(
                                     }
                                 }
                                 27 => {
-                                    if let Some(&b0) = data.first() {
-                                        key_flags = Some(b0);
+                                    key_flags = Some(data.first().copied().unwrap_or(0x00));
+                                }
+                                11 | 16 | 21 | 22 | 23 | 25 | 30 | 33 => {}
+                                other if critical => {
+                                    bail!("Unsupported critical OpenPGP 0x1F direct-key subpacket {other}");
+                                }
+                                _ => {}
+                            }
+                        }
+                        for &(sub_type, critical, _) in &unhashed_subs {
+                            if critical && !matches!(sub_type, 16 | 33) {
+                                bail!(
+                                    "Unsupported critical unhashed OpenPGP 0x1F direct-key subpacket {sub_type}"
+                                );
+                            }
+                        }
+
+                        let mut hash_input =
+                            Vec::with_capacity(3 + pubkey_body.len() + v4_sig_hdr.len() + 6);
+                        hash_input.push(0x99);
+                        hash_input.extend_from_slice(&(pubkey_body.len() as u16).to_be_bytes());
+                        hash_input.extend_from_slice(pubkey_body);
+                        hash_input.extend_from_slice(v4_sig_hdr);
+                        hash_input.extend_from_slice(&[0x04, 0xFF]);
+                        hash_input.extend_from_slice(&(v4_sig_hdr.len() as u32).to_be_bytes());
+
+                        let actual_left16 = compute_left16(hash_alg, &hash_input)?;
+                        if actual_left16 != expected_left16 {
+                            if matches!(issuer_match, SelfIssuerMatch::Absent) {
+                                continue;
+                            }
+                            bail!("OpenPGP 0x1F direct-key signature left16 mismatch in public key block");
+                        }
+                        if let Err(err) = verify_openpgp_v4_sig_mpis(
+                            &parsed_pubkey,
+                            sig_pub_alg,
+                            hash_alg,
+                            &hash_input,
+                            sig_mpi_slice,
+                        ) {
+                            if matches!(issuer_match, SelfIssuerMatch::Absent) {
+                                continue;
+                            }
+                            return Err(err)
+                                .context("OpenPGP 0x1F direct-key signature verification failed");
+                        }
+
+                        let created = created.context(
+                            "OpenPGP 0x1F direct-key signature missing mandatory creation time subpacket (2)",
+                        )?;
+                        ensure!(
+                            created >= key_created,
+                            "OpenPGP 0x1F direct-key signature creation time ({created}) precedes key creation time ({key_created})"
+                        );
+                        let sig_expired_at = sig_exp
+                            .filter(|&e| e != 0)
+                            .map(|se| (created as u64) + (se as u64))
+                            .filter(|&expires_at| now_unix > expires_at);
+                        direct_key_sigs.push(VerifiedDirectKeySig {
+                            created,
+                            key_expiration: key_exp,
+                            key_flags,
+                            sig_expired_at,
+                        });
+                    }
+                    0x10..=0x13 | 0x30 => {
+                        let Some(uid_bytes) = current_uid else {
+                            continue;
+                        };
+                        if sig_pub_alg != parsed_pubkey.pub_alg {
+                            if matches!(issuer_match, SelfIssuerMatch::Absent) {
+                                continue;
+                            }
+                            bail!(
+                                "OpenPGP self-certification algorithm ({sig_pub_alg}) does not match key algorithm ({})",
+                                parsed_pubkey.pub_alg
+                            );
+                        }
+
+                        let mut created: Option<u32> = None;
+                        let mut sig_exp: Option<u32> = None;
+                        let mut key_exp: Option<u32> = None;
+                        let mut key_flags: Option<u8> = None;
+                        for &(sub_type, critical, data) in &hashed_subs {
+                            match sub_type {
+                                2 => {
+                                    ensure!(
+                                        created.is_none(),
+                                        "Duplicate creation time subpacket (2) in self-certification"
+                                    );
+                                    ensure!(data.len() == 4, "Invalid creation time subpacket (2)");
+                                    created = Some(u32::from_be_bytes([
+                                        data[0], data[1], data[2], data[3],
+                                    ]));
+                                }
+                                3 => {
+                                    ensure!(
+                                        sig_exp.is_none(),
+                                        "Duplicate sig expiration subpacket (3) in self-certification"
+                                    );
+                                    ensure!(
+                                        data.len() == 4,
+                                        "Invalid sig expiration subpacket (3)"
+                                    );
+                                    sig_exp = Some(u32::from_be_bytes([
+                                        data[0], data[1], data[2], data[3],
+                                    ]));
+                                }
+                                9 => {
+                                    ensure!(
+                                        data.len() == 4,
+                                        "Invalid key expiration subpacket (9)"
+                                    );
+                                    let exp =
+                                        u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                                    if exp != 0 {
+                                        key_exp = Some(key_exp.map_or(exp, |p| p.min(exp)));
                                     }
+                                }
+                                27 => {
+                                    key_flags = Some(data.first().copied().unwrap_or(0x00));
                                 }
                                 11 | 16 | 21 | 22 | 23 | 25 | 30 | 33 => {}
                                 other if critical => {
@@ -1225,6 +1431,10 @@ pub fn verify_transferable_public_key_packets_raw(
                         let created = created.context(
                             "OpenPGP self-certification signature missing mandatory creation time subpacket (2)",
                         )?;
+                        ensure!(
+                            created >= key_created,
+                            "OpenPGP self-certification creation time ({created}) precedes key creation time ({key_created})"
+                        );
 
                         if sig_type == 0x30 {
                             uid_revocations.push((uid_bytes, created));
@@ -1261,14 +1471,24 @@ pub fn verify_transferable_public_key_packets_raw(
             "OpenPGP public key block is missing a valid non-revoked Tag 2 (0x10..=0x13) User ID self-certification",
         )?;
 
-    if let Some(flags) = active_cert.key_flags {
+    let latest_direct = direct_key_sigs.into_iter().max_by_key(|d| d.created);
+    let effective_flags = active_cert
+        .key_flags
+        .or_else(|| latest_direct.as_ref().and_then(|d| d.key_flags));
+    if let Some(flags) = effective_flags {
         ensure!(
             (flags & 0x02) != 0,
             "OpenPGP public key flags (0x{flags:02x}) do not authorize Sign Data (0x02)"
         );
     }
+    if let Some(d_flags) = latest_direct.as_ref().and_then(|d| d.key_flags) {
+        ensure!(
+            (d_flags & 0x02) != 0,
+            "OpenPGP 0x1F direct-key flags (0x{d_flags:02x}) do not authorize Sign Data (0x02)"
+        );
+    }
 
-    let self_cert_expired = if let Some(expires_at) = active_cert.sig_expired_at {
+    let mut self_cert_expired = if let Some(expires_at) = active_cert.sig_expired_at {
         policy_diagnostics.push(format!(
             "OpenPGP self-certification signature expired at unix timestamp {expires_at}"
         ));
@@ -1276,9 +1496,24 @@ pub fn verify_transferable_public_key_packets_raw(
     } else {
         false
     };
+    if let Some(expires_at) = latest_direct.as_ref().and_then(|d| d.sig_expired_at) {
+        policy_diagnostics.push(format!(
+            "OpenPGP 0x1F direct-key signature expired at unix timestamp {expires_at}"
+        ));
+        self_cert_expired = true;
+    }
+
+    let effective_key_expiration = match (
+        active_cert.key_expiration,
+        latest_direct.as_ref().and_then(|d| d.key_expiration),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
 
     let mut key_expired = false;
-    if let Some(key_exp) = active_cert.key_expiration.filter(|&e| e != 0) {
+    if let Some(key_exp) = effective_key_expiration.filter(|&e| e != 0) {
         let expires_at = (key_created as u64) + (key_exp as u64);
         if now_unix > expires_at {
             key_expired = true;
@@ -1297,7 +1532,7 @@ pub fn verify_transferable_public_key_packets_raw(
         spki_der: parsed_pubkey.spki_der,
         rsa_modulus_len: parsed_pubkey.rsa_modulus_len,
         uid: String::from_utf8_lossy(active_cert.uid_bytes).into_owned(),
-        key_expiration: active_cert.key_expiration,
+        key_expiration: effective_key_expiration,
         key_revoked,
         self_cert_expired,
         key_expired,
@@ -1343,8 +1578,20 @@ pub fn verify_appimage_integrity_reader<R: Read + Seek>(
 }
 
 pub fn verify_appimage_integrity_reader_raw<R: Read + Seek>(
+    reader: R,
+    file_len: u64,
+) -> Result<VerifiedAppImageSignature> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    verify_appimage_integrity_reader_raw_at(reader, file_len, now_unix)
+}
+
+pub fn verify_appimage_integrity_reader_raw_at<R: Read + Seek>(
     mut reader: R,
     file_len: u64,
+    now_unix: u64,
 ) -> Result<VerifiedAppImageSignature> {
     let layout = crate::appimage::scan_elf64_appimage_layout(&mut reader, file_len, true)?;
     crate::appimage::verify_appimage_structure_with_layout(
@@ -1391,7 +1638,7 @@ pub fn verify_appimage_integrity_reader_raw<R: Read + Seek>(
     let sig_packets = ascii_dearmor(sig_str, "PGP SIGNATURE")?;
     let key_packets = ascii_dearmor(key_str, "PGP PUBLIC KEY BLOCK")?;
 
-    let verified_key = verify_transferable_public_key_packets_raw(&key_packets)?;
+    let verified_key = verify_transferable_public_key_packets_raw_at(&key_packets, now_unix)?;
     let fp = verified_key.fingerprint;
     let key_created = verified_key.key_created;
     let mut key_expiration = verified_key.key_expiration;
@@ -1452,12 +1699,20 @@ pub fn verify_appimage_integrity_reader_raw<R: Read + Seek>(
         match sub_type {
             2 => {
                 ensure!(
+                    sig_creation_time.is_none(),
+                    "Duplicate OpenPGP Signature Creation Time subpacket (2)"
+                );
+                ensure!(
                     data.len() == 4,
                     "Invalid OpenPGP Signature Creation Time subpacket length"
                 );
                 sig_creation_time = Some(u32::from_be_bytes([data[0], data[1], data[2], data[3]]));
             }
             3 => {
+                ensure!(
+                    sig_expiration.is_none(),
+                    "Duplicate OpenPGP Signature Expiration Time subpacket (3)"
+                );
                 ensure!(
                     data.len() == 4,
                     "Invalid OpenPGP Signature Expiration Time subpacket length"
@@ -1488,7 +1743,13 @@ pub fn verify_appimage_integrity_reader_raw<R: Read + Seek>(
                 );
                 saw_issuer = true;
             }
-            27 => {}
+            27 => {
+                let flags = data.first().copied().unwrap_or(0x00);
+                ensure!(
+                    (flags & 0x02) != 0,
+                    "OpenPGP detached signature key flags (0x{flags:02x}) do not authorize Sign Data (0x02)"
+                );
+            }
             other if critical => {
                 bail!("Unsupported critical OpenPGP signature subpacket {other}");
             }
@@ -1523,18 +1784,13 @@ pub fn verify_appimage_integrity_reader_raw<R: Read + Seek>(
         "OpenPGP detached signature in .sha256_sig is missing mandatory Issuer Key ID (16) or Issuer Fingerprint (33) subpacket"
     );
 
+    let created = sig_creation_time
+        .context("OpenPGP detached signature missing mandatory creation time subpacket (2)")?;
     ensure!(
-        sig_creation_time.is_some(),
-        "OpenPGP detached signature missing mandatory creation time subpacket (2)"
+        created >= key_created,
+        "OpenPGP detached signature creation time ({created}) precedes signing key creation time ({key_created})"
     );
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
     if let Some(sig_exp) = sig_expiration.filter(|&e| e != 0) {
-        let created = sig_creation_time.context(
-            "OpenPGP signature has expiration subpacket (3) without creation time subpacket (2)",
-        )?;
         let expires_at = (created as u64) + (sig_exp as u64);
         if now_unix > expires_at {
             sig_expired = true;
@@ -1688,7 +1944,20 @@ pub fn verify_appimage_authenticity_reader<R: Read + Seek>(
     file_len: u64,
     policy: &TrustPolicy,
 ) -> Result<VerificationReport> {
-    let verified = verify_appimage_integrity_reader_raw(reader, file_len)?;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    verify_appimage_authenticity_reader_at(reader, file_len, policy, now_unix)
+}
+
+pub fn verify_appimage_authenticity_reader_at<R: Read + Seek>(
+    reader: R,
+    file_len: u64,
+    policy: &TrustPolicy,
+    now_unix: u64,
+) -> Result<VerificationReport> {
+    let verified = verify_appimage_integrity_reader_raw_at(reader, file_len, now_unix)?;
 
     let mut diagnostics = vec![format!(
         "OpenPGP v4 fingerprint: {}",
@@ -1963,7 +2232,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let appimage = tmp.path().join("signed.AppImage");
         let signer = IdentityKeypair::test_ecdsa_p256_identity();
-        build_synthetic_appimage(&appimage, Some(&signer))?;
+        build_synthetic_appimage_with_timestamp(&appimage, Some(&signer), Some(1000))?;
 
         let verified = verify_appimage_integrity(&appimage)?;
 
@@ -2083,7 +2352,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let appimage = tmp.path().join("signed.AppImage");
         let signer = IdentityKeypair::test_ecdsa_p256_identity();
-        build_synthetic_appimage(&appimage, Some(&signer))?;
+        build_synthetic_appimage_with_timestamp(&appimage, Some(&signer), Some(1000))?;
 
         let mut f = OpenOptions::new().read(true).write(true).open(&appimage)?;
         let secs = locate_appimage_sig_sections(&mut f)?;
@@ -2231,7 +2500,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let appimage = tmp.path().join("signed.AppImage");
         let signer = IdentityKeypair::test_ecdsa_p256_identity();
-        build_synthetic_appimage(&appimage, Some(&signer))?;
+        build_synthetic_appimage_with_timestamp(&appimage, Some(&signer), Some(1000))?;
 
         let (span, orig_packets) = read_sig_key_packets(&appimage)?;
         let (t1, pk_body, rest) = decode_packet(&orig_packets)?;
@@ -2274,7 +2543,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let appimage = tmp.path().join("signed.AppImage");
         let signer = IdentityKeypair::test_ecdsa_p256_identity();
-        build_synthetic_appimage(&appimage, Some(&signer))?;
+        build_synthetic_appimage_with_timestamp(&appimage, Some(&signer), Some(1000))?;
 
         let (span, orig_packets) = read_sig_key_packets(&appimage)?;
         let (_, pk_body, rest) = decode_packet(&orig_packets)?;
@@ -2313,7 +2582,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let appimage = tmp.path().join("signed.AppImage");
         let signer = IdentityKeypair::test_ecdsa_p256_identity();
-        build_synthetic_appimage(&appimage, Some(&signer))?;
+        build_synthetic_appimage_with_timestamp(&appimage, Some(&signer), Some(1000))?;
 
         let verified = verify_appimage_integrity(&appimage)?;
         let (_, orig_packets) = read_sig_key_packets(&appimage)?;
@@ -2384,7 +2653,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let appimage = tmp.path().join("signed.AppImage");
         let signer = IdentityKeypair::test_ecdsa_p256_identity();
-        build_synthetic_appimage(&appimage, Some(&signer))?;
+        build_synthetic_appimage_with_timestamp(&appimage, Some(&signer), Some(1000))?;
 
         let (span, orig_packets) = read_sig_key_packets(&appimage)?;
         let (_, pk_body, rest) = decode_packet(&orig_packets)?;
@@ -2578,7 +2847,7 @@ mod tests {
 
         let write_expired_sig = |f: &mut File, fp_sub: &[u8]| -> Result<()> {
             let mut exp_hashed = Vec::new();
-            exp_hashed.extend_from_slice(&encode_subpacket(2, &1000u32.to_be_bytes()));
+            exp_hashed.extend_from_slice(&encode_subpacket(2, &expired_ts.to_be_bytes()));
             exp_hashed.extend_from_slice(&encode_subpacket(3, &10u32.to_be_bytes()));
             exp_hashed.extend_from_slice(&encode_subpacket(33, fp_sub));
 
@@ -2731,7 +3000,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let appimage = tmp.path().join("strict.AppImage");
         let signer = IdentityKeypair::test_ecdsa_p256_identity();
-        build_synthetic_appimage(&appimage, Some(&signer))?;
+        build_synthetic_appimage_with_timestamp(&appimage, Some(&signer), Some(1000))?;
 
         let (sig_key_span, orig_key_packets) = read_sig_key_packets(&appimage)?;
         let (_, pk_body, rest) = decode_packet(&orig_key_packets)?;
@@ -2921,6 +3190,252 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].file_name(), "SignedApp.AppImage");
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_appimage_has_embedded_signature_unsigned_elf_returns_false() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let elf_path = tmp.path().join("unsigned.elf");
+        let mut elf = vec![0u8; 128];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        std::fs::write(&elf_path, &elf)?;
+
+        let has_sig = appimage_has_embedded_signature(&elf_path)?;
+        assert!(
+            !has_sig,
+            "unsigned ELF64 without signature sections must return Ok(false)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_openpgp_0x20_sha512_revocation_fails_closed() -> Result<()> {
+        let signer = IdentityKeypair::test_ecdsa_p256_identity();
+        let created: u32 = 1_700_000_000;
+        let (pubkey_body, _, _, _) = build_pubkey_body(&signer, created)?;
+        let fp = compute_v4_fingerprint(&pubkey_body);
+        let mut packets = encode_packet(6, &pubkey_body);
+
+        let uid = b"Test Signer <test@example.com>";
+        packets.extend_from_slice(&encode_packet(13, uid));
+
+        // Valid 0x13 self-certification
+        let mut cert_hashed = encode_subpacket(2, &created.to_be_bytes());
+        cert_hashed.extend_from_slice(&encode_subpacket(33, &{
+            let mut v = vec![4u8];
+            v.extend_from_slice(&fp);
+            v
+        }));
+        let mut cert_hdr = vec![4, 0x13, PGP_ALG_ECDSA, PGP_HASH_SHA256];
+        cert_hdr.extend_from_slice(&(cert_hashed.len() as u16).to_be_bytes());
+        cert_hdr.extend_from_slice(&cert_hashed);
+        let mut cert_hash_in = Vec::new();
+        cert_hash_in.push(0x99);
+        cert_hash_in.extend_from_slice(&(pubkey_body.len() as u16).to_be_bytes());
+        cert_hash_in.extend_from_slice(&pubkey_body);
+        cert_hash_in.push(0xB4);
+        cert_hash_in.extend_from_slice(&(uid.len() as u32).to_be_bytes());
+        cert_hash_in.extend_from_slice(uid);
+        cert_hash_in.extend_from_slice(&cert_hdr);
+        cert_hash_in.extend_from_slice(&[0x04, 0xFF]);
+        cert_hash_in.extend_from_slice(&(cert_hdr.len() as u32).to_be_bytes());
+        let cert_l16 = compute_left16(PGP_HASH_SHA256, &cert_hash_in)?;
+        let cert_mpis = sign_openpgp_payload(
+            &signer,
+            PGP_ALG_ECDSA,
+            SigningKeyAlgorithm::EcdsaP256Sha256,
+            &cert_hash_in,
+        )?;
+        let mut cert_body = cert_hdr;
+        cert_body.extend_from_slice(&0u16.to_be_bytes());
+        cert_body.extend_from_slice(&cert_l16);
+        cert_body.extend_from_slice(&cert_mpis);
+        packets.extend_from_slice(&encode_packet(2, &cert_body));
+
+        // 0x20 key revocation with SelfIssuerMatch::Matched and hash_alg = 10 (SHA-512)
+        let mut rev_hashed = encode_subpacket(2, &(created + 10).to_be_bytes());
+        rev_hashed.extend_from_slice(&encode_subpacket(16, &fp[12..20]));
+        let mut rev_body = vec![4, 0x20, PGP_ALG_ECDSA, 10];
+        rev_body.extend_from_slice(&(rev_hashed.len() as u16).to_be_bytes());
+        rev_body.extend_from_slice(&rev_hashed);
+        rev_body.extend_from_slice(&0u16.to_be_bytes());
+        rev_body.extend_from_slice(&[0xAA, 0xBB]);
+        rev_body.extend_from_slice(&[0x00, 0x08, 0x01]);
+        packets.extend_from_slice(&encode_packet(2, &rev_body));
+
+        let err = verify_transferable_public_key_packets_raw_at(&packets, (created + 100) as u64)
+            .expect_err("0x20 revocation with SHA-512 must fail closed");
+        assert!(
+            err.to_string().contains("revocation") || err.to_string().contains("Unsupported"),
+            "unexpected error: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_openpgp_empty_subpacket_27_and_duplicate_exp_rejected() -> Result<()> {
+        let signer = IdentityKeypair::test_ecdsa_p256_identity();
+        let created: u32 = 1_700_000_000;
+        let (pubkey_body, _, _, _) = build_pubkey_body(&signer, created)?;
+        let fp = compute_v4_fingerprint(&pubkey_body);
+        let uid = b"Test Signer <test@example.com>";
+
+        let sign_cert = |hashed: &[u8]| -> Result<Vec<u8>> {
+            let mut pkts = encode_packet(6, &pubkey_body);
+            pkts.extend_from_slice(&encode_packet(13, uid));
+            let mut hdr = vec![4, 0x13, PGP_ALG_ECDSA, PGP_HASH_SHA256];
+            hdr.extend_from_slice(&(hashed.len() as u16).to_be_bytes());
+            hdr.extend_from_slice(hashed);
+            let mut hi = Vec::new();
+            hi.push(0x99);
+            hi.extend_from_slice(&(pubkey_body.len() as u16).to_be_bytes());
+            hi.extend_from_slice(&pubkey_body);
+            hi.push(0xB4);
+            hi.extend_from_slice(&(uid.len() as u32).to_be_bytes());
+            hi.extend_from_slice(uid);
+            hi.extend_from_slice(&hdr);
+            hi.extend_from_slice(&[0x04, 0xFF]);
+            hi.extend_from_slice(&(hdr.len() as u32).to_be_bytes());
+            let l16 = compute_left16(PGP_HASH_SHA256, &hi)?;
+            let mpis = sign_openpgp_payload(
+                &signer,
+                PGP_ALG_ECDSA,
+                SigningKeyAlgorithm::EcdsaP256Sha256,
+                &hi,
+            )?;
+            let mut body = hdr;
+            body.extend_from_slice(&0u16.to_be_bytes());
+            body.extend_from_slice(&l16);
+            body.extend_from_slice(&mpis);
+            pkts.extend_from_slice(&encode_packet(2, &body));
+            Ok(pkts)
+        };
+
+        let mut fp_sub = vec![4u8];
+        fp_sub.extend_from_slice(&fp);
+
+        // 1. Empty Key Flags (27) -> 0x00 -> cannot sign
+        let mut hashed_empty_27 = encode_subpacket(2, &created.to_be_bytes());
+        hashed_empty_27.extend_from_slice(&encode_subpacket(33, &fp_sub));
+        hashed_empty_27.extend_from_slice(&encode_subpacket(27, &[]));
+        let pkts_empty_27 = sign_cert(&hashed_empty_27)?;
+        let err =
+            verify_transferable_public_key_packets_raw_at(&pkts_empty_27, (created + 10) as u64)
+                .expect_err("empty subpacket 27 must fail");
+        assert!(
+            err.to_string().contains("0x00"),
+            "unexpected error: {err:#}"
+        );
+
+        // 2. Duplicate subpacket 3 ([100, 0]) -> rejected
+        let mut hashed_dup_3 = encode_subpacket(2, &created.to_be_bytes());
+        hashed_dup_3.extend_from_slice(&encode_subpacket(33, &fp_sub));
+        hashed_dup_3.extend_from_slice(&encode_subpacket(3, &100u32.to_be_bytes()));
+        hashed_dup_3.extend_from_slice(&encode_subpacket(3, &0u32.to_be_bytes()));
+        let pkts_dup_3 = sign_cert(&hashed_dup_3)?;
+        let err = verify_transferable_public_key_packets_raw_at(&pkts_dup_3, (created + 10) as u64)
+            .expect_err("duplicate subpacket 3 must fail");
+        assert!(
+            err.to_string().contains("Duplicate sig expiration"),
+            "unexpected error: {err:#}"
+        );
+
+        // 3. sig_creation_time < key_created -> rejected
+        let mut hashed_early = encode_subpacket(2, &(created - 1).to_be_bytes());
+        hashed_early.extend_from_slice(&encode_subpacket(33, &fp_sub));
+        let pkts_early = sign_cert(&hashed_early)?;
+        let err = verify_transferable_public_key_packets_raw_at(&pkts_early, (created + 10) as u64)
+            .expect_err("sig creation before key creation must fail");
+        assert!(
+            err.to_string().contains("precedes key creation time"),
+            "unexpected error: {err:#}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_openpgp_0x1f_direct_key_expiration_enforced() -> Result<()> {
+        let signer = IdentityKeypair::test_ecdsa_p256_identity();
+        let created: u32 = 1_700_000_000;
+        let (pubkey_body, _, _, _) = build_pubkey_body(&signer, created)?;
+        let fp = compute_v4_fingerprint(&pubkey_body);
+        let mut packets = encode_packet(6, &pubkey_body);
+
+        let mut fp_sub = vec![4u8];
+        fp_sub.extend_from_slice(&fp);
+
+        // 0x1F direct-key signature with key expiration = 50s
+        let mut dk_hashed = encode_subpacket(2, &created.to_be_bytes());
+        dk_hashed.extend_from_slice(&encode_subpacket(33, &fp_sub));
+        dk_hashed.extend_from_slice(&encode_subpacket(9, &50u32.to_be_bytes()));
+        let mut dk_hdr = vec![4, 0x1F, PGP_ALG_ECDSA, PGP_HASH_SHA256];
+        dk_hdr.extend_from_slice(&(dk_hashed.len() as u16).to_be_bytes());
+        dk_hdr.extend_from_slice(&dk_hashed);
+        let mut dk_hi = Vec::new();
+        dk_hi.push(0x99);
+        dk_hi.extend_from_slice(&(pubkey_body.len() as u16).to_be_bytes());
+        dk_hi.extend_from_slice(&pubkey_body);
+        dk_hi.extend_from_slice(&dk_hdr);
+        dk_hi.extend_from_slice(&[0x04, 0xFF]);
+        dk_hi.extend_from_slice(&(dk_hdr.len() as u32).to_be_bytes());
+        let dk_l16 = compute_left16(PGP_HASH_SHA256, &dk_hi)?;
+        let dk_mpis = sign_openpgp_payload(
+            &signer,
+            PGP_ALG_ECDSA,
+            SigningKeyAlgorithm::EcdsaP256Sha256,
+            &dk_hi,
+        )?;
+        let mut dk_body = dk_hdr;
+        dk_body.extend_from_slice(&0u16.to_be_bytes());
+        dk_body.extend_from_slice(&dk_l16);
+        dk_body.extend_from_slice(&dk_mpis);
+        packets.extend_from_slice(&encode_packet(2, &dk_body));
+
+        // Standard UID + 0x13 self-cert with NO key expiration
+        let uid = b"Test Signer <test@example.com>";
+        packets.extend_from_slice(&encode_packet(13, uid));
+        let mut cert_hashed = encode_subpacket(2, &created.to_be_bytes());
+        cert_hashed.extend_from_slice(&encode_subpacket(33, &fp_sub));
+        let mut cert_hdr = vec![4, 0x13, PGP_ALG_ECDSA, PGP_HASH_SHA256];
+        cert_hdr.extend_from_slice(&(cert_hashed.len() as u16).to_be_bytes());
+        cert_hdr.extend_from_slice(&cert_hashed);
+        let mut cert_hi = Vec::new();
+        cert_hi.push(0x99);
+        cert_hi.extend_from_slice(&(pubkey_body.len() as u16).to_be_bytes());
+        cert_hi.extend_from_slice(&pubkey_body);
+        cert_hi.push(0xB4);
+        cert_hi.extend_from_slice(&(uid.len() as u32).to_be_bytes());
+        cert_hi.extend_from_slice(uid);
+        cert_hi.extend_from_slice(&cert_hdr);
+        cert_hi.extend_from_slice(&[0x04, 0xFF]);
+        cert_hi.extend_from_slice(&(cert_hdr.len() as u32).to_be_bytes());
+        let cert_l16 = compute_left16(PGP_HASH_SHA256, &cert_hi)?;
+        let cert_mpis = sign_openpgp_payload(
+            &signer,
+            PGP_ALG_ECDSA,
+            SigningKeyAlgorithm::EcdsaP256Sha256,
+            &cert_hi,
+        )?;
+        let mut cert_body = cert_hdr;
+        cert_body.extend_from_slice(&0u16.to_be_bytes());
+        cert_body.extend_from_slice(&cert_l16);
+        cert_body.extend_from_slice(&cert_mpis);
+        packets.extend_from_slice(&encode_packet(2, &cert_body));
+
+        let verified =
+            verify_transferable_public_key_packets_raw_at(&packets, (created + 100) as u64)?;
+        assert!(
+            verified.key_expired,
+            "0x1F direct-key expiration must mark key_expired = true"
+        );
         Ok(())
     }
 }

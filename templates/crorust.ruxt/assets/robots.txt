@@ -1,7 +1,13 @@
 User-agent: *
 Allow: /
 
-# Major AI and answer-engine crawlers explicitly welcomed
+# Major AI, search, and training crawlers explicitly welcomed
+User-agent: GPTBot
+Allow: /
+
+User-agent: CCBot
+Allow: /
+
 User-agent: OAI-SearchBot
 Allow: /
 

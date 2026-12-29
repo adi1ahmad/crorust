@@ -571,3 +571,191 @@ fn test_mrm_pri_nul_prefixed_zero_byte_aliasing_and_oversized_schema_names_rejec
 
     Ok(())
 }
+
+#[test]
+fn test_mrm_pri_rejects_swapped_section_refs_and_unaligned_data_offset() -> Result<()> {
+    use std::io::Cursor;
+
+    let mut builder = MrmPriPackageBuilder::new("Contoso.MrmRefs");
+    builder.add_asset_scale_variants(
+        "Assets",
+        "Logo.png",
+        &[(100, "Assets\\Logo.png".to_string())],
+    );
+    let pri = builder.finish()?;
+    let mut pri_bytes = Vec::new();
+    pri.write(&mut pri_bytes)?;
+
+    // Verify baseline parses cleanly.
+    let _ = MrmPriPackage::read(&mut Cursor::new(&pri_bytes))?;
+
+    // 1. Mutate pridescex.schema_idx (at TOC entry 0's section data + 12) to point to [mrm_dataitem] (index 4).
+    let section_data_offset = u32::from_le_bytes(pri_bytes[20..24].try_into()?) as usize;
+    let mut swapped = pri_bytes.clone();
+    // First section is [mrm_pridescex] at section_data_offset; section header is 32 bytes, schema_idx is at payload + 12.
+    let schema_idx_off = section_data_offset + 32 + 12;
+    swapped[schema_idx_off..schema_idx_off + 2].copy_from_slice(&4u16.to_le_bytes());
+    let err_swapped = MrmPriPackage::read(&mut Cursor::new(&swapped))
+        .expect_err("swapped pridescex.schema_idx must be rejected");
+    assert!(
+        format!("{err_swapped:#}").contains("points to wrong section type"),
+        "unexpected error: {err_swapped:#}"
+    );
+
+    // 2. Misalign section_data_offset by inserting 4 padding bytes between TOC and section_data_offset
+    //    and updating total_file_size + trailer size accordingly.
+    let mut unaligned = Vec::with_capacity(pri_bytes.len() + 4);
+    unaligned.extend_from_slice(&pri_bytes[..section_data_offset]);
+    unaligned.extend_from_slice(&[0u8; 4]);
+    unaligned.extend_from_slice(&pri_bytes[section_data_offset..]);
+    let new_total = (unaligned.len() as u32).to_le_bytes();
+    let new_sdo = ((section_data_offset + 4) as u32).to_le_bytes();
+    unaligned[12..16].copy_from_slice(&new_total);
+    unaligned[20..24].copy_from_slice(&new_sdo);
+    let trailer_size_off = unaligned.len() - 12;
+    unaligned[trailer_size_off..trailer_size_off + 4].copy_from_slice(&new_total);
+
+    let err_align = MrmPriPackage::read(&mut Cursor::new(&unaligned))
+        .expect_err("unaligned section_data_offset must be rejected");
+    assert!(
+        format!("{err_align:#}").contains("not 8-byte aligned"),
+        "unexpected error: {err_align:#}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn test_mrm_pri_parse_budget_charges_hschemaex() -> Result<()> {
+    use byteorder::{LittleEndian, WriteBytesExt};
+    use std::io::Cursor;
+
+    let pad8 = |buf: &mut Vec<u8>| {
+        while !buf.len().is_multiple_of(8) {
+            buf.push(0);
+        }
+    };
+    let frame_section = |id: &[u8; 16], payload: &[u8]| -> Result<Vec<u8>> {
+        let mut s = Vec::new();
+        let mut plen = 32 + payload.len() + 8;
+        let pad = (8 - (plen % 8)) % 8;
+        plen += pad;
+        s.extend_from_slice(id);
+        s.write_u32::<LittleEndian>(0)?;
+        s.write_u32::<LittleEndian>(0)?;
+        s.write_u32::<LittleEndian>(plen as u32)?;
+        s.write_u32::<LittleEndian>(0)?;
+        s.extend_from_slice(payload);
+        s.resize(32 + payload.len() + pad + 4, 0);
+        s.write_u32::<LittleEndian>(0xDEF5_FADE)?;
+        Ok(s)
+    };
+
+    // Build a PRI with 5,000 1-char resource names in [mrm_hschemaex]:
+    // 6 bytes per entry on disk vs 25 bytes charged by ParseBudget (1 + 24), exceeding 4x raw.len().
+    let mut hschema = Vec::new();
+    hschema.write_u16::<LittleEndian>(1)?;
+    hschema.write_u16::<LittleEndian>(0)?;
+    hschema.write_u32::<LittleEndian>(3)?;
+    hschema.write_u32::<LittleEndian>(5_000)?;
+    for cu in "App".encode_utf16().chain(std::iter::once(0)) {
+        hschema.write_u16::<LittleEndian>(cu)?;
+    }
+    for _ in 0..5_000 {
+        hschema.write_u16::<LittleEndian>(1)?;
+        hschema.write_u16::<LittleEndian>(b'A' as u16)?;
+        hschema.write_u16::<LittleEndian>(0)?;
+    }
+
+    let mut decn = Vec::new();
+    decn.write_u16::<LittleEndian>(0)?;
+    decn.write_u16::<LittleEndian>(0)?;
+    decn.write_u16::<LittleEndian>(0)?;
+    decn.write_u16::<LittleEndian>(0)?;
+
+    let mut rm = Vec::new();
+    rm.write_u16::<LittleEndian>(1)?;
+    rm.write_u16::<LittleEndian>(2)?;
+    rm.write_u32::<LittleEndian>(0)?;
+
+    let mut di = Vec::new();
+    di.write_u32::<LittleEndian>(0)?;
+
+    let mut desc = Vec::new();
+    desc.write_u16::<LittleEndian>(0)?;
+    desc.write_u16::<LittleEndian>(0)?;
+    desc.write_u16::<LittleEndian>(1)?;
+    desc.write_u16::<LittleEndian>(1)?;
+    desc.write_u16::<LittleEndian>(1)?;
+    desc.write_u16::<LittleEndian>(0)?;
+    desc.write_u16::<LittleEndian>(1)?;
+    desc.write_u16::<LittleEndian>(2)?;
+    desc.write_u16::<LittleEndian>(3)?;
+    desc.write_u16::<LittleEndian>(4)?;
+
+    let secs: [(&[u8; 16], Vec<u8>); 5] = [
+        (
+            b"[mrm_pridescex] ",
+            frame_section(b"[mrm_pridescex] ", &desc)?,
+        ),
+        (
+            b"[mrm_hschemaex] ",
+            frame_section(b"[mrm_hschemaex] ", &hschema)?,
+        ),
+        (
+            b"[mrm_decn_info] ",
+            frame_section(b"[mrm_decn_info] ", &decn)?,
+        ),
+        (
+            b"[mrm_res_map2_] ",
+            frame_section(b"[mrm_res_map2_] ", &rm)?,
+        ),
+        (
+            b"[mrm_dataitem]  ",
+            frame_section(b"[mrm_dataitem]  ", &di)?,
+        ),
+    ];
+
+    let mut toc = Vec::new();
+    let mut sec_blob = Vec::new();
+    for (id, bytes) in &secs {
+        pad8(&mut sec_blob);
+        let rel_off = sec_blob.len() as u32;
+        toc.extend_from_slice(*id);
+        toc.write_u16::<LittleEndian>(0)?;
+        toc.write_u16::<LittleEndian>(0)?;
+        toc.write_u32::<LittleEndian>(0)?;
+        toc.write_u32::<LittleEndian>(rel_off)?;
+        toc.write_u32::<LittleEndian>(bytes.len() as u32)?;
+        sec_blob.extend_from_slice(bytes);
+    }
+
+    let toc_offset = 48u32;
+    let section_data_offset = (toc_offset as usize + toc.len()).div_ceil(8) as u32 * 8;
+    let total_file_size = section_data_offset + sec_blob.len() as u32 + 16;
+
+    let mut pri = Vec::with_capacity(total_file_size as usize);
+    pri.extend_from_slice(b"mrm_pri2");
+    pri.write_u16::<LittleEndian>(0)?;
+    pri.write_u16::<LittleEndian>(1)?;
+    pri.write_u32::<LittleEndian>(total_file_size)?;
+    pri.write_u32::<LittleEndian>(toc_offset)?;
+    pri.write_u32::<LittleEndian>(section_data_offset)?;
+    pri.write_u16::<LittleEndian>(5)?;
+    pri.write_u16::<LittleEndian>(0)?;
+    pri.resize(48, 0);
+    pri.extend_from_slice(&toc);
+    pri.resize(section_data_offset as usize, 0);
+    pri.extend_from_slice(&sec_blob);
+    pri.write_u32::<LittleEndian>(0xDEFF_FADE)?;
+    pri.write_u32::<LittleEndian>(total_file_size)?;
+    pri.extend_from_slice(b"mrm_pri2");
+
+    let err = MrmPriPackage::read(&mut Cursor::new(&pri))
+        .expect_err("many [mrm_hschemaex] resource names must hit ParseBudget");
+    assert!(
+        format!("{err:#}").contains("amplification cap"),
+        "expected ParseBudget error, got: {err:#}"
+    );
+    Ok(())
+}

@@ -505,7 +505,7 @@ pub fn inspect_signing_block_envelope<R: Read + Seek>(
     Ok(meta)
 }
 
-pub(super) struct ParsedSignedData {
+pub struct ParsedSignedData {
     pub certificates: Vec<Vec<u8>>,
     pub digests: Vec<(u32, Vec<u8>)>,
     pub min_sdk: Option<u32>,
@@ -513,13 +513,13 @@ pub(super) struct ParsedSignedData {
     pub additional_attributes: Vec<(u32, Vec<u8>)>,
 }
 
-pub(super) struct ParsedSigner {
+pub struct ParsedSigner {
     pub signed_data: Vec<u8>,
     pub signatures: Vec<ParsedSig>,
     pub public_key: Vec<u8>,
 }
 
-pub(super) struct ParsedV3Signer {
+pub struct ParsedV3Signer {
     pub signed_data: Vec<u8>,
     pub min_sdk: u32,
     pub max_sdk: u32,
@@ -527,16 +527,16 @@ pub(super) struct ParsedV3Signer {
     pub public_key: Vec<u8>,
 }
 
-pub(super) struct ParsedSig {
+pub struct ParsedSig {
     pub algorithm: u32,
     pub signature: Vec<u8>,
 }
 
-pub(super) struct ParsedV2Block {
+pub struct ParsedV2Block {
     pub signers: Vec<ParsedSigner>,
 }
 
-pub(super) struct ParsedV3Block {
+pub struct ParsedV3Block {
     pub signers: Vec<ParsedV3Signer>,
 }
 
@@ -586,10 +586,7 @@ fn read_signatures_list<R: Read>(r: &mut R, sigs_len: u32, label: &str) -> Resul
     Ok(signatures)
 }
 
-pub(super) fn read_v2_signature_block<R: Read>(
-    r: &mut R,
-    pair_value_len: u64,
-) -> Result<ParsedV2Block> {
+pub fn read_v2_signature_block<R: Read>(r: &mut R, pair_value_len: u64) -> Result<ParsedV2Block> {
     let mut signers = Vec::new();
     anyhow::ensure!(
         pair_value_len >= 4,
@@ -641,10 +638,7 @@ pub(super) fn read_v2_signature_block<R: Read>(
     Ok(ParsedV2Block { signers })
 }
 
-pub(super) fn read_v3_signature_block<R: Read>(
-    r: &mut R,
-    pair_value_len: u64,
-) -> Result<ParsedV3Block> {
+pub fn read_v3_signature_block<R: Read>(r: &mut R, pair_value_len: u64) -> Result<ParsedV3Block> {
     let mut signers = Vec::new();
     anyhow::ensure!(
         pair_value_len >= 4,
@@ -704,10 +698,7 @@ pub(super) fn read_v3_signature_block<R: Read>(
     Ok(ParsedV3Block { signers })
 }
 
-pub(super) fn read_signed_data_payload<R: Read>(
-    r: &mut R,
-    is_v3: bool,
-) -> Result<ParsedSignedData> {
+pub fn read_signed_data_payload<R: Read>(r: &mut R, is_v3: bool) -> Result<ParsedSignedData> {
     let mut digests = Vec::new();
     let mut certificates = Vec::new();
     let mut additional_attributes = Vec::new();

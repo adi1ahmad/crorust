@@ -77,5 +77,5 @@ crorust i --fix --system               # Also install optional host OS packages 
 4. **Android requires `cdylib`:** Desktop, iOS, and Web use `[[bin]]`, while Android loads a shared library (`[lib] crate-type = ["cdylib", "rlib"]`) with `android_main`.
 5. **Windows default format is `.exe`:** Pass `--format msix` or `--store microsoft` to produce an MSIX package.
 6. **Single-arch Apple builds:** Universal fat Mach-O (`-a arm64 -a x64`) is not yet implemented; pass one architecture (`-a arm64` or `-a x64`).
-7. **iOS Simulator limits:** Only supports `--format appbundle` (never `.ipa`), requires macOS Xcode `iPhoneSimulator.sdk` (not redistributed on Linux), and does not support `crorust debug` (run only).
-8. **Android `crorust debug` does not auto-launch:** Run `crorust run -p android` first (or launch/attach inside the LLDB REPL).
+7. **iOS Simulator debugging & formats:** Only supports `--format appbundle` (never `.ipa`) and requires macOS Xcode `iPhoneSimulator.sdk` (not redistributed on Linux); `crorust debug -p ios` supports both physical devices and iOS Simulator via `simctl` + `xcrun lldb`.
+8. **Android `crorust debug`:** Automatically installs, launches via `am start -D` when an APK is provided, forwards LLDB, and attaches.

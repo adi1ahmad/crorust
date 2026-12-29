@@ -17,11 +17,11 @@ impl eframe::App for MinimalApp {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui.button("-").clicked() {
-                    self.counter -= 1;
+                    self.counter = self.counter.saturating_sub(1);
                 }
                 ui.label(format!("Count: {}", self.counter));
                 if ui.button("+").clicked() {
-                    self.counter += 1;
+                    self.counter = self.counter.saturating_add(1);
                 }
             });
         });

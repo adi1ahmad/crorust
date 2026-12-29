@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Engineering Articles &amp; Cross-Platform Rust Guides — crorust</title>
+  <link rel="canonical" href="https://crorust.com/articles/" />
+  <meta name="description" content="In-depth guides on shipping existing Rust apps, comparing all 6 Rust UI and graphics frameworks (egui, Bevy, Dioxus, Slint, Iced, GPUI), and pure-Rust APK, DMG, MSIX, and AppImage signing." />
+  <meta name="robots" content="index, follow" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://crorust.com/articles/" />
+  <meta property="og:title" content="crorust Engineering Articles &amp; Guides" />
+  <meta property="og:description" content="Practical cross-platform Rust guides for Android, iOS, macOS, Windows, Linux, and Web." />
+  <meta property="og:image" content="https://crorust.com/assets/og-card.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:image" content="https://crorust.com/assets/og-card.png" />
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "CollectionPage",
+  "name": "crorust Engineering Articles & Cross-Platform Rust Guides",
+  "url": "https://crorust.com/articles/",
+  "description": "In-depth guides on shipping existing Rust apps, comparing all 6 Rust UI and graphics frameworks (egui, Bevy, Dioxus, Slint, Iced, GPUI), and pure-Rust APK/DMG/MSIX/AppImage signing.",
+  "mainEntity": {
+    "@type": "ItemList",
+    "numberOfItems": 4,
+    "itemListElement": [
+      {
+        "@type": "ListItem",
+        "position": 1,
+        "url": "https://crorust.com/articles/ship-existing-rust-app-six-platforms.html",
+        "name": "Package and Sign an Existing Rust App for Android, macOS, Windows, and Linux"
+      },
+      {
+        "@type": "ListItem",
+        "position": 2,
+        "url": "https://crorust.com/articles/pure-rust-packaging-signing-deep-dive.html",
+        "name": "What Happens After cargo build: Pure-Rust APK, DMG, MSIX, and AppImage Signing"
+      },
+      {
+        "@type": "ListItem",
+        "position": 3,
+        "url": "https://crorust.com/articles/bevy-and-egui-cross-platform-rust.html",
+        "name": "Shipping a Bevy 0.20 Game (and an egui Tool) to Android, iOS, and Web Without Gradle"
+      },
+      {
+        "@type": "ListItem",
+        "position": 4,
+        "url": "https://crorust.com/articles/rust-gui-frameworks-six-platforms.html",
+        "name": "Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI"
+      }
+    ]
+  }
+}
+  </script>
+  <style>
+    :root {
+      --bg: #0b090c;
+      --surface: #131015;
+      --surface-alt: #171f2e;
+      --border: #42343a;
+      --border-soft: #1e2634;
+      --text: #c1b6bb;
+      --text-strong: #f8fafc;
+      --muted: #9b8e94;
+      --subtle: #64748b;
+      --accent: #b33050;
+      --link: #3cc9c1;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 16.5px/1.68 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    a { color: var(--link); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .site-header { position: sticky; top: 0; z-index: 40; background: rgba(18, 18, 20, 0.92); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border-soft); }
+    .site-header-inner { max-width: 1040px; margin: 0 auto; padding: 12px 20px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .brand { font-size: 1.15rem; font-weight: 700; letter-spacing: -0.02em; color: var(--text-strong); white-space: nowrap; }
+    .brand:hover { text-decoration: none; color: var(--accent); }
+    .site-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 14px; }
+    .site-nav a { color: var(--muted); padding: 4px 2px; white-space: nowrap; }
+    .site-nav a:hover { color: var(--text-strong); text-decoration: none; }
+    .site-nav a[aria-current="page"] { color: var(--text-strong); font-weight: 600; box-shadow: inset 0 -2px 0 var(--accent); }
+    .site-nav .nav-sep { color: var(--border); user-select: none; }
+    .site-nav a.ext { color: var(--subtle); }
+    .nav-menu { display: none; position: relative; }
+    .nav-menu summary { list-style: none; cursor: pointer; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text-strong); font-size: 14px; font-weight: 600; user-select: none; }
+    .nav-menu summary::-webkit-details-marker { display: none; }
+    .nav-menu[open] summary { border-color: var(--accent); }
+    .mobile-nav { position: absolute; right: 0; top: calc(100% + 8px); width: min(260px, calc(100vw - 32px)); background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5); display: flex; flex-direction: column; gap: 2px; }
+    .mobile-nav a { display: block; padding: 8px 10px; border-radius: 8px; color: var(--text); font-size: 14px; }
+    .mobile-nav a:hover { background: var(--surface-alt); text-decoration: none; }
+    .mobile-nav a[aria-current="page"] { background: rgba(249, 115, 22, 0.14); color: var(--text-strong); font-weight: 600; }
+    .mobile-nav hr { width: 100%; border: 0; border-top: 1px solid var(--border-soft); margin: 6px 0; }
+    main { max-width: 840px; margin: 0 auto; padding: 36px 20px 56px; }
+    h1 { font-size: clamp(1.7rem, 4vw, 2.2rem); line-height: 1.22; margin: 0 0 12px; color: var(--text-strong); }
+    .subtitle { font-size: 1.08rem; color: var(--muted); margin: 0 0 26px; }
+    .card { position: relative; overflow: hidden; background-color: var(--surface); background-image: linear-gradient(115deg, rgba(16, 20, 28, 0.84) 0%, rgba(16, 20, 28, 0.62) 48%, rgba(16, 20, 28, 0.25) 100%), var(--card-cover); background-size: cover; background-position: center right; border: 1px solid var(--border); border-radius: 14px; padding: 24px 26px; margin-bottom: 18px; transition: border-color 0.15s ease, transform 0.15s ease, box-shadow 0.15s ease; box-shadow: 0 10px 28px rgba(0, 0, 0, 0.32); }
+    .card::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 2px; background: linear-gradient(90deg, rgba(249, 115, 22, 0.28), var(--accent), rgba(249, 115, 22, 0.28)); opacity: 0.9; }
+    .card:hover { border-color: var(--accent); transform: translateY(-1px); box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45); }
+    .card h2 { font-size: 1.32rem; line-height: 1.3; margin: 6px 0 8px; color: var(--text-strong); text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85); }
+    .card p { margin: 0; color: #e2e8f0; text-shadow: 0 1px 8px rgba(0, 0, 0, 0.8); }
+    .badge { display: inline-block; font-size: 12px; font-weight: 600; color: #fdba74; background: rgba(42, 22, 12, 0.88); border: 1px solid var(--accent); border-radius: 999px; padding: 2px 10px; margin-bottom: 6px; backdrop-filter: blur(4px); }
+    .read-time { display: inline-block; font-size: 11.5px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); background: rgba(14, 19, 28, 0.85); border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; margin-left: 6px; }
+    .hub-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+    .inline-pill { display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 600; border-radius: 999px; padding: 1px 8px; }
+    .pill-orange { color: #fdba74; background: rgba(249, 115, 22, 0.11); border: 1px solid rgba(249, 115, 22, 0.34); }
+    .pill-emerald { color: #6ee7b7; background: rgba(52, 211, 153, 0.10); border: 1px solid rgba(52, 211, 153, 0.32); }
+    .pill-cyan { color: #7dd3fc; background: rgba(56, 189, 248, 0.10); border: 1px solid rgba(56, 189, 248, 0.32); }
+    .pill-blue { color: #93c5fd; background: rgba(96, 165, 250, 0.10); border: 1px solid rgba(96, 165, 250, 0.32); }
+    .pill-indigo { color: #c7d2fe; background: rgba(129, 140, 248, 0.10); border: 1px solid rgba(129, 140, 248, 0.32); }
+    .pill-purple { color: #d8b4fe; background: rgba(168, 85, 247, 0.10); border: 1px solid rgba(168, 85, 247, 0.32); }
+    .pill-amber { color: #fde68a; background: rgba(251, 191, 36, 0.10); border: 1px solid rgba(251, 191, 36, 0.32); }
+    .pill-slate { color: #94a3b8; background: rgba(148, 163, 184, 0.10); border: 1px solid rgba(148, 163, 184, 0.28); }
+    .hub-takeaways { margin: 10px 0 0; padding-left: 18px; font-size: 14px; color: #d0d7de; }
+    .hub-takeaways li { margin-bottom: 4px; }
+    footer { max-width: 840px; margin: 0 auto; padding: 18px 20px 44px; border-top: 1px solid var(--border); font-size: 14px; color: var(--subtle); }
+    @media (max-width: 768px) {
+      .site-nav { display: none; }
+      .nav-menu { display: block; }
+      main { padding: 24px 16px 40px; }
+      .card { padding: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand" href="/">crorust</a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="/">crorust</a>
+        <a href="/#/workspace">ruxt</a>
+        <a href="/templates/">Templates</a>
+        <a href="/articles/" aria-current="page">Articles</a>
+        <a href="/existing-project.html">Existing Projects</a>
+        <a href="/platforms.html">Platforms</a>
+        <span class="nav-sep" aria-hidden="true">|</span>
+        <a class="ext" href="https://crates.io/crates/crorust" rel="noopener">crates.io</a>
+        <a class="ext" href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a>
+        <a class="ext" href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
+        <a href="/#/articles" style="color: var(--accent); font-weight: 600;">⚡ Interactive View</a>
+      </nav>
+      <details class="nav-menu">
+        <summary>☰ Menu</summary>
+        <nav class="mobile-nav" aria-label="Mobile navigation">
+          <a href="/">crorust</a>
+          <a href="/#/workspace">ruxt</a>
+          <a href="/templates/">Templates</a>
+          <a href="/articles/" aria-current="page">Articles</a>
+          <a href="/existing-project.html">Existing Projects</a>
+          <a href="/platforms.html">Platforms</a>
+          <a href="/#/articles" style="color: var(--accent); font-weight: 600;">⚡ Open in Interactive App</a>
+          <hr />
+          <a href="https://crates.io/crates/crorust" rel="noopener">crates.io</a>
+          <a href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a>
+          <a href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
+        </nav>
+      </details>
+    </div>
+  </header>
+
+  <main>
+    <h1>Engineering Articles &amp; Cross-Platform Rust Guides</h1>
+    <p class="subtitle">Practical walkthroughs and systems deep dives covering existing Rust codebases, all six Rust UI and graphics frameworks (egui, Bevy, Dioxus, Slint, Iced, GPUI), and pure-Rust packaging and cryptographic signing.</p>
+    <section class="card" style="--card-cover: url('/articles/assets/existing-rust-six-targets-cover.png');">
+      <span class="badge">Existing Rust Projects &amp; CI</span><span class="read-time">5 min read</span>
+      <h2><a href="/articles/ship-existing-rust-app-six-platforms.html">Package and Sign an Existing Rust App for Android, macOS, Windows, and Linux</a></h2>
+      <p>Add one manifest.toml beside Cargo.toml to build, sign, and verify Android, iOS, macOS, Windows, Linux, and Web packages from any host OS.</p>
+      <div class="hub-pills"><span class="inline-pill pill-emerald">manifest.toml</span><span class="inline-pill pill-orange">No Gradle Default</span><span class="inline-pill pill-cyan">Linux CI Signing</span><span class="inline-pill pill-purple">crorust verify --json</span></div>
+      <ul class="hub-takeaways">
+        <li>Add a cdylib entrypoint for Android while keeping desktop, iOS, and Web as normal binaries.</li>
+        <li>Preview the resolved SDK and build plan via crorust build -p android --dry-run --json before downloading anything.</li>
+        <li>Build, sign, and verify Android, Windows, and Linux release packages from one ubuntu-latest workflow.</li>
+      </ul>
+    </section>
+    <section class="card" style="--card-cover: url('/articles/assets/pure-rust-packaging-cover.png');">
+      <span class="badge">Systems Engineering Deep Dive</span><span class="read-time">7 min read</span>
+      <h2><a href="/articles/pure-rust-packaging-signing-deep-dive.html">What Happens After cargo build: Pure-Rust APK, DMG, MSIX, and AppImage Signing</a></h2>
+      <p>How crorust implements Android, Apple, Windows, and Linux installer containers and cryptographic signing in host-agnostic Rust crates.</p>
+      <div class="hub-pills"><span class="inline-pill pill-purple">9-Crate DAG</span><span class="inline-pill pill-emerald">AXML/ARSC &amp; APK v3.1</span><span class="inline-pill pill-cyan">Mach-O SuperBlob &amp; DMG</span><span class="inline-pill pill-blue">MSIX 64 KiB &amp; AppImage</span></div>
+      <ul class="hub-takeaways">
+        <li>Exact binary layouts, alignment rules, and signature blocks checked by Android, Apple, Windows, and Linux.</li>
+        <li>How the 9-crate workspace isolates pure-Rust format crates with #![forbid(unsafe_code)] and zero std::env reads.</li>
+        <li>Verify any existing .apk, .aab, .dmg, .ipa, .msix, or .AppImage using crorust verify --json.</li>
+      </ul>
+    </section>
+    <section class="card" style="--card-cover: url('/articles/assets/bevy-egui-six-platforms-cover.png');">
+      <span class="badge">Games, Graphics &amp; Lightweight Tools</span><span class="read-time">5 min read</span>
+      <h2><a href="/articles/bevy-and-egui-cross-platform-rust.html">Shipping a Bevy 0.20 Game (and an egui Tool) to Android, iOS, and Web Without Gradle</a></h2>
+      <p>Two MIT-0 starters built on plain upstream Bevy and egui crates, wired for Android GameActivity, iOS, desktop, and WebGL2.</p>
+      <div class="hub-pills"><span class="inline-pill pill-emerald">Bevy 0.20 ECS + wgpu</span><span class="inline-pill pill-orange">egui 0.36.2</span><span class="inline-pill pill-cyan">GameActivity &amp; WebGL2</span><span class="inline-pill pill-purple">Stable Rust 1.90+ · MIT-0</span></div>
+      <ul class="hub-takeaways">
+        <li>When to pick --template bevy (2D/3D games and shaders) vs. --template minimal (egui tools and utilities).</li>
+        <li>Four commands from an empty directory to a signed Android APK, WebGL2 bundle, and desktop release.</li>
+        <li>Mobile caveats to catch early: commented bevy_audio/bevy_gilrs, notch insets, and iOS Simulator limits.</li>
+      </ul>
+    </section>
+    <section class="card" style="--card-cover: url('/articles/assets/rust-gui-four-frameworks-cover.png');">
+      <span class="badge">Rust UI &amp; Graphics Frameworks</span><span class="read-time">7 min read</span>
+      <h2><a href="/articles/rust-gui-frameworks-six-platforms.html">Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI</a></h2>
+      <p>Compare egui, Bevy, Dioxus, Slint, Iced, and GPUI on real code and platform constraints without juggling six different packaging setups.</p>
+      <div class="hub-pills"><span class="inline-pill pill-cyan">6 UI Frameworks</span><span class="inline-pill pill-purple">Same Counter Code</span><span class="inline-pill pill-emerald">Async &amp; Mobile Caveats</span><span class="inline-pill pill-orange">MIT-0 Starters</span></div>
+      <ul class="hub-takeaways">
+        <li>Side-by-side counter implementations across egui, Bevy, Dioxus, Slint, Iced, and GPUI using current 2026 crate versions.</li>
+        <li>How each framework handles WebView vs. GPU rendering, borrow-checker callbacks, idle CPU, and async HTTP updates.</li>
+        <li>Test any two starters on Android or Web while reusing the same cached SDKs in ~/.cache/crorust/.</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>
+    <a href="/">crorust</a> · <a href="/#/workspace">Live ruxt Showcase</a> · <a href="/templates/">7 Starter Templates</a> · <a href="/existing-project.html">Existing Project Guide</a> · <a href="/platforms.html">Platform Matrix</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust" rel="noopener">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
+  </footer>
+</body>
+</html>

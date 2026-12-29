@@ -341,3 +341,116 @@ fn test_embedded_runtime_x86_64_double_extract_over_0555_dir() {
         std::fs::Permissions::from_mode(0o755),
     );
 }
+
+#[test]
+fn test_purerust_squashfs_root_mode_is_0755() {
+    use std::io::Cursor;
+
+    let tmp = tempdir().expect("tempdir");
+    let dummy_bin = tmp.path().join("root_mode_bin");
+    std::fs::write(&dummy_bin, b"#!/bin/sh\necho ok\n").expect("write bin");
+    let output_appimage = tmp.path().join("RootModeApp.AppImage");
+
+    let spec = LinuxPackageSpec {
+        application_name: "RootModeApp",
+        target_arch: "x86_64",
+        binary_path: &dummy_bin,
+        icon_path: None,
+        shared_libraries: &[],
+        desktop_file_content: None,
+        output_path: &output_appimage,
+        options: Some(AppImageOptions {
+            backend: SquashfsBackend::PureRust,
+            compression: SquashfsCompression::Gzip,
+            ..Default::default()
+        }),
+        signing_identity: None,
+    };
+
+    assemble_linux_package(&spec).expect("assemble linux package");
+    let mut file = std::fs::File::open(&output_appimage).expect("open appimage");
+    let file_len = file.metadata().expect("metadata").len();
+    let layout =
+        crorust_path_policy::elf_squashfs::scan_elf64_appimage_layout(&mut file, file_len, false)
+            .expect("scan elf");
+    let offset = crorust_path_policy::elf_squashfs::locate_squashfs_v4_offset(
+        &mut file,
+        layout.image_end,
+        file_len,
+    )
+    .expect("locate squashfs");
+    let bytes = std::fs::read(&output_appimage).expect("read appimage");
+    let reader = backhand::FilesystemReader::from_reader_with_offset(Cursor::new(bytes), offset)
+        .expect("open squashfs");
+    let root_node = reader
+        .files()
+        .find(|n| n.fullpath == std::path::Path::new("/"))
+        .expect("root node");
+    assert_eq!(
+        root_node.header.permissions, 0o755,
+        "SquashFS root `/` permissions must be 0o755, got 0o{:o}",
+        root_node.header.permissions
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_validate_bundle_symlinks_rejects_escape() {
+    let tmp = tempdir().expect("tempdir");
+    let make_app_with_escape = |root: &std::path::Path| {
+        let app = crorust_linux::appimage::AppImageContainerBuilder::new(
+            root,
+            "EscapeApp".to_string(),
+            "x86_64".to_string(),
+        )
+        .expect("init builder");
+        let bin = root.join("bin");
+        std::fs::write(&bin, b"#!/bin/sh\necho ok\n").expect("write bin");
+        app.install_file(&bin, std::path::Path::new("EscapeApp"))
+            .expect("install bin");
+        app.configure_apprun_entrypoint().expect("apprun");
+
+        let usr_lib = app.bundle_appdir().join("usr").join("lib");
+        std::fs::create_dir_all(&usr_lib).expect("mkdir usr/lib");
+        std::os::unix::fs::symlink("/etc/passwd", usr_lib.join("bad.so"))
+            .expect("create bad symlink");
+        app
+    };
+
+    let out_purerust = tmp.path().join("out_pr.AppImage");
+    let err = make_app_with_escape(tmp.path())
+        .build_with_options(
+            &out_purerust,
+            None,
+            &AppImageOptions {
+                backend: SquashfsBackend::PureRust,
+                compression: SquashfsCompression::Gzip,
+                ..Default::default()
+            },
+        )
+        .expect_err("PureRust backend must reject escaping symlink");
+    assert!(
+        err.to_string().contains("escaping symlink"),
+        "unexpected error: {err:#}"
+    );
+
+    if which::which("mksquashfs").is_ok() {
+        let sys_tmp = tempdir().expect("sys tempdir");
+        let out_sys = sys_tmp.path().join("out_sys.AppImage");
+        let err_sys = make_app_with_escape(sys_tmp.path())
+            .build_with_options(
+                &out_sys,
+                None,
+                &AppImageOptions {
+                    backend: SquashfsBackend::System,
+                    compression: SquashfsCompression::Gzip,
+                    ..Default::default()
+                },
+            )
+            .expect_err("System backend must reject escaping symlink");
+        assert!(
+            err_sys.to_string().contains("escaping symlink"),
+            "unexpected error: {err_sys:#}"
+        );
+    }
+}

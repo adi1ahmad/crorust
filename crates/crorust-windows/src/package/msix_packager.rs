@@ -135,9 +135,6 @@ pub fn assemble_windows_package_unified(
     if let Some(cache_dir) = spec.icon_cache_dir {
         msix.set_icon_cache_dir(cache_dir.to_path_buf());
     }
-    if let Some(icon) = spec.icon_path {
-        msix.embed_application_icon(icon)?;
-    }
     for asset_dir in spec.assets_dirs {
         if asset_dir.is_dir() {
             msix.add_assets_dir(asset_dir, Path::new("assets"))?;
@@ -162,6 +159,10 @@ pub fn assemble_windows_package_unified(
         let dest = Path::new(&entry.relative_path);
         msix.add_data(dest, &entry.data, ArchiveEntryOptions::Compressed)
             .with_context(|| format!("failed to add entry '{}' to MSIX", entry.relative_path))?;
+    }
+
+    if let Some(icon) = spec.icon_path {
+        msix.embed_application_icon(icon)?;
     }
 
     if let Some(pri_bytes) = spec.resource_index {

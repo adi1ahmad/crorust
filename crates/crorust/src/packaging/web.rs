@@ -155,7 +155,12 @@ impl PlatformPackager for WebPackager {
         // Pre-create .cache directory before starting Trunk so Trunk's internal canonicalize
         // never errors on a missing ignore directory across Linux, macOS, and Windows.
         let cache_dir = env.project_root_dir().join(".cache");
-        let _ = std::fs::create_dir_all(&cache_dir);
+        std::fs::create_dir_all(&cache_dir).with_context(|| {
+            format!(
+                "Failed creating project cache directory `{}`",
+                cache_dir.display()
+            )
+        })?;
 
         if has_trunk_project(env.project_root_dir()) {
             let trunk_bin = find_trunk_binary("Packaging")?;
@@ -184,6 +189,7 @@ impl PlatformPackager for WebPackager {
                 trunk.arg("--features").arg(features.join(","));
             }
 
+            trunk.stdout(std::process::Stdio::from(std::io::stderr()));
             let status = trunk.status().context("Failed to execute trunk build")?;
             anyhow::ensure!(
                 status.success(),
@@ -191,7 +197,24 @@ impl PlatformPackager for WebPackager {
                 status.code()
             );
         } else {
-            // Non-Trunk wasm projects: copy compiled .wasm artifacts and assets/ into out_dir.
+            // Non-Trunk wasm projects: prune stale entries in out_dir, then copy compiled .wasm artifacts and assets/.
+            if out_dir.exists() {
+                for entry in std::fs::read_dir(&out_dir).with_context(|| {
+                    format!("Failed reading web output directory `{}`", out_dir.display())
+                })? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if entry.file_type()?.is_dir() {
+                        std::fs::remove_dir_all(&path).with_context(|| {
+                            format!("Failed pruning stale web output dir `{}`", path.display())
+                        })?;
+                    } else {
+                        std::fs::remove_file(&path).with_context(|| {
+                            format!("Failed pruning stale web output file `{}`", path.display())
+                        })?;
+                    }
+                }
+            }
             let mut copied_wasm = false;
             for artifact in ctx
                 .compiled_binaries
@@ -247,8 +270,6 @@ impl PlatformPackager for WebPackager {
             })?;
         }
 
-        self.verify(&out_dir)?;
-
         if env.build_target().optimization_profile() == TargetOpt::Release {
             precompress_distribution_directory(&out_dir)?;
         }
@@ -256,12 +277,13 @@ impl PlatformPackager for WebPackager {
         let stamp_path = ctx.platform_dir.join(PackagingStamp::file_name_for_format(
             env.build_target().package_format(),
         ));
-        stamp.save(&stamp_path)?;
         let deliverable =
             Deliverable::try_from_path(out_dir.clone(), DeliverableKind::WebBundle, true)?
                 .with_format(crate::core::target::PackageFormat::Web)
                 .with_signing_summary("unsigned");
-        Ok(PackagingOutput::single(out_dir).with_deliverable(deliverable))
+        Ok(PackagingOutput::single(out_dir)
+            .with_deliverable(deliverable)
+            .with_pending_stamp(stamp_path, stamp))
     }
 
     fn verify(&self, artifact: &Path) -> Result<()> {
@@ -473,14 +495,18 @@ pub fn precompress_distribution_directory(dist_dir: &Path) -> Result<()> {
     }
 
     if !to_compress.is_empty() {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 4);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .context("Failed to build bounded web precompression thread pool")?;
+        static WEB_PRECOMPRESS_POOL: std::sync::OnceLock<rayon::ThreadPool> =
+            std::sync::OnceLock::new();
+        let pool = WEB_PRECOMPRESS_POOL.get_or_init(|| {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 4);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("Failed to build bounded web precompression thread pool")
+        });
         pool.install(|| {
             to_compress
                 .par_iter()

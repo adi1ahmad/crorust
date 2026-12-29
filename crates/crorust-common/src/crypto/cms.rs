@@ -26,6 +26,8 @@ const OID_SUBJECT_KEY_IDENTIFIER: &[u32] = &[2, 5, 29, 14];
 const OID_ECDSA_WITH_SHA256: &[u32] = &[1, 2, 840, 10045, 4, 3, 2];
 const OID_ECDSA_WITH_SHA384: &[u32] = &[1, 2, 840, 10045, 4, 3, 3];
 const OID_ECDSA_WITH_SHA512: &[u32] = &[1, 2, 840, 10045, 4, 3, 4];
+const OID_SECP256R1: &[u32] = &[1, 2, 840, 10045, 3, 1, 7];
+const OID_SECP384R1: &[u32] = &[1, 3, 132, 0, 34];
 
 pub enum CmsContentMode<'a> {
     /// RFC 5652 detached (`eContent = None`), `messageDigest = Hash(external_data)`.
@@ -324,7 +326,11 @@ fn verify_cms_signed_data_inner(
     );
     let sd_body = strip_der_tlv_header(sd_tlv)?;
 
-    let (_version, sd_rest) = split_next_der_tlv(sd_body)?;
+    let (version_tlv, sd_rest) = split_next_der_tlv(sd_body)?;
+    anyhow::ensure!(
+        version_tlv.first() == Some(&0x02),
+        "CMS SignedData.version must be INTEGER (0x02)"
+    );
     let (digest_algs_tlv, sd_rest) = split_next_der_tlv(sd_rest)?;
     anyhow::ensure!(
         digest_algs_tlv.first() == Some(&0x31),
@@ -376,12 +382,19 @@ fn verify_cms_signed_data_inner(
     // signer's exact wire bytes can be returned to callers.
     let mut certs: Vec<(Certificate, Vec<u8>)> = Vec::new();
     let mut signer_infos_tlv: Option<&[u8]> = None;
+    let mut seen_certs = false;
+    let mut seen_crls = false;
 
     while !sd_rest.is_empty() {
         let (tlv, next) = split_next_der_tlv(sd_rest)?;
         sd_rest = next;
         match tlv.first().copied() {
             Some(0xA0) => {
+                anyhow::ensure!(
+                    !seen_certs && !seen_crls,
+                    "Duplicate or out-of-order [0] certificates in CMS SignedData"
+                );
+                seen_certs = true;
                 let mut cert_slice = strip_der_tlv_header(tlv)?;
                 while !cert_slice.is_empty() {
                     let (cert_tlv, c_next) = split_next_der_tlv(cert_slice)?;
@@ -392,7 +405,8 @@ fn verify_cms_signed_data_inner(
                 }
             }
             Some(0xA1) => {
-                // Optional CRLs — skip
+                anyhow::ensure!(!seen_crls, "Duplicate [1] crls in CMS SignedData");
+                seen_crls = true;
             }
             Some(0x31) => {
                 signer_infos_tlv = Some(tlv);
@@ -402,7 +416,8 @@ fn verify_cms_signed_data_inner(
                 );
                 break;
             }
-            _ => {}
+            Some(other) => bail!("Unexpected tag 0x{other:02x} in CMS SignedData"),
+            None => bail!("Empty TLV in CMS SignedData"),
         }
     }
 
@@ -419,7 +434,6 @@ fn verify_cms_signed_data_inner(
         (None, None) => bail!("Detached CMS SignedData requires detached_data for verification"),
     };
 
-    let chain_der: Vec<Vec<u8>> = certs.iter().map(|(_, der)| der.clone()).collect();
     let mut matched: Option<(Certificate, VerifiedCmsSigner)> = None;
     while !si_cursor.is_empty() {
         let (si_tlv, next) = split_next_der_tlv(si_cursor)?;
@@ -434,12 +448,19 @@ fn verify_cms_signed_data_inner(
         )?;
         if matched.is_none() {
             let (cert, cert_der) = &certs[outcome.signer_index];
+            let mut chain_der: Vec<Vec<u8>> = Vec::with_capacity(certs.len());
+            chain_der.push(cert_der.clone());
+            for (idx, (_, der)) in certs.iter().enumerate() {
+                if idx != outcome.signer_index {
+                    chain_der.push(der.clone());
+                }
+            }
             let subject_dn = format_x509_name_rfc4514(&cert.tbs_certificate.subject);
             matched = Some((
                 cert.clone(),
                 VerifiedCmsSigner {
                     cert_der: cert_der.clone(),
-                    chain_der: chain_der.clone(),
+                    chain_der,
                     subject_dn,
                     signing_time: outcome.signing_time,
                     content_type_oid: encap_oid.clone(),
@@ -463,8 +484,15 @@ struct SignerVerifyOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EcdsaCrossHashKind {
+    P256Sha384,
+    P384Sha256,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CmsVerifyAlgorithm {
     Modern(SigningKeyAlgorithm),
+    EcdsaCrossHash(EcdsaCrossHashKind),
     LegacyRsaPkcs1v15Sha1,
 }
 
@@ -481,7 +509,11 @@ fn verify_single_signer_info(
         "CMS SignerInfo must be a DER SEQUENCE"
     );
     let si_body = strip_der_tlv_header(si_tlv)?;
-    let (_version, rest) = split_next_der_tlv(si_body)?;
+    let (version_tlv, rest) = split_next_der_tlv(si_body)?;
+    anyhow::ensure!(
+        version_tlv.first() == Some(&0x02),
+        "CMS SignerInfo.version must be INTEGER (0x02)"
+    );
     let (sid_tlv, rest) = split_next_der_tlv(rest)?;
     let (digest_alg_tlv, mut rest) = split_next_der_tlv(rest)?;
 
@@ -531,7 +563,20 @@ fn verify_single_signer_info(
         "SignerInfo.digestAlgorithm {digest_oid:?} is not listed in SignedData.digestAlgorithms"
     );
     let sig_oid = decode_alg_id_oid(sig_alg_tlv)?;
-    let verify_alg = map_cms_oids_to_verify_algorithm(&digest_oid, &sig_oid, allow_legacy_sha1)?;
+    let signer_curve_oid: Option<Vec<u32>> = signer_cert
+        .tbs_certificate
+        .subject_public_key_info
+        .algorithm
+        .parameters
+        .as_ref()
+        .and_then(|p| rasn::der::decode::<rasn::types::ObjectIdentifier>(p.as_bytes()).ok())
+        .map(|o| o.as_ref().to_vec());
+    let verify_alg = map_cms_oids_to_verify_algorithm(
+        &digest_oid,
+        &sig_oid,
+        signer_curve_oid.as_deref(),
+        allow_legacy_sha1,
+    )?;
 
     // RFC 5652 §5.3: signedAttrs is mandatory whenever eContentType != id-data.
     if encap_oid != OID_ID_DATA {
@@ -557,6 +602,20 @@ fn verify_single_signer_info(
     match verify_alg {
         CmsVerifyAlgorithm::Modern(alg) => {
             IdentityKeypair::verify_with_algorithm(&spki_der, alg, msg, signature)?;
+        }
+        CmsVerifyAlgorithm::EcdsaCrossHash(kind) => {
+            let ring_alg: &'static dyn ring::signature::VerificationAlgorithm = match kind {
+                EcdsaCrossHashKind::P256Sha384 => &ring::signature::ECDSA_P256_SHA384_ASN1,
+                EcdsaCrossHashKind::P384Sha256 => &ring::signature::ECDSA_P384_SHA256_ASN1,
+            };
+            let raw_pub = signer_cert
+                .tbs_certificate
+                .subject_public_key_info
+                .subject_public_key
+                .as_raw_slice();
+            ring::signature::UnparsedPublicKey::new(ring_alg, raw_pub)
+                .verify(msg, signature)
+                .map_err(|_| anyhow::anyhow!("ECDSA CMS signature verification failed"))?;
         }
         CmsVerifyAlgorithm::LegacyRsaPkcs1v15Sha1 => {
             let raw_pub = signer_cert
@@ -781,6 +840,7 @@ fn validate_signed_attrs(
 fn extract_timestamp_token_from_unsigned_attrs(mut ua_body: &[u8]) -> Result<Option<Vec<u8>>> {
     let ms_oid = encode_oid_der(TimestampAttrOid::MicrosoftRfc3161CounterSign.oid())?;
     let rfc_oid = encode_oid_der(TimestampAttrOid::Rfc3161SignatureTimeStampToken.oid())?;
+    let mut found: Option<Vec<u8>> = None;
     while !ua_body.is_empty() {
         let (attr_tlv, next) = split_next_der_tlv(ua_body)?;
         ua_body = next;
@@ -790,20 +850,34 @@ fn extract_timestamp_token_from_unsigned_attrs(mut ua_body: &[u8]) -> Result<Opt
         );
         let attr_body = strip_der_tlv_header(attr_tlv)?;
         let (oid_tlv, val_rest) = split_next_der_tlv(attr_body)?;
+        let (set_tlv, attr_trailing) = split_next_der_tlv(val_rest)?;
+        anyhow::ensure!(
+            attr_trailing.is_empty(),
+            "Trailing bytes in CMS unsignedAttr SEQUENCE"
+        );
+        anyhow::ensure!(
+            set_tlv.first() == Some(&0x31),
+            "CMS unsignedAttr values must be SET (0x31)"
+        );
+        let set_body = strip_der_tlv_header(set_tlv)?;
         if oid_tlv == ms_oid || oid_tlv == rfc_oid {
-            let (set_tlv, _) = split_next_der_tlv(val_rest)?;
             anyhow::ensure!(
-                set_tlv.first() == Some(&0x31),
-                "CMS unsignedAttr values must be SET (0x31)"
+                found.is_none(),
+                "Duplicate timestamp token attribute in CMS unsignedAttrs"
             );
-            let set_body = strip_der_tlv_header(set_tlv)?;
-            if !set_body.is_empty() {
-                let (token_tlv, _) = split_next_der_tlv(set_body)?;
-                return Ok(Some(token_tlv.to_vec()));
-            }
+            anyhow::ensure!(
+                !set_body.is_empty(),
+                "Empty timestamp token SET in CMS unsignedAttrs"
+            );
+            let (token_tlv, rem) = split_next_der_tlv(set_body)?;
+            anyhow::ensure!(
+                rem.is_empty(),
+                "Trailing bytes in CMS timestamp token attribute SET"
+            );
+            found = Some(token_tlv.to_vec());
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 fn decode_alg_id_oid(alg_id_tlv: &[u8]) -> Result<Vec<u32>> {
@@ -817,6 +891,12 @@ fn decode_alg_id_oid(alg_id_tlv: &[u8]) -> Result<Vec<u32>> {
 fn compute_verify_digest(alg: CmsVerifyAlgorithm, data: &[u8]) -> Vec<u8> {
     match alg {
         CmsVerifyAlgorithm::Modern(signing_alg) => compute_digest(signing_alg, data),
+        CmsVerifyAlgorithm::EcdsaCrossHash(EcdsaCrossHashKind::P256Sha384) => {
+            compute_digest(SigningKeyAlgorithm::EcdsaP384Sha384, data)
+        }
+        CmsVerifyAlgorithm::EcdsaCrossHash(EcdsaCrossHashKind::P384Sha256) => {
+            compute_digest(SigningKeyAlgorithm::EcdsaP256Sha256, data)
+        }
         CmsVerifyAlgorithm::LegacyRsaPkcs1v15Sha1 => {
             ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, data)
                 .as_ref()
@@ -828,6 +908,7 @@ fn compute_verify_digest(alg: CmsVerifyAlgorithm, data: &[u8]) -> Vec<u8> {
 fn map_cms_oids_to_verify_algorithm(
     digest_oid: &[u32],
     sig_oid: &[u32],
+    signer_curve_oid: Option<&[u32]>,
     allow_legacy_sha1: bool,
 ) -> Result<CmsVerifyAlgorithm> {
     match (digest_oid, sig_oid) {
@@ -843,12 +924,22 @@ fn map_cms_oids_to_verify_algorithm(
         (OID_SHA512, OID_SHA512_WITH_RSA) | (OID_SHA512, OID_RSA_ENCRYPTION) => Ok(
             CmsVerifyAlgorithm::Modern(SigningKeyAlgorithm::RsaPkcs1v15Sha512),
         ),
-        (OID_SHA256, OID_ECDSA_WITH_SHA256) => Ok(CmsVerifyAlgorithm::Modern(
-            SigningKeyAlgorithm::EcdsaP256Sha256,
-        )),
-        (OID_SHA384, OID_ECDSA_WITH_SHA384) => Ok(CmsVerifyAlgorithm::Modern(
-            SigningKeyAlgorithm::EcdsaP384Sha384,
-        )),
+        (OID_SHA256, OID_ECDSA_WITH_SHA256) => match signer_curve_oid {
+            Some(OID_SECP384R1) => Ok(CmsVerifyAlgorithm::EcdsaCrossHash(
+                EcdsaCrossHashKind::P384Sha256,
+            )),
+            _ => Ok(CmsVerifyAlgorithm::Modern(
+                SigningKeyAlgorithm::EcdsaP256Sha256,
+            )),
+        },
+        (OID_SHA384, OID_ECDSA_WITH_SHA384) => match signer_curve_oid {
+            Some(OID_SECP256R1) => Ok(CmsVerifyAlgorithm::EcdsaCrossHash(
+                EcdsaCrossHashKind::P256Sha384,
+            )),
+            _ => Ok(CmsVerifyAlgorithm::Modern(
+                SigningKeyAlgorithm::EcdsaP384Sha384,
+            )),
+        },
         (OID_SHA512, OID_ECDSA_WITH_SHA512) => Ok(CmsVerifyAlgorithm::Modern(
             SigningKeyAlgorithm::EcdsaP384Sha512,
         )),
@@ -970,6 +1061,10 @@ pub fn encode_asn1_oid_der(arcs: &[u32]) -> Result<Vec<u8>> {
 /// Splits the first ASN.1 DER TLV from `input`, returning `(tlv_slice, remaining_slice)`.
 pub fn split_der_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
     anyhow::ensure!(input.len() >= 2, "Truncated ASN.1 DER TLV");
+    anyhow::ensure!(
+        (input[0] & 0x1F) != 0x1F,
+        "High-tag-number ASN.1 tags are unsupported"
+    );
     let first_len = input[1];
     let (header_len, value_len) = if first_len < 0x80 {
         (2usize, first_len as usize)
@@ -1002,6 +1097,10 @@ pub fn split_der_tlv(input: &[u8]) -> Result<(&[u8], &[u8])> {
 /// SEQUENCE value octets per Microsoft Authenticode PE/MSIX specification.
 pub fn strip_der_tlv_header(der: &[u8]) -> Result<&[u8]> {
     anyhow::ensure!(der.len() >= 2, "DER TLV too short");
+    anyhow::ensure!(
+        (der[0] & 0x1F) != 0x1F,
+        "High-tag-number ASN.1 tags are unsupported"
+    );
     let first_len = der[1];
     let (header_len, value_len) = if first_len < 0x80 {
         (2usize, first_len as usize)
@@ -1356,7 +1455,11 @@ mod tests {
         );
         let sd_tlv = strip_der_tlv_header(explicit_0)?;
         let sd_body = strip_der_tlv_header(sd_tlv)?;
-        let (_version, sd_rest) = split_next_der_tlv(sd_body)?;
+        let (version_tlv, sd_rest) = split_next_der_tlv(sd_body)?;
+        anyhow::ensure!(
+            version_tlv.first() == Some(&0x02),
+            "CMS SignedData.version must be INTEGER (0x02)"
+        );
         let (_digest_algs, sd_rest) = split_next_der_tlv(sd_rest)?;
         let (_encap_ci, mut sd_rest) = split_next_der_tlv(sd_rest)?;
         while !sd_rest.is_empty() {
@@ -1510,7 +1613,7 @@ mod tests {
     #[test]
     fn test_legacy_sha1_rsa_allowed_only_when_explicitly_enabled() -> Result<()> {
         for sig_oid in [OID_RSA_ENCRYPTION, OID_SHA1_WITH_RSA] {
-            let strict_err = map_cms_oids_to_verify_algorithm(OID_SHA1, sig_oid, false)
+            let strict_err = map_cms_oids_to_verify_algorithm(OID_SHA1, sig_oid, None, false)
                 .expect_err("strict CMS verification must reject SHA-1");
             assert!(
                 strict_err
@@ -1519,7 +1622,7 @@ mod tests {
                 "unexpected strict error: {strict_err}"
             );
 
-            let legacy = map_cms_oids_to_verify_algorithm(OID_SHA1, sig_oid, true)?;
+            let legacy = map_cms_oids_to_verify_algorithm(OID_SHA1, sig_oid, None, true)?;
             assert_eq!(legacy, CmsVerifyAlgorithm::LegacyRsaPkcs1v15Sha1);
         }
 

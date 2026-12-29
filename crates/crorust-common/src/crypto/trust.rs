@@ -127,6 +127,37 @@ pub fn is_default_debug_cert_der(cert_der: &[u8]) -> bool {
     Sha256::digest(cert_der) == Sha256::digest(debug_cert)
 }
 
+/// Normalizes a SHA-256 hex fingerprint by trimming whitespace and stripping `:` separators.
+pub fn normalize_hex_fingerprint(fp: &str) -> String {
+    fp.trim().chars().filter(|c| *c != ':').collect()
+}
+
+/// Returns `true` if `actual_hex` matches any entry in `allowed` after colon/case normalization.
+pub fn matches_pinned_sha256_fingerprint(allowed: &[String], actual_hex: &str) -> bool {
+    let norm_actual = normalize_hex_fingerprint(actual_hex);
+    allowed
+        .iter()
+        .any(|fp| normalize_hex_fingerprint(fp).eq_ignore_ascii_case(&norm_actual))
+}
+
+/// Validates a non-negative ASN.1 DER `INTEGER` value slice is minimally encoded (rejecting empty,
+/// negative, and non-minimal leading `0x00` bytes) and strips any single sign-extension `0x00` byte.
+pub(crate) fn strip_minimal_der_non_negative_int<'a>(
+    bytes: &'a [u8],
+    label: &str,
+) -> Result<&'a [u8]> {
+    anyhow::ensure!(!bytes.is_empty(), "Empty DER INTEGER in {label}");
+    anyhow::ensure!((bytes[0] & 0x80) == 0, "Negative DER INTEGER in {label}");
+    if bytes.len() > 1 && bytes[0] == 0x00 {
+        anyhow::ensure!(
+            (bytes[1] & 0x80) != 0,
+            "Non-minimal leading zero in DER INTEGER for {label}"
+        );
+        return Ok(&bytes[1..]);
+    }
+    Ok(bytes)
+}
+
 /// Canonical policy-before-debug X.509 trust evaluation shared by Android, Apple, and Windows
 /// authenticity verifiers.
 ///
@@ -168,10 +199,7 @@ pub fn evaluate_x509_trust_policy(
             }
         }
         TrustPolicy::PinnedFingerprints(allowed) => {
-            let matched = allowed.iter().any(|fp| {
-                let normalized: String = fp.trim().chars().filter(|c| *c != ':').collect();
-                normalized.eq_ignore_ascii_case(&fingerprint_sha256)
-            });
+            let matched = matches_pinned_sha256_fingerprint(allowed, &fingerprint_sha256);
             if matched {
                 TrustStatus::Trusted
             } else if is_debug {
@@ -540,8 +568,15 @@ fn validate_resolved_chain(
                 format_x509_name_rfc4514(&cert.tbs_certificate.subject)
             );
             if let Some(max_len) = path_len {
-                // Number of non-self-issued intermediate CA certs below `idx` (excluding leaf at 0)
-                let intermediates_below = idx.saturating_sub(1) as u64;
+                // RFC 5280 §6.1.4(l): self-issued intermediate rollover CAs do not count toward pathLenConstraint.
+                let intermediates_below = if idx > 1 {
+                    chain[1..idx]
+                        .iter()
+                        .filter(|(c, _)| c.tbs_certificate.subject != c.tbs_certificate.issuer)
+                        .count() as u64
+                } else {
+                    0
+                };
                 anyhow::ensure!(
                     intermediates_below <= max_len,
                     "CA '{}' pathLenConstraint={max_len} violated by {intermediates_below} intermediate CAs below it",
@@ -606,6 +641,11 @@ fn validate_resolved_chain(
                         allowed
                     );
                 }
+            } else if let Some((_, true)) = parse_extended_key_usage(cert)? {
+                bail!(
+                    "Intermediate CA '{}' has unsupported critical ExtendedKeyUsage extension",
+                    format_x509_name_rfc4514(&cert.tbs_certificate.subject)
+                );
             }
         }
     }
@@ -642,6 +682,10 @@ fn validate_spki_strength(spki: &rasn_pkix::SubjectPublicKeyInfo) -> Result<()> 
     let alg_oid: &[u32] = spki.algorithm.algorithm.as_ref();
     if alg_oid == OID_RSA_ENCRYPTION {
         let raw = spki.subject_public_key.as_raw_slice();
+        anyhow::ensure!(
+            raw.first() == Some(&0x30),
+            "RSA SPKI public key must be a DER SEQUENCE"
+        );
         let body = strip_der_tlv_header(raw)?;
         let (mod_tlv, _) = split_next_der_tlv(body)?;
         anyhow::ensure!(
@@ -649,15 +693,7 @@ fn validate_spki_strength(spki: &rasn_pkix::SubjectPublicKeyInfo) -> Result<()> 
             "RSA SPKI modulus must be INTEGER"
         );
         let mod_bytes = strip_der_tlv_header(mod_tlv)?;
-        anyhow::ensure!(
-            !mod_bytes.is_empty() && (mod_bytes[0] & 0x80) == 0,
-            "RSA SPKI modulus must be a positive DER INTEGER"
-        );
-        let trimmed = if mod_bytes.len() > 1 && mod_bytes[0] == 0x00 {
-            &mod_bytes[1..]
-        } else {
-            mod_bytes
-        };
+        let trimmed = strip_minimal_der_non_negative_int(mod_bytes, "RSA SPKI modulus")?;
         let bits = if trimmed.is_empty() || (trimmed.len() == 1 && trimmed[0] == 0) {
             0
         } else {
@@ -815,15 +851,10 @@ fn parse_basic_constraints(cert: &Certificate) -> Result<Option<(bool, Option<u6
                 let (int_tlv, rest) = split_next_der_tlv(body)?;
                 body = rest;
                 let int_bytes = strip_der_tlv_header(int_tlv)?;
-                anyhow::ensure!(
-                    !int_bytes.is_empty() && (int_bytes[0] & 0x80) == 0,
-                    "BasicConstraints pathLenConstraint must be a non-negative INTEGER"
-                );
-                let val_bytes = if int_bytes.len() > 1 && int_bytes[0] == 0x00 {
-                    &int_bytes[1..]
-                } else {
-                    int_bytes
-                };
+                let val_bytes = strip_minimal_der_non_negative_int(
+                    int_bytes,
+                    "BasicConstraints pathLenConstraint",
+                )?;
                 anyhow::ensure!(
                     val_bytes.len() <= 8,
                     "BasicConstraints pathLenConstraint exceeds 8-byte u64 range"

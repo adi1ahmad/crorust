@@ -3,7 +3,7 @@ name: crorust-workspace-dev
 description: >-
   Contributor and maintainer workflow for developing, modifying, and testing the crorust
   repository itself (crates/crorust*, templates/*, docs/*, scripts/*, .github/workflows/*).
-  Enforces the 9-crate dependency DAG, committed asset/doc sync scripts, ADRs 0001-0008,
+  Enforces the 9-crate dependency DAG, committed asset/doc sync scripts, ADRs 0001-0011,
   coding invariants, and local CI dogfood gates. Use ONLY inside a checkout of the crorust
   codebase — do not use for downstream apps that simply invoke the crorust CLI.
 license: AGPL-3.0-only
@@ -42,7 +42,7 @@ Whenever you modify any source on the left, you **must** run both its regenerati
 | `crates/crorust-runtime-stub/**`, `crates/crorust-path-policy/**`, or root `Cargo.toml` `version` | `bash scripts/build-appimage-runtimes.sh` | `bash scripts/verify-appimage-runtimes.sh` |
 | `docs/*.md` or `docs/crates/*.md` | `python3 scripts/sync-docs.py` | `bash scripts/verify-docs-sync.sh && python3 scripts/verify-doc-links.py` |
 | `docs/mermaid-header.html` | Copy to all 8 paths checked by `verify-docs-sync.sh` | `bash scripts/verify-docs-sync.sh` |
-| `templates/crorust.ruxt/rust-toolchain.toml` | Sync `RUST_NIGHTLY` in `.github/workflows/ci.yml` | `./scripts/local_ci_dogfood_test.sh --tier 1` |
+| `templates/{crorust.ruxt,gpui}/rust-toolchain.toml` | Sync `RUST_NIGHTLY` in `.github/workflows/{ci,nightly-matrix}.yml` | `./scripts/local_ci_dogfood_test.sh --tier 1` |
 | `.agents/skills/**` or `crates/crorust/src/cli.rs` | Update affected skill(s) | `python3 scripts/verify-agent-skills.py` |
 | Workspace or crate `Cargo.toml` deps | `cargo check --manifest-path fuzz/Cargo.toml` (or `cargo update`) | `cargo check --manifest-path fuzz/Cargo.toml --locked` |
 
@@ -61,4 +61,4 @@ Whenever you modify any source on the left, you **must** run both its regenerati
 ## 4. Deep-Dive References (Read On Demand)
 
 - **Local CI tiers, asset scripts, CI log analyzer, 3-tier GitHub Actions:** [Asset Sync & CI Workflows](references/asset-sync-and-ci.md)
-- **ADRs 0001–0008, crate boundaries, and test/fuzz conventions:** [Architecture & Invariants](references/architecture-and-invariants.md)
+- **ADRs 0001–0011, crate boundaries, and test/fuzz conventions:** [Architecture & Invariants](references/architecture-and-invariants.md)

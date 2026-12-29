@@ -18,13 +18,10 @@ impl SessionExecutionContext {
     }
 
     pub fn locate_android_sdk(&self) -> PathBuf {
+        let android_cfg = self.manifest_config().android_platform_config();
+        let has_custom_override = android_cfg.sdk.is_some();
         let tier1 = self
-            .resolve_configured_path(
-                self.manifest_config()
-                    .android_platform_config()
-                    .sdk
-                    .as_deref(),
-            )
+            .resolve_configured_path(android_cfg.sdk.as_deref())
             .filter(|sdk| sdk.exists())
             .map(|sdk| dunce::simplified(&sdk).to_path_buf());
 
@@ -82,7 +79,7 @@ impl SessionExecutionContext {
                     .map(|c| dunce::simplified(&c).to_path_buf())
             },
             cached_root,
-            self.host_sdk_discovery_enabled(),
+            !has_custom_override && self.host_sdk_discovery_enabled(),
         )
     }
 
@@ -243,6 +240,12 @@ impl SessionExecutionContext {
         let host_triple = self.cargo_session().host_triple();
         let android_cfg = self.manifest_config().android_platform_config();
         let expected_version = android_cfg.ndk_version.as_deref();
+        let has_custom_override = android_cfg.ndk.is_some()
+            || self
+                .manifest_config()
+                .toolchain()
+                .get_android_ndk_override()
+                .is_some();
 
         let tier1 = self
             .resolve_configured_path(android_cfg.ndk.as_deref())
@@ -385,7 +388,7 @@ impl SessionExecutionContext {
                 None
             },
             fallback,
-            self.host_sdk_discovery_enabled(),
+            !has_custom_override && self.host_sdk_discovery_enabled(),
         );
         resolve_ndk_sysroot(&resolved)
     }
@@ -499,8 +502,15 @@ impl SessionExecutionContext {
     }
 
     pub fn resolve_ios_simulator_sdk(&self) -> PathBuf {
+        let ios_cfg = self.manifest_config().ios_platform_config();
+        let has_custom_override = ios_cfg.sdk.is_some()
+            || self
+                .manifest_config()
+                .toolchain()
+                .get_ios_simulator_sdk_override()
+                .is_some();
         let tier1 = self
-            .resolve_configured_path(self.manifest_config().ios_platform_config().sdk.as_deref())
+            .resolve_configured_path(ios_cfg.sdk.as_deref())
             .filter(|sdk| sdk.exists() && !looks_like_iphoneos_device_sdk(sdk))
             .map(|sdk| dunce::simplified(&sdk).to_path_buf());
 
@@ -538,7 +548,7 @@ impl SessionExecutionContext {
                     .map(|p| dunce::simplified(&p).to_path_buf())
             },
             cached,
-            self.host_sdk_discovery_enabled(),
+            !has_custom_override && self.host_sdk_discovery_enabled(),
         )
     }
 

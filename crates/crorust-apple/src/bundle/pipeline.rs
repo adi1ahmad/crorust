@@ -74,6 +74,24 @@ pub fn assemble_darwin_package_with_options(
             )
         })?;
         bundle.install_provisioning_profile(&profile_bytes)?;
+    } else if opts.incremental_reuse {
+        let stale_profile = if bundle.property_list().is_ios() {
+            bundle.bundle_appdir().join("embedded.mobileprovision")
+        } else {
+            bundle.contents_dir().join("embedded.provisionprofile")
+        };
+        match std::fs::remove_file(&stale_profile) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed removing stale provisioning profile at {}",
+                        stale_profile.display()
+                    )
+                });
+            }
+        }
     }
 
     if let Some(ref entitlements) = opts.entitlements {

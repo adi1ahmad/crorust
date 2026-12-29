@@ -53,12 +53,71 @@ struct ResolvedArchInputs {
 #[derive(Default)]
 pub struct LinuxPackager;
 
+pub(crate) fn is_host_provided_desktop_soname(soname: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "libc.so.6",
+        "libm.so.6",
+        "libdl.so.2",
+        "libpthread.so.0",
+        "librt.so.1",
+        "libgcc_s.so.1",
+        "libstdc++.so.6",
+        "libresolv.so.2",
+        "libutil.so.1",
+        "libexpat.so.1",
+        "libfontconfig.so.1",
+        "libfreetype.so.6",
+        "libz.so.1",
+        "libdbus-1.so.3",
+        "libasound.so.2",
+        "libudev.so.1",
+        "libdrm.so.2",
+        "libgbm.so.1",
+        "libGL.so.1",
+        "libEGL.so.1",
+        "libGLX.so.0",
+        "libOpenGL.so.0",
+        "libGLdispatch.so.0",
+        "libvulkan.so.1",
+        "libxkbcommon.so.0",
+        "libxkbcommon-x11.so.0",
+        "libX11.so.6",
+        "libX11-xcb.so.1",
+        "libXcursor.so.1",
+        "libXext.so.6",
+        "libXfixes.so.3",
+        "libXi.so.6",
+        "libXinerama.so.1",
+        "libXrandr.so.2",
+        "libXrender.so.1",
+        "libxcb.so.1",
+        "libwayland-client.so.0",
+        "libwayland-cursor.so.0",
+        "libwayland-egl.so.1",
+    ];
+    EXACT.contains(&soname)
+        || soname.starts_with("ld-linux")
+        || soname.starts_with("ld-musl-")
+        || soname.starts_with("libc.musl-")
+        || soname.starts_with("linux-vdso")
+        || soname.starts_with("libgtk-3.so.")
+        || soname.starts_with("libgdk-3.so.")
+        || soname.starts_with("libglib-2.0.so.")
+        || soname.starts_with("libgobject-2.0.so.")
+        || soname.starts_with("libgio-2.0.so.")
+        || soname.starts_with("libpulse.so.")
+        || soname.starts_with("libpipewire-0.3.so.")
+}
+
 impl LinuxPackager {
     pub fn new() -> Self {
         Self
     }
 
-    fn resolve_shared_libs(main: &Path, cdylib: Option<&Path>) -> Vec<PathBuf> {
+    fn resolve_shared_libs(
+        main: &Path,
+        cdylib: Option<&Path>,
+    ) -> (Vec<PathBuf>, Vec<super::BuildWarning>) {
         let mut search_dirs: Vec<PathBuf> = [
             main.parent().map(|p| p.to_path_buf()),
             main.parent().map(|p| p.join("deps")),
@@ -95,6 +154,8 @@ impl LinuxPackager {
         .collect();
 
         let mut shared_lib_paths: Vec<PathBuf> = Vec::new();
+        let mut unresolved_non_system: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         if let Some(lib) = cdylib {
             shared_lib_paths.push(lib.to_path_buf());
         }
@@ -103,13 +164,18 @@ impl LinuxPackager {
             trace_targets.push(lib);
         }
         for elf_path in trace_targets {
-            match crorust_common::elf_resolver::trace_dynamic_dependencies(
+            match crorust_common::elf_resolver::trace_available_dynamic_dependencies(
                 elf_path,
                 &search_refs,
                 &system_libs,
             ) {
                 Ok(resolved) => {
                     shared_lib_paths.extend(resolved.resolved_paths);
+                    for soname in resolved.unresolved_sonames {
+                        if !is_host_provided_desktop_soname(&soname) {
+                            unresolved_non_system.insert(soname);
+                        }
+                    }
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -121,7 +187,19 @@ impl LinuxPackager {
         }
         shared_lib_paths.sort();
         shared_lib_paths.dedup();
-        shared_lib_paths
+        let warnings = unresolved_non_system
+            .into_iter()
+            .map(|soname| super::BuildWarning {
+                code: "LINUX_UNRESOLVED_SHARED_LIB".to_string(),
+                message: format!(
+                    "Shared library `{soname}` was not found in target build directories and is not in the AppImage base-desktop allowlist"
+                ),
+                remediation: Some(format!(
+                    "Ensure `{soname}` is available on target Linux systems or place it in the build output/deps directory."
+                )),
+            })
+            .collect();
+        (shared_lib_paths, warnings)
     }
 
     fn arch_paths(
@@ -162,14 +240,24 @@ impl LinuxPackager {
                 .and_then(|c| c.cdylib.as_ref())
             {
                 Some(p) => Some(p.clone()),
-                None => env
-                    .resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Cdylib)
-                    .ok(),
+                None => match env.resolve_cargo_artifact(
+                    &ctx.cargo_dir,
+                    target,
+                    CompilationCrateKind::Cdylib,
+                ) {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        tracing::warn!(
+                            "Failed resolving Linux Cdylib artifact during incremental check: {err:#}"
+                        );
+                        None
+                    }
+                },
             }
         } else {
             None
         };
-        let shared_lib_paths = Self::resolve_shared_libs(&main, cdylib.as_deref());
+        let (shared_lib_paths, _) = Self::resolve_shared_libs(&main, cdylib.as_deref());
         let mut bins = vec![main.clone()];
         bins.extend(shared_lib_paths.iter().cloned());
 
@@ -301,6 +389,7 @@ impl PlatformPackager for LinuxPackager {
         let mut primary_artifact: Option<PathBuf> = None;
         let mut auxiliary_artifacts: Vec<PathBuf> = Vec::new();
         let mut report = PackagingReport::new();
+        let mut pending_stamps = Vec::new();
 
         for (idx, target) in targets.into_iter().enumerate() {
             let (arch_dir, stamp_path, out_path) = Self::arch_paths(env, ctx, target);
@@ -357,7 +446,9 @@ impl PlatformPackager for LinuxPackager {
                         } else {
                             None
                         };
-                        let shared_lib_paths = Self::resolve_shared_libs(&main, cdylib.as_deref());
+                        let (shared_lib_paths, lib_warnings) =
+                            Self::resolve_shared_libs(&main, cdylib.as_deref());
+                        report.extend_warnings(lib_warnings);
                         ResolvedArchInputs {
                             main,
                             shared_lib_paths,
@@ -420,7 +511,7 @@ impl PlatformPackager for LinuxPackager {
                     )
                 })?;
 
-                arch_stamp.save(&stamp_path)?;
+                pending_stamps.push((stamp_path, arch_stamp));
                 report.push_descriptor(
                     &desc,
                     kind,
@@ -441,6 +532,9 @@ impl PlatformPackager for LinuxPackager {
         let mut output = PackagingOutput::single(primary_artifact.unwrap()).with_report(report);
         for aux in auxiliary_artifacts {
             output = output.with_auxiliary(aux);
+        }
+        for (path, s) in pending_stamps {
+            output = output.with_pending_stamp(path, s);
         }
         Ok(output)
     }
@@ -760,5 +854,12 @@ mod tests {
             "unexpected error: {err:#}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_qual03_host_provided_desktop_soname_allowlist() {
+        assert!(is_host_provided_desktop_soname("libwayland-client.so.0"));
+        assert!(is_host_provided_desktop_soname("libX11.so.6"));
+        assert!(!is_host_provided_desktop_soname("libcustom_missing.so.1"));
     }
 }

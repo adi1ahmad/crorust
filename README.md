@@ -482,6 +482,8 @@ The Cargo workspace is split into focused crates, so each packager can be used a
 
 Three tiers: your workstation, the `crorust` engine, and the targets it delivers to.
 
+![One CLI, Four Native OS Wire Formats implemented in Pure Rust](docs/articles/assets/pure-rust-wire-formats-map.png)
+
 ```mermaid
 flowchart LR
     classDef host fill:#1f3354,stroke:#388bfd,color:#e6edf3
@@ -546,6 +548,8 @@ flowchart LR
 
 When a cross-compile needs an SDK or sysroot, `crorust` stages it in the cache. Nothing is installed system-wide.
 
+![Android Packaging Architecture: Traditional Multi-Tool vs. crorust Default](docs/articles/assets/android-standalone-cache-flow.png)
+
 | Platform | What gets staged |
 | :--- | :--- |
 | **Android** | NDK sysroot, Adoptium JDK 17, Kotlin compiler, D8/R8, platform-tools (`adb`) |
@@ -609,7 +613,8 @@ Host packages, installed by your own package manager with `crorust i --fix --sys
 | | [crorust-android](docs/crates/android.md) · [crorust-apple](docs/crates/apple.md) | AXML/ARSC/APK v2 · `.app`, codesign, notarization |
 | | [crorust-windows](docs/crates/windows.md) · [crorust-linux](docs/crates/linux.md) | MSIX and block maps · AppDir and AppImage |
 | | [crorust-mvn](docs/crates/mvn.md) · [crorust-common](docs/crates/crorust-common.md) | Maven resolution · ZIP sinks, ELF parsing |
-| **Ecosystem** | [crorust.com](https://crorust.com) | Interactive showcase, [templates](https://crorust.com/templates/), [existing-project guide](https://crorust.com/existing-project.html), and [llms.txt](https://crorust.com/llms.txt) |
+| **Ecosystem** | [crorust.com](https://crorust.com) | Interactive showcase, [templates](https://crorust.com/templates/), [existing-project guide](https://crorust.com/existing-project.html), [articles](https://crorust.com/articles/), and [llms.txt](https://crorust.com/llms.txt) |
+| | [Engineering Articles](https://crorust.com/articles/) | [Existing Projects & CI](https://crorust.com/articles/ship-existing-rust-app-six-platforms.html) · [Pure-Rust Signing Deep Dive](https://crorust.com/articles/pure-rust-packaging-signing-deep-dive.html) · [Bevy & egui](https://crorust.com/articles/bevy-and-egui-cross-platform-rust.html) · [Rust GUIs](https://crorust.com/articles/rust-gui-frameworks-six-platforms.html) |
 | | [docs.rs/crorust/latest/crorust/](https://docs.rs/crorust/latest/crorust/) | Rustdoc API reference and embedded architectural guides |
 | | [crates.io/crates/crorust](https://crates.io/crates/crorust) | Package metadata, release tarballs, and dependencies |
 
@@ -634,6 +639,11 @@ Config changes must also update `templates/minimal/manifest.toml`.
 
 ## License
 
-`crorust` is licensed under the **GNU Affero General Public License v3.0** (`AGPL-3.0-only`). See [LICENSE](LICENSE).
+`crorust` uses a clear three-part license boundary so the build engine stays open while the apps you build stay completely yours:
+
+- **`crorust` CLI and core packaging crates (`crorust`, `crorust-common`, `crorust-android`, `crorust-apple`, `crorust-windows`, `crorust-linux`, `crorust-mvn`):** Licensed under the **GNU Affero General Public License v3.0** (`AGPL-3.0-only`). See [LICENSE](LICENSE). Forks, modified builds, hosted services, or tools linking these crates must comply with AGPL-3.0.
+- **Apps you build, package, and sign with `crorust`:** Running the `crorust` CLI on your project does **not** impose AGPL on your application — your compiled app stays under whatever license you choose (proprietary, MIT, Apache-2.0, etc.).
+- **Embedded AppImage runtime (`crorust-runtime-stub` and `crorust-path-policy`):** Dual-licensed under **`MIT OR Apache-2.0`**, so Linux `.AppImage` packages emitted by `crorust` contain zero AGPL code and can be distributed under any license.
+- **Starter templates (`templates/*`):** The six starter templates (`minimal`, `bevy`, `slint`, `gpui`, `iced`, `dioxus`) are licensed under **`MIT-0`** (MIT No Attribution — copy, modify, and ship commercially with no attribution required). The `showcase` (`crorust.ruxt`) reference app is licensed under **`MIT OR Apache-2.0`**.
 
 Portions derive from [xbuild](https://github.com/rust-mobile/xbuild), licensed Apache-2.0 OR MIT (© 2022–2025 David Craven, Marijn Suijten and contributors). Attribution notices are in [`thirdparty/`](thirdparty/) and [thirdparty/xbuild/NOTICE.md](thirdparty/xbuild/NOTICE.md).

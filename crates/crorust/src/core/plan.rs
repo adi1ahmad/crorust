@@ -37,7 +37,8 @@ impl SigningPolicy {
         } else if matches!(
             target.target_platform(),
             TargetPlatform::Android | TargetPlatform::Windows
-        ) && (target.optimization_profile() == TargetOpt::Debug || allow_debug_signing)
+        ) && target.package_format() != PackageFormat::Exe
+            && (target.optimization_profile() == TargetOpt::Debug || allow_debug_signing)
         {
             "debug-builtin"
         } else if matches!(
@@ -75,19 +76,48 @@ pub struct BuildPlan {
     pub planned_outputs: Vec<PathBuf>,
 }
 
-fn required_sdks_for_platform(platform: TargetPlatform) -> Vec<String> {
-    match platform {
-        TargetPlatform::Android => vec![
-            "android-sdk".to_string(),
-            "android-ndk".to_string(),
-            "jdk-17".to_string(),
-            "kotlinc".to_string(),
-            "r8".to_string(),
-        ],
+fn required_sdks_for_target(build_target: &SessionBuildTarget) -> Vec<String> {
+    match build_target.target_platform() {
+        TargetPlatform::Android => {
+            let mut sdks = vec![
+                "android-sdk".to_string(),
+                "android-ndk".to_string(),
+                "jdk-17".to_string(),
+            ];
+            if !build_target.is_android_gradle_enabled() {
+                sdks.push("kotlinc".to_string());
+                sdks.push("r8".to_string());
+            }
+            sdks
+        }
         TargetPlatform::Windows => vec!["windows-sdk".to_string()],
         TargetPlatform::Macos => vec!["macos-sdk".to_string()],
-        TargetPlatform::Ios => vec!["ios-sdk".to_string(), "ios-simulator-sdk".to_string()],
-        TargetPlatform::Linux => vec!["linux-sysroot".to_string()],
+        TargetPlatform::Ios => {
+            let has_sim = build_target
+                .iter_compile_targets()
+                .any(|u| u.rust_target_triple().is_ok_and(|t| t.contains("sim")));
+            let has_dev = build_target
+                .iter_compile_targets()
+                .any(|u| u.rust_target_triple().is_ok_and(|t| !t.contains("sim")));
+            let mut sdks = Vec::new();
+            if has_dev {
+                sdks.push("ios-sdk".to_string());
+            }
+            if has_sim {
+                sdks.push("ios-simulator-sdk".to_string());
+            }
+            sdks
+        }
+        TargetPlatform::Linux => {
+            let needs_musl = build_target
+                .iter_compile_targets()
+                .any(|u| u.rust_target_triple().is_ok_and(|t| t.contains("musl")));
+            if needs_musl {
+                vec!["linux-musl-sysroot".to_string()]
+            } else {
+                vec!["linux-sysroot".to_string()]
+            }
+        }
         TargetPlatform::Web => Vec::new(),
     }
 }
@@ -110,7 +140,7 @@ impl BuildPlan {
             signing: SigningPolicy::from_build_target(build_target),
             cache_dir,
             offline,
-            required_sdks: required_sdks_for_platform(platform),
+            required_sdks: required_sdks_for_target(build_target),
             planned_outputs: Vec::new(),
         }
     }
@@ -427,5 +457,38 @@ crate-type = ["cdylib", "rlib"]
             "ResolvedProject must detect [lib] path = \"src/custom_lib.rs\" even without src/lib.rs"
         );
         assert!(resolved.has_cdylib);
+    }
+
+    #[test]
+    fn test_arch03_windows_exe_signing_policy_is_unsigned() {
+        let target = SessionBuildTarget {
+            platform: TargetPlatform::Windows,
+            format: PackageFormat::Exe,
+            opt: TargetOpt::Debug,
+            archs: vec![TargetArch::X64],
+            device: None,
+            apple_env: None,
+            linux_libc: None,
+            squashfs_backend: None,
+            store: None,
+            signer: None,
+            provisioning_profile: None,
+            api_key: None,
+            timestamp_url: None,
+            android_gradle: false,
+            android_lineage_path: None,
+            android_legacy_v2_signer_path: None,
+            android_signing_scheme: None,
+            android_rsa_pss: false,
+            android_rotation_min_sdk: None,
+            allow_debug_signing: false,
+        };
+        let plan = BuildPlan::from_parts(
+            "demo".to_string(),
+            &target,
+            PathBuf::from("/tmp/cache"),
+            false,
+        );
+        assert_eq!(plan.signing.mode, "unsigned");
     }
 }

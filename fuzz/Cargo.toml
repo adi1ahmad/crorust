@@ -18,7 +18,6 @@ crorust-mvn = { path = "../crates/crorust-mvn" }
 crorust-path-policy = { path = "../crates/crorust-path-policy" }
 crorust-windows = { path = "../crates/crorust-windows", features = ["experimental-mrm"] }
 libfuzzer-sys = "0.4"
-tempfile = "3"
 
 [[bin]]
 name = "fuzz_axml_arsc"

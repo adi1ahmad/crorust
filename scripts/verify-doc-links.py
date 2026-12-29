@@ -72,6 +72,7 @@ def main() -> int:
         REPO_ROOT / "AGENTS.md",
         REPO_ROOT / "scripts" / "README.md",
         *doc_files,
+        *sorted((REPO_ROOT / "docs" / "articles").glob("*.md")),
         *sorted((REPO_ROOT / "crates").glob("*/README.md")),
         *sorted((REPO_ROOT / "templates").glob("*/README.md")),
         *sorted((REPO_ROOT / ".agents" / "skills").rglob("*.md")),
@@ -134,8 +135,15 @@ def main() -> int:
 
                 if anchor and target_path.is_file() and target_path.suffix.lower() == ".md":
                     if anchor not in get_anchors(target_path):
+                        try:
+                            rel_target = target_path.relative_to(REPO_ROOT)
+                        except ValueError:
+                            errors.append(
+                                f"{rel_md}:{lineno}: link target '{target}' escapes repository root"
+                            )
+                            continue
                         errors.append(
-                            f"{rel_md}:{lineno}: broken anchor '#{anchor}' in {target_path.relative_to(REPO_ROOT)}"
+                            f"{rel_md}:{lineno}: broken anchor '#{anchor}' in {rel_target}"
                         )
 
     if errors:

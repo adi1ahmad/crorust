@@ -647,9 +647,11 @@ mod tests {
         let trailing_metadata =
             b"<?xml version=\"1.0\"?><plist><dict><key>Version</key><string>16.0</string></dict></plist>";
 
+        let pbzx_digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&pbzx));
         let toc_xml = format!(
-            r#"<xar><toc><checksum style="sha256"><offset>0</offset><size>32</size></checksum><file id="1"><name>Content</name><data><offset>32</offset><length>{}</length></data></file><file id="2"><name>Metadata</name><data><offset>{}</offset><length>{}</length></data></file></toc></xar>"#,
+            r#"<xar><toc><checksum style="sha256"><offset>0</offset><size>32</size></checksum><file id="1"><name>Content</name><data><offset>32</offset><length>{}</length><archived-checksum style="sha256">{}</archived-checksum></data></file><file id="2"><name>Metadata</name><data><offset>{}</offset><length>{}</length></data></file></toc></xar>"#,
             pbzx.len(),
+            pbzx_digest,
             32 + pbzx.len(),
             trailing_metadata.len()
         );

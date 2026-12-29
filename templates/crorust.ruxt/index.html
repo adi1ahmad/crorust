@@ -2,14 +2,14 @@
 <html lang="en">
 <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover" />
-    <title>crorust — Cross-Platform Rust Apps &amp; Starters (Bevy, Slint, GPUI, Iced, Dioxus, egui)</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>crorust — Cross-Platform Build, Packaging &amp; Signing Toolchain for Rust</title>
 
     <!-- Canonical & SEO Declarations -->
     <link rel="canonical" href="https://crorust.com/" />
     <link rel="alternate" type="text/plain" href="https://crorust.com/llms.txt" title="LLM Summary" />
-    <meta name="title" content="crorust — Cross-Platform Rust Apps &amp; Starters (Bevy, Slint, GPUI, Iced, Dioxus, egui)" />
-    <meta name="description" content="Build, package, and sign Rust apps for Android, iOS, macOS, Windows, Linux, and Web from any OS. Pure-Rust APK/AAB, MSIX, DMG/IPA, and AppImage packagers with 6-platform templates for egui, Bevy, Slint, GPUI, Iced, and Dioxus." />
+    <meta name="title" content="crorust — Cross-Platform Build, Packaging &amp; Signing Toolchain for Rust" />
+    <meta name="description" content="crorust is a framework-agnostic cross-compilation, packaging, and signing CLI for Rust targeting Android, iOS, macOS, Windows, Linux, and Web from any OS. Explore pure-Rust packagers, 7 starter templates, and the live ruxt (winit + egui + wgpu) showcase." />
     <meta name="author" content="Adil Ahmad" />
     <meta name="robots" content="index, follow" />
     <meta name="theme-color" content="#121214" />
@@ -17,8 +17,8 @@
     <!-- Open Graph / Facebook / Discord -->
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://crorust.com/" />
-    <meta property="og:title" content="crorust — Cross-Platform Rust Apps from Any OS" />
-    <meta property="og:description" content="Pure-Rust packaging and signing for Android, iOS, macOS, Windows, Linux, and Web. Ready-to-run starters for egui, Bevy, Slint, GPUI, Iced, and Dioxus — or drop into an existing Rust project." />
+    <meta property="og:title" content="crorust — Cross-Platform Build, Packaging &amp; Signing for Rust" />
+    <meta property="og:description" content="Pure-Rust packaging and signing for Android, iOS, macOS, Windows, Linux, and Web from any OS. Works with existing Rust crates or 7 starters (egui, Bevy, Slint, GPUI, Iced, Dioxus, and the ruxt showcase)." />
     <meta property="og:image" content="https://crorust.com/assets/og-card.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
@@ -28,8 +28,8 @@
     <!-- Twitter Cards -->
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:url" content="https://crorust.com/" />
-    <meta name="twitter:title" content="crorust — Cross-Platform Rust Apps from Any OS" />
-    <meta name="twitter:description" content="One CLI for Android, iOS, macOS, Windows, Linux, and Web — with starter templates for egui, Bevy, Slint, GPUI, Iced, and Dioxus." />
+    <meta name="twitter:title" content="crorust — Cross-Platform Build, Packaging &amp; Signing for Rust" />
+    <meta name="twitter:description" content="One pure-Rust CLI to build, package, and sign Rust apps for Android, iOS, macOS, Windows, Linux, and Web — plus 7 starters and the live ruxt showcase." />
     <meta name="twitter:image" content="https://crorust.com/assets/og-card.png" />
 
     <!-- Favicon & Touch Icons -->
@@ -48,8 +48,8 @@
           "@type": "WebSite",
           "@id": "https://crorust.com/#website",
           "url": "https://crorust.com/",
-          "name": "crorust & ruxt",
-          "description": "Multi-host cross-compilation platform, open-source GUI starter template, and technical learning showcase.",
+          "name": "crorust",
+          "description": "Official home of crorust (the framework-agnostic cross-compilation, packaging, and signing CLI toolchain for Rust) and its live ruxt (winit + egui + wgpu) showcase template.",
           "publisher": {
             "@type": "Person",
             "name": "Adil Ahmad",
@@ -107,6 +107,7 @@
                 "@type": "SoftwareSourceCode",
                 "name": "minimal (egui 0.36.2)",
                 "programmingLanguage": "Rust",
+                "license": "https://spdx.org/licenses/MIT-0.html",
                 "url": "https://crorust.com/templates/minimal.html",
                 "codeRepository": "https://github.com/adi1ahmad/crorust/tree/main/templates/minimal"
               }
@@ -118,6 +119,7 @@
                 "@type": "SoftwareSourceCode",
                 "name": "bevy (Bevy 0.20)",
                 "programmingLanguage": "Rust",
+                "license": "https://spdx.org/licenses/MIT-0.html",
                 "url": "https://crorust.com/templates/bevy.html",
                 "codeRepository": "https://github.com/adi1ahmad/crorust/tree/main/templates/bevy"
               }
@@ -129,6 +131,7 @@
                 "@type": "SoftwareSourceCode",
                 "name": "slint (Slint 1.19)",
                 "programmingLanguage": "Rust",
+                "license": "https://spdx.org/licenses/MIT-0.html",
                 "url": "https://crorust.com/templates/slint.html",
                 "codeRepository": "https://github.com/adi1ahmad/crorust/tree/main/templates/slint"
               }
@@ -140,6 +143,7 @@
                 "@type": "SoftwareSourceCode",
                 "name": "gpui (GPUI 0.3.0)",
                 "programmingLanguage": "Rust",
+                "license": "https://spdx.org/licenses/MIT-0.html",
                 "url": "https://crorust.com/templates/gpui.html",
                 "codeRepository": "https://github.com/adi1ahmad/crorust/tree/main/templates/gpui"
               }
@@ -151,6 +155,7 @@
                 "@type": "SoftwareSourceCode",
                 "name": "iced (Iced 0.14)",
                 "programmingLanguage": "Rust",
+                "license": "https://spdx.org/licenses/MIT-0.html",
                 "url": "https://crorust.com/templates/iced.html",
                 "codeRepository": "https://github.com/adi1ahmad/crorust/tree/main/templates/iced"
               }
@@ -162,6 +167,7 @@
                 "@type": "SoftwareSourceCode",
                 "name": "dioxus (Dioxus 0.7.10)",
                 "programmingLanguage": "Rust",
+                "license": "https://spdx.org/licenses/MIT-0.html",
                 "url": "https://crorust.com/templates/dioxus.html",
                 "codeRepository": "https://github.com/adi1ahmad/crorust/tree/main/templates/dioxus"
               }
@@ -204,10 +210,10 @@
             {
               "@type": "HowToStep",
               "name": "Install crorust CLI and Audit Toolchains",
-              "text": "Install crorust from crates.io with cargo install crorust, then run crorust i --fix --platform android to stage only the SDKs you need.",
+              "text": "Install crorust from crates.io with cargo install crorust, then run crorust i --fix to stage SDKs for all 6 platforms (or crorust i --fix --platform <target> for a single platform).",
               "itemListElement": [{
                 "@type": "HowToDirection",
-                "text": "cargo install crorust && crorust i --fix --platform android"
+                "text": "cargo install crorust && crorust i --fix"
               }]
             },
             {
@@ -225,7 +231,7 @@
               "text": "Build signed packages for Android, iOS, macOS, Windows, Linux, or Web from any host OS and verify signatures with crorust verify.",
               "itemListElement": [{
                 "@type": "HowToDirection",
-                "text": "crorust build -p android --release && crorust verify target/crorust/android/arm64/my_app.apk"
+                "text": "crorust build -p android --release && crorust verify target/crorust/release/android/my_app.apk"
               }]
             }
           ]
@@ -307,15 +313,62 @@
             color: #e6edf3;
             text-align: center;
             z-index: 2;
+            width: min(92vw, 420px);
+            padding: 28px 24px;
+            border-radius: 16px;
+            background: rgba(22, 27, 34, 0.92);
+            border: 1px solid #30363d;
+            box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+            box-sizing: border-box;
+        }
+        .loading-brand {
+            font-size: 22px;
+            font-weight: 700;
+            letter-spacing: -0.02em;
+            color: #eef1f5;
+            margin: 0 0 6px 0;
+        }
+        .loading-brand span {
+            color: #4ec5b4;
+        }
+        .loading-sub {
+            font-size: 13.5px;
+            color: #8a95a3;
+            margin: 0 0 18px 0;
+            line-height: 1.5;
         }
         .spinner {
-            width: 48px;
-            height: 48px;
-            border: 4px solid rgba(56, 139, 253, 0.2);
-            border-top: 4px solid #388bfd;
+            width: 44px;
+            height: 44px;
+            border: 3px solid rgba(78, 197, 180, 0.16);
+            border-top: 3px solid #38d9c0;
+            border-right: 3px solid #a8e8dd;
             border-radius: 50%;
-            animation: spin 1s linear infinite;
+            animation: spin 0.9s linear infinite;
             margin: 0 auto 16px auto;
+        }
+        .loading-links {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 8px;
+            padding-top: 14px;
+            border-top: 1px solid #2a313b;
+            font-size: 13px;
+        }
+        .loading-links a {
+            color: #d5dce5;
+            text-decoration: none;
+            padding: 4px 10px;
+            border-radius: 999px;
+            background: rgba(78, 197, 180, 0.08);
+            border: 1px solid rgba(78, 197, 180, 0.24);
+        }
+        .loading-links a:hover {
+            color: #eef1f5;
+            background: rgba(78, 197, 180, 0.16);
+            border-color: rgba(56, 217, 192, 0.45);
+            text-decoration: none;
         }
         @keyframes spin {
             0% { transform: rotate(0deg); }
@@ -348,6 +401,7 @@
     <link data-trunk rel="copy-file" href="assets/og-card.png" data-target-path="assets" />
     <link data-trunk rel="copy-file" href="assets/ruxt-logo.svg" data-target-path="assets" />
     <link data-trunk rel="copy-file" href="assets/robots.txt" />
+    <link data-trunk rel="copy-file" href="assets/_headers" />
     <link data-trunk rel="copy-file" href="assets/sitemap.xml" />
     <link data-trunk rel="copy-file" href="assets/sitemap.xml" data-target-path="assets" />
     <link data-trunk rel="copy-file" href="assets/llms.txt" />
@@ -355,26 +409,31 @@
     <link data-trunk rel="copy-file" href="assets/existing-project.html" />
     <link data-trunk rel="copy-file" href="assets/platforms.html" />
     <link data-trunk rel="copy-dir" href="assets/templates" data-target-path="templates" />
+    <link data-trunk rel="copy-dir" href="assets/articles" data-target-path="articles" />
     <link data-trunk rel="copy-file" href="sw.js" />
 </head>
 <body>
     <canvas id="the_canvas_id"></canvas>
     <div class="loading-container" id="loading_indicator">
-        <div class="spinner"></div>
-        <p style="font-size: 16px; font-weight: 600; margin: 0 0 6px 0;">Loading crorust & ruxt…</p>
-        <p style="font-size: 13px; color: #8b949e; margin: 0;">Initializing WebAssembly runtime & GPU surface</p>
+        <div class="spinner" aria-hidden="true"></div>
+        <p class="loading-brand">cro<span>rust</span></p>
+        <p class="loading-sub">Initializing the interactive WebAssembly showcase…</p>
+        <div class="loading-links">
+            <a href="/templates/">Templates</a>
+            <a href="/articles/">Articles</a>
+            <a href="/existing-project.html">Existing Projects</a>
+        </div>
     </div>
 
     <!-- Crawlable Semantic DOM for Search Engines and Screen Readers -->
     <main class="crawler-content">
         <article>
             <header>
-                <h1>crorust &amp; ruxt — Cross-Platform Native Apps with Rust</h1>
-                <p>Welcome to <strong>crorust.com</strong>. This platform fulfills three core roles in the Rust ecosystem:</p>
+                <h1>crorust — Cross-Platform Build, Packaging &amp; Signing Toolchain for Rust</h1>
+                <p>Welcome to <strong>crorust.com</strong>. Keep the two names distinct:</p>
                 <ol>
-                    <li><strong>The crorust Tool:</strong> Zero-config hermetic multi-host cross-compilation platform and pure-Rust native app packaging suite for Android, iOS, macOS, Windows, Linux, and Web.</li>
-                    <li><strong>The ruxt Starter Template:</strong> An open-source, production-grade application template released under a permissive dual-license (<strong>MIT OR Apache-2.0</strong>) for anyone to fork and build cross-platform GUI software.</li>
-                    <li><strong>Interactive Showcase &amp; Architectural Tutorial:</strong> A live demonstration and 7-layer engineering manual covering the crates used (winit 0.30, egui 0.36, wgpu 24.0, epaint, and egui_kittest).</li>
+                    <li><strong>crorust (The Toolchain):</strong> A framework-agnostic, multi-host cross-compilation, packaging, and cryptographic signing CLI for Rust apps targeting Android, iOS, macOS, Windows, Linux, and Web from Linux, macOS, or Windows.</li>
+                    <li><strong>ruxt (The Showcase Template):</strong> An optional open-source <code>winit</code> + <code>egui</code> + <code>wgpu</code> starter template (<code>--template showcase</code>, dual-licensed <strong>MIT OR Apache-2.0</strong>) that powers the interactive workspace at <a href="/#/workspace">crorust.com/#/workspace</a> and includes a 7-chapter Rust GUI engineering manual.</li>
                 </ol>
                 <nav aria-label="Ecosystem Authority Links">
                     <ul>
@@ -388,6 +447,7 @@
                         <li><a href="/templates/showcase.html">Showcase (crorust.ruxt) Starter</a></li>
                         <li><a href="/existing-project.html">Add crorust to an Existing Rust Project</a></li>
                         <li><a href="/platforms.html">Host-to-Target Packaging &amp; Signing Matrix</a></li>
+                        <li><a href="/articles/">Engineering Articles &amp; Cross-Platform Rust Guides</a></li>
                         <li><a href="/llms.txt">llms.txt (AI Agent Quick Index)</a></li>
                         <li><a href="/llms-full.txt">llms-full.txt (Full Agent Reference)</a></li>
                         <li><a href="https://crates.io/crates/crorust" rel="noopener">Install crorust on crates.io</a> (<code>cargo install crorust</code>)</li>
@@ -408,7 +468,7 @@
                 <ul>
                     <li><strong>Multi-Host Development:</strong> Linux, macOS, and Windows engineers build on the exact same codebase with identical CLI commands.</li>
                     <li><strong>Cross-Target Deployment:</strong> Compile Android APKs, Windows MSIX, macOS DMGs, iOS apps, and Linux AppImages from any host OS.</li>
-                    <li><strong>Hermetic Toolchains:</strong> Platform SDKs (NDK, Adoptium JDK 17, D8, Apple and Windows SDK headers) are downloaded once, verified with streaming SHA-256 digests, and cached locally in project-scoped directories.</li>
+                    <li><strong>Hermetic Toolchains:</strong> Platform SDKs (NDK, Adoptium JDK 17, D8, Apple and Windows SDK headers) are downloaded once, verified with streaming SHA-256 digests, and cached in the shared global cache (<code>~/.cache/crorust/</code>, or project-scoped via <code>--project-cache</code>).</li>
                     <li><strong>Pure-Rust Packaging:</strong> In-tree crates (crorust-android, crorust-apple, crorust-windows, crorust-linux, crorust-mvn) build and cryptographically sign packages with zero external IDE dependencies.</li>
                 </ul>
             </section>
@@ -423,17 +483,18 @@ cargo install crorust
 crorust template init my_app
 cd my_app
 
-# 3. Stage only the target SDKs you need
+# 3. Stage toolchains for all 6 platforms (or pass --platform &lt;target&gt; for a single platform)
+crorust i --fix
 crorust i --fix --platform android
 
-# 4. Build, run, or verify packages for any target:
+# 4. Build, run, or verify packages for all 6 targets:
 crorust build -p android --release   # APK (default) or --format aab
 crorust build -p windows --format msix --release
 crorust build -p macos --format dmg
 crorust build -p ios --release
 crorust build -p linux --release     # Type-2 AppImage
 crorust build -p web                 # Trunk WASM dist/ bundle
-crorust verify target/crorust/android/arm64/my_app.apk --json</code></pre>
+crorust verify target/crorust/release/android/my_app.apk --json</code></pre>
             </section>
 
             <!-- Role 1: CLI Commands Reference Manual -->
@@ -692,20 +753,21 @@ fn test_ruxt_application_headless() {
                 <article>
                     <h3>Scaffold Your Application in Seconds</h3>
                     <p>Initialize a new cross-platform Rust GUI project using the crorust CLI:</p>
-                    <pre><code># 1. Install crorust and stage minimal toolchains
-cargo install crorust && crorust i
+                    <pre><code># 1. Install crorust and stage toolchains for all 6 platforms
+cargo install crorust &amp;&amp; crorust i --fix
 
 # 2. Scaffold a new application from the showcase template
 crorust template init my_app --template showcase
 cd my_app
 
-# 3. Launch live on your desktop workstation
+# 3. Launch live on your desktop workstation or connected device
 crorust run
 
-# 4. Cross-compile for release
-crorust build -p android --release                  # Pure-Rust signed APK
+# 4. Cross-compile and sign for all 6 release targets
+crorust build -p android --release                  # Pure-Rust signed APK (or --format aab)
+crorust build -p ios --release --format ipa         # Pure-Rust signed iOS IPA
+crorust build -p macos --format dmg --release       # Pure-Rust signed HFSX UDIF DMG
 crorust build -p windows --format msix --release    # Pure-Rust signed MSIX
-crorust build -p macos --format dmg                 # Pure-Rust signed DMG
 crorust build -p linux --release                    # Pure-Rust Type-2 AppImage
 crorust build -p web                                # WebAssembly dist/ bundle</code></pre>
                 </article>
@@ -739,15 +801,23 @@ crorust build -p web                                # WebAssembly dist/ bundle</
 
     <noscript>
         <div class="loading-container">
-            <p>JavaScript and WebAssembly are required to run the interactive crorust &amp; ruxt showcase.</p>
-            <p>Browse the zero-JS static pages: <a href="/templates/" style="color: #58a6ff;">Starter Templates</a> · <a href="/existing-project.html" style="color: #58a6ff;">Existing Rust Projects</a> · <a href="/platforms.html" style="color: #58a6ff;">Platform Matrix</a> · <a href="/llms.txt" style="color: #58a6ff;">llms.txt</a></p>
+            <p class="loading-brand">cro<span>rust</span></p>
+            <p class="loading-sub">JavaScript and WebAssembly are required to run the interactive ruxt showcase.</p>
+            <p>Browse the zero-JS static pages: <a href="/articles/" style="color: #58a6ff;">Articles</a> · <a href="/templates/" style="color: #58a6ff;">Starter Templates</a> · <a href="/existing-project.html" style="color: #58a6ff;">Existing Rust Projects</a> · <a href="/platforms.html" style="color: #58a6ff;">Platform Matrix</a> · <a href="/llms.txt" style="color: #58a6ff;">llms.txt</a></p>
             <p>Ecosystem links: <a href="https://crates.io/crates/crorust" style="color: #58a6ff;">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/" style="color: #58a6ff;">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust" style="color: #58a6ff;">GitHub</a></p>
         </div>
     </noscript>
 
     <script>
         if ('serviceWorker' in navigator) {
+            const isLocalDevHost = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
             window.addEventListener('load', () => {
+                if (isLocalDevHost) {
+                    navigator.serviceWorker.getRegistrations().then((regs) => {
+                        regs.forEach((reg) => reg.unregister());
+                    }).catch(() => {});
+                    return;
+                }
                 navigator.serviceWorker.register('./sw.js').catch((err) => {
                     console.warn('Service worker registration failed:', err);
                 });

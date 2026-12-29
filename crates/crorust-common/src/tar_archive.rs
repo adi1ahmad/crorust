@@ -238,6 +238,23 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
         if stripped_path.as_os_str().is_empty() {
             continue;
         }
+        let link_target =
+            if entry_type == tar::EntryType::Symlink || entry_type == tar::EntryType::Link {
+                Some(
+                    entry
+                        .link_name()?
+                        .ok_or_else(|| {
+                            anyhow::Error::new(ArchiveSecurityError(format!(
+                                "TAR link entry `{}` is missing a link target",
+                                path.display()
+                            )))
+                        })?
+                        .into_owned(),
+                )
+            } else {
+                None
+            };
+
         let out_path = canonical_staging.join(&stripped_path);
         if let Some(parent) = out_path.parent() {
             ensure_no_symlink_ancestors(&canonical_staging, parent)?;
@@ -269,12 +286,12 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
         if entry_type.is_dir() {
             std::fs::create_dir_all(&out_path)?;
         } else if entry_type == tar::EntryType::Symlink {
-            if let Some(target) = entry.link_name()? {
-                deferred_symlinks.push((out_path, target.into_owned()));
+            if let Some(target) = link_target {
+                deferred_symlinks.push((out_path, target));
             }
         } else if entry_type == tar::EntryType::Link {
-            if let Some(target) = entry.link_name()? {
-                deferred_hardlinks.push((out_path, target.into_owned()));
+            if let Some(target) = link_target {
+                deferred_hardlinks.push((out_path, target));
             }
         } else if entry_type.is_file() {
             let effective_cap = tracker.remaining_entry_cap("TAR archive")?;
@@ -340,12 +357,26 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
             ))));
         }
         let resolved_target = canonical_staging.join(&stripped_target);
-        if let Ok(canon_target) = dunce::canonicalize(&resolved_target) {
-            if !is_path_contained(&canon_target, &canonical_staging) {
-                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                    "TAR hardlink target `{}` escapes staging directory",
-                    canon_target.display()
-                ))));
+        if let Some(target_parent) = resolved_target.parent() {
+            ensure_no_symlink_ancestors(&canonical_staging, target_parent)?;
+        }
+        match dunce::canonicalize(&resolved_target) {
+            Ok(canon_target) => {
+                if !is_path_contained(&canon_target, &canonical_staging) {
+                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                        "TAR hardlink target `{}` escapes staging directory",
+                        canon_target.display()
+                    ))));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed canonicalizing TAR hardlink target `{}`",
+                        resolved_target.display()
+                    )
+                });
             }
         }
         if let Some(parent) = hardlink_path.parent() {
@@ -359,7 +390,22 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                     hardlink_path.display()
                 ))));
             }
-            let _ = std::fs::remove_file(&hardlink_path);
+            if meta.file_type().is_symlink() {
+                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                    "TAR hardlink `{}` refuses to overwrite existing symlink",
+                    hardlink_path.display()
+                ))));
+            }
+            if let Err(err) = std::fs::remove_file(&hardlink_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed removing existing file at TAR hardlink destination `{}`",
+                            hardlink_path.display()
+                        )
+                    });
+                }
+            }
         }
         if let Ok(meta) = std::fs::symlink_metadata(&resolved_target) {
             if !meta.file_type().is_file() {

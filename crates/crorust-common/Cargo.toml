@@ -28,6 +28,7 @@ lock = ["dep:fd-lock"]
 crypto = ["dep:ring", "dep:p384", "dep:pem-rfc7468", "dep:rasn", "dep:rasn-pkix", "dep:rasn-cms", "dep:zeroize", "dep:serde"]
 imaging = ["dep:image", "dep:rayon"]
 elf = []
+test-fixtures = ["crypto"]
 
 [dependencies]
 anyhow.workspace = true

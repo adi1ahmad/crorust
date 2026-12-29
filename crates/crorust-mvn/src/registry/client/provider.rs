@@ -303,7 +303,13 @@ impl<D: Download> DependencyProvider<SolverPackage, SemverVersion>
         if missing_candidates.len() > 1 {
             use rayon::prelude::*;
             missing_candidates.par_iter().for_each(|pkg| {
-                let _ = self.client.metadata(pkg);
+                if let Err(err) = self.client.metadata(pkg) {
+                    tracing::debug!(
+                        package = %pkg,
+                        error = %err,
+                        "Maven metadata prefetch failed (will retry if required)"
+                    );
+                }
             });
         }
 

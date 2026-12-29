@@ -1,3 +1,8 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/crorust.png",
+    html_favicon_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/templates/crorust.ruxt/assets/icon_192.png"
+)]
+
 //! # crorust-apple: Pure-Rust macOS & iOS Packaging and Codesigning Engine
 //!
 //! Part of [crorust](https://crorust.com) · [crates.io](https://crates.io/crates/crorust-apple) · [GitHub](https://github.com/adi1ahmad/crorust)

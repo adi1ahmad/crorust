@@ -1,6 +1,10 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 #![allow(missing_docs)]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/crorust.png",
+    html_favicon_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/templates/crorust.ruxt/assets/icon_192.png"
+)]
 
 //! # crorust-common: Cross-Cutting Primitives & Systems Utilities
 //!
@@ -138,7 +142,8 @@ pub use crypto::trust::{
 #[cfg(feature = "elf")]
 pub use elf_resolver::{
     locate_shared_object, query_dt_needed_entries, read_elf_dt_needed_direct,
-    scan_directory_for_libraries, trace_dynamic_dependencies, DynamicLibraryResolution,
+    scan_directory_for_libraries, trace_available_dynamic_dependencies, trace_dynamic_dependencies,
+    AvailableDynamicLibraryResolution, DynamicLibraryResolution,
 };
 pub use fs::{
     atomic_replace_file, case_fold_lookup, create_file_nofollow, create_temp_file_nofollow,

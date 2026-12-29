@@ -12,8 +12,8 @@ use crorust_common::crypto::cms::{
 };
 use crorust_common::crypto::pki::parse_x509_certificate_summaries;
 use crorust_common::crypto::trust::{
-    is_default_debug_cert_der, verify_x509_chain, TrustPolicy, TrustStatus, VerificationReport,
-    VerifiedSigner, VerifiedTimestamp, OID_EKU_CODE_SIGNING,
+    evaluate_x509_trust_policy, TrustPolicy, TrustStatus, VerificationReport, VerifiedSigner,
+    VerifiedTimestamp, OID_EKU_CODE_SIGNING,
 };
 use crorust_common::crypto::tsa::{verify_tsa_token, TimestampAttrOid, OID_SHA256};
 use crorust_common::{IdentityKeypair, SigningKeyAlgorithm};
@@ -212,76 +212,35 @@ pub(crate) fn evaluate_apple_cms_trust(
         // Only a trusted TSA timestamp may excuse an expired signing cert.
         if ts_verified.tsa_trusted && ts_verified.gen_time_unix >= 0 {
             tsa_time = Some(UNIX_EPOCH + Duration::from_secs(ts_verified.gen_time_unix as u64));
+        } else if !ts_verified.tsa_trusted {
+            diagnostics.push(
+                "Embedded RFC 3161 TSA timestamp is untrusted; validating signer against current/check time"
+                    .to_string(),
+            );
         }
         timestamp = Some(ts_verified);
     }
 
-    let trust_status = match policy {
-        TrustPolicy::IntegrityOnly => {
-            if is_default_debug_cert_der(&cms_signer.cert_der) {
-                diagnostics.push("Artifact is signed with built-in CroRust debug key".to_string());
-                TrustStatus::DebugKey
-            } else {
-                TrustStatus::IntegrityOnly
-            }
-        }
-        TrustPolicy::PinnedFingerprints(allowed) => {
-            if allowed
-                .iter()
-                .any(|fp| fp.eq_ignore_ascii_case(&fingerprint_sha256))
-            {
-                TrustStatus::Trusted
-            } else if is_default_debug_cert_der(&cms_signer.cert_der) {
-                diagnostics.push("Artifact is signed with built-in CroRust debug key".to_string());
-                TrustStatus::DebugKey
-            } else {
-                diagnostics.push(format!(
-                    "Signer fingerprint {fingerprint_sha256} is not in PinnedFingerprints"
-                ));
-                TrustStatus::Untrusted
-            }
-        }
-        TrustPolicy::X509TrustStore {
-            roots_pem,
-            check_time,
-            clock_skew,
-            ..
-        } => {
-            let intermediates: &[Vec<u8>] = if cms_signer.chain_der.len() > 1 {
-                &cms_signer.chain_der[1..]
-            } else {
-                &[]
-            };
-            let effective_time = tsa_time.or(*check_time);
-            match verify_x509_chain(
-                &cms_signer.cert_der,
-                intermediates,
-                roots_pem,
-                Some(OID_EKU_CODE_SIGNING),
-                effective_time,
-                *clock_skew,
-                false,
-            ) {
-                Ok(chain_diags) => {
-                    diagnostics.extend(chain_diags);
-                    TrustStatus::Trusted
-                }
-                Err(err) => {
-                    diagnostics.push(format!("X.509 trust validation failed: {err:#}"));
-                    if is_default_debug_cert_der(&cms_signer.cert_der) {
-                        TrustStatus::DebugKey
-                    } else {
-                        TrustStatus::Untrusted
-                    }
-                }
-            }
-        }
-        TrustPolicy::PinnedOpenPgpKeys { .. } => {
-            diagnostics
-                .push("OpenPGP trust policy is not applicable to Apple CMS signatures".into());
-            TrustStatus::Untrusted
-        }
+    let intermediates: Vec<Vec<u8>> = cms_signer
+        .chain_der
+        .iter()
+        .filter(|c| c.as_slice() != cms_signer.cert_der.as_slice())
+        .cloned()
+        .collect();
+    let effective_check_time = match policy {
+        TrustPolicy::X509TrustStore { check_time, .. } => tsa_time.or(*check_time),
+        _ => tsa_time,
     };
+    let trust_status = evaluate_x509_trust_policy(
+        &cms_signer.cert_der,
+        &intermediates,
+        policy,
+        Some(&[OID_EKU_CODE_SIGNING]),
+        effective_check_time,
+        false,
+        true,
+        &mut diagnostics,
+    );
 
     Ok((trust_status, Some(signer_info), timestamp, diagnostics))
 }

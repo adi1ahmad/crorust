@@ -204,10 +204,12 @@ impl AppleSimulator {
 pub(crate) fn parse_simctl_launch_pid(stdout: &str, bundle_id: &str) -> Result<String> {
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if let Some((_, pid_part)) = trimmed.split_once(':') {
-            let pid = pid_part.trim();
-            if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
-                return Ok(pid.to_string());
+        if let Some((lhs, pid_part)) = trimmed.split_once(':') {
+            if lhs.trim() == bundle_id {
+                let pid = pid_part.trim();
+                if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
+                    return Ok(pid.to_string());
+                }
             }
         }
     }
@@ -261,9 +263,12 @@ mod tests {
 
     #[test]
     fn test_parse_simctl_launch_pid() -> Result<()> {
-        let pid = parse_simctl_launch_pid("com.example.app: 42195\n", "com.example.app")?;
+        let pid = parse_simctl_launch_pid(
+            "warning: 99\ncom.other.app: 1111\ncom.example.app: 42195\n",
+            "com.example.app",
+        )?;
         assert_eq!(pid, "42195");
-        assert!(parse_simctl_launch_pid("unexpected output", "com.example.app").is_err());
+        assert!(parse_simctl_launch_pid("warning: 99\nunexpected output", "com.example.app").is_err());
         Ok(())
     }
 }

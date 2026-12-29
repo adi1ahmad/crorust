@@ -13,41 +13,9 @@ use crorust_windows::{
     WindowsRepackageSpec,
 };
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-type BoxedTsaTransport = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>>>;
-
-fn build_tsa_transport(url: &str, offline: bool) -> Result<BoxedTsaTransport> {
-    anyhow::ensure!(
-        !offline,
-        "Offline mode enabled: cannot contact RFC 3161 timestamp authority `{url}`"
-    );
-    let url = url.to_string();
-    let client = crate::core::services::BuildServices::shared_http_client()?;
-    Ok(Box::new(move |req_der: &[u8]| -> Result<Vec<u8>> {
-        let resp = crate::apple_notary::retry::send_with_retry(
-            crate::apple_notary::retry::RetryPolicy::default(),
-            &format!("Windows RFC 3161 TSA request to {url}"),
-            || {
-                client
-                    .post(&url)
-                    .timeout(Duration::from_secs(30))
-                    .header("Content-Type", "application/timestamp-query")
-                    .body(req_der.to_vec())
-                    .send()
-            },
-        )?;
-        anyhow::ensure!(
-            resp.status().is_success(),
-            "TSA `{url}` returned HTTP {}",
-            resp.status()
-        );
-        crate::download::http::read_response_bytes_limited(
-            resp,
-            1024 * 1024,
-            "Windows RFC 3161 TSA",
-        )
-    }))
+fn build_tsa_transport(url: &str, offline: bool) -> Result<super::BoxedTsaTransport> {
+    super::build_rfc3161_tsa_transport(url, "Windows RFC 3161 TSA", offline)
 }
 
 fn copy_file_atomic(src: &Path, dst: &Path) -> Result<()> {
@@ -112,10 +80,12 @@ impl WindowsPackager {
 
         let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
         let mut bins = vec![main];
+        let mut expected_dll_name: Option<std::ffi::OsString> = None;
         if ctx.has_cdylib {
             if let Ok(lib) =
                 env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Cdylib)
             {
+                expected_dll_name = lib.file_name().map(ToOwned::to_owned);
                 bins.push(lib);
             }
         }
@@ -135,7 +105,16 @@ impl WindowsPackager {
             None,
             prev_stamp.as_ref(),
         )?;
-        let decision = current_stamp.evaluate(prev_stamp.as_ref(), &out);
+        let mut decision = current_stamp.evaluate(prev_stamp.as_ref(), &out);
+        if decision == IncrementalDecision::SkipAll
+            && env.build_target().package_format() == PackageFormat::Exe
+        {
+            if let Some(ref dll_name) = expected_dll_name {
+                if !_arch_dir.join(dll_name).is_file() {
+                    decision = IncrementalDecision::FullRebuild;
+                }
+            }
+        }
         Ok((decision, current_stamp, stamp_path, out))
     }
 }
@@ -232,6 +211,7 @@ impl PlatformPackager for WindowsPackager {
         let mut primary_artifact: Option<PathBuf> = None;
         let mut auxiliary_artifacts: Vec<PathBuf> = Vec::new();
         let mut report = PackagingReport::new();
+        let mut pending_stamps = Vec::new();
 
         for (idx, target) in targets.into_iter().enumerate() {
             let (arch_dir, stamp_path, out) = Self::arch_paths(env, ctx, target);
@@ -299,7 +279,7 @@ impl PlatformPackager for WindowsPackager {
                             })?;
                             copy_file_atomic(lib, &arch_dir.join(lib_file_name))?;
                         }
-                        arch_stamp.save(&stamp_path)?;
+                        pending_stamps.push((stamp_path, arch_stamp));
                         report.push_deliverable(
                             Deliverable::try_from_path(out.clone(), deliverable_kind, true)?
                                 .with_format(format)
@@ -388,7 +368,7 @@ impl PlatformPackager for WindowsPackager {
                                 assemble_windows_package_unified(&spec, tsa_ref)?
                             }
                         };
-                        arch_stamp.save(&stamp_path)?;
+                        pending_stamps.push((stamp_path, arch_stamp));
                         report.push_descriptor(
                             &desc,
                             deliverable_kind,
@@ -414,6 +394,9 @@ impl PlatformPackager for WindowsPackager {
         let mut output = PackagingOutput::single(primary_artifact.unwrap()).with_report(report);
         for aux in auxiliary_artifacts {
             output = output.with_auxiliary(aux);
+        }
+        for (path, s) in pending_stamps {
+            output = output.with_pending_stamp(path, s);
         }
         Ok(output)
     }

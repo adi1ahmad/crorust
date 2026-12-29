@@ -1,5 +1,7 @@
 use crate::manual::widgets::ManualPlaygroundState;
-use egui::{Color32, CornerRadius, RichText, Stroke, Ui, vec2};
+use crate::site::views::content_pages::SitePalette;
+use crate::ui::icons::UiIcon;
+use egui::{CornerRadius, CursorIcon, Frame, Margin, RichText, Stroke, Ui, vec2};
 
 pub fn render_chapter(
     ui: &mut Ui,
@@ -7,23 +9,15 @@ pub fn render_chapter(
     target_to_launch: &mut Option<&'static str>,
 ) {
     // 1. Chapter Header Banner
-    ui.heading(
-        RichText::new("Chapter 4: The Engine Core: Deep Dive into egui::Context")
-            .size(24.0)
-            .strong(),
+    super::render_chapter_header(
+        ui,
+        4,
+        14,
+        UiIcon::Gear,
+        "The Engine Core: Deep Dive into egui::Context",
+        "Explore the central coordinator, Arc<ContextImpl> interior mutability, multithreaded \
+         worker wakeups, repaint scheduling, dynamic glyph atlases, and AccessKit accessibility.",
     );
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new(
-            "Explore the central coordinator, Arc<ContextImpl> interior mutability, multithreaded \
-             worker wakeups, repaint scheduling, dynamic glyph atlases, and AccessKit accessibility.",
-        )
-        .size(13.5)
-        .color(ui.visuals().weak_text_color()),
-    );
-    ui.add_space(12.0);
-    ui.separator();
-    ui.add_space(12.0);
 
     // 2. High-Level Concept Diagram (SVG)
     let viewer = crate::manual::widgets::diagram_viewer::InteractiveDiagramViewer::new(
@@ -61,12 +55,7 @@ pub fn render_chapter(
 }
 
 fn render_subsection_4_1(ui: &mut Ui) {
-    ui.heading(
-        RichText::new("4.1 What is egui::Context? & Interior Mutability")
-            .size(18.0)
-            .strong(),
-    );
-    ui.add_space(8.0);
+    super::render_subsection_header(ui, "4.1", "What is egui::Context? & Interior Mutability");
 
     ui.label(
         "egui::Context is the central coordinator of the entire application. It manages inputs, \
@@ -75,12 +64,10 @@ fn render_subsection_4_1(ui: &mut Ui) {
     );
 
     ui.add_space(10.0);
-    ui.label(
-        RichText::new("Topology: Arc<RwLock<ContextImpl>>")
-            .strong()
-            .color(ui.visuals().strong_text_color()),
-    );
-    ui.label(
+    super::render_callout_box(
+        ui,
+        UiIcon::Cpu,
+        "Topology: Arc<RwLock<ContextImpl>>",
         "Context is not a monolithic struct passed by mutable reference (&mut Context). Instead, \
          it is a lightweight, O(1) cheaply cloneable pointer wrapping an Arc<RwLock<ContextImpl>>.\n\n\
          Inside ContextImpl, fine-grained reader-writer locks (parking_lot::RwLock) synchronize access \
@@ -91,6 +78,7 @@ fn render_subsection_4_1(ui: &mut Ui) {
          • Fonts: TrueType/OpenType font rasterizer and UV glyph texture atlas.\n\
          • TextureManager: Dynamic GPU textures, SVG cache, and lifetime tracking.\n\
          • RepaintQueue: Atomic thread wakeup broadcaster.",
+        super::CalloutTone::Info,
     );
 
     ui.add_space(10.0);
@@ -122,12 +110,7 @@ tokio::spawn(async move {
 }
 
 fn render_subsection_4_2(ui: &mut Ui) {
-    ui.heading(
-        RichText::new("4.2 Repaint Scheduling & Frame Throttling")
-            .size(18.0)
-            .strong(),
-    );
-    ui.add_space(8.0);
+    super::render_subsection_header(ui, "4.2", "Repaint Scheduling & Frame Throttling");
 
     ui.label(
         "To balance battery life against fluid motion, egui provides two distinct redraw signaling mechanisms:",
@@ -143,17 +126,16 @@ fn render_subsection_4_2(ui: &mut Ui) {
     );
 
     ui.add_space(10.0);
-    ui.label(
-        RichText::new("Repaint Delay Calculation")
-            .strong()
-            .color(ui.visuals().strong_text_color()),
-    );
-    ui.label(
+    super::render_callout_box(
+        ui,
+        UiIcon::Timer,
+        "Repaint Delay Calculation",
         "During each frame pass, ContextImpl aggregates the lowest requested repaint delay across all viewports. \
          The emitted FullOutput delivers this delay to the platform event loop:\n\
          • delay == Duration::ZERO -> Event loop cycles immediately into next frame.\n\
          • delay < Duration::MAX -> Event loop sleeps via ControlFlow::WaitUntil(Instant::now() + delay).\n\
          • No repaint requested -> Event loop sleeps via ControlFlow::Wait (0.0% CPU usage).",
+        super::CalloutTone::Accent,
     );
 
     ui.add_space(12.0);
@@ -178,12 +160,7 @@ fn render_pulsing_indicator(ui: &mut Ui) {
 }
 
 fn render_subsection_4_3(ui: &mut Ui) {
-    ui.heading(
-        RichText::new("4.3 Styling, Visuals, and Accessibility (AccessKit)")
-            .size(18.0)
-            .strong(),
-    );
-    ui.add_space(8.0);
+    super::render_subsection_header(ui, "4.3", "Styling, Visuals, and Accessibility (AccessKit)");
 
     ui.label(
         "Styling in egui is divided into two distinct structs:\n\
@@ -194,16 +171,15 @@ fn render_subsection_4_3(ui: &mut Ui) {
     );
 
     ui.add_space(10.0);
-    ui.label(
-        RichText::new("Accessibility with AccessKit")
-            .strong()
-            .color(ui.visuals().strong_text_color()),
-    );
-    ui.label(
+    super::render_callout_box(
+        ui,
+        UiIcon::Eye,
+        "Accessibility with AccessKit",
         "Despite having no retained DOM, egui provides native screen reader accessibility. During each frame, \
          widgets declare semantic roles (Role::Button, Role::CheckBox, Role::TextInput), labels, and allowed actions \
          (Action::Click, Action::SetValue). AccessKit converts these into an accessibility tree dispatched to \
          native OS accessibility APIs (UI Automation on Windows, NSAccessibility on macOS, AT-SPI on Linux, and Web ARIA).",
+        super::CalloutTone::Emerald,
     );
 
     ui.add_space(12.0);
@@ -220,17 +196,15 @@ ui.scope(|ui| {
 }
 
 fn render_subsection_4_4(ui: &mut Ui) {
-    ui.heading(
-        RichText::new("4.4 Dynamic Font Atlases & Texture Lifecycles")
-            .size(18.0)
-            .strong(),
-    );
-    ui.add_space(8.0);
+    super::render_subsection_header(ui, "4.4", "Dynamic Font Atlases & Texture Lifecycles");
 
     ui.label("egui manages graphical assets through high-performance dynamic caching:");
 
-    ui.add_space(8.0);
-    ui.label(
+    ui.add_space(10.0);
+    super::render_callout_box(
+        ui,
+        UiIcon::Image,
+        "RAII VRAM Deallocation & Dynamic Font Atlasing",
         "• Font System & Glyph Atlasing: Text glyphs are rasterized on demand using ab_glyph into a \
          single-channel alpha texture atlas (TextureId::default()). When new characters appear (e.g. CJK or emoji), \
          the atlas expands and emits an incremental texture delta (epaint::TexturesDelta) to the GPU.\n\
@@ -239,6 +213,7 @@ fn render_subsection_4_4(ui: &mut Ui) {
          • RAII VRAM Deallocation: When TextureHandle drops, its destructor notifies TextureManager::free(id). \
          On the next frame pulse, TexturesDelta::free instructs the GPU backend (egui-wgpu) to release \
          the GPU texture and bind group from VRAM, guaranteeing zero GPU memory leaks.",
+        super::CalloutTone::Purple,
     );
 
     ui.add_space(12.0);
@@ -263,27 +238,48 @@ fn render_style_sandbox(
     state: &mut ManualPlaygroundState,
     target_to_launch: &mut Option<&'static str>,
 ) {
-    egui::Frame::group(ui.style())
-        .fill(ui.visuals().faint_bg_color)
-        .stroke(Stroke::new(1.0, Color32::from_rgb(31, 111, 235)))
-        .inner_margin(14.0)
-        .corner_radius(8.0)
+    let p = SitePalette::from_ui(ui);
+
+    Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.blue_border))
+        .inner_margin(Margin::same(14))
+        .corner_radius(CornerRadius::same(10))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new("🧪 Interactive Lab: Visuals & Style Theming Sandbox")
-                    .strong()
-                    .size(16.0)
-                    .color(Color32::from_rgb(31, 111, 235)),
-            );
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.set_max_width(w);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                ui.label(UiIcon::Flask.rich(16.0, p.link));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Interactive Lab: Visuals & Style Theming Sandbox")
+                            .strong()
+                            .size(15.5)
+                            .color(p.heading),
+                    )
+                    .wrap(),
+                );
+            });
             ui.add_space(6.0);
-            ui.label(
-                "Adjust corner rounding and item spacing sliders to observe how scoped style \
-                 mutations dynamically reshape interactive widgets in real time:",
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Adjust corner rounding and item spacing sliders to observe how scoped style \
+                         mutations dynamically reshape interactive widgets in real time:",
+                    )
+                    .size(13.0)
+                    .color(p.text),
+                )
+                .wrap(),
             );
 
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label("Corner Radius:");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.label(RichText::new("Corner Radius:").color(p.heading));
                 ui.add(
                     egui::Slider::new(&mut state.style_corner_radius, 0.0..=24.0)
                         .suffix(" px")
@@ -291,8 +287,9 @@ fn render_style_sandbox(
                 );
             });
 
-            ui.horizontal(|ui| {
-                ui.label("Item Spacing:");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.label(RichText::new("Item Spacing:").color(p.heading));
                 ui.add(
                     egui::Slider::new(&mut state.style_item_spacing, 2.0..=24.0)
                         .suffix(" px")
@@ -300,14 +297,20 @@ fn render_style_sandbox(
                 );
             });
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                let theme_label = if ui.visuals().dark_mode {
+                    format!("{} Switch to Light Mode", UiIcon::Sun.glyph())
+                } else {
+                    format!("{} Switch to Dark Mode", UiIcon::Moon.glyph())
+                };
                 if ui
-                    .button(if ui.visuals().dark_mode {
-                        "☀️ Switch to Light Mode"
-                    } else {
-                        "🌙 Switch to Dark Mode"
-                    })
+                    .add(
+                        egui::Button::new(RichText::new(theme_label).strong())
+                            .min_size(vec2(0.0, 34.0)),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
                     .clicked()
                 {
                     if ui.visuals().dark_mode {
@@ -317,7 +320,14 @@ fn render_style_sandbox(
                     }
                 }
 
-                if ui.button("↺ Reset Defaults").clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("↺ Reset Defaults").strong())
+                            .min_size(vec2(0.0, 34.0)),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
                     state.style_corner_radius = 8.0;
                     state.style_item_spacing = 6.0;
                     ui.ctx().set_visuals(egui::Visuals::dark());
@@ -328,12 +338,16 @@ fn render_style_sandbox(
 
             // Scoped Style Preview Container
             let radius = CornerRadius::same(state.style_corner_radius.round() as u8);
-            egui::Frame::group(ui.style())
-                .fill(ui.visuals().window_fill)
-                .stroke(ui.visuals().window_stroke)
-                .inner_margin(12.0)
+            Frame::new()
+                .fill(p.surface_alt)
+                .stroke(Stroke::new(1.0, p.border))
+                .inner_margin(Margin::same(12))
                 .corner_radius(radius)
                 .show(ui, |ui| {
+                    let pw = ui.available_width();
+                    ui.set_width(pw);
+                    ui.set_max_width(pw);
+
                     ui.scope(|ui| {
                         ui.style_mut().spacing.item_spacing =
                             vec2(state.style_item_spacing, state.style_item_spacing);
@@ -342,7 +356,11 @@ fn render_style_sandbox(
                         ui.visuals_mut().widgets.active.corner_radius = radius;
                         ui.visuals_mut().widgets.open.corner_radius = radius;
 
-                        ui.label(RichText::new("Live Themed Widget Container").strong());
+                        ui.label(
+                            RichText::new("Live Themed Widget Container")
+                                .strong()
+                                .color(p.heading),
+                        );
 
                         ui.horizontal_wrapped(|ui| {
                             let _ = ui.button("Action Alpha");
@@ -352,7 +370,10 @@ fn render_style_sandbox(
 
                         ui.horizontal_wrapped(|ui| {
                             ui.label("User Name:");
-                            ui.text_edit_singleline(&mut state.user_name);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.user_name)
+                                    .desired_width((ui.available_width() - 8.0).clamp(120.0, 220.0)),
+                            );
                         });
 
                         ui.add(egui::ProgressBar::new(0.68).text("68% Dynamic Progress"));
@@ -361,16 +382,31 @@ fn render_style_sandbox(
 
             ui.add_space(16.0);
             ui.separator();
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Next Step:").strong());
-                ui.label("Explore UI Geometry, Layout Engines, and Custom Widgets in Chapter 5.");
+                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                ui.label(RichText::new("Interactive Demo:").strong().color(p.heading));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Try these live styling concepts in the Widget Showcase window.",
+                        )
+                        .color(p.muted),
+                    )
+                    .wrap(),
+                );
                 if ui
-                    .button(RichText::new("Proceed to Chapter 5 ➔").strong())
+                    .add(
+                        egui::Button::new(
+                            RichText::new("📦 Open Widget Showcase Window ➔").strong(),
+                        )
+                        .min_size(vec2(0.0, 34.0)),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand)
                     .clicked()
                 {
-                    *target_to_launch = Some("📖 Chapter 5: Layout & Custom Widgets");
+                    *target_to_launch = Some("📦 Widget Showcase");
                 }
             });
         });

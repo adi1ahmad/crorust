@@ -13,4 +13,6 @@ This guarantees identical Zip Slip, traversal, symlink-chain, and ELF64/SquashFS
 
 ## License
 
-Licensed under `AGPL-3.0-only`.
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+
+Unlike the core `crorust` CLI and packaging crates (`AGPL-3.0-only`), this crate is permissively licensed so Linux `.AppImage` binaries produced by `crorust` can be distributed under any license without copyleft obligations from the embedded runtime stub.

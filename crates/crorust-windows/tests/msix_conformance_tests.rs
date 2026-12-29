@@ -1720,3 +1720,512 @@ fn test_manifest_arch_aliases_and_opc_extensionless_override_preservation() -> R
     );
     Ok(())
 }
+
+/// Helper to build a minimal, validly-signed MSIX from raw `(name, method, uncompressed_size, crc32, payload)`
+/// entries, allowing negative tests to exercise tampered block sizes, `[Content_Types].xml`, or `/` dir entries.
+fn build_signed_raw_msix(
+    out_path: &std::path::Path,
+    entries: &[(&str, u16, u32, u32, Vec<u8>)],
+    block_map_xml: &[u8],
+    content_types_xml: &[u8],
+) -> Result<()> {
+    use byteorder::{LittleEndian, WriteBytesExt};
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    const ZIP_METHOD_STORED: u16 = 0;
+
+    let mut axpc_hasher = Sha256::new();
+    let mut zip_bytes: Vec<u8> = Vec::new();
+    let mut cd_records: Vec<(String, u16, u32, u32, u32, u32)> = Vec::new();
+
+    let mut push_entry = |name: &str, method: u16, crc: u32, uncomp_sz: u32, data: &[u8]| {
+        let lfh_offset = zip_bytes.len() as u32;
+        let name_bytes = name.as_bytes();
+        let comp_sz = data.len() as u32;
+        let mut lfh = Vec::with_capacity(30);
+        lfh.write_u32::<LittleEndian>(0x0403_4b50).unwrap();
+        lfh.write_u16::<LittleEndian>(20).unwrap();
+        lfh.write_u16::<LittleEndian>(0).unwrap();
+        lfh.write_u16::<LittleEndian>(method).unwrap();
+        lfh.write_u16::<LittleEndian>(0).unwrap();
+        lfh.write_u16::<LittleEndian>(0x5421).unwrap();
+        lfh.write_u32::<LittleEndian>(crc).unwrap();
+        lfh.write_u32::<LittleEndian>(comp_sz).unwrap();
+        lfh.write_u32::<LittleEndian>(uncomp_sz).unwrap();
+        lfh.write_u16::<LittleEndian>(name_bytes.len() as u16)
+            .unwrap();
+        lfh.write_u16::<LittleEndian>(0).unwrap();
+
+        axpc_hasher.update(&lfh);
+        axpc_hasher.update(name_bytes);
+        axpc_hasher.update(data);
+
+        zip_bytes.extend_from_slice(&lfh);
+        zip_bytes.extend_from_slice(name_bytes);
+        zip_bytes.extend_from_slice(data);
+        cd_records.push((
+            name.to_string(),
+            method,
+            crc,
+            comp_sz,
+            uncomp_sz,
+            lfh_offset,
+        ));
+    };
+
+    for (name, method, uncomp_sz, crc, data) in entries {
+        push_entry(name, *method, *crc, *uncomp_sz, data);
+    }
+
+    let mut bm_crc = flate2::Crc::new();
+    bm_crc.update(block_map_xml);
+    push_entry(
+        "AppxBlockMap.xml",
+        ZIP_METHOD_STORED,
+        bm_crc.sum(),
+        block_map_xml.len() as u32,
+        block_map_xml,
+    );
+
+    let mut ct_crc = flate2::Crc::new();
+    ct_crc.update(content_types_xml);
+    push_entry(
+        "[Content_Types].xml",
+        ZIP_METHOD_STORED,
+        ct_crc.sum(),
+        content_types_xml.len() as u32,
+        content_types_xml,
+    );
+
+    let axpc = axpc_hasher.finalize().to_vec();
+    let axbm = Sha256::digest(block_map_xml).to_vec();
+    let axct = Sha256::digest(content_types_xml).to_vec();
+
+    let sig_lfh_offset = zip_bytes.len() as u32;
+    let sig_name = "AppxSignature.p7x";
+    let signer = IdentityKeypair::new(crorust_common::identity_keypair::DEFAULT_DEBUG_PEM)?;
+
+    let encode_cd_records = |records: &[(String, u16, u32, u32, u32, u32)]| -> Vec<u8> {
+        let mut cd = Vec::new();
+        for (name, method, crc, comp_sz, uncomp_sz, lfh_off) in records {
+            let nb = name.as_bytes();
+            cd.write_u32::<LittleEndian>(0x0201_4b50).unwrap();
+            cd.write_u16::<LittleEndian>(20).unwrap();
+            cd.write_u16::<LittleEndian>(20).unwrap();
+            cd.write_u16::<LittleEndian>(0).unwrap();
+            cd.write_u16::<LittleEndian>(*method).unwrap();
+            cd.write_u16::<LittleEndian>(0).unwrap();
+            cd.write_u16::<LittleEndian>(0x5421).unwrap();
+            cd.write_u32::<LittleEndian>(*crc).unwrap();
+            cd.write_u32::<LittleEndian>(*comp_sz).unwrap();
+            cd.write_u32::<LittleEndian>(*uncomp_sz).unwrap();
+            cd.write_u16::<LittleEndian>(nb.len() as u16).unwrap();
+            cd.write_u16::<LittleEndian>(0).unwrap();
+            cd.write_u16::<LittleEndian>(0).unwrap();
+            cd.write_u16::<LittleEndian>(0).unwrap();
+            cd.write_u16::<LittleEndian>(0).unwrap();
+            cd.write_u32::<LittleEndian>(0).unwrap();
+            cd.write_u32::<LittleEndian>(*lfh_off).unwrap();
+            cd.extend_from_slice(nb);
+        }
+        cd
+    };
+
+    let pre_sig_cd = encode_cd_records(&cd_records);
+    let pre_sig_count = cd_records.len() as u16;
+    let mut pre_sig_eocd = Vec::with_capacity(22);
+    pre_sig_eocd.write_u32::<LittleEndian>(0x0605_4b50).unwrap();
+    pre_sig_eocd.write_u16::<LittleEndian>(0).unwrap();
+    pre_sig_eocd.write_u16::<LittleEndian>(0).unwrap();
+    pre_sig_eocd
+        .write_u16::<LittleEndian>(pre_sig_count)
+        .unwrap();
+    pre_sig_eocd
+        .write_u16::<LittleEndian>(pre_sig_count)
+        .unwrap();
+    pre_sig_eocd
+        .write_u32::<LittleEndian>(pre_sig_cd.len() as u32)
+        .unwrap();
+    pre_sig_eocd
+        .write_u32::<LittleEndian>(sig_lfh_offset)
+        .unwrap();
+    pre_sig_eocd.write_u16::<LittleEndian>(0).unwrap();
+
+    let mut axcd_hasher = Sha256::new();
+    axcd_hasher.update(&pre_sig_cd);
+    axcd_hasher.update(&pre_sig_eocd);
+    let axcd = axcd_hasher.finalize().to_vec();
+
+    let real_digests = AuthenticodeDigests {
+        algorithm: crorust_windows::package::MsixDigestAlgorithm::Sha256,
+        axci: None,
+        axbm,
+        axct,
+        axcd,
+        axpc,
+    };
+    let mut real_p7x = compute_authenticode_envelope(&signer, &real_digests)?;
+    let mut p7x_crc = flate2::Crc::new();
+    p7x_crc.update(&real_p7x);
+    let p7x_crc_val = p7x_crc.sum();
+    let p7x_len = real_p7x.len() as u32;
+
+    let sig_nb = sig_name.as_bytes();
+    let mut sig_lfh = Vec::with_capacity(30);
+    sig_lfh.write_u32::<LittleEndian>(0x0403_4b50).unwrap();
+    sig_lfh.write_u16::<LittleEndian>(20).unwrap();
+    sig_lfh.write_u16::<LittleEndian>(0).unwrap();
+    sig_lfh
+        .write_u16::<LittleEndian>(ZIP_METHOD_STORED)
+        .unwrap();
+    sig_lfh.write_u16::<LittleEndian>(0).unwrap();
+    sig_lfh.write_u16::<LittleEndian>(0x5421).unwrap();
+    sig_lfh.write_u32::<LittleEndian>(p7x_crc_val).unwrap();
+    sig_lfh.write_u32::<LittleEndian>(p7x_len).unwrap();
+    sig_lfh.write_u32::<LittleEndian>(p7x_len).unwrap();
+    sig_lfh
+        .write_u16::<LittleEndian>(sig_nb.len() as u16)
+        .unwrap();
+    sig_lfh.write_u16::<LittleEndian>(0).unwrap();
+
+    zip_bytes.extend_from_slice(&sig_lfh);
+    zip_bytes.extend_from_slice(sig_nb);
+    zip_bytes.append(&mut real_p7x);
+
+    cd_records.push((
+        sig_name.to_string(),
+        ZIP_METHOD_STORED,
+        p7x_crc_val,
+        p7x_len,
+        p7x_len,
+        sig_lfh_offset,
+    ));
+    let cd_offset = zip_bytes.len() as u32;
+    let cd = encode_cd_records(&cd_records);
+    let cd_size = cd.len() as u32;
+    let total_entries = cd_records.len() as u16;
+    zip_bytes.extend_from_slice(&cd);
+
+    // EOCD
+    zip_bytes.write_u32::<LittleEndian>(0x0605_4b50).unwrap();
+    zip_bytes.write_u16::<LittleEndian>(0).unwrap();
+    zip_bytes.write_u16::<LittleEndian>(0).unwrap();
+    zip_bytes.write_u16::<LittleEndian>(total_entries).unwrap();
+    zip_bytes.write_u16::<LittleEndian>(total_entries).unwrap();
+    zip_bytes.write_u32::<LittleEndian>(cd_size).unwrap();
+    zip_bytes.write_u32::<LittleEndian>(cd_offset).unwrap();
+    zip_bytes.write_u16::<LittleEndian>(0).unwrap();
+
+    let mut f = std::fs::File::create(out_path)?;
+    f.write_all(&zip_bytes)?;
+    Ok(())
+}
+
+#[test]
+fn test_msix_verify_exact_64k_full_flush_block_and_reject_65537() -> Result<()> {
+    use base64::prelude::*;
+    use crorust_common::crypto::trust::{TrustPolicy, TrustStatus};
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let dir = tempfile::tempdir()?;
+    let ok_path = dir.path().join("exact_64k_128k.msix");
+
+    let mut manifest = WindowsPackageManifestDocument::default();
+    manifest.identity.name = Some("Contoso.Exact64k".into());
+    manifest.identity.version = Some("1.0.0.0".into());
+
+    let payload_64k = vec![b'A'; 65_536];
+    let payload_128k: Vec<u8> = (0..131_072).map(|i| (i % 13) as u8).collect();
+
+    let mut pkg = WindowsPackageContainer::new(ok_path.clone(), manifest, true)?;
+    pkg.add_data(
+        std::path::Path::new("exact64k.bin"),
+        &payload_64k,
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    pkg.add_data(
+        std::path::Path::new("exact128k.bin"),
+        &payload_128k,
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    pkg.finalize_package(None)?;
+
+    crorust_windows::verify_msix_integrity(&ok_path)?;
+    let report = crorust_windows::verify_msix_authenticity(&ok_path, &TrustPolicy::IntegrityOnly)?;
+    assert!(report.verified_integrity);
+    assert_eq!(report.trust_status, TrustStatus::DebugKey);
+
+    // Negative: craft a single deflated <Block> that expands to 65,537 bytes.
+    let bad_path = dir.path().join("bad_65537.msix");
+    let oversized = vec![b'B'; 65_537];
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&oversized)?;
+    let comp = enc.finish()?;
+    let mut crc = flate2::Crc::new();
+    crc.update(&oversized);
+
+    let manifest_bytes = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+  <Identity Name="Contoso.Bad65537" Publisher="CN=CroRust Debug Certificate, O=CroRust Development, C=US" Version="1.0.0.0" />
+</Package>"#;
+    let mut man_crc = flate2::Crc::new();
+    man_crc.update(manifest_bytes);
+
+    let over_hash = BASE64_STANDARD.encode(Sha256::digest(&oversized));
+    let man_hash = BASE64_STANDARD.encode(Sha256::digest(manifest_bytes));
+    let bm_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<BlockMap xmlns=\"http://schemas.microsoft.com/appx/2010/blockmap\" HashMethod=\"http://www.w3.org/2001/04/xmlenc#sha256\">\
+<File Name=\"AppxManifest.xml\" Size=\"{}\" LfhSize=\"46\"><Block Hash=\"{man_hash}\"/></File>\
+<File Name=\"oversized.bin\" Size=\"65537\" LfhSize=\"43\"><Block Hash=\"{over_hash}\" Size=\"{}\"/></File>\
+</BlockMap>",
+        manifest_bytes.len(),
+        comp.len()
+    );
+    let ct_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Default Extension="bin" ContentType="application/octet-stream"/>
+  <Override PartName="/AppxManifest.xml" ContentType="application/vnd.ms-appx.manifest+xml"/>
+  <Override PartName="/AppxBlockMap.xml" ContentType="application/vnd.ms-appx.blockmap+xml"/>
+  <Override PartName="/AppxSignature.p7x" ContentType="application/vnd.ms-appx.signature"/>
+</Types>"#;
+
+    build_signed_raw_msix(
+        &bad_path,
+        &[
+            (
+                "AppxManifest.xml",
+                0u16,
+                manifest_bytes.len() as u32,
+                man_crc.sum(),
+                manifest_bytes.to_vec(),
+            ),
+            ("oversized.bin", 8u16, 65_537, crc.sum(), comp),
+        ],
+        bm_xml.as_bytes(),
+        ct_xml,
+    )?;
+
+    let err = crorust_windows::verify_msix_integrity(&bad_path)
+        .expect_err("65,537-byte deflated block must be rejected");
+    assert!(
+        format!("{err:#}").contains("64 KiB uncompressed limit"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_msix_custom_store_logo_overrides_generated_icon() -> Result<()> {
+    use crorust_windows::package::{
+        assemble_windows_package_unified, UnifiedWindowsPackageSpec, WindowsPayloadEntry,
+    };
+    use std::io::Read;
+
+    let dir = tempfile::tempdir()?;
+    let icon_path = dir.path().join("app_icon.png");
+    let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 0, 0, 255]));
+    img.save(&icon_path)?;
+
+    let assets_dir = dir.path().join("assets");
+    std::fs::create_dir_all(&assets_dir)?;
+    let custom_logo_bytes = b"CUSTOM_STORE_LOGO_OVERRIDE_BYTES_12345";
+    std::fs::write(assets_dir.join("StoreLogo.png"), custom_logo_bytes)?;
+
+    let out_msix = dir.path().join("custom_logo.msix");
+    let mut manifest = WindowsPackageManifestDocument::default();
+    manifest.identity.name = Some("Contoso.CustomLogo".into());
+    manifest.identity.version = Some("1.0.0.0".into());
+
+    let payload = [WindowsPayloadEntry {
+        relative_path: "app.exe".into(),
+        data: b"MZ\x90\x00".to_vec(),
+    }];
+
+    assemble_windows_package_unified(
+        &UnifiedWindowsPackageSpec {
+            manifest: &manifest,
+            target_arch: Some("x64"),
+            default_executable: Some("app.exe"),
+            output_path: &out_msix,
+            release_mode: false,
+            signing_identity: None,
+            icon_path: Some(&icon_path),
+            icon_cache_dir: None,
+            assets_dirs: &[assets_dir.as_path()],
+            streaming_files: &[],
+            payload_files: &payload,
+            resource_index: None,
+        },
+        None,
+    )?;
+
+    let f = std::fs::File::open(&out_msix)?;
+    let mut zip = zip::ZipArchive::new(f)?;
+    let mut found = None;
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i)?;
+        if entry.name()?.eq_ignore_ascii_case("assets/storelogo.png") {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf)?;
+            found = Some(buf);
+            break;
+        }
+    }
+    assert_eq!(
+        found.as_deref(),
+        Some(custom_logo_bytes.as_slice()),
+        "custom assets/StoreLogo.png must override auto-generated StoreLogo.png"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_msix_rejects_nonempty_dir_entry_and_malformed_content_types() -> Result<()> {
+    use base64::prelude::*;
+    use sha2::{Digest, Sha256};
+
+    let dir = tempfile::tempdir()?;
+    let manifest_bytes = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">
+  <Identity Name="Contoso.Sec07" Publisher="CN=CroRust Debug Certificate, O=CroRust Development, C=US" Version="1.0.0.0" />
+</Package>"#;
+    let mut man_crc = flate2::Crc::new();
+    man_crc.update(manifest_bytes);
+    let man_hash = BASE64_STANDARD.encode(Sha256::digest(manifest_bytes));
+
+    let valid_ct = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/AppxManifest.xml" ContentType="application/vnd.ms-appx.manifest+xml"/>
+  <Override PartName="/AppxBlockMap.xml" ContentType="application/vnd.ms-appx.blockmap+xml"/>
+  <Override PartName="/AppxSignature.p7x" ContentType="application/vnd.ms-appx.signature"/>
+</Types>"#;
+
+    let bm_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<BlockMap xmlns=\"http://schemas.microsoft.com/appx/2010/blockmap\" HashMethod=\"http://www.w3.org/2001/04/xmlenc#sha256\">\
+<File Name=\"AppxManifest.xml\" Size=\"{}\" LfhSize=\"46\"><Block Hash=\"{man_hash}\"/></File>\
+</BlockMap>",
+        manifest_bytes.len()
+    );
+
+    // 1. Non-empty directory entry ending in `/` must be rejected.
+    let dir_msix = dir.path().join("nonempty_dir.msix");
+    let hidden = b"hidden-unsealed-payload".to_vec();
+    let mut hidden_crc = flate2::Crc::new();
+    hidden_crc.update(&hidden);
+    build_signed_raw_msix(
+        &dir_msix,
+        &[
+            (
+                "AppxManifest.xml",
+                0u16,
+                manifest_bytes.len() as u32,
+                man_crc.sum(),
+                manifest_bytes.to_vec(),
+            ),
+            (
+                "subdir/",
+                0u16,
+                hidden.len() as u32,
+                hidden_crc.sum(),
+                hidden,
+            ),
+        ],
+        bm_xml.as_bytes(),
+        valid_ct,
+    )?;
+    let err_dir = crorust_windows::verify_msix_integrity(&dir_msix)
+        .expect_err("non-empty '/' directory entry must be rejected");
+    assert!(
+        format!("{err_dir:#}").contains("must be empty"),
+        "unexpected error: {err_dir:#}"
+    );
+
+    // 2. Valid-hash [Content_Types].xml missing mandatory /AppxManifest.xml <Override> must be rejected.
+    let ct_msix = dir.path().join("malformed_ct.msix");
+    let bad_ct = br#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/AppxBlockMap.xml" ContentType="application/vnd.ms-appx.blockmap+xml"/>
+  <Override PartName="/AppxSignature.p7x" ContentType="application/vnd.ms-appx.signature"/>
+</Types>"#;
+    build_signed_raw_msix(
+        &ct_msix,
+        &[(
+            "AppxManifest.xml",
+            0u16,
+            manifest_bytes.len() as u32,
+            man_crc.sum(),
+            manifest_bytes.to_vec(),
+        )],
+        bm_xml.as_bytes(),
+        bad_ct,
+    )?;
+    let err_ct = crorust_windows::verify_msix_integrity(&ct_msix)
+        .expect_err("[Content_Types].xml missing /AppxManifest.xml override must be rejected");
+    assert!(
+        format!("{err_ct:#}").contains("missing mandatory <Override>"),
+        "unexpected error: {err_ct:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_msix_authenticode_colon_pinned_fingerprint_and_debug_diagnostic() -> Result<()> {
+    use crorust_common::crypto::trust::{TrustPolicy, TrustStatus};
+
+    let dir = tempfile::tempdir()?;
+    let msix_path = dir.path().join("trust_colon.msix");
+    let mut manifest = WindowsPackageManifestDocument::default();
+    manifest.identity.name = Some("Contoso.TrustColon".into());
+    manifest.identity.version = Some("1.0.0.0".into());
+
+    let mut pkg = WindowsPackageContainer::new(msix_path.clone(), manifest, true)?;
+    pkg.add_data(
+        std::path::Path::new("app.exe"),
+        b"MZ",
+        crorust_common::ArchiveEntryOptions::Compressed,
+    )?;
+    pkg.finalize_package(None)?;
+
+    let debug_report =
+        crorust_windows::verify_msix_authenticity(&msix_path, &TrustPolicy::IntegrityOnly)?;
+    assert!(debug_report.verified_integrity);
+    assert_eq!(debug_report.trust_status, TrustStatus::DebugKey);
+    assert!(
+        debug_report
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("DEFAULT_DEBUG_PEM")),
+        "expected DEFAULT_DEBUG_PEM diagnostic under IntegrityOnly, got: {:?}",
+        debug_report.diagnostics
+    );
+
+    let fp_hex = debug_report
+        .signer
+        .as_ref()
+        .expect("signer")
+        .fingerprint_sha256
+        .to_ascii_uppercase();
+    let colon_fp = fp_hex
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| std::str::from_utf8(pair).unwrap())
+        .collect::<Vec<_>>()
+        .join(":");
+
+    let pinned_report = crorust_windows::verify_msix_authenticity(
+        &msix_path,
+        &TrustPolicy::PinnedFingerprints(vec![colon_fp]),
+    )?;
+    assert!(pinned_report.verified_integrity);
+    assert_eq!(pinned_report.trust_status, TrustStatus::Trusted);
+    Ok(())
+}

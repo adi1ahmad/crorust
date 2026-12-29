@@ -1,5 +1,116 @@
 use crate::RuxtApp;
-use eframe::wasm_bindgen::{self, prelude::*};
+use eframe::wasm_bindgen::{self, JsCast, prelude::*};
+
+/// Replaces `canvas` in the DOM with an untouched shallow clone carrying the same attributes.
+///
+/// HTML5 `<canvas>` elements lock into a single context type (or fail permanently after an
+/// incompatible/errored context probe). Swapping in a fresh node ensures a fallback renderer
+/// never trips over an already-bound canvas.
+pub fn replace_canvas_with_fresh_clone(
+    canvas: &web_sys::HtmlCanvasElement,
+) -> web_sys::HtmlCanvasElement {
+    let Ok(cloned_node) = canvas.clone_node_with_deep(false) else {
+        return canvas.clone();
+    };
+    let Ok(fresh_canvas) = cloned_node.dyn_into::<web_sys::HtmlCanvasElement>() else {
+        return canvas.clone();
+    };
+    if let Some(parent) = canvas.parent_node()
+        && parent.replace_child(&fresh_canvas, canvas).is_ok()
+    {
+        return fresh_canvas;
+    }
+    canvas.clone()
+}
+
+/// Renders a web initialization error safely into `#loading_indicator` using DOM text nodes.
+pub fn render_init_error(document: &web_sys::Document, err: &JsValue) {
+    let Some(loading) = document.get_element_by_id("loading_indicator") else {
+        return;
+    };
+
+    if let Ok(Some(spinner)) = loading.query_selector(".spinner") {
+        spinner.remove();
+    }
+
+    if let Ok(Some(subtitle)) = loading.query_selector(".loading-sub") {
+        subtitle.set_text_content(Some(
+            "Unable to start a WebGPU or WebGL graphics context in this browser. \
+             Try enabling hardware acceleration, checking chrome://gpu (or about:support), \
+             or reloading in a fresh tab.",
+        ));
+    }
+
+    if let Ok(error_node) = document.create_element("p") {
+        let _ = error_node.set_attribute(
+            "style",
+            "color: #ff6b6b; font-size: 12.5px; line-height: 1.45; margin: 0 0 14px 0; word-break: break-word;",
+        );
+        error_node.set_text_content(Some(&format!("Failed to initialize ruxt: {err:?}")));
+
+        if let Ok(Some(links)) = loading.query_selector(".loading-links") {
+            let _ = loading.insert_before(&error_node, Some(&links));
+        } else {
+            let _ = loading.append_child(&error_node);
+        }
+    }
+}
+
+/// Formats a combined error message when both `wgpu` and `glow` web backends fail.
+pub fn format_dual_backend_error(wgpu_err: &str, glow_err: &str) -> String {
+    format!("wgpu failed ({wgpu_err}); glow fallback failed ({glow_err})")
+}
+
+/// Starts `runner` with `WebOptions::default()` (`wgpu` when enabled), and if `wgpu` fails
+/// (e.g. WebGPU unavailable and `wgpu`'s WebGL2 probe returned null), resets the runner,
+/// swaps in a fresh `<canvas>` clone, and retries with `eframe::Renderer::Glow` (WebGL2 -> WebGL1).
+pub async fn start_web_app(
+    runner: &eframe::WebRunner,
+    canvas: web_sys::HtmlCanvasElement,
+) -> Result<(), JsValue> {
+    let default_options = eframe::WebOptions::default();
+    let Err(primary_err) = runner
+        .start(
+            canvas.clone(),
+            default_options,
+            Box::new(|cc| Ok(Box::new(RuxtApp::new(cc)))),
+        )
+        .await
+    else {
+        return Ok(());
+    };
+
+    #[cfg(feature = "wgpu")]
+    {
+        log::warn!(
+            "wgpu web initialization failed ({primary_err:?}); retrying with glow WebGL fallback"
+        );
+        runner.destroy();
+        let fresh_canvas = replace_canvas_with_fresh_clone(&canvas);
+        let glow_options = eframe::WebOptions {
+            renderer: eframe::Renderer::Glow,
+            ..Default::default()
+        };
+        runner
+            .start(
+                fresh_canvas,
+                glow_options,
+                Box::new(|cc| Ok(Box::new(RuxtApp::new(cc)))),
+            )
+            .await
+            .map_err(|glow_err| {
+                JsValue::from_str(&format_dual_backend_error(
+                    &format!("{primary_err:?}"),
+                    &format!("{glow_err:?}"),
+                ))
+            })
+    }
+
+    #[cfg(not(feature = "wgpu"))]
+    {
+        Err(primary_err)
+    }
+}
 
 #[derive(Clone)]
 #[wasm_bindgen]
@@ -28,13 +139,7 @@ impl WebHandle {
         &self,
         canvas: web_sys::HtmlCanvasElement,
     ) -> Result<(), wasm_bindgen::JsValue> {
-        self.runner
-            .start(
-                canvas,
-                eframe::WebOptions::default(),
-                Box::new(|cc| Ok(Box::new(RuxtApp::new(cc)))),
-            )
-            .await
+        start_web_app(&self.runner, canvas).await
     }
 
     #[wasm_bindgen]
@@ -55,6 +160,12 @@ impl WebHandle {
     #[wasm_bindgen]
     pub fn panic_callstack(&self) -> Option<String> {
         self.runner.panic_summary().map(|s| s.callstack())
+    }
+}
+
+impl Default for WebHandle {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

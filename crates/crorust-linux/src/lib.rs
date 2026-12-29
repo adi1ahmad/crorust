@@ -1,3 +1,8 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/crorust.png",
+    html_favicon_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/templates/crorust.ruxt/assets/icon_192.png"
+)]
+
 //! # crorust-linux: Pure-Rust Linux AppDir & Type 2 AppImage Bundler
 //!
 //! Part of [crorust](https://crorust.com) · [crates.io](https://crates.io/crates/crorust-linux) · [GitHub](https://github.com/adi1ahmad/crorust)

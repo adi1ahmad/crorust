@@ -1148,4 +1148,110 @@ mod tests {
             .expect("repository must remain registered");
         assert_eq!(updated.auth.as_ref(), Some(&creds));
     }
+
+    #[test]
+    fn test_download_batch_locked_cleans_mvn_part_on_concurrent_cache_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let final_dest = cache_dir.join("demo-1.0.jar");
+        let payload = b"concurrently-written-jar-bytes";
+        let expected_sha = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(payload)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+
+        struct ConcurrentRaceDownload {
+            final_dest: PathBuf,
+            payload: Vec<u8>,
+        }
+        impl super::Download for ConcurrentRaceDownload {
+            fn download(&self, _url: &str, dest: &std::path::Path) -> anyhow::Result<()> {
+                std::fs::write(dest, &self.payload)?;
+                std::fs::write(&self.final_dest, &self.payload)?;
+                Ok(())
+            }
+        }
+
+        let client = super::RepositoryClient::new(
+            cache_dir.clone(),
+            ConcurrentRaceDownload {
+                final_dest: final_dest.clone(),
+                payload: payload.to_vec(),
+            },
+        )
+        .unwrap();
+
+        let item = super::transport::DownloadBatchItem {
+            url: "https://maven.example.com/demo-1.0.jar".to_string(),
+            dest: final_dest.clone(),
+            auth: None,
+            expected_checksum: Some(super::ExpectedChecksum::Sha256(expected_sha)),
+        };
+        client.download_batch_locked(&[item]).unwrap();
+
+        assert!(final_dest.is_file());
+        let leftover_parts: Vec<_> = std::fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".mvn-part"))
+            .collect();
+        assert!(
+            leftover_parts.is_empty(),
+            "expected zero leftover .mvn-part files, found: {leftover_parts:?}"
+        );
+    }
+
+    #[test]
+    fn test_gradle_platform_bom_range_version_does_not_panic() {
+        struct MockBomDownload {
+            module_json: String,
+        }
+        impl super::Download for MockBomDownload {
+            fn download(&self, url: &str, dest: &std::path::Path) -> anyhow::Result<()> {
+                if url.ends_with(".module") {
+                    std::fs::write(dest, &self.module_json)?;
+                    Ok(())
+                } else if url.ends_with(".pom") {
+                    std::fs::write(
+                        dest,
+                        r#"<project><groupId>com.example</groupId><artifactId>demo</artifactId><version>1.0.0</version></project>"#,
+                    )?;
+                    Ok(())
+                } else {
+                    anyhow::bail!("404 not found: {url}")
+                }
+            }
+        }
+
+        let module_json = r#"{
+            "formatVersion": "1.1",
+            "variants": [{
+                "name": "runtimeElements",
+                "attributes": { "org.gradle.usage": "java-runtime" },
+                "dependencies": [{
+                    "group": "com.example",
+                    "module": "bom",
+                    "version": { "requires": "[1.0,2.0)" },
+                    "attributes": { "org.gradle.category": "platform" }
+                }]
+            }]
+        }"#
+        .to_string();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut client =
+            super::RepositoryClient::new(dir.path().to_path_buf(), MockBomDownload { module_json })
+                .unwrap();
+        client.add_repository("https://maven.example.com");
+
+        let coord = MavenCoordinates::new("com.example", "demo");
+        let ver = SemverVersion::from_str("1.0.0").unwrap();
+        let eff = client
+            .resolve_effective_pom(super::RemoteArtifactRef::new(&coord, &ver), 0)
+            .expect("range-valued Gradle platform BOM must be ignored cleanly without panicking");
+        assert!(eff.managed_versions.is_empty());
+    }
 }

@@ -10,6 +10,8 @@ Internal utilities for local CI simulation, diagnostics retrieval, log analysis,
 | `ci_summary_gate.py` | Evaluates GitHub Actions CI and Nightly gates fail-closed by combining job `outputs` with the Jobs REST API step ledger, distinguishing 0-step macOS queue starvation from telemetry fetch failures, real step failures, or timeouts. |
 | `verify-agent-skills.py` | Validates all `.agents/skills/*` packages against the `agentskills.io` spec (YAML frontmatter, progressive-disclosure limits, relative links, zero invisible Unicode) and checks live CLI subcommand and template ID parity. |
 | `verify-workspace-invariants.py` | Statically enforces Invariant 44 (`ADR-0010`): zero `std::env::set_var`/`remove_var` in `crates/*/src/**`, zero `std::env::var`/`var_os` in Tier-2 format crates, and zero `ProgressDrawTarget::stdout` in `crates/crorust/src/**`. |
+| `verify-seo.py` | Validates SEO metadata, JSON-LD, backlinks, `og-card.png`, `llms.txt` budgets, and 7-template page parity. |
+| `tests/test_verify_seo.py` | Unit tests for `verify-seo.py` covering JSON-LD, invisible Unicode, keyword overflow, and template page parity. |
 | `tests/test_analyze_ci_log.py` | Unit tests for `analyze-ci-log.py` covering log parsing, failure classification, disk-full diagnosis, and JSON/Markdown output. |
 | `tests/test_ci_summary_gate.py` | Unit tests for `ci_summary_gate.py` covering full/degraded/failover modes, API-failure fail-closed handling, and timeout-with-dropped-outputs regressions. |
 | `tests/test_ci_workflow_hygiene.py` | Unit tests validating GitHub Actions workflow invariants (`!cancelled() &&`, lockfile loops, action pinning, and summary wiring). |

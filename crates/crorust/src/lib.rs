@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs)]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/crorust.png",
+    html_favicon_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/templates/crorust.ruxt/assets/icon_192.png"
+)]
 
 //! # crorust: Universal Cross-Compilation & Packaging Orchestrator
 //!
@@ -15,19 +19,20 @@
 //! - **Website & Interactive Showcase:** <https://crorust.com>
 //! - **Starter Templates Hub:** <https://crorust.com/templates/>
 //! - **Existing Rust Projects Guide:** <https://crorust.com/existing-project.html>
+//! - **Engineering Articles & Guides:** <https://crorust.com/articles/>
 //! - **LLM Quick Index:** <https://crorust.com/llms.txt>
 //! - **Crates.io Package:** <https://crates.io/crates/crorust>
 //! - **API Documentation:** <https://docs.rs/crorust/latest/crorust/>
 //! - **GitHub Repository:** <https://github.com/adi1ahmad/crorust>
 //!
-//! ## Starter Templates (All 6 Platforms)
+//! ## Starter Templates (All 6 Platforms — `MIT-0`, Zero Attribution)
 //! See [`docs::templates`] or <https://crorust.com/templates/>:
-//! - **`minimal`** *(default, embedded)*: `egui` / `eframe` `0.36.2` + `wgpu` (stable)
-//! - **`bevy`**: Bevy `0.20` + `wgpu` + `GameActivity` (stable)
-//! - **`slint`**: Slint `1.19` + `FemtoVG` (stable)
-//! - **`gpui`**: Zed GPUI `0.3.0` + `gpui_renderer_wgpu` (nightly)
-//! - **`iced`**: Iced `0.14` + `iced_wgpu` (stable)
-//! - **`dioxus`**: Dioxus `0.7.10` + `wry` / WebView (stable)
+//! - **`minimal`** *(default, embedded, `MIT-0`)*: `egui` / `eframe` `0.36.2` + `wgpu` (stable)
+//! - **`bevy`** *(`MIT-0`)*: Bevy `0.20` + `wgpu` + `GameActivity` (stable)
+//! - **`slint`** *(`MIT-0`)*: Slint `1.19` + `FemtoVG` (stable)
+//! - **`gpui`** *(`MIT-0`)*: Zed GPUI `0.3.0` + `gpui_renderer_wgpu` (nightly)
+//! - **`iced`** *(`MIT-0`)*: Iced `0.14` + `iced_wgpu` (stable)
+//! - **`dioxus`** *(`MIT-0`)*: Dioxus `0.7.10` + `wry` / WebView (stable)
 //! - **`showcase`**: `crorust.ruxt` (`egui` `0.36.2` + `wgpu`, nightly, `MIT OR Apache-2.0`)
 //!
 //! ```mermaid
@@ -90,6 +95,8 @@ pub use crate::commands::i::IArgs;
 pub use crate::commands::template::TemplateVariant;
 #[cfg(feature = "unstable-internals")]
 pub use crate::commands::verify::VerifyArgs;
+#[cfg(feature = "unstable-internals")]
+pub use crate::download::apple_pkg::xar_pbzx::parse_toc_metadata_for_fuzz;
 
 /// Narrow CLI entrypoint for the `crorust` binary target (ADR-0006).
 pub fn run_cli() -> anyhow::Result<()> {
@@ -131,7 +138,7 @@ macro_rules! internal_reexports {
         #[allow(unused_imports)]
         $vis use crate::devices::{AndroidDebugBridgeController, DeviceBackend, TargetDevice};
         #[allow(unused_imports)]
-        $vis use crate::task::{CliTaskReporter, ProgressIndicator};
+        $vis use crate::task::ProgressIndicator;
         #[allow(unused_imports)]
         $vis use crate::toolchain::{ToolManager, ToolchainManager};
     };

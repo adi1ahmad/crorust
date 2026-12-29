@@ -843,6 +843,15 @@ pub(crate) fn build_hfsx_volume_to_tempfile(
     let mut folder_idx_by_cnid: HashMap<u32, usize> = HashMap::new();
     folder_idx_by_cnid.insert(K_HFS_ROOT_FOLDER_ID, 0);
 
+    let canonical_app_dir = crorust_common::ContainedRoot::from_canonical_path(
+        dunce::canonicalize(app_dir).with_context(|| {
+            format!(
+                "Failed canonicalizing HFSX source directory `{}`",
+                app_dir.display()
+            )
+        })?,
+    );
+
     // Walk app_dir without following symlinks, preserving POSIX modes and native symlinks.
     for entry_res in WalkDir::new(app_dir)
         .follow_links(false)
@@ -896,6 +905,18 @@ pub(crate) fn build_hfsx_volume_to_tempfile(
         if file_type.is_symlink() {
             let target_path = std::fs::read_link(path)
                 .with_context(|| format!("Failed reading symlink target `{}`", path.display()))?;
+            crorust_common::boundary_archive::validate_contained_symlink_target(
+                canonical_app_dir.as_path(),
+                path,
+                &target_path,
+            )
+            .with_context(|| {
+                format!(
+                    "HFSX symlink `{}` escapes volume root `{}`",
+                    path.display(),
+                    app_dir.display()
+                )
+            })?;
             let target_str = target_path.to_str().with_context(|| {
                 format!(
                     "Symlink `{}` points to non-UTF-8 target `{}`",

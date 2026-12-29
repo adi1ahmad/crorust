@@ -164,15 +164,20 @@ fn test_doc_fenced_crorust_commands_parse() {
             }) {
                 continue;
             }
-            total_checked += 1;
-            if let Err(err) = CliArguments::try_parse_from(&tokens) {
-                failures.push(format!(
-                    "{}:{}: `{}` -> {}",
-                    rel.display(),
-                    lineno,
-                    cmd,
-                    err
-                ));
+            for sub_tokens in tokens.split(|t| t == "&&" || t == "||" || t == ";") {
+                if sub_tokens.first().map(String::as_str) != Some("crorust") {
+                    continue;
+                }
+                total_checked += 1;
+                if let Err(err) = CliArguments::try_parse_from(sub_tokens) {
+                    failures.push(format!(
+                        "{}:{}: `{}` -> {}",
+                        rel.display(),
+                        lineno,
+                        cmd,
+                        err
+                    ));
+                }
             }
         }
     }

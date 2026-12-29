@@ -59,7 +59,19 @@ impl Aab {
     }
 
     pub fn add_manifest_with_symbols(&mut self, symbols: Option<&ResourceSymbols>) -> Result<()> {
-        let manifest_proto = proto::encode_manifest_xml_with_symbols(&self.manifest, symbols)?;
+        self.add_manifest_with_symbols_and_framework(symbols, None)
+    }
+
+    pub fn add_manifest_with_symbols_and_framework(
+        &mut self,
+        symbols: Option<&ResourceSymbols>,
+        framework_table: Option<&ResourceCatalogTable>,
+    ) -> Result<()> {
+        let manifest_proto = proto::encode_manifest_xml_with_symbols_and_framework(
+            &self.manifest,
+            symbols,
+            framework_table,
+        )?;
         self.entries.insert(
             "base/manifest/AndroidManifest.xml".to_string(),
             (

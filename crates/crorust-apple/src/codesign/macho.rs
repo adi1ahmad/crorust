@@ -1534,15 +1534,15 @@ pub(crate) fn verify_macho_file_authenticity_with_cds(
         );
         if code_limit == 0 {
             anyhow::ensure!(
-                cd.code_slot_hashes.is_empty(),
+                cd.n_code_slots == 0,
                 "CS_CodeDirectory records {} code slots for empty codeLimit",
-                cd.code_slot_hashes.len()
+                cd.n_code_slots
             );
         } else if cd.page_size_shift == 0 {
             anyhow::ensure!(
-                cd.code_slot_hashes.len() == 1,
+                cd.n_code_slots == 1,
                 "Unpaged CS_CodeDirectory must record 1 code slot, got {}",
-                cd.code_slot_hashes.len()
+                cd.n_code_slots
             );
             file.seek(SeekFrom::Start(slice_off))?;
             let mut hasher = Sha256::new();
@@ -1556,7 +1556,7 @@ pub(crate) fn verify_macho_file_authenticity_with_cds(
             }
             let expected: [u8; 32] = hasher.finalize().into();
             anyhow::ensure!(
-                cd.code_slot_hashes[0].as_slice() == expected.as_slice(),
+                cd.code_slot_hash(0) == Some(expected.as_slice()),
                 "Code page 0 SHA-256 hash mismatch (unpaged binary tampering detected)"
             );
         } else {
@@ -1568,9 +1568,9 @@ pub(crate) fn verify_macho_file_authenticity_with_cds(
             let page_size = 1usize << cd.page_size_shift;
             let expected_slot_count = (code_limit as usize).div_ceil(page_size);
             anyhow::ensure!(
-                expected_slot_count == cd.code_slot_hashes.len(),
+                expected_slot_count == cd.n_code_slots as usize,
                 "Code slot count mismatch: expected {expected_slot_count}, got {}",
-                cd.code_slot_hashes.len()
+                cd.n_code_slots
             );
 
             let batch_bytes = (STREAM_BATCH_PAGES * MACHO_PAGE_SIZE)
@@ -1589,9 +1589,11 @@ pub(crate) fn verify_macho_file_authenticity_with_cds(
                 let batch_hashes: Vec<[u8; 32]> =
                     active.par_chunks(page_size).map(sha256_array).collect();
                 for expected in batch_hashes {
-                    let actual = &cd.code_slot_hashes[page_idx];
+                    let actual = cd
+                        .code_slot_hash(page_idx)
+                        .context("Code page slot out of bounds")?;
                     anyhow::ensure!(
-                        actual.as_slice() == expected.as_slice(),
+                        actual == expected.as_slice(),
                         "Code page {page_idx} SHA-256 hash mismatch (Page-0 or binary tampering detected)"
                     );
                     page_idx += 1;
@@ -1701,19 +1703,16 @@ pub(crate) fn verify_macho_bytes_authenticity_with_cds(
         let expected_slots =
             hash_code_pages_sha256_with_shift(&slice.data[..code_limit], cd.page_size_shift)?;
         anyhow::ensure!(
-            expected_slots.len() == cd.code_slot_hashes.len(),
+            expected_slots.len() == cd.n_code_slots as usize,
             "Code slot count mismatch: expected {}, got {}",
             expected_slots.len(),
-            cd.code_slot_hashes.len()
+            cd.n_code_slots
         );
-        for (page_idx, (actual, expected)) in cd
-            .code_slot_hashes
-            .iter()
-            .zip(expected_slots.iter())
-            .enumerate()
+        for (page_idx, (actual, expected)) in
+            cd.code_slot_hashes().zip(expected_slots.iter()).enumerate()
         {
             anyhow::ensure!(
-                actual.as_slice() == expected.as_slice(),
+                actual == expected.as_slice(),
                 "Code page {page_idx} SHA-256 hash mismatch (Page-0 or binary tampering detected)"
             );
         }

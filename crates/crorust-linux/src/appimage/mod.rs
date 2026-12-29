@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub static RUNTIME_X86_64: &[u8] = include_bytes!("../../assets/runtime-x86_64");
 pub static RUNTIME_AARCH64: &[u8] = include_bytes!("../../assets/runtime-aarch64");
@@ -282,6 +282,35 @@ impl Drop for AppImageContainerBuilder {
     }
 }
 
+/// Ensures no symlink in `bundle_dir` escapes the AppDir root before SquashFS packing.
+fn validate_bundle_symlinks(bundle_dir: &Path) -> Result<()> {
+    let canonical_root = dunce::canonicalize(bundle_dir)
+        .with_context(|| format!("Failed to canonicalize {}", bundle_dir.display()))?;
+    let root = crorust_path_policy::ContainedRoot::from_canonical_path(canonical_root.clone());
+    for entry in walkdir::WalkDir::new(&canonical_root).follow_links(false) {
+        let entry = entry?;
+        if entry.file_type().is_symlink() {
+            let target = std::fs::read_link(entry.path())?;
+            let parent = entry.path().parent().unwrap_or(&canonical_root);
+            let start_dir = if parent.exists() {
+                dunce::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+            } else {
+                parent.to_path_buf()
+            };
+            let mut hops = 0usize;
+            root.resolve_contained_path(&start_dir, &target, &mut hops)
+                .with_context(|| {
+                    format!(
+                        "Refusing to pack escaping symlink {} -> {}",
+                        entry.path().display(),
+                        target.display()
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_single_identifier(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -289,6 +318,9 @@ fn validate_single_identifier(name: &str) -> Result<()> {
             && name != ".."
             && !name.contains('/')
             && !name.contains('\\')
+            && !name.contains(':')
+            && !name.contains('\r')
+            && !name.contains('\n')
             && !name.contains('\0'),
         "Invalid AppImage binary identifier: `{name}`"
     );
@@ -296,27 +328,16 @@ fn validate_single_identifier(name: &str) -> Result<()> {
 }
 
 fn validate_relative_dest(relative_dest: &Path, require_non_empty: bool) -> Result<()> {
-    let mut normal_components = 0usize;
-    for comp in relative_dest.components() {
-        match comp {
-            Component::Normal(_) => normal_components += 1,
-            Component::CurDir => {}
-            Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
-                bail!(
-                    "Invalid AppImage destination path `{}`: must be a relative path without parent traversal",
-                    relative_dest.display()
-                );
-            }
-        }
+    match crorust_path_policy::validate_safe_relative_tar_path(relative_dest) {
+        Ok(_) => Ok(()),
+        Err(crorust_path_policy::PathPolicyError::EmptyPath { .. }) if !require_non_empty => Ok(()),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "Invalid AppImage destination path `{}`: must be a safe relative path inside the AppDir",
+                relative_dest.display()
+            )
+        }),
     }
-    if require_non_empty {
-        ensure!(
-            normal_components > 0,
-            "Invalid AppImage destination path `{}`: must name a file inside the AppDir",
-            relative_dest.display()
-        );
-    }
-    Ok(())
 }
 
 /// Deferred file reader that opens its underlying `File` on the first `read()` call
@@ -636,6 +657,8 @@ impl AppImageContainerBuilder {
             SquashfsBackend::Auto => which::which("mksquashfs").is_ok(),
         };
 
+        validate_bundle_symlinks(&self.bundle_directory)?;
+
         let parent = output_appimage
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -743,6 +766,7 @@ impl AppImageContainerBuilder {
             .arg("0")
             .arg("-all-time")
             .arg("0")
+            .arg("-no-xattrs")
             .arg("-noappend")
             .arg("-quiet")
             .status()
@@ -769,6 +793,7 @@ impl AppImageContainerBuilder {
         use walkdir::WalkDir;
 
         let mut squash_writer = FilesystemWriter::default();
+        squash_writer.set_root_mode(0o755);
 
         match compression {
             SquashfsCompression::Gzip => {
@@ -817,11 +842,11 @@ impl AppImageContainerBuilder {
             if kind.is_dir() {
                 squash_writer.push_dir(internal_relpath, header)?;
             } else if kind.is_symlink() {
-                let symlink_dest = PathBuf::from(
-                    std::fs::read_link(disk_node.path())?
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                );
+                let raw_target = std::fs::read_link(disk_node.path())?;
+                let target_str = raw_target.to_str().with_context(|| {
+                    format!("Non-UTF-8 symlink target at {}", disk_node.path().display())
+                })?;
+                let symlink_dest = PathBuf::from(target_str.replace('\\', "/"));
                 squash_writer.push_symlink(symlink_dest, internal_relpath, header)?;
             } else if kind.is_file() {
                 let lazy_reader = LazyFile::new(disk_node.path().to_path_buf());

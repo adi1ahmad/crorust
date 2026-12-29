@@ -357,7 +357,10 @@ impl<'a> ScaffoldEngine<'a> {
     }
 
     fn walk_source_dir(&self, base_dir: &Path, current_dir: &Path) -> Result<()> {
-        let mut entries: Vec<_> = fs::read_dir(current_dir)?.filter_map(Result::ok).collect();
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(current_dir)? {
+            entries.push(entry?);
+        }
         entries.sort_by_key(|e| e.file_name());
 
         for entry in entries {
@@ -622,9 +625,9 @@ impl<'a> ScaffoldEngine<'a> {
         }
 
         const SHOWCASE_URL_SENTINEL: &str = "__CRORUST_SHOWCASE_URL_PATH__";
-        *text = text.replace("/templates/crorust.ruxt", SHOWCASE_URL_SENTINEL);
+        *text = text.replace("templates/crorust.ruxt", SHOWCASE_URL_SENTINEL);
         *text = text.replace(t.package_id.as_str(), &self.names.package_id);
-        *text = text.replace(SHOWCASE_URL_SENTINEL, "/templates/crorust.ruxt");
+        *text = text.replace(SHOWCASE_URL_SENTINEL, "templates/crorust.ruxt");
         *text = text.replace(t.jni_path.as_str(), &self.names.jni_path);
         *text = text.replace(
             t.jni_prefix.as_str(),
@@ -724,7 +727,8 @@ pub fn scaffold_project_hygiene(project_root: &Path) -> Result<()> {
     std::fs::create_dir_all(&cache_dir)?;
     let gitkeep_path = cache_dir.join(".gitkeep");
     if !gitkeep_path.exists() {
-        let _ = std::fs::write(&gitkeep_path, b"");
+        std::fs::write(&gitkeep_path, b"")
+            .with_context(|| format!("Failed writing {}", gitkeep_path.display()))?;
     }
 
     let vscode_dir = project_root.join(".vscode");

@@ -58,7 +58,11 @@ fn sign_bundle_inner(
 
     let (resource_root, plist_path, is_macos, is_versioned_framework) =
         resolve_bundle_root(bundle_dir)?;
-    let info_plist_bytes = std::fs::read(&plist_path)
+    if is_macos {
+        ensure_not_symlink(&resource_root, "Contents directory")?;
+    }
+    ensure_not_symlink(&plist_path, "Info.plist")?;
+    let info_plist_bytes = read_file_bounded(&plist_path, MAX_PLIST_BYTES)
         .with_context(|| format!("Missing Info.plist in bundle at {}", plist_path.display()))?;
     let plist_meta = DarwinPropertyList::read_from_file(&plist_path)?;
 
@@ -149,6 +153,16 @@ fn sign_bundle_inner(
 
     for dir_name in nested_dirs {
         let sub_dir = resource_root.join(dir_name);
+        if std::fs::symlink_metadata(&sub_dir).is_ok() {
+            ensure_not_symlink(&sub_dir, dir_name)?;
+            crorust_common::boundary_archive::ensure_no_symlink_ancestors(&resource_root, &sub_dir)
+                .with_context(|| {
+                    format!(
+                        "Bundle nested directory `{dir_name}` has a symlink ancestor: {}",
+                        sub_dir.display()
+                    )
+                })?;
+        }
         if !sub_dir.is_dir() {
             continue;
         }
@@ -209,6 +223,9 @@ fn sign_bundle_inner(
     // Also sign any secondary helper Mach-O executables inside Contents/MacOS/ (excluding main exe).
     if is_macos {
         let macos_dir = resource_root.join("MacOS");
+        if std::fs::symlink_metadata(&macos_dir).is_ok() {
+            ensure_not_symlink(&macos_dir, "MacOS directory")?;
+        }
         if macos_dir.is_dir() {
             let mut helpers: Vec<PathBuf> = std::fs::read_dir(&macos_dir)
                 .with_context(|| {
@@ -274,8 +291,15 @@ fn sign_bundle_inner(
         &nested_seals,
     )?;
     let code_sig_dir = resource_root.join("_CodeSignature");
+    if std::fs::symlink_metadata(&code_sig_dir).is_ok() {
+        ensure_not_symlink(&code_sig_dir, "_CodeSignature directory")?;
+    }
     std::fs::create_dir_all(&code_sig_dir)?;
-    std::fs::write(code_sig_dir.join("CodeResources"), &code_resources_xml)?;
+    let code_resources_path = code_sig_dir.join("CodeResources");
+    if std::fs::symlink_metadata(&code_resources_path).is_ok() {
+        ensure_not_symlink(&code_resources_path, "_CodeSignature/CodeResources")?;
+    }
+    std::fs::write(&code_resources_path, &code_resources_xml)?;
 
     // 4. Sign the main bundle executable binding Info.plist (-1), Requirements (-2),
     //    CodeResources (-3), and optional Entitlements (-5 & -7).
@@ -290,39 +314,115 @@ fn sign_bundle_inner(
     let main_info = sign_macho_file_with_opt_tsa(&main_exe_path, &main_opts, tsa_client)?;
 
     // [QUAL-02]: When Versions/Current is a regular directory (Windows symlink-copy fallback),
-    // mirror _CodeSignature (and the signed main executable if present) back into Versions/Current
-    // so both Versions/<Active> and Versions/Current remain consistent.
+    // mirror _CodeSignature, the signed main executable, all nested seals, and top-level
+    // convenience copies so Versions/<Active>, Versions/Current, and root copies stay consistent.
     if is_versioned_framework {
         let current_dir = bundle_dir.join("Versions").join("Current");
         let current_is_regular_dir = std::fs::symlink_metadata(&current_dir)
             .map(|m| !m.file_type().is_symlink() && m.is_dir())
             .unwrap_or(false);
-        if current_is_regular_dir
-            && dunce::canonicalize(&current_dir).ok().as_ref() != Some(&resource_root)
-        {
-            let current_cs_dir = current_dir.join("_CodeSignature");
-            std::fs::create_dir_all(&current_cs_dir).with_context(|| {
+        if current_is_regular_dir {
+            let canonical_current = dunce::canonicalize(&current_dir).with_context(|| {
                 format!(
-                    "Failed creating {} for Windows framework fallback",
-                    current_cs_dir.display()
+                    "Failed canonicalizing framework Versions/Current at {}",
+                    current_dir.display()
                 )
             })?;
-            std::fs::write(current_cs_dir.join("CodeResources"), &code_resources_xml)
-                .with_context(|| {
+            if canonical_current != resource_root {
+                let current_cs_dir = current_dir.join("_CodeSignature");
+                std::fs::create_dir_all(&current_cs_dir).with_context(|| {
                     format!(
-                        "Failed mirroring CodeResources into {}",
+                        "Failed creating {} for Windows framework fallback",
                         current_cs_dir.display()
                     )
                 })?;
-            let current_exe = current_dir.join(&main_exe_rel);
-            if current_exe.is_file() {
-                std::fs::copy(&main_exe_path, &current_exe).with_context(|| {
-                    format!(
-                        "Failed mirroring signed framework binary {} -> {}",
-                        main_exe_path.display(),
-                        current_exe.display()
-                    )
-                })?;
+                std::fs::write(current_cs_dir.join("CodeResources"), &code_resources_xml)
+                    .with_context(|| {
+                        format!(
+                            "Failed mirroring CodeResources into {}",
+                            current_cs_dir.display()
+                        )
+                    })?;
+                let current_exe = current_dir.join(&main_exe_rel);
+                if current_exe.is_file() {
+                    std::fs::copy(&main_exe_path, &current_exe).with_context(|| {
+                        format!(
+                            "Failed mirroring signed framework binary {} -> {}",
+                            main_exe_path.display(),
+                            current_exe.display()
+                        )
+                    })?;
+                }
+                for seal in &nested_seals {
+                    let src = resource_root.join(&seal.relative_path);
+                    let dst = current_dir.join(&seal.relative_path);
+                    if seal.is_directory {
+                        if dst.exists() {
+                            std::fs::remove_dir_all(&dst).with_context(|| {
+                                format!(
+                                    "Failed clearing stale nested directory {} in Versions/Current",
+                                    dst.display()
+                                )
+                            })?;
+                        }
+                        crorust_common::copy_dir_all(&src, &dst).with_context(|| {
+                            format!(
+                                "Failed mirroring nested seal directory {} -> {}",
+                                src.display(),
+                                dst.display()
+                            )
+                        })?;
+                    } else {
+                        if let Some(parent) = dst.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::copy(&src, &dst).with_context(|| {
+                            format!(
+                                "Failed mirroring nested seal {} -> {}",
+                                src.display(),
+                                dst.display()
+                            )
+                        })?;
+                    }
+                }
+            }
+            for child in std::fs::read_dir(bundle_dir).with_context(|| {
+                format!("Failed reading framework root {}", bundle_dir.display())
+            })? {
+                let child = child?;
+                let name = child.file_name();
+                if name == "Versions" {
+                    continue;
+                }
+                let ft = child.file_type()?;
+                if ft.is_symlink() {
+                    continue;
+                }
+                let src = resource_root.join(&name);
+                let dst = child.path();
+                if ft.is_file() && src.is_file() {
+                    std::fs::copy(&src, &dst).with_context(|| {
+                        format!(
+                            "Failed mirroring framework convenience file {} -> {}",
+                            src.display(),
+                            dst.display()
+                        )
+                    })?;
+                } else if ft.is_dir() && src.is_dir() {
+                    std::fs::remove_dir_all(&dst).with_context(|| {
+                        format!(
+                            "Failed clearing stale framework convenience directory {}",
+                            dst.display()
+                        )
+                    })?;
+                    crorust_common::copy_dir_all(&src, &dst).with_context(|| {
+                        format!(
+                            "Failed mirroring framework convenience directory {} -> {}",
+                            src.display(),
+                            dst.display()
+                        )
+                    })?;
+                }
             }
         }
     }
@@ -546,7 +646,7 @@ fn verify_bundle_inner(
 
     let info = DarwinPropertyList::read_from_file(&plist_path)
         .with_context(|| format!("Failed reading Info.plist at {}", plist_path.display()))?;
-    let plist_bytes = std::fs::read(&plist_path).with_context(|| {
+    let plist_bytes = read_file_bounded(&plist_path, MAX_PLIST_BYTES).with_context(|| {
         format!(
             "Failed reading Info.plist bytes at {}",
             plist_path.display()
@@ -613,12 +713,13 @@ fn verify_bundle_inner(
         code_resources_path.display()
     );
     ensure_not_symlink(&code_resources_path, "_CodeSignature/CodeResources")?;
-    let code_resources_bytes = std::fs::read(&code_resources_path).with_context(|| {
-        format!(
-            "Failed reading CodeResources at {}",
-            code_resources_path.display()
-        )
-    })?;
+    let code_resources_bytes = read_file_bounded(&code_resources_path, MAX_CODE_RESOURCES_BYTES)
+        .with_context(|| {
+            format!(
+                "Failed reading CodeResources at {}",
+                code_resources_path.display()
+            )
+        })?;
     let code_resources_hash = Sha256::digest(&code_resources_bytes);
 
     if is_macos {
@@ -630,43 +731,40 @@ fn verify_bundle_inner(
                     "Apple bundle Contents/CodeResources must be a regular file (not a symlink): {}",
                     stapled_ticket_path.display()
                 );
-                let ticket_bytes = std::fs::read(&stapled_ticket_path).with_context(|| {
-                    format!(
-                        "Failed reading stapled ticket at {}",
-                        stapled_ticket_path.display()
-                    )
-                })?;
-                let mut last_err = None;
-                let mut matched_ticket_report: Option<VerificationReport> = None;
-                for cdhash in &main_cdhashes {
-                    match crate::codesign::staple::validate_cloudkit_cms_ticket_with_policy(
+                let ticket_bytes =
+                    read_file_bounded(&stapled_ticket_path, MAX_CODE_RESOURCES_BYTES)
+                        .with_context(|| {
+                            format!(
+                                "Failed reading stapled ticket at {}",
+                                stapled_ticket_path.display()
+                            )
+                        })?;
+                let ticket_report =
+                    crate::codesign::staple::validate_cloudkit_cms_ticket_with_policy(
                         &ticket_bytes,
-                        Some(cdhash),
+                        None,
                         policy,
-                    ) {
-                        Ok(ticket_report) => {
-                            matched_ticket_report = Some(ticket_report);
-                            break;
-                        }
-                        Err(e) => last_err = Some(e),
-                    }
-                }
-                if let Some(ticket_report) = matched_ticket_report {
-                    if matches!(policy, TrustPolicy::X509TrustStore { .. }) {
-                        report.merge_subreport("cloudkit-ticket", ticket_report);
-                    } else {
-                        report.diagnostics.extend(ticket_report.diagnostics);
-                    }
-                } else {
-                    return Err(last_err.unwrap_or_else(|| {
-                        anyhow::anyhow!("Bundle main executable has no CDHash for stapled ticket")
-                    }))
+                    )
                     .with_context(|| {
                         format!(
                             "Stapled CloudKit ticket validation failed for {}",
                             stapled_ticket_path.display()
                         )
-                    });
+                    })?;
+                for cdhash in &main_cdhashes {
+                    if !crate::codesign::staple::ticket_contains_cdhash(&ticket_bytes, cdhash)? {
+                        anyhow::bail!(
+                            "CloudKit stapled ticket does not cover Mach-O slice CDHash {}",
+                            hex::encode(cdhash)
+                        );
+                    }
+                }
+                if matches!(policy, TrustPolicy::X509TrustStore { .. }) {
+                    report.merge_subreport("cloudkit-ticket", ticket_report);
+                } else {
+                    for diag in ticket_report.diagnostics {
+                        report.diagnostics.push(format!("[cloudkit-ticket] {diag}"));
+                    }
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -983,6 +1081,9 @@ fn verify_bundle_inner(
     } else if is_versioned_framework {
         let versions_dir = bundle_dir.join("Versions");
         let active_version_name = resource_root.file_name().map(|n| n.to_os_string());
+        let current_is_copy_fallback = std::fs::symlink_metadata(versions_dir.join("Current"))
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false);
         for child in std::fs::read_dir(bundle_dir)
             .with_context(|| format!("Failed reading framework root {}", bundle_dir.display()))?
         {
@@ -993,6 +1094,23 @@ fn verify_bundle_inner(
                 continue;
             }
             let ft = child.file_type()?;
+            if !ft.is_symlink() && current_is_copy_fallback {
+                let sealed_target = resource_root.join(&name);
+                if ft.is_file() && sealed_target.is_file() {
+                    let root_hash = crorust_common::hash_file_streaming(&child.path())?;
+                    let sealed_hash = crorust_common::hash_file_streaming(&sealed_target)?;
+                    anyhow::ensure!(
+                        root_hash == sealed_hash,
+                        "Versioned framework copy-fallback entry `{}` does not match sealed `{}`",
+                        child.path().display(),
+                        sealed_target.display()
+                    );
+                    continue;
+                } else if ft.is_dir() && sealed_target.is_dir() {
+                    verify_framework_current_dir_matches_sealed(&child.path(), &sealed_target)?;
+                    continue;
+                }
+            }
             anyhow::ensure!(
                 ft.is_symlink(),
                 "Unsealed extra entry at versioned framework root `{}`: `{name_str}`",
@@ -1157,4 +1275,24 @@ fn ensure_not_symlink(path: &Path, label: &str) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+const MAX_PLIST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CODE_RESOURCES_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("Failed opening file {}", path.display()))?;
+    let mut buf = Vec::new();
+    let mut limited = file.take(max_bytes + 1);
+    limited
+        .read_to_end(&mut buf)
+        .with_context(|| format!("Failed reading file {}", path.display()))?;
+    anyhow::ensure!(
+        (buf.len() as u64) <= max_bytes,
+        "File {} exceeds maximum allowed size ({max_bytes} bytes)",
+        path.display()
+    );
+    Ok(buf)
 }

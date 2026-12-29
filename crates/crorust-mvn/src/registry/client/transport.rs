@@ -199,15 +199,18 @@ impl<D: Download> RepositoryClient<D> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .context("Maven cache destination has a non-UTF-8 file name")?;
-            crorust_common::with_file_lock(parent, lock_name, || {
-                let force_refresh = self.refresh_dependencies && item.url.contains("-SNAPSHOT");
-                let already_valid = !force_refresh
-                    && item.dest.is_file()
-                    && item
-                        .expected_checksum
-                        .as_ref()
-                        .is_none_or(|exp| verify_file_digest(&item.dest, exp).is_ok());
-                if !already_valid {
+            let committed =
+                crorust_common::with_file_lock(parent, lock_name, || -> Result<bool> {
+                    let force_refresh = self.refresh_dependencies && item.url.contains("-SNAPSHOT");
+                    let already_valid = !force_refresh
+                        && item.dest.is_file()
+                        && item
+                            .expected_checksum
+                            .as_ref()
+                            .is_none_or(|exp| verify_file_digest(&item.dest, exp).is_ok());
+                    if already_valid {
+                        return Ok(false);
+                    }
                     crorust_common::atomic_replace_file(&part_path, &item.dest).with_context(
                         || {
                             format!(
@@ -217,10 +220,11 @@ impl<D: Download> RepositoryClient<D> {
                             )
                         },
                     )?;
-                }
-                Ok(())
-            })?;
-            guard.disarm();
+                    Ok(true)
+                })?;
+            if committed {
+                guard.disarm();
+            }
         }
 
         Ok(())

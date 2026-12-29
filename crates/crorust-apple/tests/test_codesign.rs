@@ -384,10 +384,7 @@ fn test_udif_dmg_cleanroom_koly_signing_and_stapling_roundtrip() -> anyhow::Resu
 
     // Verify code slot 0 matches SHA-256 of [0 .. sig_offset).
     let expected_data_hash = Sha256::digest(&dmg_bytes[..sig_offset]);
-    assert_eq!(
-        cd.code_slot_hashes[0].as_slice(),
-        expected_data_hash.as_slice()
-    );
+    assert_eq!(cd.code_slot_hash(0), Some(expected_data_hash.as_slice()));
 
     // Verify special slot -6 matches koly copy with sig_size = 0.
     let mut koly_zeroed = koly.to_vec();
@@ -757,9 +754,8 @@ fn test_verify_dmg_rejects_unsigned_under_policy_and_stripped_slot_6() -> anyhow
     let req_hash: [u8; 32] = Sha256::digest(&req_blob).into();
 
     let slots_32: Vec<[u8; 32]> = cd
-        .code_slot_hashes
-        .iter()
-        .map(|s| s.as_slice().try_into().unwrap())
+        .code_slot_hashes()
+        .map(|s| s.try_into().unwrap())
         .collect();
     let new_cd = encode_code_directory(
         &CodeDirectoryParams {

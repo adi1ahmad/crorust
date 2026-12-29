@@ -151,21 +151,29 @@ pub fn build_with_services(
 
     let (decision, stamp) = packager.check_incremental(env, &ctx)?;
     let action = verification_action(decision, env.skip_artifact_verification());
-    let report = if decision != IncrementalDecision::SkipAll {
+    let mut output = if decision != IncrementalDecision::SkipAll {
         let output = packager.package_with_request(env, &ctx, decision, stamp, Some(&request))?;
         if action == VerificationAction::VerifyFreshOutput {
             packager.verify_output(&output)?;
         }
-        output.report
+        for pending in &output.pending_stamps {
+            pending.stamp.save(&pending.path)?;
+        }
+        output
     } else {
         tracing::debug!("Packaging skipped: inputs unchanged ({})", plan.format);
         if action == VerificationAction::VerifyCachedOutput {
             packager.verify_cached_outputs(env, &ctx)?;
         }
-        packager
-            .package_with_request(env, &ctx, IncrementalDecision::SkipAll, stamp, Some(&request))?
-            .report
+        packager.package_with_request(
+            env,
+            &ctx,
+            IncrementalDecision::SkipAll,
+            stamp,
+            Some(&request),
+        )?
     };
+    let report = std::mem::take(&mut output.report);
 
     runner.complete_phase();
     Ok(report)

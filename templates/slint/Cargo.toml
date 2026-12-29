@@ -2,6 +2,7 @@
 name = "crorust-slint"
 version = "0.1.0"
 edition = "2021"
+license = "MIT-0"
 publish = false
 default-run = "crorust-slint-app"
 

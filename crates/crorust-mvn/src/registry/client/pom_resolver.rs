@@ -530,34 +530,56 @@ impl<D: Download> RepositoryClient<D> {
 
                                 if gdep.is_platform_bom() {
                                     if let Some(bom_v_str) = ver_opt {
-                                        let trimmed = bom_v_str
-                                            .trim()
-                                            .trim_start_matches('[')
-                                            .trim_end_matches(']');
-                                        if let Ok(bom_ver) = SemverVersion::from_str(trimmed) {
-                                            let bom_coord =
-                                                MavenCoordinates::new(&gdep.group, &gdep.module);
-                                            let bom_ref =
-                                                RemoteArtifactRef::new(&bom_coord, &bom_ver);
-                                            match self.resolve_effective_pom_inner(
-                                                bom_ref,
-                                                depth + 1,
-                                                visiting,
-                                                chain,
-                                            ) {
-                                                Ok(bom_eff) => {
-                                                    for (k, v) in &bom_eff.managed_versions {
-                                                        managed_versions
-                                                            .entry(k.clone())
-                                                            .or_insert_with(|| v.clone());
+                                        let bom_coord =
+                                            MavenCoordinates::new(&gdep.group, &gdep.module);
+                                        let raw_bom = bom_v_str.trim();
+                                        if raw_bom.contains(',')
+                                            || raw_bom.starts_with('(')
+                                            || raw_bom.ends_with(')')
+                                        {
+                                            tracing::warn!(
+                                                code = "MVN_BOM_VERSION_IGNORED",
+                                                bom = %bom_coord,
+                                                version = %raw_bom,
+                                                "Ignoring Gradle platform BOM with non-exact version range"
+                                            );
+                                            continue;
+                                        }
+                                        let trimmed =
+                                            raw_bom.trim_start_matches('[').trim_end_matches(']');
+                                        match SemverVersion::from_str(trimmed) {
+                                            Ok(bom_ver) => {
+                                                let bom_ref =
+                                                    RemoteArtifactRef::new(&bom_coord, &bom_ver);
+                                                match self.resolve_effective_pom_inner(
+                                                    bom_ref,
+                                                    depth + 1,
+                                                    visiting,
+                                                    chain,
+                                                ) {
+                                                    Ok(bom_eff) => {
+                                                        for (k, v) in &bom_eff.managed_versions {
+                                                            managed_versions
+                                                                .entry(k.clone())
+                                                                .or_insert_with(|| v.clone());
+                                                        }
                                                     }
+                                                    Err(err) if is_not_found_error(&err) => {
+                                                        tracing::debug!(
+                                                            "Gradle platform BOM {bom_ref} not found: {err}"
+                                                        );
+                                                    }
+                                                    Err(err) => return Err(err),
                                                 }
-                                                Err(err) if is_not_found_error(&err) => {
-                                                    tracing::debug!(
-                                                        "Gradle platform BOM {bom_ref} not found: {err}"
-                                                    );
-                                                }
-                                                Err(err) => return Err(err),
+                                            }
+                                            Err(err) => {
+                                                tracing::warn!(
+                                                    code = "MVN_BOM_VERSION_IGNORED",
+                                                    bom = %bom_coord,
+                                                    version = %raw_bom,
+                                                    error = %err,
+                                                    "Ignoring Gradle platform BOM with unparseable version"
+                                                );
                                             }
                                         }
                                     }

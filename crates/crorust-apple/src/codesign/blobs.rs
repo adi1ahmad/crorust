@@ -635,8 +635,7 @@ pub struct ParsedCodeDirectory {
     pub exec_seg_limit: u64,
     pub exec_seg_flags: u64,
     pub runtime_version: u32,
-    pub special_slot_hashes: Vec<Vec<u8>>, // index 0 = slot -1, index k-1 = slot -k
-    pub code_slot_hashes: Vec<Vec<u8>>,
+    pub hash_offset: usize,
     pub raw_bytes: Vec<u8>,
 }
 
@@ -655,13 +654,52 @@ impl ParsedCodeDirectory {
         out
     }
 
-    pub fn special_slot(&self, neg_index: u32) -> Option<&[u8]> {
-        if neg_index == 0 || neg_index > self.n_special_slots {
+    /// Returns the hash slice for special slot `-(idx + 1)` (`idx = 0` is slot `-1`).
+    pub fn special_slot_hash(&self, idx: usize) -> Option<&[u8]> {
+        if idx >= self.n_special_slots as usize {
             return None;
         }
-        self.special_slot_hashes
-            .get((neg_index - 1) as usize)
-            .map(Vec::as_slice)
+        let hs = self.hash_size as usize;
+        let pos = self.hash_offset.checked_sub((idx + 1).checked_mul(hs)?)?;
+        self.raw_bytes.get(pos..pos + hs)
+    }
+
+    /// Returns the hash slice for code page slot `idx`.
+    pub fn code_slot_hash(&self, idx: usize) -> Option<&[u8]> {
+        if idx >= self.n_code_slots as usize {
+            return None;
+        }
+        let hs = self.hash_size as usize;
+        let pos = self.hash_offset.checked_add(idx.checked_mul(hs)?)?;
+        self.raw_bytes.get(pos..pos + hs)
+    }
+
+    /// Iterates over all code page hash slices without allocating.
+    pub fn code_slot_hashes(&self) -> impl ExactSizeIterator<Item = &[u8]> + '_ {
+        (0..self.n_code_slots as usize).map(move |i| {
+            let hs = self.hash_size as usize;
+            let pos = self.hash_offset + i * hs;
+            &self.raw_bytes[pos..pos + hs]
+        })
+    }
+
+    pub fn special_slot(&self, neg_index: u32) -> Option<&[u8]> {
+        if neg_index == 0 {
+            return None;
+        }
+        self.special_slot_hash((neg_index - 1) as usize)
+    }
+}
+
+fn min_code_directory_header_len(version: u32) -> usize {
+    match version {
+        0..=0x20001 => 44,
+        0x20002..=0x20100 => 48,
+        0x20101..=0x20200 => 52,
+        0x20201..=0x20300 => 64,
+        0x20301..=0x20400 => 88,
+        0x20401..=0x20500 => 96,
+        _ => 108, // v0x20600 and future versions capped at known v0x20600 header size
     }
 }
 
@@ -707,11 +745,26 @@ pub fn parse_code_directory(blob: &[u8]) -> Result<ParsedCodeDirectory> {
         "Unsupported or mismatched CS_CodeDirectory (hashType={hash_type}, hashSize={hash_size})"
     );
 
+    let min_hdr = min_code_directory_header_len(version);
+    anyhow::ensure!(
+        data.len() >= min_hdr,
+        "CS_CodeDirectory v{version:#x} truncated ({} < {min_hdr} bytes)",
+        data.len()
+    );
+    anyhow::ensure!(
+        ident_offset >= min_hdr,
+        "CS_CodeDirectory identOffset {ident_offset} overlaps header (< {min_hdr})"
+    );
+
     let team_offset = if version >= CS_SUPPORTS_TEAMID && data.len() >= 52 {
         u32::from_be_bytes(data[48..52].try_into().unwrap()) as usize
     } else {
         0
     };
+    anyhow::ensure!(
+        team_offset == 0 || team_offset >= min_hdr,
+        "CS_CodeDirectory teamOffset {team_offset} overlaps header (< {min_hdr})"
+    );
 
     let code_limit = if version >= CS_SUPPORTS_CODELIMIT64 && data.len() >= 64 {
         let cl64 = u64::from_be_bytes(data[56..64].try_into().unwrap());
@@ -762,8 +815,8 @@ pub fn parse_code_directory(blob: &[u8]) -> Result<ParsedCodeDirectory> {
         )
     })?;
     anyhow::ensure!(
-        special_start >= 44,
-        "CS_CodeDirectory special slots start at {special_start}, overlapping 44-byte fixed header"
+        special_start >= min_hdr,
+        "CS_CodeDirectory special slots start at {special_start}, overlapping {min_hdr}-byte fixed header"
     );
     let code_end = hash_offset
         .checked_add(
@@ -777,18 +830,6 @@ pub fn parse_code_directory(blob: &[u8]) -> Result<ParsedCodeDirectory> {
         "CS_CodeDirectory code slots end {code_end} exceeds length {}",
         data.len()
     );
-
-    let mut special_slot_hashes = Vec::with_capacity(n_special_slots as usize);
-    for k in 1..=n_special_slots {
-        let pos = hash_offset - (k as usize) * hs;
-        special_slot_hashes.push(data[pos..pos + hs].to_vec());
-    }
-
-    let mut code_slot_hashes = Vec::with_capacity(n_code_slots as usize);
-    for i in 0..n_code_slots {
-        let pos = hash_offset + (i as usize) * hs;
-        code_slot_hashes.push(data[pos..pos + hs].to_vec());
-    }
 
     Ok(ParsedCodeDirectory {
         version,
@@ -805,8 +846,7 @@ pub fn parse_code_directory(blob: &[u8]) -> Result<ParsedCodeDirectory> {
         exec_seg_limit,
         exec_seg_flags,
         runtime_version,
-        special_slot_hashes,
-        code_slot_hashes,
+        hash_offset,
         raw_bytes: data.to_vec(),
     })
 }
@@ -988,7 +1028,7 @@ mod tests {
         assert_eq!(parsed.special_slot(2), Some([0x22; 32].as_slice()));
         assert_eq!(parsed.special_slot(4), Some([0x00; 32].as_slice()));
         assert_eq!(parsed.special_slot(7), Some([0x77; 32].as_slice()));
-        assert_eq!(parsed.code_slot_hashes.len(), 2);
+        assert_eq!(parsed.code_slot_hashes().len(), 2);
         assert_eq!(parsed.runtime_version, 0x000e_0000);
 
         // Synthesize a v0x20600 (108-byte macOS 15 Sequoia) CodeDirectory and verify dynamic parsing.
@@ -1012,7 +1052,7 @@ mod tests {
         let parsed6 = parse_code_directory(&cd6).unwrap();
         assert_eq!(parsed6.version, CS_SUPPORTS_LINKAGE);
         assert_eq!(parsed6.identifier, "seq.app");
-        assert_eq!(parsed6.code_slot_hashes[0], vec![0x55; 32]);
+        assert_eq!(parsed6.code_slot_hash(0), Some([0x55; 32].as_slice()));
     }
 
     #[test]

@@ -8,10 +8,10 @@ use crorust_common::{IdentityKeypair, RasterResizer, TransformConstraint};
 use plist::Value;
 use std::fs::File;
 use std::io::BufWriter;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub const MACOS_ICON_SIZES: [u32; 7] = [16, 32, 64, 128, 256, 512, 1024];
-pub const IOS_ICON_SIZES: [u32; 7] = [58, 76, 80, 120, 152, 167, 1024];
+pub const IOS_ICON_SIZES: [u32; 8] = [58, 76, 80, 120, 152, 167, 180, 1024];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DarwinPlatform {
@@ -152,7 +152,11 @@ impl AppBundleDirector {
                 .join("Resources")
                 .join("AppIcon.icns")
                 .is_file(),
-            DarwinPlatform::Ios => self.appdir.join("icon_1024x1024.png").is_file(),
+            DarwinPlatform::Ios => IOS_ICON_SIZES.iter().all(|size| {
+                self.appdir
+                    .join(format!("icon_{size}x{size}.png"))
+                    .is_file()
+            }),
         }
     }
 
@@ -412,6 +416,18 @@ impl AppBundleDirector {
                 self.entitlements = Some(other);
             }
         }
+        if let Some(gta) = self
+            .entitlements
+            .as_ref()
+            .and_then(|v| v.as_dictionary())
+            .and_then(|d| {
+                d.get("get-task-allow")
+                    .or_else(|| d.get("com.apple.security.get-task-allow"))
+            })
+            .and_then(plist::Value::as_boolean)
+        {
+            self.is_development = gta;
+        }
     }
 
     pub fn entitlements(&self) -> Option<&Value> {
@@ -657,40 +673,29 @@ fn resolve_profile_entitlements(entitlements: &mut plist::Value, bundle_id: &str
 }
 
 fn validate_relative_resource_path(relative_dest: &Path, allow_root: bool) -> Result<PathBuf> {
+    if allow_root
+        && relative_dest
+            .components()
+            .all(|c| matches!(c, std::path::Component::CurDir))
+    {
+        return Ok(PathBuf::new());
+    }
     anyhow::ensure!(
-        !relative_dest.is_absolute(),
+        !relative_dest.is_absolute()
+            && !relative_dest
+                .to_str()
+                .is_some_and(|s| s.starts_with('/') || s.starts_with('\\')),
         "Bundle resource destination must be relative, got `{}`",
         relative_dest.display()
     );
-
-    let mut clean = PathBuf::new();
-    for component in relative_dest.components() {
-        match component {
-            Component::Normal(part) => {
-                if let Some(s) = part.to_str() {
-                    anyhow::ensure!(
-                        !s.contains('\0') && !s.contains('\\'),
-                        "Invalid bundle resource path component `{s}` in `{}`",
-                        relative_dest.display()
-                    );
-                }
-                clean.push(part);
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                anyhow::bail!(
-                    "Bundle resource destination `{}` escapes bundle Resources directory",
-                    relative_dest.display()
-                );
-            }
-        }
-    }
-
-    if !allow_root && clean.as_os_str().is_empty() {
-        anyhow::bail!("Bundle resource file destination cannot be empty or `.`");
-    }
-
-    Ok(clean)
+    let normalized =
+        crorust_common::normalize_zip_entry_path(relative_dest).with_context(|| {
+            format!(
+                "Invalid relative bundle resource path: {}",
+                relative_dest.display()
+            )
+        })?;
+    Ok(PathBuf::from(normalized))
 }
 
 #[cfg(test)]

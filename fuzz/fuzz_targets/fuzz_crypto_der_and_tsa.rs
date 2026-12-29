@@ -1,5 +1,8 @@
 #![no_main]
 
+use crorust_common::crypto::cms::{
+    extract_cms_ber_encapsulated_content, verify_cms_signed_data_detailed,
+};
 use crorust_common::crypto::pki::parse_x509_certificate_summaries;
 use crorust_common::crypto::trust::{verify_x509_chain, OID_EKU_CODE_SIGNING};
 use crorust_common::crypto::tsa::{parse_and_verify_timestamp_response, verify_tsa_token};
@@ -20,7 +23,11 @@ fuzz_target!(|data: &[u8]| {
     let check_time = Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
     let clock_skew = Duration::from_secs(300);
 
-    // 2. RFC 3161 TimeStampResp and TimeStampToken (CMS + TSTInfo + ESSCertID + EKU)
+    // 2. CMS SignedData & BER encapsulated-content extraction
+    let _ = verify_cms_signed_data_detailed(data, Some(b"detached"), false);
+    let _ = extract_cms_ber_encapsulated_content(data);
+
+    // 3. RFC 3161 TimeStampResp and TimeStampToken (CMS + TSTInfo + ESSCertID + EKU)
     let _ = parse_and_verify_timestamp_response(data, &[0u8; 32], 0u64);
     let _ = verify_tsa_token(
         data,

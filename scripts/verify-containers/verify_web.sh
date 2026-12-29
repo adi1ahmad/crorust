@@ -87,6 +87,34 @@ while IFS= read -r -d '' asset_file; do
   curl -sSfI "http://127.0.0.1:${PORT}/${rel_path}" >/dev/null
 done < <(find "$DIST_DIR" -maxdepth 2 \( -name '*.wasm' -o -name '*.js' \) -print0)
 
+# If sitemap.xml is present (e.g. showcase crorust.ruxt), verify every sitemap URL and static SEO HTML
+if [[ -f "${DIST_DIR}/sitemap.xml" ]]; then
+  while IFS= read -r loc_path; do
+    [[ -n "$loc_path" ]] || continue
+    curl -sSfI "http://127.0.0.1:${PORT}${loc_path}" >/dev/null || {
+      echo "FAIL: sitemap URL ${loc_path} did not return HTTP 200" >&2
+      exit 1
+    }
+  done < <(python3 - "${DIST_DIR}/sitemap.xml" <<'PY'
+import sys, xml.etree.ElementTree as ET
+tree = ET.parse(sys.argv[1])
+for elem in tree.iter():
+    if elem.tag.endswith("loc") and elem.text:
+        url = elem.text.strip()
+        if url.startswith("https://crorust.com"):
+            path = url[len("https://crorust.com"):] or "/"
+            if path.endswith("/"):
+                path += "index.html"
+            print(path)
+PY
+  )
+
+  while IFS= read -r -d '' html_file; do
+    grep -q '<link rel="canonical"' "$html_file" || { echo "FAIL: missing canonical link in $html_file" >&2; exit 1; }
+    grep -q 'application/ld+json' "$html_file" || { echo "FAIL: missing JSON-LD in $html_file" >&2; exit 1; }
+  done < <(find "$DIST_DIR" -name '*.html' -print0)
+fi
+
 CHROME="$(command -v google-chrome || command -v chromium-browser || command -v chromium || true)"
 if [[ -z "$CHROME" ]]; then
   echo "FAIL: headless Chromium/Chrome binary not found in PATH" >&2

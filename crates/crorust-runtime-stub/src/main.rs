@@ -621,6 +621,22 @@ fn materialize_and_validate_symlinks(
     canonical_out: &Path,
     pending_symlinks: &[(PathBuf, PathBuf)],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut virtual_links = std::collections::HashMap::with_capacity(pending_symlinks.len());
+    for (link_path, target) in pending_symlinks {
+        let key = crorust_path_policy::normalize_for_containment(link_path).into_owned();
+        virtual_links.insert(key, target.clone());
+    }
+
+    // Pre-validate every symlink against the full virtual link graph before mutating the filesystem.
+    for (link_path, target) in pending_symlinks {
+        validate_contained_symlink_with_virtual_links(
+            canonical_out,
+            link_path,
+            target,
+            &virtual_links,
+        )?;
+    }
+
     let mut rollback = SymlinkRollbackGuard {
         created: Vec::with_capacity(pending_symlinks.len()),
         armed: true,
@@ -638,7 +654,11 @@ fn materialize_and_validate_symlinks(
                     )
                     .into());
                 }
-                let _ = fs::remove_file(link_path);
+                match fs::remove_file(link_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
             std::os::unix::fs::symlink(target, link_path)?;
             rollback.created.push(link_path.as_path());
@@ -660,6 +680,21 @@ fn validate_contained_symlink(
     link_path: &Path,
     raw_target: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let empty_links = std::collections::HashMap::new();
+    validate_contained_symlink_with_virtual_links(
+        canonical_root,
+        link_path,
+        raw_target,
+        &empty_links,
+    )
+}
+
+fn validate_contained_symlink_with_virtual_links(
+    canonical_root: &Path,
+    link_path: &Path,
+    raw_target: &Path,
+    virtual_links: &std::collections::HashMap<PathBuf, PathBuf>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let root =
         crorust_path_policy::ContainedRoot::from_canonical_path(canonical_root.to_path_buf());
     if raw_target.is_absolute() {
@@ -671,23 +706,8 @@ fn validate_contained_symlink(
         .into());
     }
 
-    let parent = link_path.parent().unwrap_or(canonical_root);
-    let start_dir = if parent.exists() {
-        fs::canonicalize(parent)?
-    } else {
-        parent.to_path_buf()
-    };
-    if !root.contains(&start_dir) {
-        return Err(format!(
-            "Security violation: symlink parent escapes mount root: `{}`",
-            start_dir.display()
-        )
-        .into());
-    }
-
-    let mut hops = 0usize;
-    root.resolve_contained_path(&start_dir, raw_target, &mut hops)
-        .map_err(|err| match err {
+    let map_policy_err = |err: crorust_path_policy::PathPolicyError| -> Box<dyn std::error::Error> {
+        match err {
             crorust_path_policy::PathPolicyError::EscapesRoot { .. } => format!(
                 "Security violation: escaping symlink in SquashFS: `{}` -> `{}`",
                 link_path.display(),
@@ -713,15 +733,48 @@ fn validate_contained_symlink(
                 .into()
             }
             crorust_path_policy::PathPolicyError::SymlinkLoop { path, max_hops } => format!(
-                "Security violation: symlink loop (> {max_hops} hops) detected in SquashFS at `{}`",
-                path.display()
+                "Security violation: symlink loop detected at `{}` after {} hops",
+                path.display(),
+                max_hops
             )
             .into(),
             crorust_path_policy::PathPolicyError::Io { source, .. } => {
                 Box::new(source) as Box<dyn std::error::Error>
             }
             other => format!("Security violation: {other}").into(),
-        })
+        }
+    };
+
+    let parent = link_path.parent().unwrap_or(canonical_root);
+    let start_dir = if let Ok(rel_parent) = parent.strip_prefix(canonical_root) {
+        if rel_parent.as_os_str().is_empty() {
+            canonical_root.to_path_buf()
+        } else {
+            let mut parent_hops = 0usize;
+            root.resolve_contained_path_with_virtual_links(
+                canonical_root,
+                rel_parent,
+                &mut parent_hops,
+                virtual_links,
+            )
+            .map_err(map_policy_err)?
+        }
+    } else if parent.exists() {
+        fs::canonicalize(parent)?
+    } else {
+        parent.to_path_buf()
+    };
+    if !root.contains(&start_dir) {
+        return Err(format!(
+            "Security violation: symlink parent escapes mount root: `{}`",
+            start_dir.display()
+        )
+        .into());
+    }
+
+    let mut hops = 0usize;
+    root.resolve_contained_path_with_virtual_links(&start_dir, raw_target, &mut hops, virtual_links)
+        .map_err(map_policy_err)
 }
 
 #[cfg(test)]
@@ -1110,5 +1163,31 @@ mod tests {
                 "unexpected error for `{bad_target:?}`: {err}"
             );
         }
+    }
+
+    #[test]
+    fn test_runtime_stub_prevalidates_chained_escape_before_unlink() {
+        let dir = create_exclusive_mount_dir().expect("temp dir");
+        let _guard = TempMountGuard(dir.clone());
+        let root = fs::canonicalize(&dir).expect("canonical root");
+
+        let sentinel = root.join("sentinel.txt");
+        fs::write(&sentinel, b"must-not-be-unlinked").expect("write sentinel");
+
+        // Reverse-order chained escape: `sentinel.txt` -> `hop/../../outside`, `hop` -> `sub`
+        let pending = vec![
+            (sentinel.clone(), PathBuf::from("hop/../../outside")),
+            (root.join("hop"), PathBuf::from("sub")),
+        ];
+        let err = materialize_and_validate_symlinks(&root, &pending)
+            .expect_err("chained escaping symlink must fail");
+        assert!(
+            err.to_string().contains("Security violation"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            sentinel.exists(),
+            "pre-existing sentinel file must not be deleted when pre-validation fails"
+        );
     }
 }

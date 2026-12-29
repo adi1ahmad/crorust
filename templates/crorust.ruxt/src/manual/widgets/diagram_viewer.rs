@@ -1,8 +1,19 @@
+use crate::diagrams::{
+    CatalogDiagramId, DiagramAction, DiagramCanvasState, InteractiveDiagramCanvas,
+    get_catalog_diagram, parse_mermaid_to_spec,
+};
 use egui::load::{SizeHint, TexturePoll};
 use egui::{
     Color32, CornerRadius, CursorIcon, Frame, ImageSource, Rect, RichText, Sense, Stroke,
     TextureOptions, Ui, Vec2, vec2,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DiagramRenderBackend {
+    #[default]
+    InteractiveNative,
+    SvgTexture,
+}
 
 #[derive(Debug, Clone)]
 pub struct DiagramViewerState {
@@ -77,15 +88,128 @@ impl<'a> InteractiveDiagramViewer<'a> {
     }
 
     pub fn show(&self, ui: &mut Ui, state: &mut DiagramViewerState) -> Option<&'static str> {
+        let backend_id = ui.make_persistent_id(("manual_diagram_backend", self.id_source));
+        let mut backend = ui
+            .data_mut(|d| d.get_temp::<DiagramRenderBackend>(backend_id))
+            .unwrap_or_default();
+
+        // Compact backend toggle bar above the diagram viewer
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            ui.label(
+                RichText::new("Renderer:")
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+            );
+            if ui
+                .selectable_label(
+                    backend == DiagramRenderBackend::InteractiveNative,
+                    RichText::new("⚡ Interactive Vector").small(),
+                )
+                .clicked()
+            {
+                backend = DiagramRenderBackend::InteractiveNative;
+            }
+            if ui
+                .selectable_label(
+                    backend == DiagramRenderBackend::SvgTexture,
+                    RichText::new("🖼 SVG Texture").small(),
+                )
+                .clicked()
+            {
+                backend = DiagramRenderBackend::SvgTexture;
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(backend_id, backend));
+        ui.add_space(4.0);
+
+        match backend {
+            DiagramRenderBackend::InteractiveNative => self.show_interactive_native(ui, state),
+            DiagramRenderBackend::SvgTexture => self.show_svg_texture_fallback(ui, state),
+        }
+    }
+
+    fn show_interactive_native(
+        &self,
+        ui: &mut Ui,
+        state: &mut DiagramViewerState,
+    ) -> Option<&'static str> {
+        let canvas_state_id =
+            ui.make_persistent_id(("manual_diagram_canvas_state", self.id_source));
+        let mut canvas_state = ui
+            .data_mut(|d| d.get_temp::<DiagramCanvasState>(canvas_state_id))
+            .unwrap_or_default();
+
+        // Sync caller-visible fields into canvas_state (respecting caller mutations such as tests)
+        canvas_state.zoom = state.zoom.clamp(0.5, 4.0);
+        canvas_state.is_fullscreen = state.is_fullscreen;
+        canvas_state.show_mermaid_source = state.show_source;
+        canvas_state.pan_lock_mobile = state.pan_active;
+
+        let spec = CatalogDiagramId::from_id_source(self.id_source)
+            .map(get_catalog_diagram)
+            .unwrap_or_else(|| {
+                parse_mermaid_to_spec(self.id_source, self.id_source, self.raw_mermaid)
+            });
+
+        let owned_badges: Vec<(String, &'static str)> = self
+            .badges
+            .iter()
+            .map(|(label, anchor)| ((*label).to_owned(), *anchor))
+            .collect();
+
+        let resp = InteractiveDiagramCanvas::new(&spec)
+            .with_badges(&owned_badges)
+            .show_with_state(ui, &mut canvas_state);
+
+        // Reflect interactive toolbar toggles back into DiagramViewerState without touching state.pan
+        state.zoom = canvas_state.zoom.clamp(0.5, 4.0);
+        state.is_fullscreen = canvas_state.is_fullscreen;
+        state.show_source = canvas_state.show_mermaid_source;
+        state.pan_active = canvas_state.pan_lock_mobile;
+
+        ui.data_mut(|d| d.insert_temp(canvas_state_id, canvas_state));
+
+        match resp.triggered_action {
+            Some(DiagramAction::JumpToSection(anchor)) => Some(anchor),
+            Some(DiagramAction::OpenExternal(url)) => {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                None
+            }
+            Some(DiagramAction::CopySnippet(snippet)) => {
+                ui.ctx().copy_text(snippet);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn show_svg_texture_fallback(
+        &self,
+        ui: &mut Ui,
+        state: &mut DiagramViewerState,
+    ) -> Option<&'static str> {
         let mut clicked_badge = None;
         let is_mobile = crate::is_mobile(ui.ctx());
 
         ui.vertical(|ui| {
             // 1. Interactive Control Toolbar
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("🔍 Diagram Controls:").strong().small());
+                ui.label(
+                    RichText::new(format!(
+                        "{} Diagram Controls:",
+                        crate::ui::icons::UiIcon::Search.glyph()
+                    ))
+                    .strong()
+                    .small(),
+                );
 
-                if ui.button(RichText::new("➖").small()).clicked() {
+                if ui
+                    .button(
+                        RichText::new(crate::ui::icons::UiIcon::Minus.glyph().to_string()).small(),
+                    )
+                    .clicked()
+                {
                     state.zoom = (state.zoom - 0.2).max(0.5);
                 }
                 ui.label(
@@ -93,7 +217,12 @@ impl<'a> InteractiveDiagramViewer<'a> {
                         .monospace()
                         .small(),
                 );
-                if ui.button(RichText::new("➕").small()).clicked() {
+                if ui
+                    .button(
+                        RichText::new(crate::ui::icons::UiIcon::Plus.glyph().to_string()).small(),
+                    )
+                    .clicked()
+                {
                     state.zoom = (state.zoom + 0.2).min(4.0);
                 }
                 if ui.button(RichText::new("1:1 Reset").small()).clicked() {
@@ -103,9 +232,12 @@ impl<'a> InteractiveDiagramViewer<'a> {
                 if ui
                     .button(
                         RichText::new(if state.is_fullscreen {
-                            "🗗 Exit Lightbox"
+                            format!(
+                                "{} Exit Fullscreen",
+                                crate::ui::icons::UiIcon::Contract.glyph()
+                            )
                         } else {
-                            "⛶ Expand"
+                            format!("{} Fullscreen", crate::ui::icons::UiIcon::Expand.glyph())
                         })
                         .small(),
                     )
@@ -117,9 +249,9 @@ impl<'a> InteractiveDiagramViewer<'a> {
                 // On mobile, offer an explicit toggle so the user knows whether dragging pans the diagram or scrolls the page
                 if is_mobile && !state.is_fullscreen {
                     let pan_btn_text = if state.pan_active {
-                        "✋ Pan (Active)"
+                        format!("{} Pan (Active)", crate::ui::icons::UiIcon::Hand.glyph())
                     } else {
-                        "👆 Scroll Page"
+                        format!("{} Scroll Page", crate::ui::icons::UiIcon::Scroll.glyph())
                     };
                     if ui
                         .selectable_label(state.pan_active, RichText::new(pan_btn_text).small())
@@ -149,8 +281,15 @@ impl<'a> InteractiveDiagramViewer<'a> {
 
             // 2. Viewport Canvas with ClipRect
             let canvas_width = ui.available_width().max(280.0);
-            let canvas_height =
-                (self.native_size.y * (canvas_width / self.native_size.x)).clamp(220.0, 480.0);
+            let screen_h = ui.ctx().content_rect().height().max(360.0);
+            let aspect_height = self.native_size.y * (canvas_width / self.native_size.x.max(1.0));
+            let min_svg_h = if self.native_size.x > canvas_width * 1.15 {
+                (screen_h * 0.72).clamp(320.0, 680.0)
+            } else {
+                320.0
+            };
+            let max_svg_h = (screen_h * 1.25).max(960.0);
+            let canvas_height = aspect_height.clamp(min_svg_h, max_svg_h);
 
             // On mobile touchscreens, if pan_active is false and we are not in fullscreen lightbox,
             // allocate Sense::click() so normal single-finger vertical swipes smoothly scroll the parent page!
@@ -361,10 +500,14 @@ impl<'a> InteractiveDiagramViewer<'a> {
             }
         });
 
-        // 5. Fullscreen Lightbox Modal
+        // 5. Fullscreen Modal
         if state.is_fullscreen {
             let screen_rect = ui.ctx().content_rect();
-            egui::Window::new(format!("🔍 Lightbox: {}", self.id_source))
+            egui::Window::new(format!(
+                "{} Fullscreen: {}",
+                crate::ui::icons::UiIcon::Expand.glyph(),
+                self.id_source
+            ))
                 .fixed_rect(screen_rect.shrink(24.0))
                 .collapsible(false)
                 .open(&mut state.is_fullscreen)

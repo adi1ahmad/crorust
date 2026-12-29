@@ -93,61 +93,86 @@ pub fn assemble_linux_package_with_options(
         )
     })?;
 
+    let mut options = spec.options.unwrap_or_default();
+    options.preserve_squashfs = options.preserve_squashfs || opts.preserve_squashfs;
+    if options.signing_timestamp.is_none() {
+        options.signing_timestamp = opts.signing_timestamp;
+    }
+
     let mut _temp_staging_guard: Option<crorust_common::TempPathGuard> = None;
 
-    let app = if let Some(root) = opts.appdir_root {
+    if let Some(root) = opts.appdir_root {
         std::fs::create_dir_all(root)
             .with_context(|| format!("failed to create AppDir root at {}", root.display()))?;
-        if opts.fast_path_binary_only {
-            let app = AppImageContainerBuilder::open_or_new(
-                root,
-                spec.application_name.to_string(),
-                spec.target_arch.to_string(),
-            )
-            .with_context(|| {
-                format!("failed to open or initialize AppDir in {}", root.display())
-            })?;
-            let usr_lib = app.bundle_appdir().join("usr").join("lib");
-            match std::fs::remove_dir_all(&usr_lib) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(e).with_context(|| {
+        let lock_name = format!("appdir-{}.lock", spec.application_name);
+        let appdir_only_path = crorust_common::with_file_lock(
+            root,
+            &lock_name,
+            || -> Result<Option<std::path::PathBuf>> {
+                let expected_desktop = root
+                    .join(format!("{}.AppDir", spec.application_name))
+                    .join(format!("{}.desktop", spec.application_name));
+                let app = if opts.fast_path_binary_only && expected_desktop.is_file() {
+                    let app = AppImageContainerBuilder::open_or_new(
+                        root,
+                        spec.application_name.to_string(),
+                        spec.target_arch.to_string(),
+                    )
+                    .with_context(|| {
+                        format!("failed to open or initialize AppDir in {}", root.display())
+                    })?;
+                    let usr_lib = app.bundle_appdir().join("usr").join("lib");
+                    match std::fs::remove_dir_all(&usr_lib) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!(
+                                    "Failed pruning stale shared libraries at {}",
+                                    usr_lib.display()
+                                )
+                            });
+                        }
+                    }
+                    app.install_file(spec.binary_path, Path::new(spec.application_name))?;
+                    for lib in spec.shared_libraries {
+                        let filename = lib.file_name().context("invalid library path")?;
+                        let dest = Path::new("usr").join("lib").join(filename);
+                        app.install_file(lib, &dest)?;
+                    }
+                    if !spec.shared_libraries.is_empty() {
+                        app.configure_apprun_wrapper()?;
+                    } else {
+                        app.configure_apprun_entrypoint()?;
+                    }
+                    app
+                } else {
+                    let mut app = AppImageContainerBuilder::new(
+                        root,
+                        spec.application_name.to_string(),
+                        spec.target_arch.to_string(),
+                    )
+                    .with_context(|| {
                         format!(
-                            "Failed pruning stale shared libraries at {}",
-                            usr_lib.display()
+                            "failed to initialize AppImage compounder in {}",
+                            root.display()
                         )
-                    });
+                    })?;
+                    populate_appdir(&app, spec, opts)?;
+                    app.commit_staged()?;
+                    app
+                };
+
+                if opts.appdir_only {
+                    return Ok(Some(app.bundle_appdir().to_path_buf()));
                 }
-            }
-            app.install_file(spec.binary_path, Path::new(spec.application_name))?;
-            for lib in spec.shared_libraries {
-                let filename = lib.file_name().context("invalid library path")?;
-                let dest = Path::new("usr").join("lib").join(filename);
-                app.install_file(lib, &dest)?;
-            }
-            if !spec.shared_libraries.is_empty() {
-                app.configure_apprun_wrapper()?;
-            } else {
-                app.configure_apprun_entrypoint()?;
-            }
-            app
-        } else {
-            let mut app = AppImageContainerBuilder::new(
-                root,
-                spec.application_name.to_string(),
-                spec.target_arch.to_string(),
-            )
-            .with_context(|| {
-                format!(
-                    "failed to initialize AppImage compounder in {}",
-                    root.display()
-                )
-            })?;
-            populate_appdir(&app, spec, opts)?;
-            let lock_name = format!("appdir-{}.lock", spec.application_name);
-            crorust_common::with_file_lock(root, &lock_name, || app.commit_staged())?;
-            app
+
+                app.build_with_options(spec.output_path, spec.signing_identity.cloned(), &options)?;
+                Ok(None)
+            },
+        )?;
+        if let Some(appdir_path) = appdir_only_path {
+            return Ok(PackageOutputDescriptor::new(appdir_path, String::new(), 0));
         }
     } else {
         let staging_dir = crorust_common::unique_temp_path(parent, ".tmp-appdir");
@@ -171,23 +196,17 @@ pub fn assemble_linux_package_with_options(
             )
         })?;
         populate_appdir(&app, spec, opts)?;
-        app
-    };
 
-    if opts.appdir_only {
-        return Ok(PackageOutputDescriptor::new(
-            app.bundle_appdir().to_path_buf(),
-            String::new(),
-            0,
-        ));
-    }
+        if opts.appdir_only {
+            return Ok(PackageOutputDescriptor::new(
+                app.bundle_appdir().to_path_buf(),
+                String::new(),
+                0,
+            ));
+        }
 
-    let mut options = spec.options.unwrap_or_default();
-    options.preserve_squashfs = options.preserve_squashfs || opts.preserve_squashfs;
-    if options.signing_timestamp.is_none() {
-        options.signing_timestamp = opts.signing_timestamp;
+        app.build_with_options(spec.output_path, spec.signing_identity.cloned(), &options)?;
     }
-    app.build_with_options(spec.output_path, spec.signing_identity.cloned(), &options)?;
 
     let (sha256_hex, file_size_bytes) = crorust_common::hash_file_streaming(spec.output_path)
         .with_context(|| {

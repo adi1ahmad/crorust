@@ -21,6 +21,7 @@ def make_fixture_repo(tmp: Path) -> Path:
     """Copy only the minimal SEO-checked files from the live repo into a temp workspace."""
     root = tmp / "repo"
     for rel in (
+        "Cargo.toml",
         "README.md",
         "crates/crorust/README.md",
         "docs/template-guide.md",
@@ -40,6 +41,18 @@ def make_fixture_repo(tmp: Path) -> Path:
 
     for src in (REPO_ROOT / "templates/crorust.ruxt/assets/templates").glob("*.html"):
         dst = root / "templates/crorust.ruxt/assets/templates" / src.name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+    for src in (REPO_ROOT / "templates/crorust.ruxt/assets/articles").glob("*.html"):
+        dst = root / "templates/crorust.ruxt/assets/articles" / src.name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+
+    for src in (REPO_ROOT / "docs/articles").glob("*.md"):
+        if src.name.endswith("-seo.md") or src.name == "community-distribution-kit.md":
+            continue
+        dst = root / "docs/articles" / src.name
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
 
@@ -124,6 +137,51 @@ class VerifySeoTests(unittest.TestCase):
             crate_readme.write_text(crate_readme.read_text(encoding="utf-8").replace("bevy", "removed"), encoding="utf-8")
             errors = verify_seo.validate_repo(root)
             self.assertTrue(any("crates/crorust/README.md" in e and "bevy" in e for e in errors), errors)
+
+    def test_robot_taxonomy_tag_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_fixture_repo(Path(tmp))
+            md = root / "docs/articles/rust-gui-frameworks-six-platforms.md"
+            md.write_text(
+                md.read_text(encoding="utf-8")
+                + "\n\n[2.1 · PIXEL PATH] and [IMMEDIATE-MODE GPU]\n"
+                + "Valid link: [egui](https://crorust.com/templates/minimal.html)\n"
+                + "```rust\n#[derive(Debug)]\nstruct Foo([u8; 4]);\n```\n",
+                encoding="utf-8",
+            )
+            errors = verify_seo.validate_repo(root)
+            self.assertTrue(any("[2.1 · PIXEL PATH]" in e for e in errors), errors)
+            self.assertTrue(any("[IMMEDIATE-MODE GPU]" in e for e in errors), errors)
+            self.assertFalse(any("derive(Debug)" in e for e in errors), errors)
+
+    def test_article_title_drift_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_fixture_repo(Path(tmp))
+            md = root / "docs/articles/ship-existing-rust-app-six-platforms.md"
+            lines = md.read_text(encoding="utf-8").splitlines()
+            lines[0] = "# Completely Different Drifted Title"
+            md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            errors = verify_seo.validate_repo(root)
+            self.assertTrue(any("title drift" in e and "ship-existing-rust-app-six-platforms" in e for e in errors), errors)
+
+    def test_article_canonical_missing_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_fixture_repo(Path(tmp))
+            html = root / "templates/crorust.ruxt/assets/articles/bevy-and-egui-cross-platform-rust.html"
+            text = html.read_text(encoding="utf-8")
+            text = text.replace('<link rel="canonical" href="https://crorust.com/articles/bevy-and-egui-cross-platform-rust.html" />', "")
+            html.write_text(text, encoding="utf-8")
+            errors = verify_seo.validate_repo(root)
+            self.assertTrue(any("missing canonical tag" in e and "bevy-and-egui-cross-platform-rust.html" in e for e in errors), errors)
+
+    def test_expanded_hype_phrases_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_fixture_repo(Path(tmp))
+            md = root / "docs/articles/bevy-and-egui-cross-platform-rust.md"
+            md.write_text(md.read_text(encoding="utf-8") + "\n\nLearn this without fluff in 30 seconds.\n", encoding="utf-8")
+            errors = verify_seo.validate_repo(root)
+            self.assertTrue(any("without fluff" in e for e in errors), errors)
+            self.assertTrue(any("in 30 seconds" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

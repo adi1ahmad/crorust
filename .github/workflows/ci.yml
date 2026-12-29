@@ -235,24 +235,28 @@ jobs:
       - name: Verify CI helper script unit tests
         if: needs.changes.outputs.code == 'true'
         shell: bash
-        run: python3 -m unittest discover -s scripts/tests -v
+        run: |
+          python3 -m unittest discover -s scripts/tests -v
+          python3 scripts/verify-seo.py
 
       - name: Verify workspace invariants
         if: needs.changes.outputs.code == 'true'
         shell: bash
         run: python3 scripts/verify-workspace-invariants.py
 
-      - name: Verify RUST_NIGHTLY parity with templates/crorust.ruxt/rust-toolchain.toml
+      - name: Verify RUST_NIGHTLY parity with templates/{crorust.ruxt,gpui}/rust-toolchain.toml
         if: needs.changes.outputs.code == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          PINNED="$(grep -E '^channel\s*=' templates/crorust.ruxt/rust-toolchain.toml | sed -E 's/.*"([^"]+)".*/\1/')"
-          if [[ "$PINNED" != "${RUST_NIGHTLY}" ]]; then
-            echo "FAIL: ci.yml RUST_NIGHTLY (${RUST_NIGHTLY}) != templates/crorust.ruxt/rust-toolchain.toml (${PINNED})" >&2
-            exit 1
-          fi
-          echo "OK: RUST_NIGHTLY parity verified (${PINNED})"
+          for tc in templates/crorust.ruxt/rust-toolchain.toml templates/gpui/rust-toolchain.toml; do
+            PINNED="$(grep -E '^channel\s*=' "$tc" | sed -E 's/.*"([^"]+)".*/\1/')"
+            if [[ "$PINNED" != "${RUST_NIGHTLY}" ]]; then
+              echo "FAIL: ci.yml RUST_NIGHTLY (${RUST_NIGHTLY}) != $tc (${PINNED})" >&2
+              exit 1
+            fi
+          done
+          echo "OK: RUST_NIGHTLY parity verified (${RUST_NIGHTLY})"
 
       - name: Verify committed AppImage runtime stubs
         if: needs.changes.outputs.code == 'true'

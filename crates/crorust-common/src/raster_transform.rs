@@ -270,15 +270,6 @@ impl RasterResizer {
         })
     }
 
-    #[deprecated(note = "use canonical RasterResizer::generate_resampled_variant")]
-    pub fn write_variant<W: Write + Seek>(
-        &self,
-        writer: &mut W,
-        spec: TransformConstraint,
-    ) -> Result<()> {
-        self.generate_resampled_variant(writer, spec)
-    }
-
     pub fn render_to_buffer(&self, spec: TransformConstraint) -> Result<Vec<u8>> {
         let mut output = Vec::new();
         let mut cursor = Cursor::new(&mut output);

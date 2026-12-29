@@ -545,8 +545,7 @@ impl PlatformTargetArguments {
         if let Some(target_store) = store {
             return match target_store {
                 AppStore::Apple => match platform {
-                    TargetPlatform::Ios => Ok(vec![TargetArch::Arm64]),
-                    TargetPlatform::Macos => Ok(vec![TargetArch::X64, TargetArch::Arm64]),
+                    TargetPlatform::Ios | TargetPlatform::Macos => Ok(vec![TargetArch::Arm64]),
                     _ => Ok(vec![TargetArch::Arm64]),
                 },
                 AppStore::Microsoft => Ok(vec![TargetArch::X64]),
@@ -910,6 +909,7 @@ mod tests {
         let macos_multiach_store_args = PlatformTargetArguments {
             platform: Some(TargetPlatform::Macos),
             store: Some(AppStore::Apple),
+            arch: vec![TargetArch::X64, TargetArch::Arm64],
             ..Default::default()
         };
         let macos_multiach_err = macos_multiach_store_args
@@ -1113,5 +1113,18 @@ mod tests {
             .build_target_with_mode_and_cache(&cfg, BuildMode::Build, None, true)
             .expect_err("SquashfsCompression::Xz must be rejected pre-build");
         assert!(err.to_string().contains("XZ compression"));
+    }
+
+    #[test]
+    fn test_arch05_apple_macos_store_defaults_to_arm64() {
+        let args = PlatformTargetArguments {
+            platform: Some(TargetPlatform::Macos),
+            store: Some(AppStore::Apple),
+            ..Default::default()
+        };
+        let arches = args
+            .resolve_target_architectures(TargetPlatform::Macos, Some(AppStore::Apple), None)
+            .expect("resolve target architectures");
+        assert_eq!(arches, vec![TargetArch::Arm64]);
     }
 }

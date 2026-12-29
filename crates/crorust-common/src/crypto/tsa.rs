@@ -86,13 +86,7 @@ pub(crate) fn encode_u64_integer_der(val: u64) -> Vec<u8> {
 fn decode_u64_integer_der(tlv: &[u8]) -> Result<u64> {
     anyhow::ensure!(tlv.first() == Some(&0x02), "Expected ASN.1 INTEGER");
     let body = strip_der_tlv_header(tlv)?;
-    anyhow::ensure!(!body.is_empty(), "Empty ASN.1 INTEGER");
-    anyhow::ensure!(body[0] & 0x80 == 0, "Expected non-negative ASN.1 INTEGER");
-    let trimmed = if body.len() > 1 && body[0] == 0x00 {
-        &body[1..]
-    } else {
-        body
-    };
+    let trimmed = super::trust::strip_minimal_der_non_negative_int(body, "TSA ASN.1 INTEGER")?;
     anyhow::ensure!(trimmed.len() <= 8, "ASN.1 INTEGER overflows u64");
     let mut val = 0u64;
     for &b in trimmed {
@@ -166,7 +160,11 @@ pub fn parse_and_verify_timestamp_response(
         !rest.is_empty(),
         "TimeStampResp granted status={status} but omitted timeStampToken"
     );
-    let (tst_content_info_tlv, _) = split_next_der_tlv(rest)?;
+    let (tst_content_info_tlv, resp_trailing) = split_next_der_tlv(rest)?;
+    anyhow::ensure!(
+        resp_trailing.is_empty(),
+        "Trailing bytes after TimeStampResp.timeStampToken"
+    );
     anyhow::ensure!(
         tst_content_info_tlv.first() == Some(&0x30),
         "TimeStampToken must be a ContentInfo SEQUENCE"
@@ -223,8 +221,7 @@ fn extract_tst_info_from_token(content_info_der: &[u8]) -> Result<Vec<u8>> {
     let inner = strip_der_tlv_header(econtent_0_tlv)?;
     match inner.first().copied() {
         Some(0x04) => Ok(strip_der_tlv_header(inner)?.to_vec()),
-        Some(0x30) => Ok(inner.to_vec()),
-        Some(tag) => bail!("Unexpected TimeStampToken eContent inner tag: 0x{tag:02x}"),
+        Some(tag) => bail!("TimeStampToken eContent must be OCTET STRING (0x04), got 0x{tag:02x}"),
         None => bail!("TimeStampToken eContent is empty"),
     }
 }
@@ -280,6 +277,10 @@ fn verify_tst_info_inner(
         .join(".");
 
     let (imprint_tlv, rest) = split_next_der_tlv(rest)?;
+    anyhow::ensure!(
+        imprint_tlv.first() == Some(&0x30),
+        "TSTInfo.messageImprint must be a DER SEQUENCE"
+    );
 
     // Verify messageImprint.hashAlgorithm OID and messageImprint.hashedMessage
     let imprint_body = strip_der_tlv_header(imprint_tlv)?;
@@ -293,7 +294,11 @@ fn verify_tst_info_inner(
     let hash_oid = rasn::der::decode::<rasn::types::ObjectIdentifier>(hash_oid_tlv)
         .map_err(|err| anyhow::anyhow!("Failed decoding TSTInfo hashAlgorithm OID: {err}"))?;
 
-    let (hashed_msg_tlv, _) = split_next_der_tlv(imprint_rest)?;
+    let (hashed_msg_tlv, imprint_trailing) = split_next_der_tlv(imprint_rest)?;
+    anyhow::ensure!(
+        imprint_trailing.is_empty(),
+        "Trailing bytes in TSTInfo.messageImprint SEQUENCE"
+    );
     anyhow::ensure!(
         hashed_msg_tlv.first() == Some(&0x04),
         "TSTInfo.messageImprint.hashedMessage must be an OCTET STRING"
@@ -331,7 +336,11 @@ fn verify_tst_info_inner(
     }
 
     // serialNumber (INTEGER) and genTime (GeneralizedTime)
-    let (_serial, rest) = split_next_der_tlv(rest)?;
+    let (serial_tlv, rest) = split_next_der_tlv(rest)?;
+    anyhow::ensure!(
+        serial_tlv.first() == Some(&0x02),
+        "TSTInfo.serialNumber must be an INTEGER"
+    );
     let (gen_time_tlv, mut rest) = split_next_der_tlv(rest)?;
     anyhow::ensure!(
         gen_time_tlv.first() == Some(&0x18),
@@ -375,7 +384,11 @@ fn verify_tst_info_inner(
                     {
                         if second_tlv.first() == Some(&0x01) {
                             let bool_val = strip_der_tlv_header(second_tlv)?;
-                            if bool_val == [0xFF] {
+                            anyhow::ensure!(
+                                bool_val == [0x00] || bool_val == [0xFF],
+                                "TSTInfo Extension critical BOOLEAN must be minimal DER (0x00 or 0xFF)"
+                            );
+                            if bool_val != [0x00] {
                                 bail!(
                                     "Unsupported critical TSTInfo extension (OID TLV {:02x?})",
                                     oid_tlv
@@ -502,7 +515,7 @@ pub fn verify_tsa_token(
         }
         TrustPolicy::PinnedFingerprints(fps) => {
             let leaf_fp = hex::encode(Sha256::digest(&verified_cms.cert_der));
-            fps.iter().any(|fp| fp.eq_ignore_ascii_case(&leaf_fp))
+            super::trust::matches_pinned_sha256_fingerprint(fps, &leaf_fp)
         }
         TrustPolicy::IntegrityOnly | TrustPolicy::PinnedOpenPgpKeys { .. } => false,
     };
@@ -517,6 +530,10 @@ pub fn verify_tsa_token(
 
 fn verify_ess_signing_cert_binding(signed_attrs_der: &[u8], cert_der: &[u8]) -> Result<()> {
     let v2_vals = extract_signed_attr_values(signed_attrs_der, OID_ESS_SIGNING_CERT_V2)?;
+    anyhow::ensure!(
+        v2_vals.len() <= 1,
+        "TimeStampToken SigningCertificateV2 attribute SET must contain at most 1 value"
+    );
     if let Some(sc_v2_tlv) = v2_vals.first() {
         // SigningCertificateV2 ::= SEQUENCE { certs SEQUENCE OF ESSCertIDv2, ... }
         anyhow::ensure!(
@@ -524,13 +541,21 @@ fn verify_ess_signing_cert_binding(signed_attrs_der: &[u8], cert_der: &[u8]) -> 
             "SigningCertificateV2 must be SEQUENCE"
         );
         let sc_body = strip_der_tlv_header(sc_v2_tlv)?;
-        let (certs_seq_tlv, _) = split_next_der_tlv(sc_body)?;
+        let (certs_seq_tlv, sc_trailing) = split_next_der_tlv(sc_body)?;
+        anyhow::ensure!(
+            sc_trailing.is_empty(),
+            "Trailing bytes in SigningCertificateV2 SEQUENCE"
+        );
         anyhow::ensure!(
             certs_seq_tlv.first() == Some(&0x30),
             "SigningCertificateV2.certs must be SEQUENCE"
         );
         let certs_body = strip_der_tlv_header(certs_seq_tlv)?;
-        let (ess_id_tlv, _) = split_next_der_tlv(certs_body)?;
+        let (ess_id_tlv, certs_trailing) = split_next_der_tlv(certs_body)?;
+        anyhow::ensure!(
+            certs_trailing.is_empty(),
+            "Trailing bytes in SigningCertificateV2.certs SEQUENCE"
+        );
         anyhow::ensure!(
             ess_id_tlv.first() == Some(&0x30),
             "ESSCertIDv2 must be SEQUENCE"
@@ -568,6 +593,10 @@ fn verify_ess_signing_cert_binding(signed_attrs_der: &[u8], cert_der: &[u8]) -> 
     }
 
     let v1_vals = extract_signed_attr_values(signed_attrs_der, OID_ESS_SIGNING_CERT)?;
+    anyhow::ensure!(
+        v1_vals.len() <= 1,
+        "TimeStampToken SigningCertificate attribute SET must contain at most 1 value"
+    );
     if let Some(sc_v1_tlv) = v1_vals.first() {
         // SigningCertificate ::= SEQUENCE { certs SEQUENCE OF ESSCertID, ... }
         anyhow::ensure!(
@@ -575,13 +604,21 @@ fn verify_ess_signing_cert_binding(signed_attrs_der: &[u8], cert_der: &[u8]) -> 
             "SigningCertificate must be SEQUENCE"
         );
         let sc_body = strip_der_tlv_header(sc_v1_tlv)?;
-        let (certs_seq_tlv, _) = split_next_der_tlv(sc_body)?;
+        let (certs_seq_tlv, sc_trailing) = split_next_der_tlv(sc_body)?;
+        anyhow::ensure!(
+            sc_trailing.is_empty(),
+            "Trailing bytes in SigningCertificate SEQUENCE"
+        );
         anyhow::ensure!(
             certs_seq_tlv.first() == Some(&0x30),
             "SigningCertificate.certs must be SEQUENCE"
         );
         let certs_body = strip_der_tlv_header(certs_seq_tlv)?;
-        let (ess_id_tlv, _) = split_next_der_tlv(certs_body)?;
+        let (ess_id_tlv, certs_trailing) = split_next_der_tlv(certs_body)?;
+        anyhow::ensure!(
+            certs_trailing.is_empty(),
+            "Trailing bytes in SigningCertificate.certs SEQUENCE"
+        );
         anyhow::ensure!(
             ess_id_tlv.first() == Some(&0x30),
             "ESSCertID must be SEQUENCE"

@@ -318,6 +318,26 @@ mod tests {
                 include_bytes!("../assets/manual/svg/ch07_platform_matrix.svg"),
                 egui::vec2(738.75, 1217.31),
             ),
+            (
+                "ch01_sub_thread_wakeup.svg",
+                include_bytes!("../assets/manual/svg/ch01_sub_thread_wakeup.svg"),
+                egui::vec2(308.14, 1515.60),
+            ),
+            (
+                "ch02_sub_dpi_coords.svg",
+                include_bytes!("../assets/manual/svg/ch02_sub_dpi_coords.svg"),
+                egui::vec2(974.44, 442.80),
+            ),
+            (
+                "ch05_sub_cursor_progression.svg",
+                include_bytes!("../assets/manual/svg/ch05_sub_cursor_progression.svg"),
+                egui::vec2(361.86, 1146.80),
+            ),
+            (
+                "ch06_sub_tessellation_aa.svg",
+                include_bytes!("../assets/manual/svg/ch06_sub_tessellation_aa.svg"),
+                egui::vec2(813.20, 462.60),
+            ),
         ];
 
         for (name, bytes, calibrated_size) in diagrams {

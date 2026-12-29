@@ -1,3 +1,8 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/crorust.png",
+    html_favicon_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/templates/crorust.ruxt/assets/icon_192.png"
+)]
+
 //! # crorust-android: Pure-Rust Android Packaging & Signing Engine
 //!
 //! Part of [crorust](https://crorust.com) · [crates.io](https://crates.io/crates/crorust-android) · [GitHub](https://github.com/adi1ahmad/crorust)
@@ -65,15 +70,16 @@ pub use manifest::{
 pub use package::{
     assemble_android_package, assemble_android_package_full, build_axml_tree,
     compute_apk_digest_parallel, compute_apk_digests_parallel, find_entry_point,
-    inspect_signing_block_envelope, repackage_android_libraries, sign_apk_file,
-    sign_apk_with_options, verify_apk_authenticity, verify_apk_authenticity_reader,
-    verify_apk_boundary_alignments, verify_apk_signature, verify_apk_signature_reader,
-    verify_jar_authenticity, verify_jar_authenticity_reader, AndroidFullPackageSpec,
-    AndroidOutputFormat, AndroidPackageContainer, AndroidPackageSpec, AndroidPayloadSource,
-    AndroidRepackageSpec, AndroidResourceInput, AndroidSigningScheme, ApkContentDigests,
-    ApkSigningOptions, AppEntryPoint, AxmlAttribute, AxmlElement, NativeLibraryArtifact,
-    PackageOutputDescriptor, SigningCertificateLineage, SigningCertificateNode,
-    ANDROID_ARSC_ALIGNMENT, ANDROID_DEX_ALIGNMENT, ANDROID_SO_ALIGNMENT,
+    inspect_signing_block_envelope, read_signed_data_payload, read_v2_signature_block,
+    read_v3_signature_block, repackage_android_libraries, sign_apk_file, sign_apk_with_options,
+    verify_apk_authenticity, verify_apk_authenticity_reader, verify_apk_boundary_alignments,
+    verify_apk_signature, verify_apk_signature_reader, verify_jar_authenticity,
+    verify_jar_authenticity_reader, AndroidFullPackageSpec, AndroidOutputFormat,
+    AndroidPackageContainer, AndroidPackageSpec, AndroidPayloadSource, AndroidRepackageSpec,
+    AndroidResourceInput, AndroidSigningScheme, ApkContentDigests, ApkSigningOptions,
+    AppEntryPoint, AxmlAttribute, AxmlElement, NativeLibraryArtifact, PackageOutputDescriptor,
+    SigningCertificateLineage, SigningCertificateNode, ANDROID_ARSC_ALIGNMENT,
+    ANDROID_DEX_ALIGNMENT, ANDROID_SO_ALIGNMENT,
 };
 pub use protocol::{
     AndroidChunk, ChunkHeader, ChunkTag, ResourceIdentifier, ResourceValueType, StringPoolBuilder,

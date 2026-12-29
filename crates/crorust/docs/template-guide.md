@@ -16,6 +16,8 @@
 - **HTML/CSS-style reactive UI?** Pick `dioxus` (`Dioxus 0.7.10`, needs GTK/WebKitGTK on Linux desktop).
 - **Want the full demo app behind `crorust.com`?** Pick `showcase` (`crorust.ruxt`, pins nightly, `MIT OR Apache-2.0`).
 
+> **Need a deeper architectural comparison?** Read the [6-Framework Rust UI & Graphics Comparison Guide](https://crorust.com/articles/rust-gui-frameworks-six-platforms.html) covering rendering pipelines, component contexts, layout, reactivity, async network updates, and cross-platform inputs across `egui`, `Bevy`, `Dioxus`, `Slint`, `Iced`, and `GPUI`.
+
 ### Side-by-Side Comparison
 
 | Template | Framework & Version | Renderer / Backend | Toolchain | Edition | Notes |

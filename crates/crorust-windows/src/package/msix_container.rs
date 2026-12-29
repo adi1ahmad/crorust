@@ -225,19 +225,33 @@ impl WindowsPackageContainer {
         for ((relative_dest, group_name, scale_percent), (_, png_bytes)) in
             jobs.into_iter().zip(rendered)
         {
-            self.add_data(&relative_dest, &png_bytes, ArchiveEntryOptions::Compressed)?;
+            let rel_str = relative_dest.to_string_lossy();
+            if !self
+                .zip
+                .as_ref()
+                .is_some_and(|z| z.contains_entry(&rel_str))
+            {
+                self.add_data(&relative_dest, &png_bytes, ArchiveEntryOptions::Compressed)?;
+            }
             // Without `resources.pri`, Windows `AppXDeployment-Server` resolves logo paths
             // in `AppxManifest.xml` literally (e.g. `Assets\StoreLogo.png`), so also emit
             // the 100% scale bitmap at the unqualified filename.
             if scale_percent == 100 {
                 let unqualified_dest = Path::new("Assets").join(format!("{group_name}.png"));
-                self.add_data(
-                    &unqualified_dest,
-                    &png_bytes,
-                    ArchiveEntryOptions::Compressed,
-                )?;
+                let unqualified_str = unqualified_dest.to_string_lossy();
+                if !self
+                    .zip
+                    .as_ref()
+                    .is_some_and(|z| z.contains_entry(&unqualified_str))
+                {
+                    self.add_data(
+                        &unqualified_dest,
+                        &png_bytes,
+                        ArchiveEntryOptions::Compressed,
+                    )?;
+                }
             }
-            let win_rel_path = relative_dest.to_string_lossy().replace('/', "\\");
+            let win_rel_path = rel_str.replace('/', "\\");
             groups
                 .entry(group_name)
                 .or_default()
@@ -301,10 +315,20 @@ impl WindowsPackageContainer {
         self.content_types.register_path(norm_path);
         let mut src = File::open(source)
             .with_context(|| format!("Failed opening MSIX payload file `{}`", source.display()))?;
+        let known_len = src
+            .metadata()
+            .with_context(|| format!("Failed reading metadata for `{}`", source.display()))?
+            .len();
         let zip = self.zip.as_mut().context("MSIX archive sink is closed")?;
         let compress = self.compress && opts == ArchiveEntryOptions::Compressed;
-        let (uncompressed_size, lfh_size, blocks) =
-            zip.write_streamed_entry(&zip_name, &mut src, compress, self.digest_algorithm, true)?;
+        let (uncompressed_size, lfh_size, blocks) = zip.write_streamed_entry_with_len(
+            &zip_name,
+            &mut src,
+            Some(known_len),
+            compress,
+            self.digest_algorithm,
+            true,
+        )?;
         if compress && uncompressed_size > 0 {
             self.block_map
                 .add_compressed_entry(norm_path, uncompressed_size, lfh_size, blocks);
@@ -420,7 +444,7 @@ impl WindowsPackageContainer {
         }) {
             needed_logos.push(("Assets/StoreLogo.png", 50, 50));
         }
-        if let Some(app) = self.manifest.applications.application.first() {
+        for app in &self.manifest.applications.application {
             if let Some(ve) = &app.visual_elements {
                 if ve.square_150x150_logo.as_deref().is_some_and(|p| {
                     p.replace('/', "\\")
@@ -728,7 +752,20 @@ impl WindowsPackageContainer {
                         let mut cursor = std::io::Cursor::new(&ci_bytes);
                         new_zip.write_streamed_entry(&norm, &mut cursor, compress, alg, false)?
                     } else {
-                        new_zip.write_streamed_entry(&norm, &mut src, compress, alg, true)?
+                        let known_len = src
+                            .metadata()
+                            .with_context(|| {
+                                format!("Failed reading metadata for `{}`", src_path.display())
+                            })?
+                            .len();
+                        new_zip.write_streamed_entry_with_len(
+                            &norm,
+                            &mut src,
+                            Some(known_len),
+                            compress,
+                            alg,
+                            true,
+                        )?
                     };
                 if is_code_integrity {
                     continue;

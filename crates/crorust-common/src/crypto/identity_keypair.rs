@@ -179,6 +179,7 @@ impl IdentityKeypair {
     }
 
     /// Test-only ECDSA P-256 self-signed identity fixture for cross-crate tests.
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[doc(hidden)]
     pub fn test_ecdsa_p256_identity() -> Self {
         Self::new(TEST_ECDSA_P256_PEM)
@@ -186,6 +187,7 @@ impl IdentityKeypair {
     }
 
     /// Test-only ECDSA P-384 self-signed identity fixture for cross-crate tests.
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[doc(hidden)]
     pub fn test_ecdsa_p384_identity() -> Self {
         Self::new(TEST_ECDSA_P384_PEM)
@@ -193,9 +195,9 @@ impl IdentityKeypair {
     }
 
     pub fn load_from_pem_file(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path).with_context(|| {
+        let content = Zeroizing::new(std::fs::read_to_string(path).with_context(|| {
             format!("failed to read identity keypair PEM at {}", path.display())
-        })?;
+        })?);
         Self::new(&content)
     }
 
@@ -660,7 +662,7 @@ fn wrap_sec1_ec_in_pkcs8_der(
         .context("Unable to determine EC curve OID for SEC1 EC private key")?;
 
     // Build inner RFC 5915 ECPrivateKey WITHOUT `[0] parameters`, ensuring `[1] publicKey` is present.
-    let mut inner_sec1_body = Vec::new();
+    let mut inner_sec1_body = Zeroizing::new(Vec::new());
     inner_sec1_body.extend_from_slice(version_tlv);
     inner_sec1_body.extend_from_slice(priv_key_tlv);
     if let Some(pk) = pub_key_tlv {
@@ -674,12 +676,14 @@ fn wrap_sec1_ec_in_pkcs8_der(
         let tagged_pub = encode_der_tlv(0xA1, &bit_string_tlv);
         inner_sec1_body.extend_from_slice(&tagged_pub);
     }
-    let clean_sec1 = encode_der_tlv(0x30, &inner_sec1_body);
+    let clean_sec1 = Zeroizing::new(encode_der_tlv(0x30, &inner_sec1_body));
 
     let alg_id = encode_ec_pkcs8_alg_id(curve_oid)?;
     let version_0 = [0x02u8, 0x01, 0x00];
-    let key_octet = encode_der_tlv(0x04, &clean_sec1);
-    let mut pkcs8_body = Vec::with_capacity(version_0.len() + alg_id.len() + key_octet.len());
+    let key_octet = Zeroizing::new(encode_der_tlv(0x04, &clean_sec1));
+    let mut pkcs8_body = Zeroizing::new(Vec::with_capacity(
+        version_0.len() + alg_id.len() + key_octet.len(),
+    ));
     pkcs8_body.extend_from_slice(&version_0);
     pkcs8_body.extend_from_slice(&alg_id);
     pkcs8_body.extend_from_slice(&key_octet);
@@ -834,8 +838,10 @@ fn wrap_pkcs1_rsa_in_pkcs8_der(pkcs1_der: &[u8]) -> Vec<u8> {
     let alg_id = [
         0x30u8, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
     ];
-    let key_octet = encode_der_tlv(0x04, pkcs1_der);
-    let mut inner = Vec::with_capacity(version.len() + alg_id.len() + key_octet.len());
+    let key_octet = Zeroizing::new(encode_der_tlv(0x04, pkcs1_der));
+    let mut inner = Zeroizing::new(Vec::with_capacity(
+        version.len() + alg_id.len() + key_octet.len(),
+    ));
     inner.extend_from_slice(&version);
     inner.extend_from_slice(&alg_id);
     inner.extend_from_slice(&key_octet);
@@ -894,6 +900,10 @@ fn escape_rfc4514_value(val: &str) -> String {
     let len = chars.len();
     let mut out = String::with_capacity(val.len());
     for (i, &c) in chars.iter().enumerate() {
+        if c == '\0' {
+            out.push_str("\\00");
+            continue;
+        }
         let is_leading_special = i == 0 && (c == ' ' || c == '#');
         let is_trailing_space = i + 1 == len && c == ' ';
         let is_always_escaped = matches!(c, ',' | '+' | '"' | '\\' | '<' | '>' | ';');
@@ -1038,6 +1048,13 @@ fn unescape_rfc4514_value(raw: &str) -> Result<String> {
             let der_bytes = hex::decode(hex_str).with_context(|| {
                 format!("Invalid RFC 4514 hex-encoded attribute value: `{raw}`")
             })?;
+            let (_, rem) = split_next_der_tlv(&der_bytes).with_context(|| {
+                format!("Invalid DER TLV in RFC 4514 hex-encoded attribute value: `{raw}`")
+            })?;
+            anyhow::ensure!(
+                rem.is_empty(),
+                "Trailing bytes after RFC 4514 #hex DER TLV in `{raw}`"
+            );
             return Ok(decode_x509_directory_string(&der_bytes));
         }
     }
@@ -1203,6 +1220,7 @@ gubxDfSt3tMzvhbKR8cI5Fo=
 -----END PRIVATE KEY-----
 "#;
 
+#[cfg(any(test, feature = "test-fixtures"))]
 const TEST_ECDSA_P256_PEM: &str = r#"-----BEGIN CERTIFICATE-----
 MIIB1zCCAX2gAwIBAgIUAQIDBAUGBwgJCgsMDQ4PEBESExQwCgYIKoZIzj0EAwIw
 QDELMAkGA1UEBhMCVVMxFTATBgNVBAoMDENyb1J1c3QgVGVzdDEaMBgGA1UEAwwR
@@ -1222,6 +1240,7 @@ ByYza8nIuPC53F39RDvBZ223M2DNDJt9zTNCHmh8My3YRkl4R4ouFfsT
 -----END PRIVATE KEY-----
 "#;
 
+#[cfg(any(test, feature = "test-fixtures"))]
 const TEST_ECDSA_P384_PEM: &str = r#"-----BEGIN CERTIFICATE-----
 MIICEzCCAZqgAwIBAgIUAQIDBAUGBwgJCgsMDQ4PEBESExQwCgYIKoZIzj0EAwIw
 QDELMAkGA1UEBhMCVVMxFTATBgNVBAoMDENyb1J1c3QgVGVzdDEaMBgGA1UEAwwR

@@ -37,6 +37,7 @@ zip.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+crorust-common = { workspace = true, features = ["test-fixtures"] }
 hex.workspace = true
 tempfile.workspace = true
 toml.workspace = true

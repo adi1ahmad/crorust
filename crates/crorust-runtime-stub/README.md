@@ -26,4 +26,6 @@ For full cross-compilation guides, sysroot management, and multi-platform orches
 
 ## License
 
-Licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0-only)](https://github.com/adi1ahmad/crorust/blob/main/LICENSE).
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
+
+Unlike the core `crorust` CLI and packaging crates (`AGPL-3.0-only`), this crate is permissively licensed so Linux `.AppImage` binaries produced by `crorust` can be distributed under any license without copyleft obligations from the embedded runtime stub.

@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/crorust.png",
+    html_favicon_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/templates/crorust.ruxt/assets/icon_192.png"
+)]
 
 //! Dependency-free path containment, normalization, and archive entry sanitization policy.
 //!
@@ -83,17 +87,17 @@ impl fmt::Display for PathPolicyError {
             }
             Self::PrefixNotAllowed { path, prefix } => write!(
                 f,
-                "Invalid ZIP entry path `{}`: filesystem prefix `{prefix}` is not allowed in archive entries",
+                "Invalid archive entry path `{}`: filesystem prefix `{prefix}` is not allowed in archive entries",
                 path.display()
             ),
             Self::ParentTraversal { path } => write!(
                 f,
-                "ZIP entry path `{}`: parent directory traversal ('..') is strictly prohibited",
+                "Archive entry path `{}`: parent directory traversal ('..') is strictly prohibited",
                 path.display()
             ),
             Self::NonUtf8Segment { path, detail } => write!(
                 f,
-                "Invalid non-UTF-8 path segment in ZIP entry `{}`: {detail}. All entry paths in APK, MSIX, and IPA packages must be valid UTF-8.",
+                "Invalid non-UTF-8 path segment in archive entry `{}`: {detail}. All entry paths in APK, MSIX, and IPA packages must be valid UTF-8.",
                 path.display()
             ),
             Self::NonRelativeLinkTarget { target } => write!(
@@ -169,6 +173,7 @@ impl ContainedRoot {
         Self { canonical }
     }
 
+    /// Returns the canonicalized root directory path.
     pub fn as_path(&self) -> &Path {
         &self.canonical
     }
@@ -862,3 +867,7 @@ mod tests {
         assert!(normalize_zip_entry_path(mixed_backslash).is_err());
     }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}

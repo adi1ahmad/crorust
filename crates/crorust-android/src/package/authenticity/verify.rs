@@ -335,38 +335,7 @@ fn verify_apk_signature_detailed_reader<R: Read + Seek>(
         }
     }
     if let (Some(ref v30), Some(ref v31)) = (&v30_res, &v31_res) {
-        for v31_signer in &v31.signers {
-            if let Some(ref lin) = v31_signer.lineage {
-                let root = lin.root_cert_der();
-                anyhow::ensure!(
-                    v30.signers
-                        .iter()
-                        .any(|s| root == Some(s.leaf_cert_der.as_slice())),
-                    "APK v3.0 signer certificate does not match root ancestor of v3.1 Proof-of-Rotation lineage"
-                );
-            } else {
-                anyhow::ensure!(
-                    v30.signers
-                        .iter()
-                        .any(|s| s.leaf_cert_der == v31_signer.leaf_cert_der),
-                    "APK v3.0 signer certificate does not match APK v3.1 signer certificate"
-                );
-            }
-        }
-        for v30_signer in &v30.signers {
-            let accounted = v31.signers.iter().any(|v31_s| {
-                v31_s.leaf_cert_der == v30_signer.leaf_cert_der
-                    || v31_s.lineage.as_ref().is_some_and(|lin| {
-                        lin.nodes
-                            .iter()
-                            .any(|node| node.cert_der == v30_signer.leaf_cert_der)
-                    })
-            });
-            anyhow::ensure!(
-                accounted,
-                "APK contains an extra v3.0 signer certificate not accounted for in APK v3.1 continuity"
-            );
-        }
+        verify_v30_v31_continuity(v30, v31)?;
     }
 
     // 4. Reject duplicate ZIP Central Directory entries unconditionally on every APK,
@@ -796,6 +765,57 @@ fn verify_v3_block(
     }
 
     Ok(VerifiedSchemeResult { certs, signers })
+}
+
+fn verify_v30_v31_continuity(v30: &VerifiedSchemeResult, v31: &VerifiedSchemeResult) -> Result<()> {
+    for v31_signer in &v31.signers {
+        if let Some(ref v31_lin) = v31_signer.lineage {
+            let Some(matched_v30) = v30.signers.iter().find(|s30| {
+                v31_lin
+                    .nodes
+                    .iter()
+                    .any(|node| node.cert_der == s30.leaf_cert_der)
+            }) else {
+                anyhow::bail!(
+                    "APK v3.1 signer lineage does not contain any v3.0 signer certificate"
+                );
+            };
+            if let Some(v30_lin) = matched_v30.lineage.as_ref() {
+                let prefix_matches = v31_lin.nodes.len() >= v30_lin.nodes.len()
+                    && v30_lin
+                        .nodes
+                        .iter()
+                        .zip(v31_lin.nodes.iter())
+                        .all(|(a, b)| a.cert_der == b.cert_der && a.flags == b.flags);
+                anyhow::ensure!(
+                    prefix_matches,
+                    "APK v3.0 signing lineage is not a valid prefix of v3.1 lineage"
+                );
+            }
+        } else {
+            anyhow::ensure!(
+                v30.signers
+                    .iter()
+                    .any(|s| s.leaf_cert_der == v31_signer.leaf_cert_der),
+                "APK v3.0 signer certificate does not match APK v3.1 signer certificate"
+            );
+        }
+    }
+    for v30_signer in &v30.signers {
+        let accounted = v31.signers.iter().any(|v31_s| {
+            v31_s.leaf_cert_der == v30_signer.leaf_cert_der
+                || v31_s.lineage.as_ref().is_some_and(|lin| {
+                    lin.nodes
+                        .iter()
+                        .any(|node| node.cert_der == v30_signer.leaf_cert_der)
+                })
+        });
+        anyhow::ensure!(
+            accounted,
+            "APK contains an extra v3.0 signer certificate not accounted for in APK v3.1 continuity"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1778,6 +1798,47 @@ mod tests {
         assert!(
             err.to_string().contains("Duplicate ZIP entry"),
             "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_v30_to_v31_multihop_lineage_continuity() -> Result<()> {
+        let key_a = IdentityKeypair::debug_identity().clone();
+        let key_b = IdentityKeypair::test_ecdsa_p256_identity();
+        let key_c = IdentityKeypair::test_ecdsa_p384_identity();
+
+        let lin_ab = SigningCertificateLineage::create_rotation(&key_a, &key_b, None)?;
+        let mut lin_abc = lin_ab.clone();
+        lin_abc.extend_rotation(&key_b, &key_c, None)?;
+        let lin_ac = SigningCertificateLineage::create_rotation(&key_a, &key_c, None)?;
+
+        let mk_signer = |key: &IdentityKeypair, lin: Option<SigningCertificateLineage>| {
+            let der = key.leaf_certificate_der().to_vec();
+            VerifiedSignerInfo {
+                leaf_cert_der: der.clone(),
+                cert_chain_der: vec![der],
+                stripping_protection_scheme: None,
+                rotation_min_sdk_attr: None,
+                lineage: lin,
+                min_sdk: Some(28),
+            }
+        };
+        let mk_res = |signer: VerifiedSignerInfo| VerifiedSchemeResult {
+            certs: Vec::new(),
+            signers: vec![signer],
+        };
+
+        let v30_ab = mk_res(mk_signer(&key_b, Some(lin_ab)));
+        let v31_abc = mk_res(mk_signer(&key_c, Some(lin_abc)));
+        verify_v30_v31_continuity(&v30_ab, &v31_abc)?;
+
+        let v30_ac = mk_res(mk_signer(&key_c, Some(lin_ac)));
+        let err = verify_v30_v31_continuity(&v30_ac, &v31_abc)
+            .expect_err("mismatched v3.0 lineage [A->C] must fail against v3.1 [A->B->C]");
+        assert!(
+            err.to_string().contains("lineage"),
+            "unexpected error: {err:#}"
         );
         Ok(())
     }

@@ -264,10 +264,6 @@ impl SessionExecutionContext {
         self.cache_directory().join("tasks")
     }
 
-    pub fn task_reporter(&self) -> crate::task::CliTaskReporter {
-        crate::task::CliTaskReporter::new(self.is_verbose())
-    }
-
     pub fn host_triple(&self) -> &'static str {
         self.project.cargo.host_triple()
     }

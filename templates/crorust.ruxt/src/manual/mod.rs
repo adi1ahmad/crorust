@@ -25,6 +25,9 @@ pub struct RuxtManualWindow {
     /// Target view or demo to launch if requested by a chapter action.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub target_to_launch: Option<&'static str>,
+    /// Tracks the last rendered chapter so switching chapters resets scroll offset to 0.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub last_rendered_chapter: Option<RuxtTutorialChapter>,
 }
 
 impl Default for RuxtManualWindow {
@@ -36,6 +39,7 @@ impl Default for RuxtManualWindow {
             sidebar_expanded: true,
             playground: ManualPlaygroundState::default(),
             target_to_launch: None,
+            last_rendered_chapter: None,
         }
     }
 }
@@ -56,6 +60,11 @@ impl RuxtManualWindow {
     }
 
     fn render_desktop(&mut self, ui: &mut Ui) {
+        let chapter_changed = self.last_rendered_chapter != Some(self.selected_chapter);
+        if chapter_changed {
+            self.last_rendered_chapter = Some(self.selected_chapter);
+        }
+
         let avail_h = ui.available_height();
         ui.horizontal(|ui| {
             ui.set_min_height(avail_h);
@@ -75,17 +84,21 @@ impl RuxtManualWindow {
             ui.vertical(|ui| {
                 ui.set_min_height(avail_h);
                 self.render_breadcrumbs(ui);
-                ui.separator();
+                ui.add_space(4.0);
 
-                let output = ScrollArea::vertical()
+                let mut scroll = ScrollArea::vertical()
                     .id_salt("manual_desktop_content_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add_space(8.0);
-                        self.render_selected_chapter(ui);
-                        self.render_navigation_footer(ui);
-                        ui.add_space(16.0);
-                    });
+                    .auto_shrink([false, false]);
+                if chapter_changed {
+                    scroll = scroll.vertical_scroll_offset(0.0);
+                }
+
+                let output = scroll.show(ui, |ui| {
+                    ui.add_space(8.0);
+                    self.render_selected_chapter(ui);
+                    self.render_navigation_footer(ui);
+                    ui.add_space(16.0);
+                });
 
                 if crate::is_mobile(ui.ctx()) || ui.ctx().input(|i| i.has_touch_screen()) {
                     crate::ui::scroll::assist_touch_scroll(
@@ -101,6 +114,11 @@ impl RuxtManualWindow {
     }
 
     fn render_mobile(&mut self, ui: &mut Ui) {
+        let chapter_changed = self.last_rendered_chapter != Some(self.selected_chapter);
+        if chapter_changed {
+            self.last_rendered_chapter = Some(self.selected_chapter);
+        }
+
         ui.vertical(|ui| {
             // Mobile compact chapter selector pills
             ui.horizontal_wrapped(|ui| {
@@ -108,7 +126,11 @@ impl RuxtManualWindow {
                     let is_selected = self.selected_chapter == *chapter;
                     let is_completed = self.completed_chapters.contains(&chapter.number());
                     let label = if is_completed {
-                        format!("✓ {}", chapter.pill_title())
+                        format!(
+                            "{} {}",
+                            crate::ui::icons::UiIcon::Check.glyph(),
+                            chapter.pill_title()
+                        )
                     } else {
                         chapter.pill_title().to_string()
                     };
@@ -124,19 +146,24 @@ impl RuxtManualWindow {
 
             ui.add_space(6.0);
             self.render_breadcrumbs(ui);
-            ui.separator();
+            ui.add_space(4.0);
 
             let avail_w = ui.available_width();
-            let output = ScrollArea::vertical()
+            let mut scroll = ScrollArea::vertical()
                 .id_salt("manual_mobile_content_scroll")
                 .auto_shrink([false, false])
-                .max_width(avail_w)
-                .show(ui, |ui| {
-                    ui.add_space(6.0);
-                    self.render_selected_chapter(ui);
-                    self.render_navigation_footer(ui);
-                    ui.add_space(16.0);
-                });
+                .max_width(avail_w);
+            if chapter_changed {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+
+            let output = scroll.show(ui, |ui| {
+                ui.set_max_width(avail_w);
+                ui.add_space(6.0);
+                self.render_selected_chapter(ui);
+                self.render_navigation_footer(ui);
+                ui.add_space(16.0);
+            });
 
             crate::ui::scroll::assist_touch_scroll(
                 ui.ctx(),
@@ -149,8 +176,14 @@ impl RuxtManualWindow {
     }
 
     fn render_toc_sidebar(&mut self, ui: &mut Ui) {
+        let p = crate::site::views::content_pages::SitePalette::from_ui(ui);
+
         ui.horizontal(|ui| {
-            ui.label(RichText::new("📖 Table of Contents").strong());
+            ui.label(
+                RichText::new("📖 Table of Contents")
+                    .strong()
+                    .color(p.heading),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .small_button("⏴")
@@ -165,16 +198,29 @@ impl RuxtManualWindow {
         ui.add_space(6.0);
 
         // Instant keyword search
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search_query)
-                    .hint_text("🔍 Search topics...")
-                    .desired_width(ui.available_width() - 24.0),
-            );
-            if !self.search_query.is_empty() && ui.small_button("✖").clicked() {
-                self.search_query.clear();
-            }
-        });
+        egui::Frame::new()
+            .fill(p.bg_subtle)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(6, 4))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .hint_text("🔍 Search topics...")
+                            .frame(egui::Frame::NONE)
+                            .desired_width((ui.available_width() - 28.0).max(40.0)),
+                    );
+                    if !self.search_query.is_empty()
+                        && ui
+                            .small_button("✖")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    {
+                        self.search_query.clear();
+                    }
+                });
+            });
 
         ui.add_space(6.0);
 
@@ -202,6 +248,7 @@ impl RuxtManualWindow {
 
         // Chapter list with search filter
         let query = self.search_query.trim().to_lowercase();
+        let avail_w = ui.available_width();
         for chapter in RuxtTutorialChapter::ALL {
             let is_selected = self.selected_chapter == *chapter;
             let is_completed = self.completed_chapters.contains(&chapter.number());
@@ -218,29 +265,85 @@ impl RuxtManualWindow {
                 continue;
             }
 
-            let status_badge = if is_completed { "✓ " } else { "" };
-            let row_text = format!(
-                "{}{}. {}",
-                status_badge,
-                chapter.number(),
-                chapter
-                    .pill_title()
-                    .split(". ")
-                    .nth(1)
-                    .unwrap_or(chapter.pill_title())
-            );
+            let short_title = chapter
+                .pill_title()
+                .split(". ")
+                .nth(1)
+                .unwrap_or(chapter.pill_title());
 
-            let row_response = ui.selectable_label(
-                is_selected,
-                RichText::new(&row_text).strong().color(if is_selected {
-                    ui.visuals().strong_text_color()
-                } else if is_completed {
-                    Color32::from_rgb(46, 160, 67)
-                } else {
-                    ui.visuals().text_color()
-                }),
-            );
+            let row_fill = if is_selected {
+                p.accent_soft
+            } else {
+                Color32::TRANSPARENT
+            };
+            let row_stroke = if is_selected {
+                egui::Stroke::new(1.0, p.accent_border)
+            } else {
+                egui::Stroke::new(1.0, Color32::TRANSPARENT)
+            };
 
+            let inner = egui::Frame::new()
+                .fill(row_fill)
+                .stroke(row_stroke)
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_min_size(Vec2::new((avail_w - 16.0).max(1.0), 24.0));
+                    ui.horizontal(|ui| {
+                        // Chapter number badge or emerald check
+                        if is_completed {
+                            ui.label(
+                                RichText::new(crate::ui::icons::UiIcon::Check.glyph())
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.emerald),
+                            );
+                        } else {
+                            egui::Frame::new()
+                                .fill(if is_selected { p.accent } else { p.surface_alt })
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{}", chapter.number()))
+                                            .size(11.0)
+                                            .strong()
+                                            .color(if is_selected {
+                                                Color32::WHITE
+                                            } else {
+                                                p.muted
+                                            }),
+                                    );
+                                });
+                        }
+
+                        ui.add(
+                            egui::Label::new(RichText::new(short_title).size(12.5).strong().color(
+                                if is_selected {
+                                    p.heading
+                                } else if is_completed {
+                                    p.emerald
+                                } else {
+                                    p.text
+                                },
+                            ))
+                            .truncate(),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{}m", chapter.read_time_minutes()))
+                                    .size(10.5)
+                                    .color(p.muted),
+                            );
+                        });
+                    });
+                });
+
+            let row_response = inner
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
             if row_response.clicked() {
                 self.selected_chapter = *chapter;
             }
@@ -257,73 +360,177 @@ impl RuxtManualWindow {
                         }
 
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(sub.id).small().weak());
-                            ui.label(RichText::new(sub.title).small());
+                            ui.label(RichText::new(sub.id).small().color(p.muted));
+                            ui.label(RichText::new(sub.title).small().color(p.text));
                         });
                     }
                 });
             }
-            ui.add_space(2.0);
+            ui.add_space(3.0);
         }
     }
 
     fn render_breadcrumbs(&mut self, ui: &mut Ui) {
+        let p = crate::site::views::content_pages::SitePalette::from_ui(ui);
         let is_mobile = crate::is_mobile(ui.ctx());
 
-        ui.horizontal(|ui| {
-            if !self.sidebar_expanded && !is_mobile {
-                if ui
-                    .small_button("☰ Topics")
-                    .on_hover_text("Open Table of Contents")
-                    .clicked()
-                {
-                    self.sidebar_expanded = true;
-                }
-                ui.separator();
-            }
+        let is_narrow = is_mobile || ui.available_width() < 560.0;
 
-            ui.label(RichText::new("📖 Manual").weak());
-            ui.label(RichText::new("›").weak());
-            ui.label(
-                RichText::new(format!("Chapter {}", self.selected_chapter.number()))
-                    .strong()
-                    .color(ui.visuals().strong_text_color()),
-            );
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(egui::Stroke::new(1.0, p.border_soft))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                let render_left = |ui: &mut Ui, manual: &mut RuxtManualWindow| {
+                    if !manual.sidebar_expanded && !is_mobile {
+                        if ui
+                            .add(
+                                egui::Button::new(format!(
+                                    "{} Topics",
+                                    crate::ui::icons::UiIcon::List.glyph()
+                                ))
+                                .min_size(Vec2::new(0.0, 28.0))
+                                .corner_radius(5.0),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Open Table of Contents")
+                            .clicked()
+                        {
+                            manual.sidebar_expanded = true;
+                        }
+                        ui.separator();
+                    }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ch_num = self.selected_chapter.number();
-                let is_completed = self.completed_chapters.contains(&ch_num);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} Manual",
+                            crate::ui::icons::UiIcon::BookOpen.glyph()
+                        ))
+                        .color(p.muted),
+                    );
+                    ui.label(RichText::new("›").color(p.muted));
+                    ui.label(
+                        RichText::new(format!("Chapter {}", manual.selected_chapter.number()))
+                            .strong()
+                            .color(p.heading),
+                    );
+                };
 
-                if is_completed {
-                    if ui
-                        .button(
-                            RichText::new("✓ Completed")
-                                .color(Color32::from_rgb(46, 160, 67))
-                                .small(),
+                let render_right = |ui: &mut Ui, manual: &mut RuxtManualWindow| {
+                    let ch_num = manual.selected_chapter.number();
+                    let is_completed = manual.completed_chapters.contains(&ch_num);
+
+                    if is_completed {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "{} Completed",
+                                        crate::ui::icons::UiIcon::Check.glyph()
+                                    ))
+                                    .color(p.emerald)
+                                    .small()
+                                    .strong(),
+                                )
+                                .fill(p.emerald_soft)
+                                .stroke(egui::Stroke::new(1.0, p.emerald_border))
+                                .corner_radius(5.0)
+                                .min_size(Vec2::new(104.0, 28.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Click to mark as unread")
+                            .clicked()
+                        {
+                            manual.completed_chapters.remove(&ch_num);
+                        }
+                    } else if ui
+                        .add(
+                            egui::Button::new(RichText::new("Mark Complete").small())
+                                .corner_radius(5.0)
+                                .min_size(Vec2::new(104.0, 28.0)),
                         )
-                        .on_hover_text("Click to mark as unread")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Mark this chapter as completed")
                         .clicked()
                     {
-                        self.completed_chapters.remove(&ch_num);
+                        manual.completed_chapters.insert(ch_num);
                     }
-                } else if ui
-                    .button(RichText::new("Mark Complete").small())
-                    .on_hover_text("Mark this chapter as completed")
-                    .clicked()
-                {
-                    self.completed_chapters.insert(ch_num);
-                }
 
-                ui.label(
-                    RichText::new(format!(
-                        "⏱ {} min read",
-                        self.selected_chapter.read_time_minutes()
-                    ))
-                    .small()
-                    .weak(),
-                );
+                    if let Some(next_ch) = manual.selected_chapter.next() {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Next ▶").small().strong())
+                                    .corner_radius(5.0)
+                                    .min_size(Vec2::new(60.0, 28.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Next: {}", next_ch.pill_title()))
+                            .clicked()
+                        {
+                            manual.selected_chapter = next_ch;
+                        }
+                    } else {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(RichText::new("Next ▶").small())
+                                .corner_radius(5.0)
+                                .min_size(Vec2::new(60.0, 28.0)),
+                        );
+                    }
+
+                    if let Some(prev_ch) = manual.selected_chapter.prev() {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("◀ Prev").small().strong())
+                                    .corner_radius(5.0)
+                                    .min_size(Vec2::new(60.0, 28.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Previous: {}", prev_ch.pill_title()))
+                            .clicked()
+                        {
+                            manual.selected_chapter = prev_ch;
+                        }
+                    } else {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(RichText::new("◀ Prev").small())
+                                .corner_radius(5.0)
+                                .min_size(Vec2::new(60.0, 28.0)),
+                        );
+                    }
+
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} min read",
+                            crate::ui::icons::UiIcon::Timer.glyph(),
+                            manual.selected_chapter.read_time_minutes()
+                        ))
+                        .small()
+                        .color(p.muted),
+                    );
+                };
+
+                if is_narrow {
+                    ui.vertical(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            render_left(ui, self);
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            render_right(ui, self);
+                        });
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        render_left(ui, self);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            render_right(ui, self);
+                        });
+                    });
+                }
             });
-        });
     }
 
     fn render_selected_chapter(&mut self, ui: &mut Ui) {
@@ -381,6 +588,7 @@ impl RuxtManualWindow {
     }
 
     fn render_navigation_footer(&mut self, ui: &mut Ui) {
+        let p = crate::site::views::content_pages::SitePalette::from_ui(ui);
         ui.add_space(24.0);
         ui.separator();
         ui.add_space(12.0);
@@ -391,151 +599,295 @@ impl RuxtManualWindow {
 
         if is_mobile {
             // Mobile: stack navigation cards vertically for comfortable thumb targets and zero overflow
+            let card_w = ui.available_width();
+            let card_inner_w = (card_w - 28.0).max(1.0);
+
             ui.vertical(|ui| {
                 if let Some(next_ch) = next {
-                    egui::Frame::group(ui.style())
-                        .fill(ui.visuals().faint_bg_color)
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .corner_radius(6.0)
+                    let card_id = ui.make_persistent_id(("manual_footer_next", next_ch.number()));
+                    let hovered = ui.data(|d| d.get_temp::<bool>(card_id).unwrap_or(false));
+                    let mut btn_clicked = false;
+                    let inner = egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(
+                            if hovered { 1.5 } else { 1.0 },
+                            if hovered { p.link_hover } else { p.link },
+                        ))
+                        .corner_radius(8.0)
                         .inner_margin(12.0)
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            ui.set_width(card_inner_w);
                             ui.label(
                                 RichText::new(format!("Next Chapter (Ch {}) ➔", next_ch.number()))
                                     .small()
-                                    .weak(),
+                                    .color(p.link),
                             );
+                            ui.add_space(4.0);
                             if ui
-                                .button(RichText::new(next_ch.full_title()).strong())
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("Next: {} ➔", next_ch.full_title()))
+                                            .size(14.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(p.link)
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(8.0)
+                                    .wrap_mode(egui::TextWrapMode::Wrap)
+                                    .min_size(Vec2::new(card_inner_w, 40.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                self.completed_chapters
-                                    .insert(self.selected_chapter.number());
-                                self.selected_chapter = next_ch;
+                                btn_clicked = true;
                             }
+                            ui.add_space(6.0);
                             ui.add(
-                                egui::Label::new(RichText::new(next_ch.summary()).small().weak())
-                                    .wrap(),
+                                egui::Label::new(
+                                    RichText::new(next_ch.summary()).small().color(p.muted),
+                                )
+                                .wrap(),
                             );
                             ui.label(
                                 RichText::new(format!(
-                                    "⏱ {} min read",
+                                    "{} {} min read",
+                                    crate::ui::icons::UiIcon::Timer.glyph(),
                                     next_ch.read_time_minutes()
                                 ))
-                                .size(10.0)
-                                .weak(),
+                                .size(10.5)
+                                .color(p.subtle),
                             );
                         });
-                    ui.add_space(8.0);
+                    let card_resp = inner
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.data_mut(|d| d.insert_temp(card_id, card_resp.hovered()));
+                    if btn_clicked || card_resp.clicked() {
+                        self.completed_chapters
+                            .insert(self.selected_chapter.number());
+                        self.selected_chapter = next_ch;
+                    }
+                    ui.add_space(10.0);
                 }
 
                 if let Some(prev_ch) = prev {
-                    egui::Frame::group(ui.style())
-                        .fill(ui.visuals().faint_bg_color)
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .corner_radius(6.0)
+                    let card_id = ui.make_persistent_id(("manual_footer_prev", prev_ch.number()));
+                    let hovered = ui.data(|d| d.get_temp::<bool>(card_id).unwrap_or(false));
+                    let mut btn_clicked = false;
+                    let inner = egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(
+                            if hovered { 1.5 } else { 1.0 },
+                            if hovered { p.heading } else { p.border_strong },
+                        ))
+                        .corner_radius(8.0)
                         .inner_margin(12.0)
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            ui.set_width(card_inner_w);
                             ui.label(
                                 RichText::new(format!(
                                     "⬅ Previous Chapter (Ch {})",
                                     prev_ch.number()
                                 ))
                                 .small()
-                                .weak(),
+                                .color(p.muted),
                             );
+                            ui.add_space(4.0);
                             if ui
-                                .button(RichText::new(prev_ch.full_title()).strong())
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "⬅ Previous: {}",
+                                            prev_ch.pill_title()
+                                        ))
+                                        .size(14.0)
+                                        .strong()
+                                        .color(p.heading),
+                                    )
+                                    .fill(p.surface_alt)
+                                    .stroke(egui::Stroke::new(1.0, p.border_strong))
+                                    .corner_radius(8.0)
+                                    .wrap_mode(egui::TextWrapMode::Wrap)
+                                    .min_size(Vec2::new(card_inner_w, 40.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                self.selected_chapter = prev_ch;
+                                btn_clicked = true;
                             }
+                            ui.add_space(6.0);
                             ui.add(
-                                egui::Label::new(RichText::new(prev_ch.summary()).small().weak())
-                                    .wrap(),
+                                egui::Label::new(
+                                    RichText::new(prev_ch.summary()).small().color(p.muted),
+                                )
+                                .wrap(),
                             );
                             ui.label(
                                 RichText::new(format!(
-                                    "⏱ {} min read",
+                                    "{} {} min read",
+                                    crate::ui::icons::UiIcon::Timer.glyph(),
                                     prev_ch.read_time_minutes()
                                 ))
-                                .size(10.0)
-                                .weak(),
+                                .size(10.5)
+                                .color(p.subtle),
                             );
                         });
+                    let card_resp = inner
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.data_mut(|d| d.insert_temp(card_id, card_resp.hovered()));
+                    if btn_clicked || card_resp.clicked() {
+                        self.selected_chapter = prev_ch;
+                    }
                 }
             });
         } else {
-            let half_width = (ui.available_width() - 16.0) / 2.0;
+            let half_width = ((ui.available_width() - 16.0) / 2.0).max(160.0);
+            let card_inner_w = (half_width - 24.0).max(120.0);
 
             ui.horizontal(|ui| {
                 // Previous chapter card
                 if let Some(prev_ch) = prev {
-                    egui::Frame::group(ui.style())
-                        .fill(ui.visuals().faint_bg_color)
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .corner_radius(6.0)
-                        .inner_margin(10.0)
+                    let card_id = ui.make_persistent_id(("manual_footer_prev", prev_ch.number()));
+                    let hovered = ui.data(|d| d.get_temp::<bool>(card_id).unwrap_or(false));
+                    let mut btn_clicked = false;
+                    let inner = egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(
+                            if hovered { 1.5 } else { 1.0 },
+                            if hovered { p.heading } else { p.border_strong },
+                        ))
+                        .corner_radius(8.0)
+                        .inner_margin(12.0)
                         .show(ui, |ui| {
-                            ui.set_width(half_width.max(120.0));
+                            ui.set_width(card_inner_w);
                             ui.label(
                                 RichText::new(format!("⬅ Previous (Ch {})", prev_ch.number()))
                                     .small()
-                                    .weak(),
+                                    .color(p.muted),
                             );
+                            ui.add_space(4.0);
                             if ui
-                                .button(RichText::new(prev_ch.pill_title()).strong())
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "⬅ Previous: {}",
+                                            prev_ch.pill_title()
+                                        ))
+                                        .size(14.0)
+                                        .strong()
+                                        .color(p.heading),
+                                    )
+                                    .fill(p.surface_alt)
+                                    .stroke(egui::Stroke::new(1.0, p.border_strong))
+                                    .corner_radius(8.0)
+                                    .wrap_mode(egui::TextWrapMode::Wrap)
+                                    .min_size(Vec2::new(card_inner_w, 40.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                self.selected_chapter = prev_ch;
+                                btn_clicked = true;
                             }
+                            ui.add_space(6.0);
                             ui.add(
-                                egui::Label::new(RichText::new(prev_ch.summary()).small().weak())
-                                    .wrap(),
+                                egui::Label::new(
+                                    RichText::new(prev_ch.summary()).small().color(p.muted),
+                                )
+                                .wrap(),
                             );
                             ui.label(
-                                RichText::new(format!("⏱ {} min", prev_ch.read_time_minutes()))
-                                    .size(10.0)
-                                    .weak(),
+                                RichText::new(format!(
+                                    "{} {} min",
+                                    crate::ui::icons::UiIcon::Timer.glyph(),
+                                    prev_ch.read_time_minutes()
+                                ))
+                                .size(10.5)
+                                .color(p.subtle),
                             );
                         });
+                    let card_resp = inner
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.data_mut(|d| d.insert_temp(card_id, card_resp.hovered()));
+                    if btn_clicked || card_resp.clicked() {
+                        self.selected_chapter = prev_ch;
+                    }
                 } else {
-                    ui.allocate_space(Vec2::new(half_width.max(120.0), 10.0));
+                    ui.allocate_space(Vec2::new(half_width, 10.0));
                 }
 
                 // Next chapter card
                 if let Some(next_ch) = next {
-                    egui::Frame::group(ui.style())
-                        .fill(ui.visuals().faint_bg_color)
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .corner_radius(6.0)
-                        .inner_margin(10.0)
+                    let card_id = ui.make_persistent_id(("manual_footer_next", next_ch.number()));
+                    let hovered = ui.data(|d| d.get_temp::<bool>(card_id).unwrap_or(false));
+                    let mut btn_clicked = false;
+                    let inner = egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(
+                            if hovered { 1.5 } else { 1.0 },
+                            if hovered { p.link_hover } else { p.link },
+                        ))
+                        .corner_radius(8.0)
+                        .inner_margin(12.0)
                         .show(ui, |ui| {
-                            ui.set_width(half_width.max(120.0));
+                            ui.set_width(card_inner_w);
                             ui.label(
                                 RichText::new(format!("Next (Ch {}) ➔", next_ch.number()))
                                     .small()
-                                    .weak(),
+                                    .color(p.link),
                             );
+                            ui.add_space(4.0);
                             if ui
-                                .button(RichText::new(next_ch.pill_title()).strong())
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!("Next: {} ➔", next_ch.pill_title()))
+                                            .size(14.0)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(p.link)
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(8.0)
+                                    .wrap_mode(egui::TextWrapMode::Wrap)
+                                    .min_size(Vec2::new(card_inner_w, 40.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
-                                self.completed_chapters
-                                    .insert(self.selected_chapter.number());
-                                self.selected_chapter = next_ch;
+                                btn_clicked = true;
                             }
+                            ui.add_space(6.0);
                             ui.add(
-                                egui::Label::new(RichText::new(next_ch.summary()).small().weak())
-                                    .wrap(),
+                                egui::Label::new(
+                                    RichText::new(next_ch.summary()).small().color(p.muted),
+                                )
+                                .wrap(),
                             );
                             ui.label(
-                                RichText::new(format!("⏱ {} min", next_ch.read_time_minutes()))
-                                    .size(10.0)
-                                    .weak(),
+                                RichText::new(format!(
+                                    "{} {} min",
+                                    crate::ui::icons::UiIcon::Timer.glyph(),
+                                    next_ch.read_time_minutes()
+                                ))
+                                .size(10.5)
+                                .color(p.subtle),
                             );
                         });
+                    let card_resp = inner
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    ui.data_mut(|d| d.insert_temp(card_id, card_resp.hovered()));
+                    if btn_clicked || card_resp.clicked() {
+                        self.completed_chapters
+                            .insert(self.selected_chapter.number());
+                        self.selected_chapter = next_ch;
+                    }
                 }
             });
         }
@@ -562,7 +914,9 @@ impl crate::Demo for RuxtManualWindow {
                 .fixed_pos([screen.min.x + 8.0, screen.min.y + 42.0])
                 .fixed_size([screen.width() - 16.0, screen.height() - 54.0]);
         } else {
-            window = window.default_size([960.0, 680.0]);
+            window = window
+                .default_pos([24.0, 46.0])
+                .default_size([980.0, 720.0]);
         }
 
         window.show(ui.ctx(), |ui| {

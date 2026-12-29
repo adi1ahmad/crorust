@@ -1065,22 +1065,25 @@ impl ResourceCatalogTable {
             .with_context(|| format!("type '{ty_name}' not found in package"))?;
 
         let norm_name = entry_name.replace('.', "_");
-        let key_idx = keys
-            .iter()
-            .position(|k| k == entry_name || k == &norm_name)
-            .with_context(|| format!("key '{entry_name}' not found in package"))?
-            as u32;
+        let key_matches = |idx: u32| -> bool {
+            keys.get(idx as usize)
+                .is_some_and(|k| k == entry_name || k == &norm_name)
+        };
+        anyhow::ensure!(
+            keys.iter().any(|k| k == entry_name || k == &norm_name),
+            "key '{entry_name}' not found in package"
+        );
 
         for chunk in &children[2..] {
             if let AndroidChunk::TableType(header, _offsets, entries) = chunk {
                 if header.type_id_number == ty_idx {
                     for (entry_idx, entry_opt) in entries.iter().enumerate() {
                         if let Some(entry) = entry_opt {
-                            if entry.key_string_index == key_idx {
-                                let res_ref =
-                                    ResourceIdentifier::new(pkg_id, ty_idx, entry_idx as u16);
-                                return Ok(ResourceCatalogEntry { entry, id: res_ref });
+                            if !key_matches(entry.key_string_index) {
+                                continue;
                             }
+                            let res_ref = ResourceIdentifier::new(pkg_id, ty_idx, entry_idx as u16);
+                            return Ok(ResourceCatalogEntry { entry, id: res_ref });
                         }
                     }
                 }
@@ -1088,5 +1091,67 @@ impl ResourceCatalogTable {
         }
 
         bail!("Entry '{entry_name}' not found in type '{ty_name}'")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::chunk_stream::ResourceValueType;
+    use crate::protocol::chunks::{
+        ResourcePackageHeader, ResourceTableEntry, ResourceTableValue, ResourceTypeHeader,
+    };
+
+    #[test]
+    fn test_find_entry_in_package_scans_past_colliding_key_pool_index() -> Result<()> {
+        let children = vec![
+            AndroidChunk::StringPool(vec!["style".to_string()], Vec::new()),
+            AndroidChunk::StringPool(
+                vec!["Foo_Bar".to_string(), "Foo.Bar".to_string()],
+                Vec::new(),
+            ),
+            AndroidChunk::TableType(
+                ResourceTypeHeader {
+                    type_id_number: 1,
+                    configuration_flags: 0,
+                    reserved_word: 0,
+                    total_entry_count: 1,
+                    entries_byte_offset: 0,
+                    config_payload: Vec::new(),
+                },
+                vec![0],
+                vec![Some(ResourceTableEntry {
+                    entry_byte_size: 8,
+                    entry_flags: 0,
+                    key_string_index: 1,
+                    table_value: ResourceTableValue::Simple(TypedResourceValue {
+                        struct_byte_size: 8,
+                        padding_zero: 0,
+                        data_type_tag: ResourceValueType::IntDec as u8,
+                        data_payload: 42,
+                    }),
+                })],
+            ),
+        ];
+        let pkg = AndroidChunk::TablePackage(
+            ResourcePackageHeader {
+                package_id: 0x7f,
+                package_name: "com.example".to_string(),
+                type_strings_offset: 0,
+                last_public_type_id: 0,
+                key_strings_offset: 0,
+                last_public_key_id: 0,
+                type_id_offset_val: 0,
+            },
+            children.clone(),
+        );
+
+        let mut table = ResourceCatalogTable::default();
+        table.import_chunk(&AndroidChunk::Table(1, vec![pkg]));
+
+        let found = table.find_entry_in_package(&children, 0x7f, "style", "Foo.Bar")?;
+        assert_eq!(found.id.0, 0x7f01_0000);
+        assert_eq!(found.entry.key_string_index, 1);
+        Ok(())
     }
 }
