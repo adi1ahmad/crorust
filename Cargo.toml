@@ -46,7 +46,7 @@ crorust-windows = { version = "0.0.4", path = "crates/crorust-windows" }
 anyhow = "1.0"
 backhand = { version = "0.25", default-features = false, features = ["gzip"] }
 base64 = "0.23"
-brotli = "7.0"
+brotli = "9.1"
 byteorder = "1.4.3"
 cargo_metadata = "0.23.1"
 clap = { version = "4.0", features = ["derive"] }
