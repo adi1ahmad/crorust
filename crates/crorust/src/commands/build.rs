@@ -34,6 +34,7 @@ fn verification_action(
     }
 }
 
+/// Builds the target artifact for `env` using default process services.
 pub fn build(env: &SessionExecutionContext) -> Result<()> {
     let plan = env.build_plan();
     let services = BuildServices::new(env)?;
@@ -41,21 +42,13 @@ pub fn build(env: &SessionExecutionContext) -> Result<()> {
     Ok(())
 }
 
+/// Builds and packages the target artifact for `env` and `plan` using caller-supplied `services`.
 pub fn build_with_services(
     env: &SessionExecutionContext,
     plan: &BuildPlan,
     services: &BuildServices,
 ) -> Result<PackagingReport> {
     crate::packaging::enforce_release_signing_policy(env.build_target())?;
-    if plan.platform == TargetPlatform::Linux
-        && plan.format == crate::core::target::PackageFormat::Appimage
-        && env.manifest_config().linux_platform_config().compression
-            == Some(crorust_linux::SquashfsCompression::Xz)
-    {
-        anyhow::bail!(
-            "SquashFS XZ compression (`[linux] compression = \"xz\"`) is not supported by the pure-Rust FUSE-free AppImage runtime; use `\"gzip\"` (the default)."
-        );
-    }
 
     let platform_dir = env.target_platform_dir();
     std::fs::create_dir_all(&platform_dir)?;
@@ -83,7 +76,8 @@ pub fn build_with_services(
     if (has_bin || has_lib) && !has_trunk {
         for &target in &plan.compilation_units {
             let mut cargo = services.toolchain.cargo_env_for(env, target, &cargo_dir)?;
-            if !has_bin || has_cdylib {
+            let build_cdylib = has_cdylib && target.supports_cdylib();
+            if !has_bin || build_cdylib {
                 cargo.append_cargo_argument("--lib");
                 // Passing `--lib` alone suppresses binary compilation; if this crate also
                 // has a binary target without an explicit `--bin <name>`, include `--bins`.
@@ -123,7 +117,7 @@ pub fn build_with_services(
                 compiled_binaries.push(bin.clone());
                 unit_artifacts.binary = Some(bin);
             }
-            if has_cdylib {
+            if build_cdylib {
                 let lib =
                     env.resolve_cargo_artifact(&cargo_dir, target, CompilationCrateKind::Cdylib)?;
                 compiled_cdylibs.push(lib.clone());
@@ -151,21 +145,29 @@ pub fn build_with_services(
 
     let (decision, stamp) = packager.check_incremental(env, &ctx)?;
     let action = verification_action(decision, env.skip_artifact_verification());
-    let report = if decision != IncrementalDecision::SkipAll {
+    let mut output = if decision != IncrementalDecision::SkipAll {
         let output = packager.package_with_request(env, &ctx, decision, stamp, Some(&request))?;
         if action == VerificationAction::VerifyFreshOutput {
             packager.verify_output(&output)?;
         }
-        output.report
+        for pending in &output.pending_stamps {
+            pending.stamp.save(&pending.path)?;
+        }
+        output
     } else {
         tracing::debug!("Packaging skipped: inputs unchanged ({})", plan.format);
         if action == VerificationAction::VerifyCachedOutput {
             packager.verify_cached_outputs(env, &ctx)?;
         }
-        packager
-            .package_with_request(env, &ctx, IncrementalDecision::SkipAll, stamp, Some(&request))?
-            .report
+        packager.package_with_request(
+            env,
+            &ctx,
+            IncrementalDecision::SkipAll,
+            stamp,
+            Some(&request),
+        )?
     };
+    let report = std::mem::take(&mut output.report);
 
     runner.complete_phase();
     Ok(report)
@@ -201,5 +203,38 @@ mod tests {
             VerificationAction::Skip,
             "explicit --skip-artifact-verification must bypass cached verification"
         );
+    }
+
+    #[test]
+    fn test_linux_musl_targets_do_not_expect_cdylib() {
+        use crate::core::target::{
+            LinuxLibcVariant, TargetArch, TargetCompilationUnit, TargetOpt,
+        };
+
+        let linux_x64_musl =
+            TargetCompilationUnit::new(TargetPlatform::Linux, TargetArch::X64, TargetOpt::Release)
+                .with_linux_libc(LinuxLibcVariant::Musl);
+        let linux_arm64_musl = TargetCompilationUnit::new(
+            TargetPlatform::Linux,
+            TargetArch::Arm64,
+            TargetOpt::Release,
+        )
+        .with_linux_libc(LinuxLibcVariant::Musl);
+        let linux_x64_gnu =
+            TargetCompilationUnit::new(TargetPlatform::Linux, TargetArch::X64, TargetOpt::Release)
+                .with_linux_libc(LinuxLibcVariant::Gnu);
+        let linux_x64_default =
+            TargetCompilationUnit::new(TargetPlatform::Linux, TargetArch::X64, TargetOpt::Release);
+        let android_x64 = TargetCompilationUnit::new(
+            TargetPlatform::Android,
+            TargetArch::X64,
+            TargetOpt::Release,
+        );
+
+        assert!(!linux_x64_musl.supports_cdylib());
+        assert!(!linux_arm64_musl.supports_cdylib());
+        assert!(linux_x64_gnu.supports_cdylib());
+        assert!(linux_x64_default.supports_cdylib());
+        assert!(android_x64.supports_cdylib());
     }
 }

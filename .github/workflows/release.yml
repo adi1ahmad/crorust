@@ -30,13 +30,16 @@ jobs:
           set -euo pipefail
           RUNNER="${VAR_RUNNER:-macos-15}"
           case "${RUNNER}" in
+            auto)
+              RUNNER="macos-15"
+              ;;
             macos-15|macos-26) ;;
             disabled|none|off|false)
               echo "Notice: vars.MACOS_RUNNER is '${RUNNER}', but release builds require a macOS runner; falling back to 'macos-15'."
               RUNNER="macos-15"
               ;;
             *)
-              echo "FAIL: Unsupported macOS runner '${RUNNER}'. Allowed: macos-15, macos-26, disabled." >&2
+              echo "FAIL: Unsupported macOS runner '${RUNNER}'. Allowed: auto, macos-15, macos-26, disabled." >&2
               exit 1
               ;;
           esac
@@ -66,11 +69,16 @@ jobs:
           fi
           echo "OK: Tag ${TAG_NAME} matches Cargo.toml (${WS_VER})"
 
-      - name: Verify AppImage runtimes & docs sync
+      - name: Verify AppImage runtimes, template archive, docs, skills & invariants
         run: |
           set -euo pipefail
           bash scripts/verify-appimage-runtimes.sh
           bash scripts/verify-docs-sync.sh
+          bash scripts/verify-template-archive.sh
+          python3 scripts/verify-doc-links.py
+          python3 scripts/verify-agent-skills.py
+          python3 scripts/verify-workspace-invariants.py
+          python3 scripts/verify-seo.py
 
       - name: Discover non-minimal templates for release packaging
         id: discover_templates
@@ -143,10 +151,6 @@ jobs:
 
       - name: Build crorust CLI in release mode
         shell: bash
-        env:
-          # Pin deployment target so binaries built on macos-15 or macos-26
-          # still run on macOS 13+ workstations.
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: cargo build --release --locked --target ${{ matrix.target }} -p crorust
 
       - name: Package CLI archive
@@ -160,10 +164,6 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           BIN_DIR=".cache/target/${MATRIX_TARGET}/release"
-          if [[ "${RUNNER_OS}" == "macOS" ]]; then
-            otool -l "$BIN_DIR/crorust" | grep -A3 "LC_BUILD_VERSION"
-            otool -l "$BIN_DIR/crorust" | grep -A3 "LC_BUILD_VERSION" | grep -q "minos 13.0"
-          fi
           if [[ "${MATRIX_EXT}" == "zip" ]]; then
             tar.exe -a -cf "dist/crorust-${TAG_NAME}-${MATRIX_SLUG}.zip" -C "$BIN_DIR" crorust.exe
           else

@@ -32,23 +32,15 @@ fn test_pure_function_assemble_android_package_end_to_end() {
     let bytecode_dex = b"dex\n035\0dummy_bytecode_payload_for_testing";
     let native_so = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0];
 
-    let native_libs = vec![NativeLibraryArtifact {
-        abi: "arm64-v8a".to_string(),
-        filename: "libtest.so".to_string(),
-        data: native_so,
-    }];
+    let native_libs = vec![NativeLibraryArtifact::new(
+        "arm64-v8a",
+        "libtest.so",
+        native_so,
+    )];
 
     let signer = IdentityKeypair::new(DEBUG_PEM).expect("load debug pem");
 
-    let spec = AndroidPackageSpec {
-        manifest: &manifest,
-        bytecode_dex,
-        native_libraries: &native_libs,
-        assets_directory: None,
-        resource_catalog: None,
-        signing_identity: &signer,
-        output_path: &output_apk,
-    };
+    let spec = AndroidPackageSpec::new(&manifest, bytecode_dex, &native_libs, &signer, &output_apk);
 
     let descriptor = assemble_android_package(&spec).expect("assemble android package");
     assert_eq!(descriptor.path, output_apk);
@@ -80,7 +72,7 @@ fn test_rayon_parallel_merkle_hashing_consistency() {
         b"Merkle tree parallel hashing consistency payload",
     )
     .expect("create file");
-    zip.finish().expect("finish zip");
+    zip.finalize_archive().expect("finish zip");
 
     let signer = IdentityKeypair::new(DEBUG_PEM).expect("load debug pem");
     sign_apk_file(&test_apk, Some(&signer)).expect("sign with parallel hasher");
@@ -127,15 +119,7 @@ fn test_apk_container_and_assemble_preserve_extra_dom_nodes_and_attrs() {
 
     // 1. Package via assemble_android_package
     let assembled_apk = tmp.path().join("assembled_extra.apk");
-    let spec = AndroidPackageSpec {
-        manifest: &manifest,
-        bytecode_dex: b"dex\n035\0dummy",
-        native_libraries: &[],
-        assets_directory: None,
-        resource_catalog: None,
-        signing_identity: &signer,
-        output_path: &assembled_apk,
-    };
+    let spec = AndroidPackageSpec::new(&manifest, b"dex\n035\0dummy", &[], &signer, &assembled_apk);
     assemble_android_package(&spec).expect("assemble android package");
 
     // 2. Package via AndroidPackageContainer
@@ -155,7 +139,7 @@ fn test_apk_container_and_assemble_preserve_extra_dom_nodes_and_attrs() {
             &arsc_bytes,
         )
         .expect("write resources.arsc");
-        zip.finish().expect("finish android.jar");
+        zip.finalize_archive().expect("finish android.jar");
     }
     let container_apk = tmp.path().join("container_extra.apk");
     let mut container =
@@ -231,21 +215,19 @@ fn test_assemble_android_package_rejects_traversal_abi() {
         package: Some("com.example.badabi".into()),
         ..Default::default()
     };
-    let native_libs = vec![NativeLibraryArtifact {
-        abi: "../evil".to_string(),
-        filename: "libtest.so".to_string(),
-        data: vec![0x7f, b'E', b'L', b'F'],
-    }];
+    let native_libs = vec![NativeLibraryArtifact::new(
+        "../evil",
+        "libtest.so",
+        vec![0x7f, b'E', b'L', b'F'],
+    )];
     let signer = IdentityKeypair::new(DEBUG_PEM).expect("load debug pem");
-    let spec = AndroidPackageSpec {
-        manifest: &manifest,
-        bytecode_dex: b"dex\n035\0dummy",
-        native_libraries: &native_libs,
-        assets_directory: None,
-        resource_catalog: None,
-        signing_identity: &signer,
-        output_path: &output_apk,
-    };
+    let spec = AndroidPackageSpec::new(
+        &manifest,
+        b"dex\n035\0dummy",
+        &native_libs,
+        &signer,
+        &output_apk,
+    );
     let err = assemble_android_package(&spec).expect_err("traversal abi must be rejected");
     assert!(
         err.to_string().contains("Invalid native library ABI"),

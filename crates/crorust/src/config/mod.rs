@@ -51,37 +51,53 @@ pub const DEFAULT_ANDROID_CONFIG_CHANGES: &[&str] = &[
     "uiMode",
 ];
 
+/// Root `manifest.toml` configuration shared across all target platforms.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ManifestConfig {
+    /// Reverse-DNS package identifier (e.g. `com.example.app`).
     pub package: Option<String>,
+    /// Human-readable application display name.
     pub name: Option<String>,
+    /// Explicit Cargo binary target name when the package defines multiple binaries.
     pub bin: Option<String>,
+    /// Semantic application version string overriding `Cargo.toml`.
     pub version: Option<String>,
+    /// Monotonic numeric version code used by Android and store packagers.
     pub version_code: Option<u32>,
+    /// Path to the primary application icon (PNG).
     pub icon: Option<PathBuf>,
 
+    /// Toolchain cache, mirror, and offline configuration.
     #[serde(default)]
     pub toolchain: ToolchainConfig,
 
+    /// Android-specific packaging, SDK, and signing settings.
     #[serde(default)]
     pub android: AndroidPlatformConfig,
 
+    /// iOS-specific bundle, SDK, and signing settings.
     #[serde(default)]
     pub ios: IosPlatformConfig,
 
+    /// macOS-specific bundle, DMG, notarization, and signing settings.
     #[serde(default)]
     pub macos: MacosPlatformConfig,
 
+    /// Linux-specific AppImage/AppDir, libc, and OpenPGP signing settings.
     #[serde(default)]
     pub linux: LinuxPlatformConfig,
 
+    /// Windows-specific MSIX, SDK, and Authenticode signing settings.
     #[serde(default)]
     pub windows: WindowsPlatformConfig,
 
+    /// WebAssembly (`trunk` / `dist/`) packaging settings.
     #[serde(default)]
     pub web: WebPlatformConfig,
 
+    /// Embedded WebView runtime settings shared across platforms.
     #[serde(default)]
     pub webview: WebviewConfig,
 }
@@ -93,6 +109,8 @@ pub struct WebviewConfig {
 }
 
 impl ManifestConfig {
+    /// Loads `manifest.toml` from `project_root`, falling back to `[package.metadata.crorust]`
+    /// in `cargo_manifest_path`, or defaults if neither exists.
     pub fn parse_project(project_root: &Path, cargo_manifest_path: &Path) -> Result<Self> {
         let manifest_path = project_root.join("manifest.toml");
         if manifest_path.is_file() {
@@ -108,6 +126,7 @@ impl ManifestConfig {
         Ok(Default::default())
     }
 
+    /// Parses a TOML manifest file at `path`, returning defaults when the file does not exist.
     pub fn parse_file<P: AsRef<Path>>(path: P) -> Result<Self> {
         let p = path.as_ref();
         if !p.exists() {
@@ -120,6 +139,7 @@ impl ManifestConfig {
         Ok(config)
     }
 
+    /// Reads `[package.metadata.crorust]` from `cargo_toml_path` if present.
     pub fn parse_cargo_metadata(cargo_toml_path: &Path) -> Result<Option<Self>> {
         let text = std::fs::read_to_string(cargo_toml_path).with_context(|| {
             format!(
@@ -151,86 +171,107 @@ impl ManifestConfig {
         Ok(None)
     }
 
+    /// Returns the configured reverse-DNS package identifier.
     pub fn package_id(&self) -> Option<&str> {
         self.package.as_deref()
     }
 
+    /// Returns the configured display name.
     pub fn app_name(&self) -> Option<&str> {
         self.name.as_deref()
     }
 
+    /// Returns the configured Cargo binary target name.
     pub fn bin(&self) -> Option<&str> {
         self.bin.as_deref()
     }
 
+    /// Returns the configured application version string.
     pub fn app_version(&self) -> Option<&str> {
         self.version.as_deref()
     }
 
+    /// Returns the configured numeric version code.
     pub fn app_version_code(&self) -> Option<u32> {
         self.version_code
     }
 
+    /// Returns the configured icon path for `_platform`.
     pub fn app_icon(&self, _platform: TargetPlatform) -> Option<&Path> {
         self.icon.as_deref()
     }
 
+    /// Returns the `[toolchain]` configuration section.
     pub fn toolchain(&self) -> &ToolchainConfig {
         &self.toolchain
     }
 
+    /// Returns the `[android]` configuration section.
     pub fn android(&self) -> &AndroidPlatformConfig {
         &self.android
     }
 
+    /// Returns the `[android]` configuration section.
     pub fn android_platform_config(&self) -> &AndroidPlatformConfig {
         &self.android
     }
 
+    /// Returns a mutable reference to the `[android]` configuration section.
     pub fn android_platform_config_mut(&mut self) -> &mut AndroidPlatformConfig {
         &mut self.android
     }
 
+    /// Returns the `[ios]` configuration section.
     pub fn ios(&self) -> &IosPlatformConfig {
         &self.ios
     }
 
+    /// Returns the `[ios]` configuration section.
     pub fn ios_platform_config(&self) -> &IosPlatformConfig {
         &self.ios
     }
 
+    /// Returns the `[macos]` configuration section.
     pub fn macos(&self) -> &MacosPlatformConfig {
         &self.macos
     }
 
+    /// Returns the `[macos]` configuration section.
     pub fn macos_platform_config(&self) -> &MacosPlatformConfig {
         &self.macos
     }
 
+    /// Returns the `[linux]` configuration section.
     pub fn linux(&self) -> &LinuxPlatformConfig {
         &self.linux
     }
 
+    /// Returns the `[linux]` configuration section.
     pub fn linux_platform_config(&self) -> &LinuxPlatformConfig {
         &self.linux
     }
 
+    /// Returns the `[windows]` configuration section.
     pub fn windows(&self) -> &WindowsPlatformConfig {
         &self.windows
     }
 
+    /// Returns the `[windows]` configuration section.
     pub fn windows_platform_config(&self) -> &WindowsPlatformConfig {
         &self.windows
     }
 
+    /// Returns the `[web]` configuration section.
     pub fn web(&self) -> &WebPlatformConfig {
         &self.web
     }
 
+    /// Returns the `[web]` configuration section.
     pub fn web_platform_config(&self) -> &WebPlatformConfig {
         &self.web
     }
 
+    /// Returns the `[webview]` configuration section.
     pub fn webview(&self) -> &WebviewConfig {
         &self.webview
     }
@@ -312,11 +353,19 @@ cache_dir = "/project/local/cache"
 
         parent.merge(child);
         assert!(parent.toolchain.is_offline_enforced());
+        assert!(!parent.toolchain.allow_mirror_fallback());
         assert_eq!(parent.toolchain.cache_scope(), CacheScope::Global);
         assert_eq!(
             parent.toolchain.explicit_cache_dir(),
             Some(Path::new("/project/local/cache"))
         );
+
+        let fallback_child: ManifestConfig = toml::from_str(
+            "[toolchain]\nallow_mirror_fallback = true\n",
+        )
+        .unwrap();
+        parent.merge(fallback_child);
+        assert!(parent.toolchain.allow_mirror_fallback());
     }
 
     #[test]

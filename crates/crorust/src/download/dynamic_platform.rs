@@ -143,7 +143,13 @@ impl<'a> GoogleSdkRepositoryClient<'a> {
         let resolution = parse_platform_from_xml(&xml_text, api_level, self.mirror_base)?;
 
         cache.platforms.insert(key, resolution.clone());
-        let _ = cache.save(&self.cache_file);
+        if let Err(err) = cache.save(&self.cache_file) {
+            tracing::warn!(
+                path = %self.cache_file.display(),
+                error = %err,
+                "Failed persisting dynamic Android platform resolution cache"
+            );
+        }
 
         Ok(resolution)
     }
@@ -242,6 +248,28 @@ pub fn parse_platform_from_xml(
                                     if url_rel.starts_with('/') { "" } else { "/" }
                                 ) + &url_rel
                             };
+                        let is_localhost_test = cfg!(test)
+                            && (full_url.starts_with("http://127.0.0.1")
+                                || full_url.starts_with("http://localhost"));
+                        if !full_url.starts_with("https://") && !is_localhost_test {
+                            anyhow::bail!(
+                                "Rejected insecure non-HTTPS Android SDK URL in repository manifest: {full_url}"
+                            );
+                        }
+                        if let Some(mirror) = mirror_base {
+                            let parsed_mirror = reqwest::Url::parse(mirror)
+                                .with_context(|| format!("Invalid mirror_url `{mirror}`"))?;
+                            let parsed_cand =
+                                reqwest::Url::parse(&full_url).with_context(|| {
+                                    format!("Invalid Android SDK URL `{full_url}` in manifest")
+                                })?;
+                            if parsed_cand.origin() != parsed_mirror.origin() {
+                                anyhow::bail!(
+                                    "Android SDK manifest URL `{full_url}` points to origin `{}` outside configured mirror_url `{mirror}`",
+                                    parsed_cand.origin().ascii_serialization()
+                                );
+                            }
+                        }
                         let c_type = if chk.len() == 64 || found_checksum_type == "sha256" {
                             "sha256".to_string()
                         } else {
@@ -418,5 +446,50 @@ mod tests {
             chain.contains("503") || chain.contains("error status"),
             "expected HTTP status error, got: {chain}"
         );
+    }
+
+    #[test]
+    fn test_parse_platform_rejects_cleartext_http_and_external_mirror_origin() {
+        let http_xml = r#"<sdk:sdk-repository>
+            <remotePackage path="platforms;android-35">
+                <revision><major>2</major></revision>
+                <archives><archive><complete>
+                    <size>10</size>
+                    <checksum type="sha256">0000000000000000000000000000000000000000000000000000000000000000</checksum>
+                    <url>http://evil.example.com/platform-35.zip</url>
+                </complete></archive></archives>
+            </remotePackage>
+        </sdk:sdk-repository>"#;
+        assert!(parse_platform_from_xml(http_xml, 35, None).is_err());
+
+        let ext_https_xml = r#"<sdk:sdk-repository>
+            <remotePackage path="platforms;android-35">
+                <revision><major>2</major></revision>
+                <archives><archive><complete>
+                    <size>10</size>
+                    <checksum type="sha256">0000000000000000000000000000000000000000000000000000000000000000</checksum>
+                    <url>https://other.example.com/platform-35.zip</url>
+                </complete></archive></archives>
+            </remotePackage>
+        </sdk:sdk-repository>"#;
+        assert!(
+            parse_platform_from_xml(ext_https_xml, 35, Some("https://mirror.internal/sdk"))
+                .is_err()
+        );
+        // Same origin succeeds.
+        let same_origin_xml = r#"<sdk:sdk-repository>
+            <remotePackage path="platforms;android-35">
+                <revision><major>2</major></revision>
+                <archives><archive><complete>
+                    <size>10</size>
+                    <checksum type="sha256">0000000000000000000000000000000000000000000000000000000000000000</checksum>
+                    <url>platform-35.zip</url>
+                </complete></archive></archives>
+            </remotePackage>
+        </sdk:sdk-repository>"#;
+        let resolved =
+            parse_platform_from_xml(same_origin_xml, 35, Some("https://mirror.internal/sdk"))
+                .unwrap();
+        assert_eq!(resolved.url, "https://mirror.internal/sdk/platform-35.zip");
     }
 }

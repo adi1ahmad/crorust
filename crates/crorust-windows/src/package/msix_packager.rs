@@ -13,6 +13,7 @@ pub struct WindowsPayloadEntry {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct WindowsPackageSpec<'a> {
     pub manifest: &'a WindowsPackageManifestDocument,
     pub payload_files: &'a [WindowsPayloadEntry],
@@ -21,7 +22,30 @@ pub struct WindowsPackageSpec<'a> {
     pub output_path: &'a Path,
 }
 
+impl<'a> WindowsPackageSpec<'a> {
+    pub fn new(
+        manifest: &'a WindowsPackageManifestDocument,
+        payload_files: &'a [WindowsPayloadEntry],
+        signing_identity: &'a IdentityKeypair,
+        output_path: &'a Path,
+    ) -> Self {
+        Self {
+            manifest,
+            payload_files,
+            resource_index: None,
+            signing_identity,
+            output_path,
+        }
+    }
+
+    pub fn with_resource_index(mut self, resource_index: Option<&'a [u8]>) -> Self {
+        self.resource_index = resource_index;
+        self
+    }
+}
+
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct WindowsPackageOptions<'a> {
     pub streaming_files: &'a [(&'a Path, String)],
     pub assets_dirs: &'a [&'a Path],
@@ -31,6 +55,7 @@ pub struct WindowsPackageOptions<'a> {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct UnifiedWindowsPackageSpec<'a> {
     pub manifest: &'a WindowsPackageManifestDocument,
     pub payload_files: &'a [WindowsPayloadEntry],
@@ -46,12 +71,43 @@ pub struct UnifiedWindowsPackageSpec<'a> {
     pub output_path: &'a Path,
 }
 
+impl<'a> UnifiedWindowsPackageSpec<'a> {
+    pub fn new(manifest: &'a WindowsPackageManifestDocument, output_path: &'a Path) -> Self {
+        Self {
+            manifest,
+            payload_files: &[],
+            streaming_files: &[],
+            assets_dirs: &[],
+            icon_path: None,
+            icon_cache_dir: None,
+            resource_index: None,
+            target_arch: None,
+            default_executable: None,
+            release_mode: true,
+            signing_identity: None,
+            output_path,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct WindowsRepackageSpec<'a> {
     pub msix_path: &'a Path,
     pub updated_binaries: &'a [(&'a Path, String)],
     pub signing_identity: Option<&'a IdentityKeypair>,
     pub compress: bool,
+}
+
+impl<'a> WindowsRepackageSpec<'a> {
+    pub fn new(msix_path: &'a Path, updated_binaries: &'a [(&'a Path, String)]) -> Self {
+        Self {
+            msix_path,
+            updated_binaries,
+            signing_identity: None,
+            compress: true,
+        }
+    }
 }
 
 pub use crorust_common::PackageOutputDescriptor;
@@ -86,7 +142,11 @@ pub fn assemble_windows_package_unified(
     spec: &UnifiedWindowsPackageSpec<'_>,
     tsa_client: Option<TsaTransportCallback<'_>>,
 ) -> Result<PackageOutputDescriptor> {
-    if let Some(parent) = spec.output_path.parent() {
+    if let Some(parent) = spec
+        .output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         std::fs::create_dir_all(parent).with_context(|| {
             format!(
                 "failed to create output parent directory {}",
@@ -135,9 +195,6 @@ pub fn assemble_windows_package_unified(
     if let Some(cache_dir) = spec.icon_cache_dir {
         msix.set_icon_cache_dir(cache_dir.to_path_buf());
     }
-    if let Some(icon) = spec.icon_path {
-        msix.embed_application_icon(icon)?;
-    }
     for asset_dir in spec.assets_dirs {
         if asset_dir.is_dir() {
             msix.add_assets_dir(asset_dir, Path::new("assets"))?;
@@ -162,6 +219,10 @@ pub fn assemble_windows_package_unified(
         let dest = Path::new(&entry.relative_path);
         msix.add_data(dest, &entry.data, ArchiveEntryOptions::Compressed)
             .with_context(|| format!("failed to add entry '{}' to MSIX", entry.relative_path))?;
+    }
+
+    if let Some(icon) = spec.icon_path {
+        msix.embed_application_icon(icon)?;
     }
 
     if let Some(pri_bytes) = spec.resource_index {

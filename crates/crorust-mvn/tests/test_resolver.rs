@@ -1610,21 +1610,18 @@ fn test_maven_cache_rejects_path_traversal_in_version_and_lockfile() -> Result<(
         },
     )?;
 
-    let malicious_lock = crorust_mvn::MavenLockfile {
-        version: crorust_mvn::MAVEN_LOCKFILE_VERSION,
-        root_fingerprint: "fp".to_string(),
-        artifacts: vec![crorust_mvn::LockedMavenArtifact {
-            group: "../../escape".to_string(),
-            name: "pwn".to_string(),
-            version: "1.0.0".to_string(),
-            packaging: "jar".to_string(),
-            classifier: None,
-            scope: "compile".to_string(),
-            sha256: String::new(),
-            url: Some("https://repo.example.test/pwn.jar".to_string()),
-            topo_order: None,
-        }],
-    };
+    let malicious_lock = crorust_mvn::MavenLockfile::new(
+        "fp",
+        vec![crorust_mvn::LockedMavenArtifact::new(
+            "../../escape",
+            "pwn",
+            "1.0.0",
+            "jar",
+            "compile",
+            "",
+        )
+        .with_url(Some("https://repo.example.test/pwn.jar".to_string()))],
+    );
     let err = client
         .materialize_locked(&malicious_lock)
         .expect_err("traversal group in lockfile must be rejected");
@@ -1633,21 +1630,18 @@ fn test_maven_cache_rejects_path_traversal_in_version_and_lockfile() -> Result<(
         "expected Security Violation error, got: {err:#}"
     );
 
-    let malicious_pkg_lock = crorust_mvn::MavenLockfile {
-        version: crorust_mvn::MAVEN_LOCKFILE_VERSION,
-        root_fingerprint: "fp".to_string(),
-        artifacts: vec![crorust_mvn::LockedMavenArtifact {
-            group: "com.acme".to_string(),
-            name: "ok".to_string(),
-            version: "1.0.0".to_string(),
-            packaging: "jar/../../pwn".to_string(),
-            classifier: None,
-            scope: "compile".to_string(),
-            sha256: String::new(),
-            url: Some("https://repo.example.test/pwn.jar".to_string()),
-            topo_order: None,
-        }],
-    };
+    let malicious_pkg_lock = crorust_mvn::MavenLockfile::new(
+        "fp",
+        vec![crorust_mvn::LockedMavenArtifact::new(
+            "com.acme",
+            "ok",
+            "1.0.0",
+            "jar/../../pwn",
+            "compile",
+            "",
+        )
+        .with_url(Some("https://repo.example.test/pwn.jar".to_string()))],
+    );
     let err = client
         .materialize_locked(&malicious_pkg_lock)
         .expect_err("traversal packaging in lockfile must be rejected");
@@ -2014,7 +2008,7 @@ fn test_batch_fallback_verifies_winning_repo_checksum() -> Result<()> {
 
 #[test]
 fn test_materialize_locked_falls_back_across_repositories_and_rejects_empty_sha256() -> Result<()> {
-    use crorust_mvn::{LockedMavenArtifact, MavenLockfile, MAVEN_LOCKFILE_VERSION};
+    use crorust_mvn::{LockedMavenArtifact, MavenLockfile};
     use sha2::{Digest, Sha256};
 
     let tmp = tempfile::tempdir()?;
@@ -2040,34 +2034,32 @@ fn test_materialize_locked_falls_back_across_repositories_and_rejects_empty_sha2
     client.add_repository(repo0);
     client.add_repository(repo1);
 
-    let lockfile = crorust_mvn::MavenLockfile {
-        version: MAVEN_LOCKFILE_VERSION,
-        root_fingerprint: "fp".to_string(),
-        artifacts: vec![
-            LockedMavenArtifact {
-                group: "com.acme".to_string(),
-                name: "lib-a".to_string(),
-                version: "1.0.0".to_string(),
-                packaging: "jar".to_string(),
-                classifier: None,
-                scope: "compile".to_string(),
-                sha256: sha_a.clone(),
-                url: Some(format!("{repo0}/com/acme/lib-a/1.0.0/lib-a-1.0.0.jar")),
-                topo_order: Some(0),
-            },
-            LockedMavenArtifact {
-                group: "com.acme".to_string(),
-                name: "lib-b".to_string(),
-                version: "2.0.0".to_string(),
-                packaging: "jar".to_string(),
-                classifier: None,
-                scope: "compile".to_string(),
-                sha256: sha_b.clone(),
-                url: None,
-                topo_order: Some(1),
-            },
+    let lockfile = crorust_mvn::MavenLockfile::new(
+        "fp",
+        vec![
+            LockedMavenArtifact::new(
+                "com.acme",
+                "lib-a",
+                "1.0.0",
+                "jar",
+                "compile",
+                sha_a.clone(),
+            )
+            .with_url(Some(format!(
+                "{repo0}/com/acme/lib-a/1.0.0/lib-a-1.0.0.jar"
+            )))
+            .with_topo_order(Some(0)),
+            LockedMavenArtifact::new(
+                "com.acme",
+                "lib-b",
+                "2.0.0",
+                "jar",
+                "compile",
+                sha_b.clone(),
+            )
+            .with_topo_order(Some(1)),
         ],
-    };
+    );
 
     let resolved = client.materialize_locked(&lockfile)?;
     assert_eq!(resolved.len(), 2);
@@ -2091,21 +2083,13 @@ fn test_materialize_locked_falls_back_across_repositories_and_rejects_empty_sha2
         },
     )?;
     client_empty.add_repository(repo1);
-    let bad_lock = MavenLockfile {
-        version: MAVEN_LOCKFILE_VERSION,
-        root_fingerprint: "fp".to_string(),
-        artifacts: vec![LockedMavenArtifact {
-            group: "com.acme".to_string(),
-            name: "lib-a".to_string(),
-            version: "1.0.0".to_string(),
-            packaging: "jar".to_string(),
-            classifier: None,
-            scope: "compile".to_string(),
-            sha256: String::new(),
-            url: None,
-            topo_order: Some(0),
-        }],
-    };
+    let bad_lock = MavenLockfile::new(
+        "fp",
+        vec![
+            LockedMavenArtifact::new("com.acme", "lib-a", "1.0.0", "jar", "compile", "")
+                .with_topo_order(Some(0)),
+        ],
+    );
     let err = client_empty.materialize_locked(&bad_lock).unwrap_err();
     assert!(
         format!("{err:#}").contains("empty sha256"),
@@ -2629,21 +2613,21 @@ fn test_materialize_locked_rejects_unconfigured_repo_url() -> Result<()> {
     )?;
     client.add_repository("https://trusted.example.test/maven2");
 
-    let lockfile = crorust_mvn::MavenLockfile {
-        version: crorust_mvn::MAVEN_LOCKFILE_VERSION,
-        root_fingerprint: "fp".to_string(),
-        artifacts: vec![crorust_mvn::LockedMavenArtifact {
-            group: "com.acme".to_string(),
-            name: "lib".to_string(),
-            version: "1.0.0".to_string(),
-            packaging: "jar".to_string(),
-            classifier: None,
-            scope: "compile".to_string(),
-            sha256: "a".repeat(64),
-            url: Some("https://evil.example.net/com/acme/lib/1.0.0/lib-1.0.0.jar".to_string()),
-            topo_order: Some(0),
-        }],
-    };
+    let lockfile = crorust_mvn::MavenLockfile::new(
+        "fp",
+        vec![crorust_mvn::LockedMavenArtifact::new(
+            "com.acme",
+            "lib",
+            "1.0.0",
+            "jar",
+            "compile",
+            "a".repeat(64),
+        )
+        .with_url(Some(
+            "https://evil.example.net/com/acme/lib/1.0.0/lib-1.0.0.jar".to_string(),
+        ))
+        .with_topo_order(Some(0))],
+    );
 
     let err = client
         .materialize_locked(&lockfile)
@@ -2889,36 +2873,28 @@ fn test_materialize_locked_reversed_topo_order_multi_repo_fallback() -> Result<(
 
     // Deliberately store artifacts in REVERSED topo_order in the lockfile so `lockfile.artifacts`
     // order differs from `sorted_locked` / `resolved` order.
-    let lockfile = MavenLockfile {
-        version: crorust_mvn::MAVEN_LOCKFILE_VERSION,
-        root_fingerprint: "test-reversed-topo".to_string(),
-        artifacts: vec![
-            LockedMavenArtifact {
-                group: "com.acme".to_string(),
-                name: "beta".to_string(),
-                version: "2.0.0".to_string(),
-                packaging: "jar".to_string(),
-                classifier: None,
-                scope: "compile".to_string(),
-                sha256: sha_b.clone(),
-                url: Some(format!("{primary_repo}/com/acme/beta/2.0.0/beta-2.0.0.jar")),
-                topo_order: Some(2),
-            },
-            LockedMavenArtifact {
-                group: "com.acme".to_string(),
-                name: "alpha".to_string(),
-                version: "1.0.0".to_string(),
-                packaging: "jar".to_string(),
-                classifier: None,
-                scope: "compile".to_string(),
-                sha256: sha_a.clone(),
-                url: Some(format!(
-                    "{primary_repo}/com/acme/alpha/1.0.0/alpha-1.0.0.jar"
-                )),
-                topo_order: Some(1),
-            },
+    let lockfile = MavenLockfile::new(
+        "test-reversed-topo",
+        vec![
+            LockedMavenArtifact::new("com.acme", "beta", "2.0.0", "jar", "compile", sha_b.clone())
+                .with_url(Some(format!(
+                    "{primary_repo}/com/acme/beta/2.0.0/beta-2.0.0.jar"
+                )))
+                .with_topo_order(Some(2)),
+            LockedMavenArtifact::new(
+                "com.acme",
+                "alpha",
+                "1.0.0",
+                "jar",
+                "compile",
+                sha_a.clone(),
+            )
+            .with_url(Some(format!(
+                "{primary_repo}/com/acme/alpha/1.0.0/alpha-1.0.0.jar"
+            )))
+            .with_topo_order(Some(1)),
         ],
-    };
+    );
 
     let materialized = client.materialize_locked(&lockfile)?;
     assert_eq!(materialized.len(), 2);

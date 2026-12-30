@@ -28,7 +28,9 @@ pub(crate) fn assemble_via_gradle(
     out: &Path,
     signing: Option<&SigningMaterial>,
 ) -> Result<()> {
-    let _ = std::fs::remove_file(ctx.platform_dir.join(PackagingStamp::FILE_NAME));
+    let _ = std::fs::remove_file(ctx.platform_dir.join(PackagingStamp::file_name_for_format(
+        env.build_target().package_format(),
+    )));
     crate::android::gradle::build(env, libraries, out, signing)
 }
 
@@ -38,8 +40,6 @@ pub(crate) fn repackage_fast_path(
     out: &Path,
     mut libraries: Vec<(AndroidAbi, PathBuf)>,
     signing: &SigningMaterial,
-    stamp: &PackagingStamp,
-    stamp_path: &Path,
 ) -> Result<PackageOutputDescriptor> {
     tracing::debug!(
         "Fast-path Android repackaging: cloning non-lib APK entries and updating native libraries"
@@ -109,14 +109,13 @@ pub(crate) fn repackage_fast_path(
         .resolved_sdk_levels()
         .min_sdk;
     let signing_opts = resolve_apk_signing_options(env, min_sdk, signing)?;
-    let spec = AndroidRepackageSpec {
-        apk_path: out,
-        native_libraries: &libraries,
-        signing_options: &signing_opts,
-        alignment: crorust_android::ANDROID_SO_ALIGNMENT,
-    };
+    let spec = AndroidRepackageSpec::new(
+        out,
+        &libraries,
+        &signing_opts,
+        crorust_android::ANDROID_SO_ALIGNMENT,
+    );
     let desc = crorust_android::repackage_android_libraries(&spec)?;
-    stamp.save(stamp_path)?;
     Ok(desc)
 }
 
@@ -146,7 +145,7 @@ pub(crate) fn assemble_full_package(
     bundle: CompiledBytecodeBundle,
     signing: &SigningMaterial,
     prev_stamp: &PackagingStamp,
-) -> Result<PackageOutputDescriptor> {
+) -> Result<(PackageOutputDescriptor, PackagingStamp)> {
     let CompiledBytecodeBundle {
         resolved_deps,
         dex_paths,
@@ -188,19 +187,14 @@ pub(crate) fn assemble_full_package(
         .map(|tree| {
             tree.file_resources
                 .values()
-                .map(|(src_path, apk_rel_path)| AndroidResourceInput {
-                    archive_rel_path: apk_rel_path.clone(),
-                    source_path: src_path.as_path(),
-                    package_name: None,
+                .map(|(src_path, apk_rel_path)| {
+                    AndroidResourceInput::new(apk_rel_path.clone(), src_path.as_path())
                 })
                 .collect()
         })
         .unwrap_or_default();
 
-    let staged_assets_dir = ctx.platform_dir.join("staged_assets");
-    if staged_assets_dir.exists() {
-        let _ = std::fs::remove_dir_all(&staged_assets_dir);
-    }
+    let staged_assets_dir = crorust_common::unique_temp_path(&ctx.platform_dir, "staged_assets");
     let _staged_guard = TempPathGuard::new(staged_assets_dir.clone());
     let mut has_staged_assets = false;
     let mut direct_asset_dirs: Vec<PathBuf> = Vec::new();
@@ -251,45 +245,38 @@ pub(crate) fn assemble_full_package(
         asset_dir_refs.push(dir.as_path());
     }
 
-    let spec = AndroidFullPackageSpec {
-        format,
-        manifest: &manifest,
-        dex_inputs: &dex_inputs,
-        native_libraries: &native_libraries,
-        resource_inputs: &resource_inputs,
-        assets_dirs: &asset_dir_refs,
-        resource_symbols: resource_symbols.as_ref(),
-        resource_tree_ir: resource_tree_ir.as_ref(),
-        android_jar: Some(android_jar.as_path()),
-        framework_table: None,
-        icon_path: env.app_icon_path(),
-        icon_cache_dir: Some(icon_cache_dir.as_path()),
-        theme: default_theme.as_deref(),
-        signing_options: &signing_opts,
-        output_path: out,
-    };
+    let spec = AndroidFullPackageSpec::new(format, &manifest, &signing_opts, out)
+        .with_dex_inputs(&dex_inputs)
+        .with_native_libraries(&native_libraries)
+        .with_resource_inputs(&resource_inputs)
+        .with_assets_dirs(&asset_dir_refs)
+        .with_resource_symbols(resource_symbols.as_ref())
+        .with_android_jar(Some(android_jar.as_path()))
+        .with_icon_path(env.app_icon_path())
+        .with_icon_cache_dir(Some(icon_cache_dir.as_path()))
+        .with_theme(default_theme.as_deref());
 
     let mut desc = crorust_android::assemble_android_package_full(&spec)?;
     desc.warnings.extend(maven_warnings);
 
-    if format == AndroidOutputFormat::Apk {
+    let effective_stamp = if !env.build_target().is_android_gradle_enabled() {
         let unpacked_aars_dir = ctx.platform_dir.join("unpacked_aars");
         let final_r_concat = collect_unpacked_r_symbols(&unpacked_aars_dir)?;
         let lib_paths = collect_android_stamp_lib_paths(env, ctx, &unpacked_aars_dir)?;
         let final_dex_stamp = compute_android_bytecode_stamp(env, &final_r_concat)?;
-        let post_stamp = PackagingStamp::compute_incremental(
+        PackagingStamp::compute_incremental(
             &ctx.config_bytes,
             env.app_icon_path(),
             &project_asset_roots,
             &lib_paths,
             Some(final_dex_stamp.fingerprint()?),
             Some(prev_stamp),
-        )?;
-        let stamp_path = ctx.platform_dir.join(PackagingStamp::FILE_NAME);
-        post_stamp.save(&stamp_path)?;
-    }
+        )?
+    } else {
+        prev_stamp.clone()
+    };
 
-    Ok(desc)
+    Ok((desc, effective_stamp))
 }
 
 /// Resolves the theme name to pass to `AndroidPackageContainer::bundle_resources_with_symbols`.
@@ -347,17 +334,17 @@ pub(crate) fn resolve_apk_signing_options(
         .map(AndroidSigningScheme::from)
         .unwrap_or(AndroidSigningScheme::Auto);
 
-    Ok(ApkSigningOptions {
-        primary_signer: signing
-            .identity
-            .clone()
-            .or_else(|| target.target_signer().cloned()),
-        legacy_v2_signer,
-        lineage,
-        min_sdk,
-        scheme,
-        rsa_pss: target.android_rsa_pss(),
-        rotation_min_sdk: target.android_rotation_min_sdk(),
-        explicit_algorithm_override: None,
-    })
+    Ok(ApkSigningOptions::new()
+        .with_primary_signer(
+            signing
+                .identity
+                .clone()
+                .or_else(|| target.target_signer().cloned()),
+        )
+        .with_legacy_v2_signer(legacy_v2_signer)
+        .with_lineage(lineage)
+        .with_min_sdk(min_sdk)
+        .with_scheme(scheme)
+        .with_rsa_pss(target.android_rsa_pss())
+        .with_rotation_min_sdk(target.android_rotation_min_sdk()))
 }

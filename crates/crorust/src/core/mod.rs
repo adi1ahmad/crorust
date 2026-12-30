@@ -9,10 +9,7 @@ pub use args::{
     BuildMode, CargoPipelineArguments, PlatformTargetArguments, ProjectBuildArguments, ResolveMode,
 };
 #[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
-pub use env::{
-    resolve_ndk_sysroot, sanitize_path, AndroidNdkRoot, AndroidSdkRoot, AppleSdkSysroot,
-    SessionExecutionContext, WindowsSdkDirectory,
-};
+pub use env::{resolve_ndk_sysroot, sanitize_path, SessionExecutionContext};
 #[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]
 pub use plan::{BuildPlan, ResolvedProject, SigningMaterial, SigningPolicy};
 #[cfg_attr(not(feature = "unstable-internals"), allow(unused_imports))]

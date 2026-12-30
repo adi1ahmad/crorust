@@ -101,11 +101,8 @@ proptest! {
         max_entry_bytes in 1u64..1024,
         multiplier in 1u64..10,
     ) {
-        let limits = ArchiveExtractionLimits {
-            max_entry_bytes,
-            max_total_bytes: max_entry_bytes * multiplier,
-            max_entries,
-        };
+        let limits =
+            ArchiveExtractionLimits::new(max_entry_bytes, max_entry_bytes * multiplier, max_entries);
         let mut tracker = ExtractionLimitTracker::new(limits);
         for _ in 0..max_entries {
             tracker.record_entry("prop").expect("within entry limit");

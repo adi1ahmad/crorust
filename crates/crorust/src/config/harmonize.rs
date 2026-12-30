@@ -9,6 +9,7 @@ use crorust_android::AndroidVersionCode;
 use std::path::Path;
 
 impl ManifestConfig {
+    /// Merges defaults from `Cargo.toml` and workspace metadata into this manifest config.
     pub fn harmonize_with_cargo_package(
         &mut self,
         manifest_package: &CargoPackageSection,
@@ -28,6 +29,7 @@ impl ManifestConfig {
         )
     }
 
+    /// Merges Cargo package and workspace metadata into this config for a specific target environment.
     #[allow(clippy::too_many_arguments)]
     pub fn harmonize_with_cargo_package_for_target(
         &mut self,

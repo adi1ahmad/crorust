@@ -1,5 +1,7 @@
 use crate::manual::widgets::ManualPlaygroundState;
-use egui::{Color32, Frame, RichText, Stroke, Ui};
+use crate::site::views::content_pages::SitePalette;
+use crate::ui::icons::UiIcon;
+use egui::{CornerRadius, CursorIcon, Frame, Margin, RichText, Stroke, Ui, vec2};
 
 /// Renders Chapter 1: The Platform Foundation — OS RunLoops & winit.
 ///
@@ -13,46 +15,48 @@ pub fn render_chapter(
     state: &mut ManualPlaygroundState,
     target_to_launch: &mut Option<&'static str>,
 ) {
+    let p = SitePalette::from_ui(ui);
+
     // -------------------------------------------------------------------------
     // Chapter Title & Subtitle Header
     // -------------------------------------------------------------------------
-    ui.heading(
-        RichText::new("🏛️ Chapter 1: The Platform Foundation — OS RunLoops & winit")
-            .size(22.0)
-            .strong(),
+    super::render_chapter_header(
+        ui,
+        1,
+        10,
+        UiIcon::Cpu,
+        "The Platform Foundation — OS RunLoops & winit",
+        "Every cross-platform graphical application rests upon a hardware abstraction layer that bridges \
+         the operating system's asynchronous interrupt queues to user space. This chapter explores how \
+         winit 0.30 normalizes window servers, enforces the Thread 0 GUI constraint, manages mobile \
+         surface lifetimes, and coordinates cross-thread execution via EventLoopProxy.",
     );
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(
-            "Every cross-platform graphical application rests upon a hardware abstraction layer that bridges \
-             the operating system's asynchronous interrupt queues to user space. This chapter explores how \
-             winit 0.30 normalizes window servers, enforces the Thread 0 GUI constraint, manages mobile \
-             surface lifetimes, and coordinates cross-thread execution via EventLoopProxy.",
-        )
-        .size(13.5)
-        .color(ui.visuals().weak_text_color()),
-    );
-    ui.add_space(12.0);
-    ui.separator();
-    ui.add_space(12.0);
 
     // -------------------------------------------------------------------------
     // Architectural Diagram: Event Loop & Thread Wakeup Pipeline
     // -------------------------------------------------------------------------
-    Frame::group(ui.style())
-        .fill(if ui.visuals().dark_mode {
-            Color32::from_rgb(15, 23, 42)
-        } else {
-            Color32::from_rgb(245, 247, 250)
-        })
-        .stroke(Stroke::new(1.0, ui.visuals().window_stroke().color))
-        .inner_margin(12.0)
-        .corner_radius(8.0)
+    Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.border))
+        .inner_margin(Margin::same(12))
+        .corner_radius(CornerRadius::same(10))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new("📊 Architectural Overview: The OS Event Pump & Worker Bridge")
-                    .strong(),
-            );
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.set_max_width(w);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                ui.label(UiIcon::ChartBar.rich(15.0, p.link));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Architectural Overview: The OS Event Pump & Worker Bridge")
+                            .strong()
+                            .color(p.heading),
+                    )
+                    .wrap(),
+                );
+            });
             ui.add_space(6.0);
             let viewer = crate::manual::widgets::diagram_viewer::InteractiveDiagramViewer::new(
                 "ch01_event_loop",
@@ -62,13 +66,16 @@ pub fn render_chapter(
             );
             viewer.show(ui, state.diagram_state_mut("ch01_event_loop"));
             ui.add_space(4.0);
-            ui.label(
-                RichText::new(
-                    "Figure 1.1: Native OS runloops push physical events to winit's EventLoop on Thread 0, \
-                     while background worker threads inject synthetic events via EventLoopProxy through OS kernel primitives.",
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Figure 1.1: Native OS runloops push physical events to winit's EventLoop on Thread 0, \
+                         while background worker threads inject synthetic events via EventLoopProxy through OS kernel primitives.",
+                    )
+                    .size(12.0)
+                    .color(p.muted),
                 )
-                .small()
-                .weak(),
+                .wrap(),
             );
         });
 
@@ -77,8 +84,11 @@ pub fn render_chapter(
     // -------------------------------------------------------------------------
     // Subsection 1.1: The Role of winit
     // -------------------------------------------------------------------------
-    ui.heading(RichText::new("1.1 The Role of winit: Hardware & OS Abstraction Layer").size(17.0));
-    ui.add_space(4.0);
+    super::render_subsection_header(
+        ui,
+        "1.1",
+        "The Role of winit: Hardware & OS Abstraction Layer",
+    );
     ui.label(
         "Sequential command-line utilities execute synchronously: `main()` begins, reads standard input or arguments, \
          computes a result, and terminates. Graphical applications, by contrast, are fundamentally interrupt-driven. \
@@ -88,31 +98,27 @@ pub fn render_chapter(
     );
     ui.add_space(8.0);
 
-    egui::Frame::group(ui.style())
-        .fill(ui.visuals().faint_bg_color)
-        .inner_margin(10.0)
-        .corner_radius(6.0)
-        .show(ui, |ui| {
-            ui.label(RichText::new("🖥️ Cross-Platform Window Servers at a Glance:").strong());
-            ui.add_space(4.0);
-            ui.label(
-                "• Windows (Win32): Managed by win32k.sys. Each GUI thread has a message queue. Messages are \
-                 retrieved via `GetMessageW(&msg, NULL, 0, 0)`, translated with `TranslateMessage(&msg)`, and dispatched \
-                 to the registered window procedure callback (`WNDPROC`) via `DispatchMessageW(&msg)`.\n\
-                 • macOS (Cocoa): AppKit applications run an `NSRunLoop` inside `NSApplication`. Mach port messages \
-                 are translated into Objective-C `NSEvent` instances and routed down the responder chain (`NSWindow` -> `NSView`).\n\
-                 • Linux (Wayland): A modern asynchronous IPC protocol over a Unix domain socket (`$XDG_RUNTIME_DIR/wayland-0`). \
-                 Clients negotiate surface roles (`xdg_surface`, `xdg_toplevel`) with the compositor and swap shared memory \
-                 (`wl_shm`) or GPU DMA-BUFs. Loop execution occurs via `wl_event_queue_dispatch()`.\n\
-                 • Linux (X11): Network socket IPC over `/tmp/.X11-unix/X0`. Clients send X11 protocol packets and poll events \
-                 via `xcb_wait_for_event()` or `XNextEvent()`.\n\
-                 • Android (NDK): Native apps use `android_native_app_glue`. The Linux kernel event queue is polled via \
-                 `ALooper_pollAll()` or `ALooper_pollOnce()`. The native window is represented by `ANativeWindow*`.\n\
-                 • iOS (UIKit): Driven by `UIApplicationMain` running a `CFRunLoop` on the main Mach port.\n\
-                 • Web (WASM): WebAssembly cannot block the thread. The browser owns the event loop, dispatching DOM events \
-                 (`pointerdown`, `keydown`) and invoking Rust callbacks via cooperative `requestAnimationFrame` yielding."
-            );
-        });
+    super::render_callout_box(
+        ui,
+        UiIcon::Desktop,
+        "Cross-Platform Window Servers at a Glance",
+        "• Windows (Win32): Managed by win32k.sys. Each GUI thread has a message queue. Messages are \
+         retrieved via `GetMessageW(&msg, NULL, 0, 0)`, translated with `TranslateMessage(&msg)`, and dispatched \
+         to the registered window procedure callback (`WNDPROC`) via `DispatchMessageW(&msg)`.\n\
+         • macOS (Cocoa): AppKit applications run an `NSRunLoop` inside `NSApplication`. Mach port messages \
+         are translated into Objective-C `NSEvent` instances and routed down the responder chain (`NSWindow` -> `NSView`).\n\
+         • Linux (Wayland): A modern asynchronous IPC protocol over a Unix domain socket (`$XDG_RUNTIME_DIR/wayland-0`). \
+         Clients negotiate surface roles (`xdg_surface`, `xdg_toplevel`) with the compositor and swap shared memory \
+         (`wl_shm`) or GPU DMA-BUFs. Loop execution occurs via `wl_event_queue_dispatch()`.\n\
+         • Linux (X11): Network socket IPC over `/tmp/.X11-unix/X0`. Clients send X11 protocol packets and poll events \
+         via `xcb_wait_for_event()` or `XNextEvent()`.\n\
+         • Android (NDK): Native apps use `android_native_app_glue`. The Linux kernel event queue is polled via \
+         `ALooper_pollAll()` or `ALooper_pollOnce()`. The native window is represented by `ANativeWindow*`.\n\
+         • iOS (UIKit): Driven by `UIApplicationMain` running a `CFRunLoop` on the main Mach port.\n\
+         • Web (WASM): WebAssembly cannot block the thread. The browser owns the event loop, dispatching DOM events \
+         (`pointerdown`, `keydown`) and invoking Rust callbacks via cooperative `requestAnimationFrame` yielding.",
+        super::CalloutTone::Info,
+    );
 
     ui.add_space(10.0);
     ui.label(RichText::new("The Strict Main-Thread GUI Constraint (Thread 0 Invariant):").strong());
@@ -150,10 +156,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // -------------------------------------------------------------------------
     // Subsection 1.2: Anatomy of the Event Loop
     // -------------------------------------------------------------------------
-    ui.heading(
-        RichText::new("1.2 Anatomy of the Event Loop (EventLoop & ApplicationHandler)").size(17.0),
+    super::render_subsection_header(
+        ui,
+        "1.2",
+        "Anatomy of the Event Loop (EventLoop & ApplicationHandler)",
     );
-    ui.add_space(4.0);
     ui.label(
         "winit 0.30 replaced the legacy closure-based `event_loop.run(...)` API with the structured \
          `winit::application::ApplicationHandler` trait. This redesign cleanly reflects native OS lifecycles, \
@@ -161,29 +168,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     ui.add_space(8.0);
 
-    egui::Frame::group(ui.style())
-        .fill(ui.visuals().faint_bg_color)
-        .inner_margin(10.0)
-        .corner_radius(6.0)
-        .show(ui, |ui| {
-            ui.label(RichText::new("🔄 Lifecycle Methods of ApplicationHandler:").strong());
-            ui.add_space(4.0);
-            ui.label(
-                "1. `resumed(&mut self, event_loop: &ActiveEventLoop)`:\n\
-                   Called when the OS grants a display surface. This is where windows and GPU surfaces must be created.\n\
-                   ⚠️ Deep Mobile Systems Invariant: On Android and iOS, `resumed` is called repeatedly when waking from sleep \
-                   or task-switching. The operating system destroys the underlying `ANativeWindow` surface when backgrounded; \
-                   applications must recreate or rebind their GPU swapchains (`wgpu::Surface`) inside `resumed`.\n\n\
-                 2. `window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent)`:\n\
-                   Targeted window notifications: resizing, scale factor changes, pointer movements, touch points, and close requests.\n\n\
-                 3. `about_to_wait(&mut self, event_loop: &ActiveEventLoop)`:\n\
-                   The resting state. Called when all pending OS messages have been processed. This is where the application \
-                   decides whether to sleep indefinitely, schedule a timed wakeup, or request an immediate frame redraw.\n\n\
-                 4. `suspended(&mut self, event_loop: &ActiveEventLoop)`:\n\
-                   Mobile teardown callback (`APP_CMD_TERM_WINDOW` on Android). Applications MUST drop their GPU surface handles \
-                   immediately, or risk graphics driver segmentation faults and OS termination."
-            );
-        });
+    super::render_callout_box(
+        ui,
+        UiIcon::ArrowClockwise,
+        "Lifecycle Methods of ApplicationHandler",
+        "1. `resumed(&mut self, event_loop: &ActiveEventLoop)`:\n\
+           Called when the OS grants a display surface. This is where windows and GPU surfaces must be created.\n\
+           Deep Mobile Systems Invariant: On Android and iOS, `resumed` is called repeatedly when waking from sleep \
+           or task-switching. The operating system destroys the underlying `ANativeWindow` surface when backgrounded; \
+           applications must recreate or rebind their GPU swapchains (`wgpu::Surface`) inside `resumed`.\n\n\
+         2. `window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent)`:\n\
+           Targeted window notifications: resizing, scale factor changes, pointer movements, touch points, and close requests.\n\n\
+         3. `about_to_wait(&mut self, event_loop: &ActiveEventLoop)`:\n\
+           The resting state. Called when all pending OS messages have been processed. This is where the application \
+           decides whether to sleep indefinitely, schedule a timed wakeup, or request an immediate frame redraw.\n\n\
+         4. `suspended(&mut self, event_loop: &ActiveEventLoop)`:\n\
+           Mobile teardown callback (`APP_CMD_TERM_WINDOW` on Android). Applications MUST drop their GPU surface handles \
+           immediately, or risk graphics driver segmentation faults and OS termination.",
+        super::CalloutTone::Accent,
+    );
 
     ui.add_space(10.0);
     ui.label(RichText::new("The Three ControlFlow Execution Modes:").strong());
@@ -243,8 +246,7 @@ impl ApplicationHandler for RuxtAppHandler {
     // -------------------------------------------------------------------------
     // Subsection 1.3: Asynchronous Communication with EventLoopProxy
     // -------------------------------------------------------------------------
-    ui.heading(RichText::new("1.3 Asynchronous Communication with EventLoopProxy").size(17.0));
-    ui.add_space(4.0);
+    super::render_subsection_header(ui, "1.3", "Asynchronous Communication with EventLoopProxy");
     ui.label(
         "Modern applications perform heavy operations off the main thread: Tokio asynchronous networking, \
          image decodes, database queries, and audio synthesis. Because GUI mutations are restricted to Thread 0, \
@@ -262,27 +264,20 @@ impl ApplicationHandler for RuxtAppHandler {
     );
     ui.add_space(8.0);
 
-    egui::Frame::group(ui.style())
-        .fill(ui.visuals().faint_bg_color)
-        .inner_margin(10.0)
-        .corner_radius(6.0)
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("⚡ How EventLoopProxy<T> Wakes the Kernel Across Platforms:")
-                    .strong(),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                "An `EventLoopProxy<T>` is a thread-safe (`Send + Sync`), cloneable multi-producer handle that \
-                 injects custom user events directly into the platform event pump:\n\
-                 • Linux (Wayland/X11): The proxy writes an 8-byte integer counter to an `eventfd(2)` or pipe descriptor \
-                 monitored by the main thread's `epoll_wait(2)` call. The kernel unblocks the thread immediately.\n\
-                 • Windows (Win32): The proxy calls `PostMessageW(hwnd, WM_USER + X, wparam, lparam)`, placing a message \
-                 directly into the thread's message queue and unblocking `GetMessageW`.\n\
-                 • macOS (Cocoa): The proxy invokes `CFRunLoopSourceSignal(source)` followed by `CFRunLoopWakeUp(main_runloop)`, \
-                 which sends an asynchronous Mach message interrupt to `mach_msg_trap`."
-            );
-        });
+    super::render_callout_box(
+        ui,
+        UiIcon::Lightning,
+        "How EventLoopProxy<T> Wakes the Kernel Across Platforms",
+        "An `EventLoopProxy<T>` is a thread-safe (`Send + Sync`), cloneable multi-producer handle that \
+         injects custom user events directly into the platform event pump:\n\
+         • Linux (Wayland/X11): The proxy writes an 8-byte integer counter to an `eventfd(2)` or pipe descriptor \
+         monitored by the main thread's `epoll_wait(2)` call. The kernel unblocks the thread immediately.\n\
+         • Windows (Win32): The proxy calls `PostMessageW(hwnd, WM_USER + X, wparam, lparam)`, placing a message \
+         directly into the thread's message queue and unblocking `GetMessageW`.\n\
+         • macOS (Cocoa): The proxy invokes `CFRunLoopSourceSignal(source)` followed by `CFRunLoopWakeUp(main_runloop)`, \
+         which sends an asynchronous Mach message interrupt to `mach_msg_trap`.",
+        super::CalloutTone::Purple,
+    );
 
     ui.add_space(12.0);
     crate::rust_view_ui(
@@ -309,15 +304,25 @@ pub fn spawn_network_task(proxy: EventLoopProxy<UserEvent>, url: String) {
 }"#,
     );
 
+    ui.add_space(12.0);
+    let sub_viewer = crate::manual::widgets::diagram_viewer::InteractiveDiagramViewer::new(
+        "ch01_sub_thread_wakeup",
+        egui::include_image!("../../../assets/manual/svg/ch01_sub_thread_wakeup.svg"),
+        include_str!("../../../assets/manual/diagrams/ch01_sub_thread_wakeup.mmd"),
+        egui::vec2(308.14, 1515.60),
+    );
+    sub_viewer.show(ui, state.diagram_state_mut("ch01_sub_thread_wakeup"));
+
     ui.add_space(18.0);
 
     // -------------------------------------------------------------------------
     // Subsection 1.4: Native Surfaces & Display Handles
     // -------------------------------------------------------------------------
-    ui.heading(
-        RichText::new("1.4 Native Surfaces & Display Handles (raw-window-handle)").size(17.0),
+    super::render_subsection_header(
+        ui,
+        "1.4",
+        "Native Surfaces & Display Handles (raw-window-handle)",
     );
-    ui.add_space(4.0);
     ui.label(
         "To initialize a hardware graphics pipeline (`wgpu`, `vulkano`, or `glow`), the rendering backend must acquire \
          the underlying operating system window pointers. The `raw-window-handle` crate provides type-safe Rust wrappers \
@@ -325,24 +330,20 @@ pub fn spawn_network_task(proxy: EventLoopProxy<UserEvent>, url: String) {
     );
     ui.add_space(8.0);
 
-    egui::Frame::group(ui.style())
-        .fill(ui.visuals().faint_bg_color)
-        .inner_margin(10.0)
-        .corner_radius(6.0)
-        .show(ui, |ui| {
-            ui.label(RichText::new("📐 Physical Pixels vs. Logical Points:").strong());
-            ui.add_space(4.0);
-            ui.label(
-                "Modern displays vary wildly in pixel density, from 96 DPI standard desktop monitors to 280+ DPI 4K Retina panels. \
-                 If GUI buttons were sized in raw physical pixels, a 100-pixel button that looks perfect on 1080p would appear \
-                 microscopically small on a 4K display.\n\n\
-                 The High-DPI Normalization Formula:\n\
-                 Logical Points = Physical Pixels / Scale Factor\n\n\
-                 When a window is dragged between a standard monitor (Scale Factor 1.0) and a 4K display (Scale Factor 2.0), \
-                 winit emits `WindowEvent::ScaleFactorChanged`. The application adjusts its internal DPI ratio while keeping \
-                 logical layout coordinates constant."
-            );
-        });
+    super::render_callout_box(
+        ui,
+        UiIcon::Ruler,
+        "Physical Pixels vs. Logical Points",
+        "Modern displays vary wildly in pixel density, from 96 DPI standard desktop monitors to 280+ DPI 4K Retina panels. \
+         If GUI buttons were sized in raw physical pixels, a 100-pixel button that looks perfect on 1080p would appear \
+         microscopically small on a 4K display.\n\n\
+         The High-DPI Normalization Formula:\n\
+         Logical Points = Physical Pixels / Scale Factor\n\n\
+         When a window is dragged between a standard monitor (Scale Factor 1.0) and a 4K display (Scale Factor 2.0), \
+         winit emits `WindowEvent::ScaleFactorChanged`. The application adjusts its internal DPI ratio while keeping \
+         logical layout coordinates constant.",
+        super::CalloutTone::Info,
+    );
 
     ui.add_space(10.0);
     ui.label(RichText::new("Wayland vs. X11 Window Placement Security Boundaries:").strong());
@@ -377,19 +378,25 @@ fn inspect_native_handles(window: &winit::window::Window) {
     // -------------------------------------------------------------------------
     // Chapter Navigation Footer
     // -------------------------------------------------------------------------
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(12.0, 8.0);
         ui.label(
-            RichText::new("Completed Chapter 1.")
-                .strong()
-                .color(Color32::from_rgb(16, 185, 129)),
+            RichText::new(format!(
+                "{} Completed Chapter 1.",
+                UiIcon::CheckCircle.glyph()
+            ))
+            .strong()
+            .color(p.emerald),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .button(RichText::new("Explore Showcase Windows ➔").strong())
-                .clicked()
-            {
-                *target_to_launch = Some("📦 Widget Showcase");
-            }
-        });
+        if ui
+            .add(
+                egui::Button::new(RichText::new("Explore Showcase Windows ➔").strong())
+                    .min_size(vec2(0.0, 34.0)),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+        {
+            *target_to_launch = Some("📦 Widget Showcase");
+        }
     });
 }

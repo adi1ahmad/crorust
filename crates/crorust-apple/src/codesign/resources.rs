@@ -13,10 +13,11 @@ use anyhow::{Context, Result};
 use rayon::prelude::*;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
 const RESOURCE_HASH_BUF_SIZE: usize = 64 * 1024;
@@ -45,16 +46,36 @@ pub(crate) fn hash_file_sha1_and_sha256(path: &Path) -> Result<(Vec<u8>, Vec<u8>
 
 /// Metadata for an already-signed nested code item (`.framework`, `.appex`, `.dylib`, or helper)
 /// sealed into `files2` with `cdhash` + `requirement`.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct NestedCodeSeal {
     /// Relative path from the resource root (`Contents/` on macOS, bundle root on iOS),
     /// using forward slashes (e.g. `Frameworks/libfoo.dylib` or `Frameworks/Foo.framework`).
     pub relative_path: String,
+    /// 20-byte truncated SHA-256 CDHash of the nested signed code item.
     pub cdhash_20: [u8; 20],
+    /// Designated requirement string recorded in `CodeResources`.
     pub requirement: String,
     /// True if this nested item is a directory bundle (e.g. `.framework`, `.appex`),
     /// whose interior files are sealed by the nested bundle's own signature.
     pub is_directory: bool,
+}
+
+impl NestedCodeSeal {
+    /// Creates a new `NestedCodeSeal` entry for `_CodeSignature/CodeResources`.
+    pub fn new(
+        relative_path: impl Into<String>,
+        cdhash_20: [u8; 20],
+        requirement: impl Into<String>,
+        is_directory: bool,
+    ) -> Self {
+        Self {
+            relative_path: relative_path.into(),
+            cdhash_20,
+            requirement: requirement.into(),
+            is_directory,
+        }
+    }
 }
 
 /// Builds the `_CodeSignature/CodeResources` XML plist bytes for a macOS, versioned
@@ -95,6 +116,7 @@ pub fn build_code_resources_xml(
 
     // Collect all entries deterministically in sorted order without following symlinks.
     let mut entries: Vec<(String, PathBuf, std::fs::FileType)> = Vec::new();
+    let mut seen_nfd: HashMap<String, String> = HashMap::new();
     for entry in WalkDir::new(resource_root)
         .follow_links(false)
         .sort_by_file_name()
@@ -109,11 +131,14 @@ pub fn build_code_resources_xml(
         if path == resource_root {
             continue;
         }
-        let rel = path
-            .strip_prefix(resource_root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel_path = path.strip_prefix(resource_root).unwrap_or(path);
+        let rel_str = rel_path.to_str().with_context(|| {
+            format!(
+                "Bundle resource path is not valid UTF-8: {}",
+                rel_path.display()
+            )
+        })?;
+        let rel = rel_str.replace('\\', "/");
 
         // Skip _CodeSignature/ itself, pre-existing stapled Contents/CodeResources, .DS_Store,
         // Info.plist (bound in special slot -1), PkgInfo, and the main executable.
@@ -132,6 +157,15 @@ pub fn build_code_resources_xml(
         // Skip interior files of already-sealed nested directory bundles (e.g. Foo.framework/*).
         if nested_dirs.iter().any(|prefix| rel.starts_with(prefix)) {
             continue;
+        }
+
+        if !entry.file_type().is_dir() || nested_by_path.contains_key(rel.as_str()) {
+            let nfd_key: String = rel.nfd().collect();
+            if let Some(existing) = seen_nfd.insert(nfd_key, rel.clone()) {
+                anyhow::bail!(
+                    "Bundle contains NFD-colliding sibling resource names: `{existing}` and `{rel}`"
+                );
+            }
         }
 
         entries.push((rel, path.to_path_buf(), entry.file_type()));

@@ -41,19 +41,20 @@ proptest! {
         let mut dex = b"dex\n035\0".to_vec();
         dex.extend_from_slice(&payload);
 
-        let spec_a = AndroidPackageSpec {
-            manifest: &manifest,
-            bytecode_dex: &dex,
-            native_libraries: &[],
-            assets_directory: None,
-            resource_catalog: None,
-            signing_identity: IdentityKeypair::debug_identity(),
-            output_path: &apk_a,
-        };
-        let spec_b = AndroidPackageSpec {
-            output_path: &apk_b,
-            ..spec_a
-        };
+        let spec_a = AndroidPackageSpec::new(
+            &manifest,
+            &dex,
+            &[],
+            IdentityKeypair::debug_identity(),
+            &apk_a,
+        );
+        let spec_b = AndroidPackageSpec::new(
+            &manifest,
+            &dex,
+            &[],
+            IdentityKeypair::debug_identity(),
+            &apk_b,
+        );
 
         assemble_android_package(&spec_a).unwrap();
         assemble_android_package(&spec_b).unwrap();
@@ -88,17 +89,18 @@ proptest! {
             data: exe_data,
         }];
 
-        let spec_a = WindowsPackageSpec {
-            manifest: &manifest,
-            payload_files: &files,
-            resource_index: None,
-            signing_identity: IdentityKeypair::debug_identity(),
-            output_path: &msix_a,
-        };
-        let spec_b = WindowsPackageSpec {
-            output_path: &msix_b,
-            ..spec_a
-        };
+        let spec_a = WindowsPackageSpec::new(
+            &manifest,
+            &files,
+            IdentityKeypair::debug_identity(),
+            &msix_a,
+        );
+        let spec_b = WindowsPackageSpec::new(
+            &manifest,
+            &files,
+            IdentityKeypair::debug_identity(),
+            &msix_b,
+        );
 
         assemble_windows_package(&spec_a).unwrap();
         assemble_windows_package(&spec_b).unwrap();
@@ -138,11 +140,10 @@ proptest! {
         let dir_b = tempfile::tempdir().unwrap();
         let name = format!("App{app_suffix}");
 
-        let options = AppImageOptions {
-            backend: SquashfsBackend::from_str("pure-rust").unwrap(),
-            compression: SquashfsCompression::from_str("gzip").unwrap(),
-            ..Default::default()
-        };
+        let options = AppImageOptions::new(
+            SquashfsBackend::from_str("pure-rust").unwrap(),
+            SquashfsCompression::from_str("gzip").unwrap(),
+        );
 
         let out_a = dir_a.path().join(format!("{name}.AppImage"));
         let out_b = dir_b.path().join(format!("{name}.AppImage"));

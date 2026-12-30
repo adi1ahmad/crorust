@@ -76,7 +76,7 @@ impl IdentityKeypair {
         let certificate_chain_der: Vec<Vec<u8>> = pem_blocks
             .iter()
             .filter(|(tag, _)| tag == "CERTIFICATE")
-            .map(|(_, contents)| contents.clone())
+            .map(|(_, contents)| contents.to_vec())
             .collect();
         anyhow::ensure!(
             !certificate_chain_der.is_empty(),
@@ -179,6 +179,7 @@ impl IdentityKeypair {
     }
 
     /// Test-only ECDSA P-256 self-signed identity fixture for cross-crate tests.
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[doc(hidden)]
     pub fn test_ecdsa_p256_identity() -> Self {
         Self::new(TEST_ECDSA_P256_PEM)
@@ -186,6 +187,7 @@ impl IdentityKeypair {
     }
 
     /// Test-only ECDSA P-384 self-signed identity fixture for cross-crate tests.
+    #[cfg(any(test, feature = "test-fixtures"))]
     #[doc(hidden)]
     pub fn test_ecdsa_p384_identity() -> Self {
         Self::new(TEST_ECDSA_P384_PEM)
@@ -193,9 +195,9 @@ impl IdentityKeypair {
     }
 
     pub fn load_from_pem_file(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path).with_context(|| {
+        let content = Zeroizing::new(std::fs::read_to_string(path).with_context(|| {
             format!("failed to read identity keypair PEM at {}", path.display())
-        })?;
+        })?);
         Self::new(&content)
     }
 
@@ -440,7 +442,7 @@ impl IdentityKeypair {
         &self.public_key_raw_der
     }
 
-    pub fn x509_certificate(&self) -> &Certificate {
+    pub(crate) fn x509_certificate(&self) -> &Certificate {
         &self.cert
     }
 }
@@ -512,7 +514,7 @@ fn load_private_key(
         let wrapped = wrap_pkcs1_rsa_in_pkcs8_der(raw_der);
         return Ok((
             SigningKeyHandle::Rsa(kp),
-            wrapped,
+            wrapped.to_vec(),
             SigningKeyAlgorithm::RsaPkcs1v15Sha256,
         ));
     }
@@ -567,7 +569,7 @@ fn load_private_key(
         let wrapped = wrap_pkcs1_rsa_in_pkcs8_der(raw_der);
         return Ok((
             SigningKeyHandle::Rsa(kp),
-            wrapped,
+            wrapped.to_vec(),
             SigningKeyAlgorithm::RsaPkcs1v15Sha256,
         ));
     }
@@ -616,7 +618,7 @@ fn wrap_sec1_ec_in_pkcs8_der(
     sec1_der: &[u8],
     leaf_cert: &Certificate,
     cert_pubkey_raw: &[u8],
-) -> Result<(Vec<u8>, &'static [u32])> {
+) -> Result<(Zeroizing<Vec<u8>>, &'static [u32])> {
     let seq_body = strip_der_tlv_header(sec1_der).context("Invalid SEC1 ECPrivateKey SEQUENCE")?;
     let (version_tlv, rest) = split_next_der_tlv(seq_body)?;
     anyhow::ensure!(
@@ -660,7 +662,7 @@ fn wrap_sec1_ec_in_pkcs8_der(
         .context("Unable to determine EC curve OID for SEC1 EC private key")?;
 
     // Build inner RFC 5915 ECPrivateKey WITHOUT `[0] parameters`, ensuring `[1] publicKey` is present.
-    let mut inner_sec1_body = Vec::new();
+    let mut inner_sec1_body = Zeroizing::new(Vec::new());
     inner_sec1_body.extend_from_slice(version_tlv);
     inner_sec1_body.extend_from_slice(priv_key_tlv);
     if let Some(pk) = pub_key_tlv {
@@ -674,23 +676,25 @@ fn wrap_sec1_ec_in_pkcs8_der(
         let tagged_pub = encode_der_tlv(0xA1, &bit_string_tlv);
         inner_sec1_body.extend_from_slice(&tagged_pub);
     }
-    let clean_sec1 = encode_der_tlv(0x30, &inner_sec1_body);
+    let clean_sec1 = Zeroizing::new(encode_der_tlv(0x30, &inner_sec1_body));
 
     let alg_id = encode_ec_pkcs8_alg_id(curve_oid)?;
     let version_0 = [0x02u8, 0x01, 0x00];
-    let key_octet = encode_der_tlv(0x04, &clean_sec1);
-    let mut pkcs8_body = Vec::with_capacity(version_0.len() + alg_id.len() + key_octet.len());
+    let key_octet = Zeroizing::new(encode_der_tlv(0x04, &clean_sec1));
+    let mut pkcs8_body = Zeroizing::new(Vec::with_capacity(
+        version_0.len() + alg_id.len() + key_octet.len(),
+    ));
     pkcs8_body.extend_from_slice(&version_0);
     pkcs8_body.extend_from_slice(&alg_id);
     pkcs8_body.extend_from_slice(&key_octet);
-    Ok((encode_der_tlv(0x30, &pkcs8_body), curve_oid))
+    Ok((Zeroizing::new(encode_der_tlv(0x30, &pkcs8_body)), curve_oid))
 }
 
 fn repair_pkcs8_ec_missing_public_key(
     pkcs8_der: &[u8],
     leaf_cert: &Certificate,
     cert_pubkey_raw: &[u8],
-) -> Result<(Vec<u8>, &'static [u32])> {
+) -> Result<(Zeroizing<Vec<u8>>, &'static [u32])> {
     let seq_body = strip_der_tlv_header(pkcs8_der)?;
     let (_version_tlv, rest) = split_next_der_tlv(seq_body)?;
     let (alg_id_tlv, rest) = split_next_der_tlv(rest)?;
@@ -829,17 +833,19 @@ pub(crate) fn parse_x509_time_unix(time: &Time) -> Result<i64> {
 
 /// Wraps a PKCS#1 `RSAPrivateKey` DER blob in a PKCS#8 `PrivateKeyInfo` ASN.1 SEQUENCE
 /// (`version = 0`, `rsaEncryption` OID `1.2.840.113549.1.1.1` + `NULL`, `OCTET STRING`).
-fn wrap_pkcs1_rsa_in_pkcs8_der(pkcs1_der: &[u8]) -> Vec<u8> {
+fn wrap_pkcs1_rsa_in_pkcs8_der(pkcs1_der: &[u8]) -> Zeroizing<Vec<u8>> {
     let version = [0x02u8, 0x01, 0x00];
     let alg_id = [
         0x30u8, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
     ];
-    let key_octet = encode_der_tlv(0x04, pkcs1_der);
-    let mut inner = Vec::with_capacity(version.len() + alg_id.len() + key_octet.len());
+    let key_octet = Zeroizing::new(encode_der_tlv(0x04, pkcs1_der));
+    let mut inner = Zeroizing::new(Vec::with_capacity(
+        version.len() + alg_id.len() + key_octet.len(),
+    ));
     inner.extend_from_slice(&version);
     inner.extend_from_slice(&alg_id);
     inner.extend_from_slice(&key_octet);
-    encode_der_tlv(0x30, &inner)
+    Zeroizing::new(encode_der_tlv(0x30, &inner))
 }
 
 impl std::fmt::Debug for IdentityKeypair {
@@ -853,7 +859,7 @@ impl std::fmt::Debug for IdentityKeypair {
     }
 }
 
-pub fn format_x509_name_rfc4514(name: &rasn_pkix::Name) -> String {
+pub(crate) fn format_x509_name_rfc4514(name: &rasn_pkix::Name) -> String {
     let rasn_pkix::Name::RdnSequence(rdns) = name;
     let mut parts = Vec::new();
     // RFC 4514 & Windows CertNameToStr list RDNs from most-specific (CN) to least-specific (C).
@@ -878,7 +884,7 @@ pub fn format_x509_name_rfc4514(name: &rasn_pkix::Name) -> String {
                     .collect::<Vec<_>>()
                     .join("."),
             };
-            let attr_val = decode_x509_directory_string(atv.value.as_bytes());
+            let attr_val = decode_x509_directory_string_tlv(atv.value.as_bytes());
             let escaped_val = escape_rfc4514_value(&attr_val);
             rdn_attrs.push(format!("{attr_key}={escaped_val}"));
         }
@@ -894,6 +900,10 @@ fn escape_rfc4514_value(val: &str) -> String {
     let len = chars.len();
     let mut out = String::with_capacity(val.len());
     for (i, &c) in chars.iter().enumerate() {
+        if c == '\0' {
+            out.push_str("\\00");
+            continue;
+        }
         let is_leading_special = i == 0 && (c == ' ' || c == '#');
         let is_trailing_space = i + 1 == len && c == ' ';
         let is_always_escaped = matches!(c, ',' | '+' | '"' | '\\' | '<' | '>' | ';');
@@ -907,14 +917,14 @@ fn escape_rfc4514_value(val: &str) -> String {
     out
 }
 
-pub fn extract_x509_name_rdns(name: &rasn_pkix::Name) -> Vec<Vec<(Vec<u32>, String)>> {
+pub(crate) fn extract_x509_name_rdns(name: &rasn_pkix::Name) -> Vec<Vec<(Vec<u32>, String)>> {
     let rasn_pkix::Name::RdnSequence(rdns) = name;
     let mut out = Vec::new();
     for rdn in rdns.iter().rev() {
         let mut attrs = Vec::new();
         for atv in rdn.to_vec() {
             let oid = atv.r#type.as_ref().to_vec();
-            let val = decode_x509_directory_string(atv.value.as_bytes());
+            let val = decode_x509_directory_string_tlv(atv.value.as_bytes());
             attrs.push((oid, val));
         }
         if !attrs.is_empty() {
@@ -1038,7 +1048,14 @@ fn unescape_rfc4514_value(raw: &str) -> Result<String> {
             let der_bytes = hex::decode(hex_str).with_context(|| {
                 format!("Invalid RFC 4514 hex-encoded attribute value: `{raw}`")
             })?;
-            return Ok(decode_x509_directory_string(&der_bytes));
+            let (_, rem) = split_next_der_tlv(&der_bytes).with_context(|| {
+                format!("Invalid DER TLV in RFC 4514 hex-encoded attribute value: `{raw}`")
+            })?;
+            anyhow::ensure!(
+                rem.is_empty(),
+                "Trailing bytes after RFC 4514 #hex DER TLV in `{raw}`"
+            );
+            return Ok(decode_x509_directory_string_tlv(&der_bytes));
         }
     }
     let inner = if is_quoted {
@@ -1112,38 +1129,100 @@ pub fn rdns_match_windows_publisher(
     Ok(normalize(cert_subject_rdns) == normalize(&parsed))
 }
 
-fn decode_x509_directory_string(der: &[u8]) -> String {
-    if let Ok(s) = rasn::der::decode::<rasn::types::Utf8String>(der) {
-        return s;
+/// Decodes a DER-encoded X.509 `Certificate` for internal use inside `crorust-common`.
+pub(crate) fn decode_x509_certificate_der(cert_der: &[u8]) -> Result<rasn_pkix::Certificate> {
+    rasn::der::decode::<rasn_pkix::Certificate>(cert_der)
+        .map_err(|err| anyhow::anyhow!("Failed decoding X.509 certificate DER: {err}"))
+}
+
+/// Validates that `cert_der` decodes cleanly as a DER-encoded X.509 `Certificate`
+/// without leaking `rasn_pkix::Certificate` into downstream crate signatures.
+pub fn validate_x509_certificate_der(cert_der: &[u8]) -> Result<()> {
+    let _ = decode_x509_certificate_der(cert_der)?;
+    Ok(())
+}
+
+/// Slices the exact raw DER TLV bytes of `TBSCertificate.subjectPublicKeyInfo`
+/// from an X.509 DER certificate without re-encoding (preserves non-canonical DER).
+pub fn extract_x509_spki_der(cert_der: &[u8]) -> Result<&[u8]> {
+    anyhow::ensure!(
+        cert_der.first() == Some(&0x30),
+        "X.509 Certificate must be a DER SEQUENCE"
+    );
+    let cert_body = strip_der_tlv_header(cert_der)?;
+    let (tbs_tlv, _rest) = split_next_der_tlv(cert_body)?;
+    anyhow::ensure!(
+        tbs_tlv.first() == Some(&0x30),
+        "X.509 TBSCertificate must be a DER SEQUENCE"
+    );
+    let mut rest = strip_der_tlv_header(tbs_tlv)?;
+    // Skip optional [0] EXPLICIT version.
+    if rest.first() == Some(&0xA0) {
+        let (_ver, next) = split_next_der_tlv(rest)?;
+        rest = next;
     }
-    if let Ok(s) = rasn::der::decode::<rasn::types::PrintableString>(der) {
-        return String::from_utf8_lossy(s.as_bytes()).into_owned();
+    // Skip serialNumber, signature, issuer, validity, subject (5 mandatory fields).
+    for field in ["serialNumber", "signature", "issuer", "validity", "subject"] {
+        let (_skip, next) = split_next_der_tlv(rest)
+            .with_context(|| format!("X.509 TBSCertificate truncated at {field}"))?;
+        rest = next;
     }
-    if let Ok(s) = rasn::der::decode::<rasn::types::Ia5String>(der) {
-        return String::from_utf8_lossy(s.as_ref()).into_owned();
-    }
-    if let Ok(s) = rasn::der::decode::<rasn::types::BmpString>(der) {
-        return String::from_utf16_lossy(&s);
-    }
-    // UniversalString (tag 0x1C): 4-byte big-endian UTF-32 codepoints
-    if der.first() == Some(&0x1C) {
-        if let Ok(inner) = strip_der_tlv_header(der) {
-            let (chunks, remainder) = inner.as_chunks::<4>();
-            if remainder.is_empty() {
-                return chunks
-                    .iter()
-                    .map(|&chunk| {
-                        let cp = u32::from_be_bytes(chunk);
-                        char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER)
-                    })
-                    .collect();
-            }
+    let (spki_tlv, _after_spki) =
+        split_next_der_tlv(rest).context("X.509 TBSCertificate missing subjectPublicKeyInfo")?;
+    anyhow::ensure!(
+        spki_tlv.first() == Some(&0x30),
+        "X.509 subjectPublicKeyInfo must be a DER SEQUENCE"
+    );
+    Ok(spki_tlv)
+}
+
+/// Decodes an X.509 DirectoryString / Printable / IA5 / UTF8 / BMP / Universal /
+/// Teletex string TLV value bytes into a Rust `String`.
+pub fn decode_x509_directory_string(tag: u8, value: &[u8]) -> Result<String> {
+    let tlv = encode_der_tlv(tag, value);
+    match tag {
+        0x0C => rasn::der::decode::<rasn::types::Utf8String>(&tlv)
+            .map_err(|e| anyhow::anyhow!("Invalid UTF8String: {e}")),
+        0x13 => rasn::der::decode::<rasn::types::PrintableString>(&tlv)
+            .map(|s| String::from_utf8_lossy(s.as_bytes()).into_owned())
+            .map_err(|e| anyhow::anyhow!("Invalid PrintableString: {e}")),
+        0x16 => rasn::der::decode::<rasn::types::Ia5String>(&tlv)
+            .map(|s| String::from_utf8_lossy(s.as_ref()).into_owned())
+            .map_err(|e| anyhow::anyhow!("Invalid IA5String: {e}")),
+        0x1E => rasn::der::decode::<rasn::types::BmpString>(&tlv)
+            .map(|s| String::from_utf16_lossy(&s))
+            .map_err(|e| anyhow::anyhow!("Invalid BMPString: {e}")),
+        0x1C => {
+            let (chunks, remainder) = value.as_chunks::<4>();
+            anyhow::ensure!(remainder.is_empty(), "Invalid UniversalString length");
+            Ok(chunks
+                .iter()
+                .map(|&chunk| {
+                    char::from_u32(u32::from_be_bytes(chunk)).unwrap_or(char::REPLACEMENT_CHARACTER)
+                })
+                .collect())
         }
+        0x14 => Ok(String::from_utf8_lossy(value).into_owned()),
+        _ => Ok(String::from_utf8_lossy(value).into_owned()),
     }
-    // TeletexString (T61String, tag 0x14)
-    if der.first() == Some(&0x14) {
-        if let Ok(inner) = strip_der_tlv_header(der) {
-            return String::from_utf8_lossy(inner).into_owned();
+}
+
+/// Parses a DER-encoded X.509 certificate and returns its Subject RDNs without
+/// exposing `rasn_pkix::Name` in downstream public signatures.
+#[allow(clippy::type_complexity)]
+pub fn extract_x509_name_rdns_from_cert_der(
+    cert_der: &[u8],
+) -> Result<Vec<Vec<(Vec<u32>, String)>>> {
+    let cert = decode_x509_certificate_der(cert_der)?;
+    Ok(extract_x509_name_rdns(&cert.tbs_certificate.subject))
+}
+
+fn decode_x509_directory_string_tlv(der: &[u8]) -> String {
+    if let Ok((tag, header_len, value_len)) = super::cms::parse_der_tlv_header(der) {
+        if header_len + value_len == der.len() {
+            if let Ok(decoded) = decode_x509_directory_string(tag, &der[header_len..]) {
+                return decoded;
+            }
         }
     }
     if let Ok(inner) = strip_der_tlv_header(der) {
@@ -1203,6 +1282,7 @@ gubxDfSt3tMzvhbKR8cI5Fo=
 -----END PRIVATE KEY-----
 "#;
 
+#[cfg(any(test, feature = "test-fixtures"))]
 const TEST_ECDSA_P256_PEM: &str = r#"-----BEGIN CERTIFICATE-----
 MIIB1zCCAX2gAwIBAgIUAQIDBAUGBwgJCgsMDQ4PEBESExQwCgYIKoZIzj0EAwIw
 QDELMAkGA1UEBhMCVVMxFTATBgNVBAoMDENyb1J1c3QgVGVzdDEaMBgGA1UEAwwR
@@ -1222,6 +1302,7 @@ ByYza8nIuPC53F39RDvBZ223M2DNDJt9zTNCHmh8My3YRkl4R4ouFfsT
 -----END PRIVATE KEY-----
 "#;
 
+#[cfg(any(test, feature = "test-fixtures"))]
 const TEST_ECDSA_P384_PEM: &str = r#"-----BEGIN CERTIFICATE-----
 MIICEzCCAZqgAwIBAgIUAQIDBAUGBwgJCgsMDQ4PEBESExQwCgYIKoZIzj0EAwIw
 QDELMAkGA1UEBhMCVVMxFTATBgNVBAoMDENyb1J1c3QgVGVzdDEaMBgGA1UEAwwR
@@ -1458,7 +1539,7 @@ mod tests {
             utf32.extend_from_slice(&(ch as u32).to_be_bytes());
         }
         let univ_tlv = encode_der_tlv(0x1C, &utf32);
-        assert_eq!(decode_x509_directory_string(&univ_tlv), "Hi!");
+        assert_eq!(decode_x509_directory_string_tlv(&univ_tlv), "Hi!");
 
         // RFC 4514 `#<hex>` BER-encoded UTF8String "Abcd" (0x0c 0x04 41 62 63 64)
         let rdns = parse_rfc4514_dn_to_rdns("CN=#0c0441626364, C=US")?;

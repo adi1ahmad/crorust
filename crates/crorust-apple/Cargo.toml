@@ -39,7 +39,8 @@ walkdir.workspace = true
 [dev-dependencies]
 base64.workspace = true
 criterion.workspace = true
-image = { workspace = true, features = ["png"] }
+crorust-common = { workspace = true, features = ["test-fixtures"] }
+image.workspace = true
 zip.workspace = true
 
 [[bench]]

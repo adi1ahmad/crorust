@@ -61,7 +61,7 @@ Add `crorust-linux` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crorust-linux = "0.0.4"
+crorust-linux = "0.0.5"
 ```
 
 ### Programmatic AppImage Creation Example
@@ -74,21 +74,17 @@ use crorust_linux::{
 use std::path::Path;
 
 fn create_appimage() -> anyhow::Result<()> {
-    let spec = LinuxPackageSpec {
-        application_name: "myapp",
-        target_arch: "x86_64",
-        binary_path: Path::new("target/x86_64-unknown-linux-gnu/release/myapp"),
-        icon_path: Some(Path::new("assets/icon.png")),
-        shared_libraries: &[],
-        desktop_file_content: None,
-        output_path: Path::new("target/dist/MyApp-x86_64.AppImage"),
-        options: Some(AppImageOptions {
-            backend: SquashfsBackend::PureRust,
-            compression: SquashfsCompression::Gzip,
-            ..Default::default()
-        }),
-        signing_identity: None,
-    };
+    let spec = LinuxPackageSpec::new(
+        "myapp",
+        "x86_64",
+        Path::new("target/x86_64-unknown-linux-gnu/release/myapp"),
+        Path::new("target/dist/MyApp-x86_64.AppImage"),
+    )
+    .with_icon_path(Some(Path::new("assets/icon.png")))
+    .with_options(Some(AppImageOptions::new(
+        SquashfsBackend::PureRust,
+        SquashfsCompression::Gzip,
+    )));
 
     let descriptor = assemble_linux_package(&spec)?;
     println!(

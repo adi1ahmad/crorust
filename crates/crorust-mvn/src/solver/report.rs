@@ -1,11 +1,7 @@
-use crate::model::coordinate::SemverVersion;
-use pubgrub::error::PubGrubError;
-use pubgrub::package::Package;
-use pubgrub::report::{DefaultStringReporter, Reporter};
-use std::fmt::Display;
+use pubgrub::{DefaultStringReporter, DependencyProvider, PubGrubError, Reporter};
 
-pub fn format_resolution_conflict<P: Package + Display>(
-    error: &PubGrubError<P, SemverVersion>,
+pub(crate) fn format_resolution_conflict<DP: DependencyProvider>(
+    error: &PubGrubError<DP>,
 ) -> String {
     match error {
         PubGrubError::NoSolution(tree) => {
@@ -20,22 +16,11 @@ pub fn format_resolution_conflict<P: Package + Display>(
         } => {
             format!("Failed to retrieve dependencies for {package} {version}: {source:?}")
         }
-        PubGrubError::DependencyOnTheEmptySet {
-            package,
-            version,
-            dependent,
-        } => {
-            format!("{package} {version} depends on empty set for {dependent}")
-        }
-        PubGrubError::SelfDependency { package, version } => {
-            format!("{package} {version} depends on itself")
-        }
-        PubGrubError::ErrorChoosingPackageVersion(err) => {
-            format!("Failed to choose package version: {err:?}")
+        PubGrubError::ErrorChoosingVersion { package, source } => {
+            format!("Failed to choose version for {package}: {source:?}")
         }
         PubGrubError::ErrorInShouldCancel(err) => {
             format!("Error in resolution cancellation check: {err}")
         }
-        PubGrubError::Failure(msg) => msg.clone(),
     }
 }

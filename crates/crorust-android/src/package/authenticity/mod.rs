@@ -4,8 +4,10 @@ mod verify;
 
 pub use merkle::{compute_apk_digest_parallel, compute_apk_digests_parallel, ApkContentDigests};
 pub use v2_v3_codec::{
-    inspect_signing_block_envelope, seal_apk_signing_block_with_options, sign_apk_file,
-    sign_apk_with_options, AuxiliarySigningRecord, SigningEnvelopeMetadata,
+    inspect_signing_block_envelope, read_signed_data_payload, read_v2_signature_block,
+    read_v3_signature_block, seal_apk_signing_block_with_options, sign_apk_file,
+    sign_apk_with_options, AuxiliarySigningRecord, ParsedSig, ParsedSignedData, ParsedSigner,
+    ParsedV2Block, ParsedV3Block, ParsedV3Signer, SigningEnvelopeMetadata,
 };
 pub(crate) use verify::evaluate_x509_trust_policy;
 pub use verify::{
@@ -47,6 +49,7 @@ pub const CHUNK_DIGEST_PREFIX: u8 = 0xa5;
 pub const MERKLE_ROOT_PREFIX: u8 = 0x5a;
 
 /// Controls which APK Signature Scheme blocks are emitted when signing an APK.
+#[non_exhaustive]
 #[derive(Clone, Debug, Copy, Default, PartialEq, Eq)]
 pub enum AndroidSigningScheme {
     /// Default: v2 + v3 (adds v1 ONLY when `min_sdk < 24`; adds v3.1 when rotating with `rotation_min_sdk >= 33`).
@@ -63,6 +66,7 @@ pub enum AndroidSigningScheme {
 }
 
 /// Full configuration for signing an Android APK with v1, v2, v3, and v3.1 schemes.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct ApkSigningOptions {
     /// Primary (current) signing identity. Defaults to the built-in debug identity when `None`.
@@ -99,6 +103,62 @@ impl Default for ApkSigningOptions {
 }
 
 impl ApkSigningOptions {
+    /// Creates default APK signing options (`min_sdk = 24`, `AndroidSigningScheme::Auto`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the primary signing identity.
+    pub fn with_primary_signer(mut self, signer: Option<IdentityKeypair>) -> Self {
+        self.primary_signer = signer;
+        self
+    }
+
+    /// Sets the legacy ancestor signing identity for key rotation.
+    pub fn with_legacy_v2_signer(mut self, signer: Option<IdentityKeypair>) -> Self {
+        self.legacy_v2_signer = signer;
+        self
+    }
+
+    /// Sets the Proof-of-Rotation lineage.
+    pub fn with_lineage(mut self, lineage: Option<SigningCertificateLineage>) -> Self {
+        self.lineage = lineage;
+        self
+    }
+
+    /// Sets the application `minSdkVersion`.
+    pub fn with_min_sdk(mut self, min_sdk: u32) -> Self {
+        self.min_sdk = min_sdk;
+        self
+    }
+
+    /// Sets the APK Signature Scheme selection.
+    pub fn with_scheme(mut self, scheme: AndroidSigningScheme) -> Self {
+        self.scheme = scheme;
+        self
+    }
+
+    /// Configures whether RSA-PSS is preferred over RSA-PKCS#1 v1.5 for APK v2/v3 blocks.
+    pub fn with_rsa_pss(mut self, rsa_pss: bool) -> Self {
+        self.rsa_pss = rsa_pss;
+        self
+    }
+
+    /// Sets the minimum SDK version at which key rotation applies.
+    pub fn with_rotation_min_sdk(mut self, rotation_min_sdk: Option<u32>) -> Self {
+        self.rotation_min_sdk = rotation_min_sdk;
+        self
+    }
+
+    /// Sets an explicit algorithm override for the primary signer.
+    pub fn with_explicit_algorithm_override(
+        mut self,
+        override_alg: Option<SigningKeyAlgorithm>,
+    ) -> Self {
+        self.explicit_algorithm_override = override_alg;
+        self
+    }
+
     pub fn is_v3_only_rotation(&self) -> bool {
         self.lineage.is_some() && self.legacy_v2_signer.is_none()
     }

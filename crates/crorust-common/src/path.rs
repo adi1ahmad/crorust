@@ -7,6 +7,7 @@ extern "system" {
 }
 
 #[cfg(windows)]
+#[cfg_attr(windows, allow(unsafe_code))] // GetShortPathNameW two-pass buffer sizing is audited sound.
 fn to_short_path_if_has_spaces(path: &Path) -> std::path::PathBuf {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     let path_str = path.to_string_lossy();

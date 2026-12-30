@@ -1,4 +1,5 @@
 <div align="center">
+  <img src="https://raw.githubusercontent.com/adi1ahmad/crorust/main/crorust.png" alt="CroRust Logo" width="140" />
   <h1>crorust</h1>
   <p><strong>Build, cross-compile, sign, and ship Rust apps to Android, iOS, macOS, Windows, Linux, and Web from any host.</strong></p>
   <p>Ships with 6-platform starters for <strong>egui</strong>, <strong>Bevy</strong>, <strong>Slint</strong>, <strong>GPUI</strong>, <strong>Iced</strong>, and <strong>Dioxus</strong> — or drop one <code>manifest.toml</code> into an existing Rust project.</p>
@@ -11,6 +12,7 @@
   </p>
   <p>
     <a href="https://crorust.com"><strong>Website (crorust.com)</strong></a> ·
+    <a href="https://crorust.com/articles/"><strong>Articles</strong></a> ·
     <a href="https://crorust.com/templates/"><strong>Starter Templates</strong></a> ·
     <a href="https://crorust.com/existing-project.html"><strong>Existing Projects</strong></a> ·
     <a href="https://crorust.com/llms.txt"><strong>llms.txt</strong></a> ·
@@ -37,6 +39,8 @@
 
 1. **Multi-Host Development:** Engineers on Linux, macOS, or Windows run identical commands and share the same `manifest.toml` without shell wrappers or IDE lock-in.
 2. **Cross-Target Delivery:** Any host can compile, package, and sign artifacts (`.apk`, `.aab`, `.app`, `.dmg`, `.ipa`, `.exe`, `.msix`, `.AppImage`, and Web `dist/`) for Android, iOS, macOS, Windows, Linux, and Web.
+
+![One CLI, Four Native OS Wire Formats implemented in Pure Rust](https://raw.githubusercontent.com/adi1ahmad/crorust/main/docs/articles/assets/pure-rust-wire-formats-map.png)
 
 ---
 
@@ -146,4 +150,11 @@ Every guide is embedded directly in [`docs.rs/crorust`](https://docs.rs/crorust/
 
 ## License
 
-`crorust` is licensed under the [GNU Affero General Public License v3.0 (AGPL-3.0-only)](https://github.com/adi1ahmad/crorust/blob/main/LICENSE).
+`crorust` uses a clear three-part license boundary so the build engine stays open while the apps you build stay completely yours:
+
+- **`crorust` CLI and core packaging crates (`crorust`, `crorust-common`, `crorust-android`, `crorust-apple`, `crorust-windows`, `crorust-linux`, `crorust-mvn`):** Licensed under the [GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](https://github.com/adi1ahmad/crorust/blob/main/LICENSE). Forks, modified builds, hosted services, or tools linking these crates must comply with AGPL-3.0.
+- **Apps you build, package, and sign with `crorust`:** Running the `crorust` CLI on your project does **not** impose AGPL on your application — your compiled app stays under whatever license you choose (proprietary, MIT, Apache-2.0, etc.).
+- **Embedded AppImage runtime (`crorust-runtime-stub` and `crorust-path-policy`):** Dual-licensed under **`MIT OR Apache-2.0`**, so Linux `.AppImage` packages emitted by `crorust` contain zero AGPL code and can be distributed under any license.
+- **Starter templates (`templates/*`):** The six starter templates (`minimal`, `bevy`, `slint`, `gpui`, `iced`, `dioxus`) are licensed under **`MIT-0`** (MIT No Attribution — copy, modify, and ship commercially with no attribution required). The `showcase` (`crorust.ruxt`) reference app is licensed under **`MIT OR Apache-2.0`**.
+
+Portions derive from [xbuild](https://github.com/rust-mobile/xbuild), licensed Apache-2.0 OR MIT (© 2022–2025 David Craven, Marijn Suijten and contributors). Attribution notices are in [`thirdparty/`](https://github.com/adi1ahmad/crorust/tree/main/thirdparty) and [thirdparty/xbuild/NOTICE.md](https://github.com/adi1ahmad/crorust/blob/main/thirdparty/xbuild/NOTICE.md).

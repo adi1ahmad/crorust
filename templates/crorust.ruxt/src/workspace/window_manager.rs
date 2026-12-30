@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-#[cfg(feature = "glow")]
+#[cfg(any(feature = "glow", target_arch = "wasm32"))]
 use crate::AppView;
 use crate::Demo;
 use crate::workspace::views::About;
@@ -170,14 +170,14 @@ impl WindowGroups {
             scene_3d,
         } = self;
         {
-            let mut is_open = open.contains(about.name());
-            about.show(ui, &mut is_open);
-            set_open(open, about.name(), is_open);
-        }
-        {
             let mut is_open = open.contains(ruxt_manual.name());
             ruxt_manual.show(ui, &mut is_open);
             set_open(open, ruxt_manual.name(), is_open);
+        }
+        {
+            let mut is_open = open.contains(about.name());
+            about.show(ui, &mut is_open);
+            set_open(open, about.name(), is_open);
         }
         #[cfg(any(feature = "glow", feature = "wgpu"))]
         if let Some(scene_3d) = scene_3d {
@@ -194,7 +194,7 @@ impl WindowGroups {
         self.tests.logic(ctx);
     }
 
-    #[cfg(feature = "glow")]
+    #[cfg(any(feature = "glow", target_arch = "wasm32"))]
     pub fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         #[cfg(any(feature = "glow", feature = "wgpu"))]
         if let Some(scene_3d) = &mut self.scene_3d {
@@ -221,10 +221,9 @@ impl Default for WindowManager {
     fn default() -> Self {
         let mut open = BTreeSet::new();
 
-        // Default to Ruxt Framework Manual, About crorust.ruxt, and Universal File Showcase
+        // Default to Ruxt Framework Manual and About crorust.ruxt
         set_open(&mut open, "📖 Ruxt Framework Manual", true);
         set_open(&mut open, "About crorust.ruxt", true);
-        set_open(&mut open, "📁 Universal File & Media Showcase", true);
 
         Self {
             groups: Default::default(),
@@ -317,7 +316,7 @@ impl WindowManager {
         self.groups.scene_3d = scene_3d;
     }
 
-    #[cfg(feature = "glow")]
+    #[cfg(any(feature = "glow", target_arch = "wasm32"))]
     pub fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.groups.on_exit(gl);
     }
@@ -350,11 +349,14 @@ impl WindowManager {
             self.open.clear();
             set_open(&mut self.open, "📖 Ruxt Framework Manual", true);
         } else {
-            // DESKTOP: Living manual open alongside sidebar
+            // DESKTOP: Living manual open alongside sidebar, with About sitting on top
             self.sidebar_open = true;
             set_open(&mut self.open, "📖 Ruxt Framework Manual", true);
             set_open(&mut self.open, "About crorust.ruxt", true);
-            set_open(&mut self.open, "📁 Universal File & Media Showcase", true);
+            ctx.move_to_top(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::new("About crorust.ruxt"),
+            ));
         }
     }
 
@@ -371,6 +373,12 @@ impl WindowManager {
         let is_compact = crate::ui::ScreenTier::from_ui(ui).is_compact();
 
         self.groups.windows(ui, &mut self.open);
+
+        if let Some(win_name) = ui.ctx().data_mut(|d| {
+            d.remove_temp::<&'static str>(egui::Id::new("ruxt_workspace_open_window"))
+        }) {
+            self.open_and_focus(ui.ctx(), win_name);
+        }
 
         if let Some(target) = self.groups.ruxt_manual.target_to_launch.take() {
             self.open_and_focus(ui.ctx(), target);
@@ -424,7 +432,8 @@ impl WindowManager {
                     let frame = egui::Frame::side_top_panel(ui.style())
                         .fill(ui.visuals().panel_fill)
                         .stroke(ui.visuals().window_stroke)
-                        .shadow(ui.visuals().window_shadow);
+                        .shadow(ui.visuals().window_shadow)
+                        .inner_margin(egui::Margin::symmetric(12, 10));
 
                     frame.show(ui, |ui| {
                         ui.set_min_size(panel_rect.size());
@@ -483,17 +492,34 @@ impl WindowManager {
 
     fn window_list_ui(&mut self, ui: &mut egui::Ui) {
         ScrollArea::vertical().show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 26.0;
             ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
                 ui.horizontal(|ui| {
                     if ui
-                        .button("📐 Organize")
+                        .add(
+                            egui::Button::new(format!(
+                                "{} Organize",
+                                crate::ui::icons::UiIcon::Layout.glyph()
+                            ))
+                            .min_size(egui::vec2(106.0, 32.0))
+                            .corner_radius(6.0),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text("Auto-tile and arrange open windows (Ctrl+Shift+O)")
                         .clicked()
                     {
                         ui.memory_mut(|mem| mem.reset_areas());
                     }
                     if ui
-                        .button("✕ Close All")
+                        .add(
+                            egui::Button::new(format!(
+                                "{} Close All",
+                                crate::ui::icons::UiIcon::Close.glyph()
+                            ))
+                            .min_size(egui::vec2(106.0, 32.0))
+                            .corner_radius(6.0),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text("Close all floating windows")
                         .clicked()
                     {

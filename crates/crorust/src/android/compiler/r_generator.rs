@@ -405,7 +405,7 @@ impl RClassGenerator {
         Ok(id_map)
     }
 
-    #[cfg(any(test, feature = "unstable-internals"))]
+    #[cfg(feature = "unstable-internals")]
     pub fn export_resource_symbols(&self) -> Result<crorust_android::ResourceSymbols> {
         self.export_resource_symbols_with_ir(None)
     }

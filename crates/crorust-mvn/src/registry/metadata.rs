@@ -1,4 +1,42 @@
+use anyhow::{bail, ensure, Context, Result};
+use quick_xml::events::Event;
+use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
+
+/// Maximum permitted XML element nesting depth in Maven metadata documents.
+pub const MAX_METADATA_XML_DEPTH: usize = 128;
+
+/// Validates XML element nesting depth using a streaming reader before serde deserialization.
+fn check_metadata_xml_depth(xml: &str) -> Result<()> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut depth: usize = 0;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(_)) => {
+                depth = depth.saturating_add(1);
+                ensure!(
+                    depth <= MAX_METADATA_XML_DEPTH,
+                    "Maven metadata XML nesting depth exceeds limit ({MAX_METADATA_XML_DEPTH})"
+                );
+            }
+            Ok(Event::Empty(_)) => {
+                ensure!(
+                    depth < MAX_METADATA_XML_DEPTH,
+                    "Maven metadata XML nesting depth exceeds limit ({MAX_METADATA_XML_DEPTH})"
+                );
+            }
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => bail!("Malformed XML in Maven metadata: {err}"),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename = "metadata")]
@@ -10,7 +48,23 @@ pub struct MavenMetadataDocument {
     pub versioning: ReleaseTimeline,
 }
 
+/// Returns `true` if `token` is a safe single-segment Maven filename token
+/// (ASCII alphanumeric, `.`, `_`, `-`, non-empty, and free of `..`).
+pub(crate) fn is_safe_maven_filename_token(token: &str) -> bool {
+    !token.is_empty()
+        && !token.contains("..")
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 impl MavenMetadataDocument {
+    /// Parses a `maven-metadata.xml` document after enforcing [`MAX_METADATA_XML_DEPTH`].
+    pub fn from_xml(xml: &str) -> Result<Self> {
+        check_metadata_xml_depth(xml)?;
+        quick_xml::de::from_str::<Self>(xml).context("Failed deserializing maven-metadata.xml")
+    }
+
     #[inline]
     pub fn latest(&self) -> &str {
         &self.versioning.latest
@@ -51,7 +105,11 @@ impl MavenMetadataDocument {
                     && entry_cls == classifier
                     && !e.value.trim().is_empty()
             }) {
-                return Some(entry.value.trim().to_string());
+                let val = entry.value.trim();
+                if !is_safe_maven_filename_token(val) {
+                    return None;
+                }
+                return Some(val.to_string());
             }
         }
         if let Some(ref snap) = self.versioning.snapshot {
@@ -63,9 +121,15 @@ impl MavenMetadataDocument {
                 let ts = ts.trim();
                 let bn = bn.trim();
                 if !ts.is_empty() && !bn.is_empty() {
+                    if !is_safe_maven_filename_token(ts) || !is_safe_maven_filename_token(bn) {
+                        return None;
+                    }
                     let stem = base_snapshot_version
                         .strip_suffix("-SNAPSHOT")
                         .unwrap_or(base_snapshot_version);
+                    if !is_safe_maven_filename_token(stem) {
+                        return None;
+                    }
                     return Some(format!("{stem}-{ts}-{bn}"));
                 }
             }

@@ -31,6 +31,15 @@ impl OpcContentTypesManifest {
         let body = quick_xml::se::to_string(self)?;
         Ok(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>{body}"))
     }
+
+    pub fn from_xml(xml_bytes: &[u8]) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+        let xml_bytes = xml_bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(xml_bytes);
+        let xml_str = std::str::from_utf8(xml_bytes)
+            .context("MSIX [Content_Types].xml is not valid UTF-8")?;
+        quick_xml::de::from_str(xml_str)
+            .context("Failed to parse MSIX [Content_Types].xml as OPC ContentTypes manifest")
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -74,6 +83,7 @@ pub fn guess_opc_content_type(extension: &str) -> &'static str {
         "woff2" => "font/woff2",
         "ttf" => "font/ttf",
         "otf" => "font/otf",
+        "cat" => "application/vnd.ms-pkiseccat",
         "pri" | "bin" | "dat" => "application/octet-stream",
         _ => "application/octet-stream",
     }
@@ -106,6 +116,10 @@ impl Default for OpcContentTypesBuilder {
 /// any byte outside `/` and RFC 3986 `pchar` (such as spaces, `#`, `%`, `?`, `[`, `]`,
 /// and non-ASCII UTF-8 bytes) using uppercase hex escapes.
 pub fn encode_opc_part_name(part_name: &str) -> String {
+    encode_opc_part_name_inner(part_name, true)
+}
+
+fn encode_opc_part_name_inner(part_name: &str, preserve_percent_escapes: bool) -> String {
     let slash_norm = part_name.replace('\\', "/");
     let mut clean = slash_norm.as_str();
     while let Some(rest) = clean.strip_prefix("./") {
@@ -119,7 +133,8 @@ pub fn encode_opc_part_name(part_name: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'%'
+        if preserve_percent_escapes
+            && b == b'%'
             && i + 2 < bytes.len()
             && bytes[i + 1].is_ascii_hexdigit()
             && bytes[i + 2].is_ascii_hexdigit()
@@ -222,7 +237,7 @@ impl OpcContentTypesBuilder {
                 .entry(ext_lower.clone())
                 .or_insert_with(|| guess_opc_content_type(&ext_lower).to_string());
         } else {
-            let encoded = encode_opc_part_name(clean);
+            let encoded = encode_opc_part_name_inner(clean, false);
             let key = encoded.to_ascii_lowercase();
             self.overrides
                 .entry(key)

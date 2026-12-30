@@ -14,7 +14,7 @@ flowchart TB
 
     subgraph Inputs["Compiler & Configuration Inputs"]
         Bin["Mach-O Binary (aarch64 / x86_64)"]
-        Icon["PNG Application Icon (512x512)"]
+        Icon["PNG Application Icon (1024x1024)"]
         Man["manifest.toml [macos] / [ios]"]
         Cert["Developer ID / Apple Distribution Cert & Key"]
     end
@@ -22,20 +22,21 @@ flowchart TB
     subgraph Assembly["Bundle Assembly Engine"]
         Plist["plist::DarwinPropertyList<br/><i>Generates Info.plist</i>"]
         ICNS["bundle::director<br/><i>Pure-Rust ICNS icon converter</i>"]
-        Bundle["bundle::AppleBundleContainer<br/><i>macOS Contents/ or iOS flat layout</i>"]
+        Bundle["bundle::AppBundleDirector<br/><i>macOS Contents/ (PkgInfo, CodeResources) or iOS flat layout</i>"]
         Plist & ICNS & Bin --> Bundle
     end
 
-    subgraph Cryptography["Codesigning & Offline Stapling"]
-        Sign["codesign::mod.rs<br/><i>Clean-room Mach-O CS_SuperBlob (v0x20500/v0x20400)</i>"]
+    subgraph Cryptography["Codesigning, Universal Binaries & Offline Stapling"]
+        Sign["codesign::mod.rs<br/><i>Clean-room Mach-O CS_SuperBlob (v0x20500/v0x20400) & verify_*</i>"]
+        Lipo["codesign::create_universal_macho_file<br/><i>Pure-Rust Fat/Universal Mach-O builder</i>"]
         Staple["codesign::staple_ticket_to_{app,dmg}<br/><i>Offline CloudKit Ticket Stapling (0x00010002)</i>"]
-        Bundle --> Sign
+        Bundle --> Lipo --> Sign
         Cert --> Sign
         Sign --> Staple
     end
 
     subgraph Outputs["Distribution Artifacts"]
-        Sign --> DMG["dmg::create_disk_image + sign_disk_image<br/><i>Streaming HFSX + UDIF UDZO + koly signer</i>"]
+        Sign --> DMG["dmg::create_disk_image + DmgOptions + sign_disk_image<br/><i>Streaming HFSX + UDIF UDZO + koly signer</i>"]
         Sign --> IPA["ipa::create_ipa (.ipa)"]
     end
 
@@ -69,6 +70,9 @@ MyApp.app/
     │   └── AppIcon.icns              # Multi-resolution ICNS icon (16x16 to 1024x1024)
     ├── Frameworks/
     │   └── libhelper.dylib           # Dynamic link libraries
+    ├── PkgInfo                       # 8-byte bundle type/creator signature (`APPL????`)
+    ├── _CodeSignature/
+    │   └── CodeResources             # Sealed XML plist of bundle resource hashes
     └── Info.plist                    # Bundle metadata (CFBundleIdentifier, etc.)
 ```
 

@@ -301,21 +301,21 @@ fn test_batch_failure_without_checksum_does_not_poison_cache() -> Result<()> {
         hex::encode(h.finalize())
     };
 
-    let lockfile = crorust_mvn::MavenLockfile {
-        version: crorust_mvn::MAVEN_LOCKFILE_VERSION,
-        root_fingerprint: "fp".to_string(),
-        artifacts: vec![crorust_mvn::LockedMavenArtifact {
-            group: "com.example".to_string(),
-            name: "lib".to_string(),
-            version: "1.0.0".to_string(),
-            packaging: "jar".to_string(),
-            classifier: None,
-            scope: "compile".to_string(),
-            sha256: sha256_valid,
-            url: Some("https://repo.example.test/com/example/lib/1.0.0/lib-1.0.0.jar".to_string()),
-            topo_order: Some(0),
-        }],
-    };
+    let lockfile = crorust_mvn::MavenLockfile::new(
+        "fp",
+        vec![crorust_mvn::LockedMavenArtifact::new(
+            "com.example",
+            "lib",
+            "1.0.0",
+            "jar",
+            "compile",
+            sha256_valid,
+        )
+        .with_url(Some(
+            "https://repo.example.test/com/example/lib/1.0.0/lib-1.0.0.jar".to_string(),
+        ))
+        .with_topo_order(Some(0))],
+    );
 
     let resolved = client.materialize_locked(&lockfile)?;
     assert_eq!(resolved.len(), 1);
@@ -331,21 +331,21 @@ fn test_materialize_locked_rejects_empty_sha256_on_cache_hit() -> Result<()> {
     let cached_jar = cache_dir.path().join("com.example-lib-1.0.0.jar");
     std::fs::write(&cached_jar, b"POISONED_JAR")?;
 
-    let lockfile = crorust_mvn::MavenLockfile {
-        version: crorust_mvn::MAVEN_LOCKFILE_VERSION,
-        root_fingerprint: "fp".to_string(),
-        artifacts: vec![crorust_mvn::LockedMavenArtifact {
-            group: "com.example".to_string(),
-            name: "lib".to_string(),
-            version: "1.0.0".to_string(),
-            packaging: "jar".to_string(),
-            classifier: None,
-            scope: "compile".to_string(),
-            sha256: String::new(),
-            url: Some("https://repo.example.test/com/example/lib/1.0.0/lib-1.0.0.jar".to_string()),
-            topo_order: Some(0),
-        }],
-    };
+    let lockfile = crorust_mvn::MavenLockfile::new(
+        "fp",
+        vec![crorust_mvn::LockedMavenArtifact::new(
+            "com.example",
+            "lib",
+            "1.0.0",
+            "jar",
+            "compile",
+            "",
+        )
+        .with_url(Some(
+            "https://repo.example.test/com/example/lib/1.0.0/lib-1.0.0.jar".to_string(),
+        ))
+        .with_topo_order(Some(0))],
+    );
 
     let err = client
         .materialize_locked(&lockfile)

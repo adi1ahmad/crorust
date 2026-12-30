@@ -64,7 +64,7 @@ Add `crorust-mvn` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crorust-mvn = "0.0.4"
+crorust-mvn = "0.0.5"
 ```
 
 ### Dependency Resolution Example

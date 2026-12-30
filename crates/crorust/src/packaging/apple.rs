@@ -12,50 +12,26 @@ use crorust_apple::{
     assemble_darwin_package_with_options, DarwinPackageOptions, DarwinPackageSpec,
 };
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// Apple's public RFC 3161 timestamp authority. The request is intentionally sent over plain
 /// HTTP: RFC 3161 timestamping security rests on the TSA's signed CMS token (whose signature is
 /// verified offline), not on TLS transport confidentiality. TLS here would only protect the
-/// request/response in transit. Chain-of-trust checks (TSA root pinning, `id-kp-timeStamping`
-/// EKU, and `genTime` enforcement) are deferred to `v0.0.4`; `v0.0.3` validates the response
-/// structure, digest, nonce, and embedded CMS signature self-consistency.
+/// request/response in transit. RFC 3161 response structure, digest, nonce, CMS signature,
+/// `id-kp-timeStamping` EKU, and `genTime` / trust-chain checks are enforced by `crorust-common::crypto::tsa`.
 const APPLE_TSA_URL: &str = "http://timestamp.apple.com/ts01";
-type BoxedTsaTransport = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>>>;
 
 fn build_apple_tsa_transport(
     is_development: bool,
     offline: bool,
-) -> Result<Option<BoxedTsaTransport>> {
+) -> Result<Option<super::BoxedTsaTransport>> {
     if is_development || offline {
         return Ok(None);
     }
-    let client = crate::core::services::BuildServices::shared_http_client()?;
-    Ok(Some(Box::new(move |req_der: &[u8]| -> Result<Vec<u8>> {
-        let resp = crate::apple_notary::retry::send_with_retry(
-            crate::apple_notary::retry::RetryPolicy::default(),
-            "Apple RFC 3161 TSA request",
-            || {
-                client
-                    .post(APPLE_TSA_URL)
-                    .timeout(Duration::from_secs(30))
-                    .header("Content-Type", "application/timestamp-query")
-                    .body(req_der.to_vec())
-                    .send()
-            },
-        )?;
-        anyhow::ensure!(
-            resp.status().is_success(),
-            "Apple TSA `{APPLE_TSA_URL}` returned HTTP {}",
-            resp.status()
-        );
-        let bytes = crate::download::http::read_response_bytes_limited(
-            resp,
-            1024 * 1024,
-            "Apple RFC 3161 TSA",
-        )?;
-        Ok(bytes)
-    })))
+    Ok(Some(super::build_rfc3161_tsa_transport(
+        APPLE_TSA_URL,
+        "Apple RFC 3161 TSA",
+        offline,
+    )?))
 }
 
 pub(crate) fn resolved_macos_bundle_name_from_config<'a>(
@@ -179,23 +155,29 @@ impl PlatformPackager for MacosPackager {
         env: &SessionExecutionContext,
         ctx: &PackagingContext,
     ) -> Result<(IncrementalDecision, PackagingStamp)> {
-        let target = env
-            .build_target()
-            .iter_compile_targets()
-            .next()
-            .context("No Apple compile target configured")?;
-        let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
+        let units: Vec<_> = env.build_target().iter_compile_targets().collect();
+        anyhow::ensure!(!units.is_empty(), "No Apple compile target configured");
+        let is_universal = units.len() > 1;
+        let arch_dir = if is_universal {
+            ctx.platform_dir.join("universal")
+        } else {
+            ctx.platform_dir.join(units[0].target_arch().to_string())
+        };
         let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
             env.build_target().package_format(),
         ));
 
-        let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
-        let mut bins = vec![main];
-        if ctx.has_cdylib {
-            if let Ok(lib) =
-                env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Cdylib)
-            {
-                bins.push(lib);
+        let mut bins = Vec::with_capacity(units.len() * if ctx.has_cdylib { 2 } else { 1 });
+        for target in units {
+            let main =
+                env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
+            bins.push(main);
+            if ctx.has_cdylib {
+                if let Ok(lib) =
+                    env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Cdylib)
+                {
+                    bins.push(lib);
+                }
             }
         }
 
@@ -239,19 +221,14 @@ impl PlatformPackager for MacosPackager {
         request: Option<&PackagingRequest<'_>>,
     ) -> Result<PackagingOutput> {
         let archs = env.build_target().target_architectures();
-        anyhow::ensure!(
-            archs.len() == 1,
-            "Multiple {} architectures ({:?}) were requested, but universal fat Mach-O assembly is not yet implemented. \
-             Pass `-a arm64` or `-a x64` to select a single architecture explicitly.",
-            env.build_target().target_platform(),
-            archs
-        );
-        let target = env
-            .build_target()
-            .iter_compile_targets()
-            .next()
-            .context("No Apple compile target configured")?;
-        let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
+        anyhow::ensure!(!archs.is_empty(), "No Apple compile target configured");
+        let is_universal = archs.len() > 1;
+        let units: Vec<_> = env.build_target().iter_compile_targets().collect();
+        let arch_dir = if is_universal {
+            ctx.platform_dir.join("universal")
+        } else {
+            ctx.platform_dir.join(units[0].target_arch().to_string())
+        };
         std::fs::create_dir_all(&arch_dir)?;
         let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
             env.build_target().package_format(),
@@ -274,7 +251,7 @@ impl PlatformPackager for MacosPackager {
         if api_key_opt.is_some() {
             anyhow::ensure!(
                 signing.identity.is_some(),
-                "Apple notarization requires a valid Developer ID signing certificate (--apple-api-key cannot be used with ad-hoc signing)."
+                "Apple notarization requires a valid Developer ID signing certificate (--api-key cannot be used with ad-hoc signing)."
             );
             anyhow::ensure!(
                 !is_development,
@@ -312,30 +289,64 @@ impl PlatformPackager for MacosPackager {
             "unsigned".to_string()
         };
         let mut report = PackagingReport::new();
+        let mut pending_stamp = None;
 
-        let app_out = if decision != IncrementalDecision::SkipAll {
-            let main = match request
-                .and_then(|req| req.compiled.get(&target))
-                .and_then(|c| c.binary.as_ref())
-            {
-                Some(p) => p.clone(),
-                None => env.resolve_cargo_artifact(
-                    &ctx.cargo_dir,
-                    target,
-                    CompilationCrateKind::Bin,
-                )?,
+        let app_deliverable = if decision != IncrementalDecision::SkipAll {
+            let mut per_arch_mains = Vec::with_capacity(units.len());
+            let mut per_arch_cdylibs = Vec::with_capacity(units.len());
+            for &unit in &units {
+                let main_bin = match request
+                    .and_then(|req| req.compiled.get(&unit))
+                    .and_then(|c| c.binary.as_ref())
+                {
+                    Some(p) => p.clone(),
+                    None => env.resolve_cargo_artifact(
+                        &ctx.cargo_dir,
+                        unit,
+                        CompilationCrateKind::Bin,
+                    )?,
+                };
+                per_arch_mains.push(main_bin);
+                if ctx.has_cdylib {
+                    let lib_bin = match request
+                        .and_then(|req| req.compiled.get(&unit))
+                        .and_then(|c| c.cdylib.as_ref())
+                    {
+                        Some(p) => p.clone(),
+                        None => env.resolve_cargo_artifact(
+                            &ctx.cargo_dir,
+                            unit,
+                            CompilationCrateKind::Cdylib,
+                        )?,
+                    };
+                    per_arch_cdylibs.push(lib_bin);
+                }
+            }
+
+            let main = if is_universal {
+                let universal_bin_dir = arch_dir.join("slices");
+                std::fs::create_dir_all(&universal_bin_dir)?;
+                let universal_main = universal_bin_dir.join(env.app_name());
+                let slice_refs: Vec<&Path> = per_arch_mains.iter().map(PathBuf::as_path).collect();
+                crorust_apple::create_universal_macho_file(&slice_refs, &universal_main)?;
+                universal_main
+            } else {
+                per_arch_mains.remove(0)
             };
             let cdylib = if ctx.has_cdylib {
-                match request
-                    .and_then(|req| req.compiled.get(&target))
-                    .and_then(|c| c.cdylib.as_ref())
-                {
-                    Some(p) => Some(p.clone()),
-                    None => Some(env.resolve_cargo_artifact(
-                        &ctx.cargo_dir,
-                        target,
-                        CompilationCrateKind::Cdylib,
-                    )?),
+                if is_universal {
+                    let universal_bin_dir = arch_dir.join("slices");
+                    std::fs::create_dir_all(&universal_bin_dir)?;
+                    let lib_name = per_arch_cdylibs[0]
+                        .file_name()
+                        .context("macOS cdylib missing filename")?;
+                    let universal_lib = universal_bin_dir.join(lib_name);
+                    let slice_refs: Vec<&Path> =
+                        per_arch_cdylibs.iter().map(PathBuf::as_path).collect();
+                    crorust_apple::create_universal_macho_file(&slice_refs, &universal_lib)?;
+                    Some(universal_lib)
+                } else {
+                    Some(per_arch_cdylibs.remove(0))
                 }
             } else {
                 None
@@ -357,24 +368,15 @@ impl PlatformPackager for MacosPackager {
             let icon_cache_dir = env.icon_cache_dir();
             let metadata = env.manifest_config().macos_platform_config().info.clone();
             let frameworks: Vec<&Path> = cdylib.as_deref().into_iter().collect();
-            let spec = DarwinPackageSpec {
-                bundle_name,
-                executable_binary: &main,
-                metadata,
-                icon_path: env.app_icon_path(),
-                frameworks: &frameworks,
-                provisioning_profile: None,
-                output_dir: &arch_dir,
-                signing_identity: signing.identity.as_ref(),
-            };
-            let opts = DarwinPackageOptions {
-                development_signing: Some(is_development),
-                icon_cache_dir: Some(&icon_cache_dir),
-                provisioning_profile_bytes: None,
-                extra_resources: &[],
-                entitlements,
-                incremental_reuse: decision == IncrementalDecision::FastPathBinaryOnly,
-            };
+            let spec = DarwinPackageSpec::new(bundle_name, &main, metadata, &arch_dir)
+                .with_icon_path(env.app_icon_path())
+                .with_frameworks(&frameworks)
+                .with_signing_identity(signing.identity.as_ref());
+            let opts = DarwinPackageOptions::default()
+                .with_development_signing(Some(is_development))
+                .with_icon_cache_dir(Some(&icon_cache_dir))
+                .with_entitlements(entitlements)
+                .with_incremental_reuse(decision == IncrementalDecision::FastPathBinaryOnly);
             let mut forward = tsa_transport.as_mut().map(|cb| move |req: &[u8]| cb(req));
             let desc = assemble_darwin_package_with_options(
                 &spec,
@@ -387,10 +389,8 @@ impl PlatformPackager for MacosPackager {
 
             if format == PackageFormat::Dmg {
                 let out = arch_dir.join(format!("{}.dmg", env.app_name()));
-                let dmg_opts = crorust_apple::DmgOptions {
-                    hfs_timestamp: resolve_source_date_epoch(),
-                    ..Default::default()
-                };
+                let dmg_opts = crorust_apple::DmgOptions::default()
+                    .with_hfs_timestamp(resolve_source_date_epoch());
                 crorust_apple::create_disk_image_with_options(
                     &app_dir,
                     &out,
@@ -444,54 +444,53 @@ impl PlatformPackager for MacosPackager {
                 )?;
             }
 
-            if api_key_opt.is_some() {
-                report.push_deliverable(compute_stapled_app_bundle_deliverable(
+            let app_deliv = if api_key_opt.is_some() {
+                let d = compute_stapled_app_bundle_deliverable(
                     &app_dir,
                     &desc,
                     app_required,
                     app_signing_summary,
-                )?);
+                )?;
                 report.extend_warnings(desc.warnings.iter().cloned());
+                d
             } else {
-                report.push_descriptor(
-                    &desc,
-                    DeliverableKind::AppBundle,
-                    app_required,
-                    Some(PackageFormat::Appbundle),
-                    Some(app_signing_summary),
-                );
-            }
+                Deliverable::from_descriptor(&desc, DeliverableKind::AppBundle, app_required)
+                    .with_format(PackageFormat::Appbundle)
+                    .with_signing_summary(app_signing_summary)
+            };
 
-            stamp.save(&stamp_path)?;
-            app_dir
+            pending_stamp = Some((stamp_path, stamp));
+            (app_dir, app_deliv)
         } else {
             let app_dir = arch_dir.join(format!("{bundle_name}.app"));
-            report.push_deliverable(
-                Deliverable::try_from_path(
-                    app_dir.clone(),
-                    DeliverableKind::AppBundle,
-                    app_required,
-                )?
-                .with_format(PackageFormat::Appbundle)
-                .with_signing_summary(app_signing_summary),
-            );
-            app_dir
+            let app_deliv = Deliverable::try_from_path(
+                app_dir.clone(),
+                DeliverableKind::AppBundle,
+                app_required,
+            )?
+            .with_format(PackageFormat::Appbundle)
+            .with_signing_summary(app_signing_summary);
+            (app_dir, app_deliv)
         };
 
-        let mut output = PackagingOutput::single(app_out).with_report(report);
-        if format == PackageFormat::Dmg {
+        let (app_out, app_deliv) = app_deliverable;
+        let mut output = if format == PackageFormat::Dmg {
             let dmg_path = arch_dir.join(format!("{}.dmg", env.app_name()));
-            output = output
-                .with_deliverable(
-                    Deliverable::try_from_path(
-                        dmg_path.clone(),
-                        DeliverableKind::DiskImage,
-                        true,
-                    )?
+            report.push_deliverable(
+                Deliverable::try_from_path(dmg_path.clone(), DeliverableKind::DiskImage, true)?
                     .with_format(PackageFormat::Dmg)
                     .with_signing_summary(dmg_signing_summary),
-                )
-                .with_auxiliary(dmg_path);
+            );
+            report.push_deliverable(app_deliv);
+            PackagingOutput::single(dmg_path)
+                .with_auxiliary(app_out)
+                .with_report(report)
+        } else {
+            report.push_deliverable(app_deliv);
+            PackagingOutput::single(app_out).with_report(report)
+        };
+        if let Some((path, s)) = pending_stamp {
+            output = output.with_pending_stamp(path, s);
         }
         Ok(output)
     }
@@ -529,17 +528,21 @@ impl PlatformPackager for MacosPackager {
         env: &SessionExecutionContext,
         ctx: &PackagingContext,
     ) -> Result<()> {
-        let target = env
-            .build_target()
-            .iter_compile_targets()
-            .next()
-            .context("No Apple compile target configured")?;
-        let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
+        let units: Vec<_> = env.build_target().iter_compile_targets().collect();
+        anyhow::ensure!(!units.is_empty(), "No Apple compile target configured");
+        let arch_dir = if units.len() > 1 {
+            ctx.platform_dir.join("universal")
+        } else {
+            ctx.platform_dir.join(units[0].target_arch().to_string())
+        };
         let bundle_name = resolved_macos_bundle_name(env);
-        let mut output = PackagingOutput::single(arch_dir.join(format!("{bundle_name}.app")));
-        if env.build_target().package_format() == PackageFormat::Dmg {
-            output = output.with_auxiliary(arch_dir.join(format!("{}.dmg", env.app_name())));
-        }
+        let app_path = arch_dir.join(format!("{bundle_name}.app"));
+        let output = if env.build_target().package_format() == PackageFormat::Dmg {
+            PackagingOutput::single(arch_dir.join(format!("{}.dmg", env.app_name())))
+                .with_auxiliary(app_path)
+        } else {
+            PackagingOutput::single(app_path)
+        };
         self.verify_output(&output)
     }
 }
@@ -567,23 +570,29 @@ impl PlatformPackager for IosPackager {
         env: &SessionExecutionContext,
         ctx: &PackagingContext,
     ) -> Result<(IncrementalDecision, PackagingStamp)> {
-        let target = env
-            .build_target()
-            .iter_compile_targets()
-            .next()
-            .context("No Apple compile target configured")?;
-        let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
+        let units: Vec<_> = env.build_target().iter_compile_targets().collect();
+        anyhow::ensure!(!units.is_empty(), "No Apple compile target configured");
+        let is_universal = units.len() > 1;
+        let arch_dir = if is_universal {
+            ctx.platform_dir.join("universal")
+        } else {
+            ctx.platform_dir.join(units[0].target_arch().to_string())
+        };
         let stamp_path = arch_dir.join(PackagingStamp::file_name_for_format(
             env.build_target().package_format(),
         ));
 
-        let main = env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
-        let mut bins = vec![main];
-        if ctx.has_cdylib {
-            if let Ok(lib) =
-                env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Cdylib)
-            {
-                bins.push(lib);
+        let mut bins = Vec::with_capacity(units.len() * if ctx.has_cdylib { 2 } else { 1 });
+        for target in units {
+            let main =
+                env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Bin)?;
+            bins.push(main);
+            if ctx.has_cdylib {
+                if let Ok(lib) =
+                    env.resolve_cargo_artifact(&ctx.cargo_dir, target, CompilationCrateKind::Cdylib)
+                {
+                    bins.push(lib);
+                }
             }
         }
         let bundle_name = resolved_ios_bundle_name(env);
@@ -675,8 +684,9 @@ impl PlatformPackager for IosPackager {
             "adhoc".to_string()
         };
         let mut report = PackagingReport::new();
+        let mut pending_stamp = None;
 
-        let app_out = if decision != IncrementalDecision::SkipAll {
+        let app_deliverable = if decision != IncrementalDecision::SkipAll {
             let main = match request
                 .and_then(|req| req.compiled.get(&target))
                 .and_then(|c| c.binary.as_ref())
@@ -739,24 +749,17 @@ impl PlatformPackager for IosPackager {
                 .collect();
             let frameworks: Vec<&Path> = cdylib.as_deref().into_iter().collect();
 
-            let spec = DarwinPackageSpec {
-                bundle_name,
-                executable_binary: &main,
-                metadata,
-                icon_path: env.app_icon_path(),
-                frameworks: &frameworks,
-                provisioning_profile: None,
-                output_dir: &arch_dir,
-                signing_identity: signing.identity.as_ref(),
-            };
-            let opts = DarwinPackageOptions {
-                development_signing: Some(is_development),
-                icon_cache_dir: Some(&icon_cache_dir),
-                provisioning_profile_bytes: signing.provisioning_profile.as_deref(),
-                extra_resources: &extra_resources,
-                entitlements,
-                incremental_reuse: decision == IncrementalDecision::FastPathBinaryOnly,
-            };
+            let spec = DarwinPackageSpec::new(bundle_name, &main, metadata, &arch_dir)
+                .with_icon_path(env.app_icon_path())
+                .with_frameworks(&frameworks)
+                .with_signing_identity(signing.identity.as_ref());
+            let opts = DarwinPackageOptions::default()
+                .with_development_signing(Some(is_development))
+                .with_icon_cache_dir(Some(&icon_cache_dir))
+                .with_provisioning_profile_bytes(signing.provisioning_profile.as_deref())
+                .with_extra_resources(&extra_resources)
+                .with_entitlements(entitlements)
+                .with_incremental_reuse(decision == IncrementalDecision::FastPathBinaryOnly);
             let mut forward = tsa_transport.as_mut().map(|cb| move |req: &[u8]| cb(req));
             let desc = assemble_darwin_package_with_options(
                 &spec,
@@ -766,49 +769,52 @@ impl PlatformPackager for IosPackager {
                     .map(|f| f as &mut dyn FnMut(&[u8]) -> Result<Vec<u8>>),
             )?;
             let app_dir = desc.path.clone();
-            report.push_descriptor(
-                &desc,
-                DeliverableKind::AppBundle,
-                app_required,
-                Some(PackageFormat::Appbundle),
-                Some(ios_signing_summary.clone()),
-            );
+            let app_deliv =
+                Deliverable::from_descriptor(&desc, DeliverableKind::AppBundle, app_required)
+                    .with_format(PackageFormat::Appbundle)
+                    .with_signing_summary(ios_signing_summary.clone());
 
             if format == PackageFormat::Ipa {
                 let out = arch_dir.join(format!("{}.ipa", env.app_name()));
                 crorust_apple::create_ipa(&app_dir, &out, bundle_name)?;
             }
 
-            stamp.save(&stamp_path)?;
-            app_dir
+            pending_stamp = Some((stamp_path, stamp));
+            (app_dir, app_deliv)
         } else {
             let app_dir = arch_dir.join(format!("{bundle_name}.app"));
-            report.push_deliverable(
-                Deliverable::try_from_path(
-                    app_dir.clone(),
-                    DeliverableKind::AppBundle,
-                    app_required,
-                )?
-                .with_format(PackageFormat::Appbundle)
-                .with_signing_summary(ios_signing_summary.clone()),
-            );
-            app_dir
+            let app_deliv = Deliverable::try_from_path(
+                app_dir.clone(),
+                DeliverableKind::AppBundle,
+                app_required,
+            )?
+            .with_format(PackageFormat::Appbundle)
+            .with_signing_summary(ios_signing_summary.clone());
+            (app_dir, app_deliv)
         };
 
-        let mut output = PackagingOutput::single(app_out).with_report(report);
-        if format == PackageFormat::Ipa {
+        let (app_out, app_deliv) = app_deliverable;
+        let mut output = if format == PackageFormat::Ipa {
             let ipa_path = arch_dir.join(format!("{}.ipa", env.app_name()));
-            output = output
-                .with_deliverable(
-                    Deliverable::try_from_path(
-                        ipa_path.clone(),
-                        DeliverableKind::PrimaryPackage,
-                        true,
-                    )?
-                    .with_format(PackageFormat::Ipa)
-                    .with_signing_summary(ios_signing_summary),
-                )
-                .with_auxiliary(ipa_path);
+            report.push_deliverable(
+                Deliverable::try_from_path(
+                    ipa_path.clone(),
+                    DeliverableKind::PrimaryPackage,
+                    true,
+                )?
+                .with_format(PackageFormat::Ipa)
+                .with_signing_summary(ios_signing_summary),
+            );
+            report.push_deliverable(app_deliv);
+            PackagingOutput::single(ipa_path)
+                .with_auxiliary(app_out)
+                .with_report(report)
+        } else {
+            report.push_deliverable(app_deliv);
+            PackagingOutput::single(app_out).with_report(report)
+        };
+        if let Some((path, s)) = pending_stamp {
+            output = output.with_pending_stamp(path, s);
         }
         Ok(output)
     }
@@ -857,17 +863,21 @@ impl PlatformPackager for IosPackager {
         env: &SessionExecutionContext,
         ctx: &PackagingContext,
     ) -> Result<()> {
-        let target = env
-            .build_target()
-            .iter_compile_targets()
-            .next()
-            .context("No Apple compile target configured")?;
-        let arch_dir = ctx.platform_dir.join(target.target_arch().to_string());
+        let units: Vec<_> = env.build_target().iter_compile_targets().collect();
+        anyhow::ensure!(!units.is_empty(), "No Apple compile target configured");
+        let arch_dir = if units.len() > 1 {
+            ctx.platform_dir.join("universal")
+        } else {
+            ctx.platform_dir.join(units[0].target_arch().to_string())
+        };
         let bundle_name = resolved_ios_bundle_name(env);
-        let mut output = PackagingOutput::single(arch_dir.join(format!("{bundle_name}.app")));
-        if env.build_target().package_format() == PackageFormat::Ipa {
-            output = output.with_auxiliary(arch_dir.join(format!("{}.ipa", env.app_name())));
-        }
+        let app_path = arch_dir.join(format!("{bundle_name}.app"));
+        let output = if env.build_target().package_format() == PackageFormat::Ipa {
+            PackagingOutput::single(arch_dir.join(format!("{}.ipa", env.app_name())))
+                .with_auxiliary(app_path)
+        } else {
+            PackagingOutput::single(app_path)
+        };
         self.verify_output(&output)
     }
 }
@@ -877,7 +887,7 @@ mod tests {
     use super::*;
     use base64::prelude::*;
     use crorust_apple::{
-        create_disk_image, sign_disk_image_with_tsa, AppleBundleContainer, DarwinPropertyList,
+        create_disk_image, sign_disk_image_with_tsa, AppBundleDirector, DarwinPropertyList,
     };
     use crorust_common::IdentityKeypair;
     use std::io::Read;
@@ -913,9 +923,9 @@ mod tests {
             "verify_app",
             "1.0.0",
         );
-        let mut bundle = AppleBundleContainer::new(temp_dir, info)?;
-        bundle.stage_executable_binary(&exe_path)?;
-        bundle.finalize_bundle(Some(IdentityKeypair::debug_identity().clone()))?;
+        let mut bundle = AppBundleDirector::new(temp_dir, info)?;
+        bundle.stage_bundle_executable(&exe_path)?;
+        bundle.seal_and_sign(Some(IdentityKeypair::debug_identity().clone()))?;
         Ok(bundle.bundle_appdir().to_path_buf())
     }
 
@@ -993,7 +1003,7 @@ mod tests {
             .verify(&dmg_path)
             .expect_err("tampered DMG payload must fail verification");
         assert!(
-            err.to_string().contains("SHA-256 hash mismatch")
+            err.to_string().contains("hash mismatch")
                 || err.to_string().contains("CS_CodeDirectory"),
             "unexpected error: {err:#}"
         );
@@ -1052,9 +1062,9 @@ mod tests {
             "verify_ios",
             "1.0.0",
         );
-        let mut bundle = AppleBundleContainer::new(temp.path(), info)?;
-        bundle.stage_executable_binary(&exe_path)?;
-        bundle.finalize_bundle(Some(IdentityKeypair::debug_identity().clone()))?;
+        let mut bundle = AppBundleDirector::new(temp.path(), info)?;
+        bundle.stage_bundle_executable(&exe_path)?;
+        bundle.seal_and_sign(Some(IdentityKeypair::debug_identity().clone()))?;
         let app_dir = bundle.bundle_appdir().to_path_buf();
         let ipa_path = temp.path().join("VerifyIos.ipa");
         crorust_apple::create_ipa(&app_dir, &ipa_path, "VerifyIos")?;
@@ -1085,9 +1095,9 @@ mod tests {
         let exe_path = temp.path().join("demo");
         std::fs::write(&exe_path, minimal_macho_executable())?;
         let info = DarwinPropertyList::new_ios_app("com.example.demo", "Demo", "demo", "1.0.0");
-        let mut bundle = AppleBundleContainer::new(temp.path(), info)?;
-        bundle.stage_executable_binary(&exe_path)?;
-        bundle.finalize_bundle(Some(IdentityKeypair::debug_identity().clone()))?;
+        let mut bundle = AppBundleDirector::new(temp.path(), info)?;
+        bundle.stage_bundle_executable(&exe_path)?;
+        bundle.seal_and_sign(Some(IdentityKeypair::debug_identity().clone()))?;
         let valid_ipa = temp.path().join("valid.ipa");
         crorust_apple::create_ipa(bundle.bundle_appdir(), &valid_ipa, "Demo")?;
         packager.verify(&valid_ipa)?;

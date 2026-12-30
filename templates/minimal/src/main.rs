@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(target_os = "android"),
+    not(target_os = "ios")
+))]
 fn main() {
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
@@ -73,4 +77,25 @@ fn main() {
 #[cfg(target_os = "android")]
 fn main() {
     // Android entry points are driven via `android_main` in the cdylib crate.
+}
+
+#[cfg(target_os = "ios")]
+fn main() {
+    env_logger::init();
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_title("crorust-minimal"),
+        #[cfg(feature = "wgpu")]
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
+
+    if let Err(err) = eframe::run_native(
+        "crorust-minimal",
+        options,
+        Box::new(|cc| Ok(Box::new(crorust_minimal::MinimalApp::new(cc)))),
+    ) {
+        eprintln!("Error running application: {err}");
+        std::process::exit(1);
+    }
 }

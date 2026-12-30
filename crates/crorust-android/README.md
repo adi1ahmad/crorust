@@ -61,7 +61,7 @@ Add `crorust-android` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crorust-android = "0.0.4"
+crorust-android = "0.0.5"
 ```
 
 ### Programmatic APK Assembly Example
@@ -85,21 +85,19 @@ fn create_apk() -> anyhow::Result<()> {
         ..Default::default()
     };
 
-    let native_libraries = vec![NativeLibraryArtifact {
-        abi: "arm64-v8a".to_string(),
-        filename: "libapp.so".to_string(),
-        data: Vec::new(), // Load the real ELF bytes in your build pipeline.
-    }];
+    let native_libraries = vec![NativeLibraryArtifact::new(
+        "arm64-v8a",
+        "libapp.so",
+        Vec::new(), // Load the real ELF bytes in your build pipeline.
+    )];
 
-    let spec = AndroidPackageSpec {
-        manifest: &manifest,
-        bytecode_dex: &[],
-        native_libraries: &native_libraries,
-        assets_directory: None,
-        resource_catalog: None,
-        signing_identity: IdentityKeypair::debug_identity(),
-        output_path: Path::new("target/app.apk"),
-    };
+    let spec = AndroidPackageSpec::new(
+        &manifest,
+        &[],
+        &native_libraries,
+        IdentityKeypair::debug_identity(),
+        Path::new("target/app.apk"),
+    );
 
     let descriptor = assemble_android_package(&spec)?;
     println!(

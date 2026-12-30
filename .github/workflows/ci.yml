@@ -237,22 +237,28 @@ jobs:
         shell: bash
         run: python3 -m unittest discover -s scripts/tests -v
 
+      - name: Verify SEO, JSON-LD, and llms.txt budgets
+        shell: bash
+        run: python3 scripts/verify-seo.py
+
       - name: Verify workspace invariants
         if: needs.changes.outputs.code == 'true'
         shell: bash
         run: python3 scripts/verify-workspace-invariants.py
 
-      - name: Verify RUST_NIGHTLY parity with templates/crorust.ruxt/rust-toolchain.toml
+      - name: Verify RUST_NIGHTLY parity with templates/{crorust.ruxt,gpui}/rust-toolchain.toml
         if: needs.changes.outputs.code == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          PINNED="$(grep -E '^channel\s*=' templates/crorust.ruxt/rust-toolchain.toml | sed -E 's/.*"([^"]+)".*/\1/')"
-          if [[ "$PINNED" != "${RUST_NIGHTLY}" ]]; then
-            echo "FAIL: ci.yml RUST_NIGHTLY (${RUST_NIGHTLY}) != templates/crorust.ruxt/rust-toolchain.toml (${PINNED})" >&2
-            exit 1
-          fi
-          echo "OK: RUST_NIGHTLY parity verified (${PINNED})"
+          for tc in templates/crorust.ruxt/rust-toolchain.toml templates/gpui/rust-toolchain.toml; do
+            PINNED="$(grep -E '^channel\s*=' "$tc" | sed -E 's/.*"([^"]+)".*/\1/')"
+            if [[ "$PINNED" != "${RUST_NIGHTLY}" ]]; then
+              echo "FAIL: ci.yml RUST_NIGHTLY (${RUST_NIGHTLY}) != $tc (${PINNED})" >&2
+              exit 1
+            fi
+          done
+          echo "OK: RUST_NIGHTLY parity verified (${RUST_NIGHTLY})"
 
       - name: Verify committed AppImage runtime stubs
         if: needs.changes.outputs.code == 'true'
@@ -323,6 +329,10 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         shell: bash
         run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test -p crorust-common --no-default-features --features tar,lock --locked
+          cargo test -p crorust-common --no-default-features --features archive,crypto,elf --locked
+          cargo test -p crorust-common --no-default-features --features serde --locked
           cargo clippy -p crorust -p crorust-common -p crorust-windows --no-default-features --locked -- -D warnings
           RUSTDOCFLAGS="--html-in-header docs/mermaid-header.html -D warnings -D rustdoc::broken_intra_doc_links" cargo doc -p crorust --no-deps --no-default-features --locked
           cargo check --manifest-path fuzz/Cargo.toml --locked
@@ -378,7 +388,7 @@ jobs:
           if-no-files-found: error
 
   tier1-msrv:
-    name: "Tier 1: MSRV Check (Rust 1.90)"
+    name: "Tier 1: MSRV Check (Rust 1.92)"
     needs: [changes]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
@@ -389,16 +399,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install MSRV Rust 1.90 toolchain
+      - name: Install MSRV Rust 1.92 toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: "1.90"
+          toolchain: "1.92"
 
       - name: Configure Cargo Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ". -> .cache/target"
-          shared-key: "crorust-workspace-msrv-1.90-ubuntu-24.04"
+          shared-key: "crorust-workspace-msrv-1.92-ubuntu-24.04"
           cache-on-failure: false
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
 
@@ -408,7 +418,7 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang lld
 
-      - name: Check workspace compilation under MSRV 1.90
+      - name: Check workspace compilation under MSRV 1.92
         shell: bash
         run: cargo check --workspace --all-targets --all-features --locked
 

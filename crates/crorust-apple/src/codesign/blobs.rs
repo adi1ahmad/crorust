@@ -11,54 +11,93 @@ use sha2::{Digest, Sha256};
 
 // ── Blob Magic Constants (XNU kern/cs_blobs.h) ────────────────────────────────
 
+/// `CS_SuperBlob` container magic (`0xfade0cc0`).
 pub const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
+/// `CS_CodeDirectory` blob magic (`0xfade0c02`).
 pub const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
+/// `CS_RequirementsSet` blob magic (`0xfade0c01`).
 pub const CSMAGIC_REQUIREMENTS: u32 = 0xfade_0c01;
+/// Individual `CS_Requirement` blob magic (`0xfade0c00`).
 pub const CSMAGIC_REQUIREMENT: u32 = 0xfade_0c00;
+/// XML property list entitlements blob magic (`0xfade7171`).
 pub const CSMAGIC_ENTITLEMENTS: u32 = 0xfade_7171;
+/// CoreEntitlements DER entitlements blob magic (`0xfade7172`).
 pub const CSMAGIC_DER_ENTITLEMENTS: u32 = 0xfade_7172;
+/// `CS_BlobWrapper` CMS/ticket wrapper magic (`0xfade0b01`).
 pub const CSMAGIC_BLOBWRAPPER: u32 = 0xfade_0b01;
 
 // ── SuperBlob Slot Constants ──────────────────────────────────────────────────
 
+/// Primary `CS_CodeDirectory` slot (`0`).
 pub const CSSLOT_CODEDIRECTORY: u32 = 0x0000_0000;
+/// `Info.plist` slot (`1`, special slot `-1`).
 pub const CSSLOT_INFOSLOT: u32 = 0x0000_0001;
+/// `CS_RequirementsSet` slot (`2`, special slot `-2`).
 pub const CSSLOT_REQUIREMENTS: u32 = 0x0000_0002;
+/// `_CodeSignature/CodeResources` slot (`3`, special slot `-3`).
 pub const CSSLOT_RESOURCEDIR: u32 = 0x0000_0003;
+/// Application-specific slot (`4`, special slot `-4`).
 pub const CSSLOT_APPLICATION: u32 = 0x0000_0004;
+/// XML entitlements slot (`5`, special slot `-5`).
 pub const CSSLOT_ENTITLEMENTS: u32 = 0x0000_0005;
+/// Representation-specific slot (`6`, special slot `-6`, DMG `koly` hash).
 pub const CSSLOT_REPSPECIFIC: u32 = 0x0000_0006;
+/// CoreEntitlements DER entitlements slot (`7`, special slot `-7`).
 pub const CSSLOT_DER_ENTITLEMENTS: u32 = 0x0000_0007;
+/// First alternate `CS_CodeDirectory` slot (`0x1000`).
 pub const CSSLOT_ALTERNATE_CODEDIRECTORIES_START: u32 = 0x0000_1000;
+/// Last alternate `CS_CodeDirectory` slot (`0x1005`).
 pub const CSSLOT_ALTERNATE_CODEDIRECTORIES_END: u32 = 0x0000_1005;
+/// Detached CMS `SignedData` signature slot (`0x10000`).
 pub const CSSLOT_SIGNATURESLOT: u32 = 0x0001_0000;
+/// Stapled CloudKit notarization ticket slot (`0x10002`).
 pub const CSSLOT_TICKETSLOT: u32 = 0x0001_0002;
 
 // ── CodeDirectory Versions & Flags ────────────────────────────────────────────
 
+/// CodeDirectory version supporting scatter vectors (`0x20100`).
 pub const CS_SUPPORTS_SCATTER: u32 = 0x0002_0100;
+/// CodeDirectory version supporting `teamOffset` (`0x20200`).
 pub const CS_SUPPORTS_TEAMID: u32 = 0x0002_0200;
+/// CodeDirectory version supporting 64-bit `codeLimit64` (`0x20300`).
 pub const CS_SUPPORTS_CODELIMIT64: u32 = 0x0002_0300;
+/// CodeDirectory version supporting `__TEXT` executable segment fields (`0x20400`).
 pub const CS_SUPPORTS_EXECSEG: u32 = 0x0002_0400;
+/// CodeDirectory version supporting hardened runtime SDK version (`0x20500`).
 pub const CS_SUPPORTS_RUNTIME: u32 = 0x0002_0500;
+/// CodeDirectory version supporting linkage hash metadata (`0x20600`).
 pub const CS_SUPPORTS_LINKAGE: u32 = 0x0002_0600;
 
+/// CodeDirectory flag marking an ad-hoc signature without a CMS certificate.
 pub const CS_ADHOC: u32 = 0x0000_0002;
+/// CodeDirectory flag enabling macOS hardened runtime.
 pub const CS_RUNTIME: u32 = 0x0001_0000;
+/// CodeDirectory flag marking a linker-generated ad-hoc signature.
 pub const CS_LINKER_SIGNED: u32 = 0x0002_0000;
 
+/// Exec-segment flag identifying a main executable (`MH_EXECUTE`).
 pub const CS_EXECSEG_MAIN_BINARY: u64 = 0x0000_0001;
+/// Exec-segment flag permitting unsigned executable memory.
 pub const CS_EXECSEG_ALLOW_UNSIGNED: u64 = 0x0000_0010;
+/// Exec-segment flag permitting debugger attachment (`get-task-allow`).
 pub const CS_EXECSEG_DEBUGGER: u64 = 0x0000_0020;
+/// Exec-segment flag permitting JIT execution.
 pub const CS_EXECSEG_JIT: u64 = 0x0000_0040;
+/// Exec-segment flag disabling library validation.
 pub const CS_EXECSEG_SKIP_LV: u64 = 0x0000_0080;
 
+/// CodeDirectory hash type ID for SHA-1 (20 bytes).
 pub const CS_HASHTYPE_SHA1: u8 = 1;
+/// CodeDirectory hash type ID for SHA-256 (32 bytes).
 pub const CS_HASHTYPE_SHA256: u8 = 2;
+/// CodeDirectory hash type ID for truncated SHA-256 (20 bytes).
 pub const CS_HASHTYPE_SHA256_TRUNCATED: u8 = 3;
+/// CodeDirectory hash type ID for SHA-384 (48 bytes).
 pub const CS_HASHTYPE_SHA384: u8 = 4;
 
+/// Default Mach-O code-signing page size shift (`12` = 4 KiB).
 pub const MACHO_PAGE_SIZE_SHIFT: u8 = 12; // 2^12 = 4096 bytes
+/// Default Mach-O code-signing page size in bytes (4 KiB).
 pub const MACHO_PAGE_SIZE: usize = 1 << MACHO_PAGE_SIZE_SHIFT;
 
 // ── SuperBlob & Wrapper Encoders / Parsers ────────────────────────────────────
@@ -218,15 +257,22 @@ pub fn encode_xml_entitlements_blob(xml_bytes: &[u8]) -> Result<Vec<u8>> {
 /// Typed value inside Apple's CoreEntitlements ASN.1 DER dictionary (`0xfade7172`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DerEntitlementValue {
+    /// Boolean entitlement value.
     Bool(bool),
+    /// Signed 64-bit integer entitlement value.
     Integer(i64),
+    /// UTF-8 string entitlement value.
     String(String),
+    /// Raw byte-string entitlement value.
     Data(Vec<u8>),
+    /// Ordered array of entitlement values.
     Array(Vec<DerEntitlementValue>),
+    /// Key-value dictionary of entitlement entries.
     Dict(Vec<(String, DerEntitlementValue)>),
 }
 
 impl DerEntitlementValue {
+    /// Converts a `plist::Value` into a typed CoreEntitlements DER value.
     pub fn from_plist(val: &plist::Value) -> Result<Self> {
         match val {
             plist::Value::Boolean(b) => Ok(Self::Bool(*b)),
@@ -258,6 +304,7 @@ impl DerEntitlementValue {
         }
     }
 
+    /// Encodes this value into canonical X.690 ASN.1 DER bytes.
     pub fn to_der(&self) -> Vec<u8> {
         match self {
             Self::Bool(b) => {
@@ -367,6 +414,7 @@ pub fn entitlement_exec_seg_flags(entitlements: &plist::Value) -> u64 {
 // ── CS_CodeDirectory Builder & Parser ─────────────────────────────────────────
 
 /// Special slot digests (negative indices `-1` through `-7`).
+#[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub struct SpecialSlotDigests {
     /// `-1` (`CSSLOT_INFOSLOT`): `SHA-256(Info.plist raw bytes)`.
@@ -384,6 +432,47 @@ pub struct SpecialSlotDigests {
 }
 
 impl SpecialSlotDigests {
+    /// Creates an empty `SpecialSlotDigests` with all slots unset.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets special slot `-1` (`Info.plist`).
+    pub fn with_info_plist(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.info_plist = digest;
+        self
+    }
+
+    /// Sets special slot `-2` (`CS_RequirementsSet`).
+    pub fn with_requirements(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.requirements = digest;
+        self
+    }
+
+    /// Sets special slot `-3` (`_CodeSignature/CodeResources`).
+    pub fn with_code_resources(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.code_resources = digest;
+        self
+    }
+
+    /// Sets special slot `-5` (XML entitlements).
+    pub fn with_entitlements(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.entitlements = digest;
+        self
+    }
+
+    /// Sets special slot `-6` (representation-specific DMG `koly` digest).
+    pub fn with_rep_specific(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.rep_specific = digest;
+        self
+    }
+
+    /// Sets special slot `-7` (DER entitlements).
+    pub fn with_der_entitlements(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.der_entitlements = digest;
+        self
+    }
+
     /// Highest occupied negative slot index (`0..=7`).
     pub fn n_special_slots(&self) -> u32 {
         if self.der_entitlements.is_some() {
@@ -417,24 +506,83 @@ impl SpecialSlotDigests {
 }
 
 /// Parameters for encoding a SHA-256 `CS_CodeDirectory` blob (`0xfade0c02`).
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct CodeDirectoryParams<'a> {
+    /// `CS_CodeDirectory` format version (e.g. `0x20400` or `0x20500`).
     pub version: u32,
+    /// `CS_CodeDirectory` bitflags (e.g. `CS_ADHOC`, `CS_RUNTIME`).
     pub flags: u32,
+    /// Reverse-DNS bundle or binary identifier string.
     pub identifier: &'a str,
+    /// Optional Apple Team ID (`subject.OU`).
     pub team_id: Option<&'a str>,
+    /// Number of bytes covered by the code page hashes.
     pub code_limit: u64,
     /// `12` for 4 KiB paged Mach-O hashing, `0` for unpaged single-digest DMG hashing.
     pub page_size_shift: u8,
+    /// File offset of the executable `__TEXT` segment.
     pub exec_seg_base: u64,
+    /// Byte size of the executable `__TEXT` segment.
     pub exec_seg_limit: u64,
+    /// Executable segment bitflags (`CS_EXECSEG_*`).
     pub exec_seg_flags: u64,
     /// Encoded macOS SDK version for `v0x20500` (`CS_RUNTIME`).
     pub runtime_version: u32,
+    /// Digests for special slots `-1` through `-7`.
     pub special_slots: SpecialSlotDigests,
 }
 
 impl<'a> CodeDirectoryParams<'a> {
+    /// Creates `CodeDirectoryParams` with required header fields and zeroed optional fields.
+    pub fn new(version: u32, flags: u32, identifier: &'a str, code_limit: u64) -> Self {
+        Self {
+            version,
+            flags,
+            identifier,
+            team_id: None,
+            code_limit,
+            page_size_shift: MACHO_PAGE_SIZE_SHIFT,
+            exec_seg_base: 0,
+            exec_seg_limit: 0,
+            exec_seg_flags: 0,
+            runtime_version: 0,
+            special_slots: SpecialSlotDigests::default(),
+        }
+    }
+
+    /// Sets the optional Team ID string.
+    pub fn with_team_id(mut self, team_id: Option<&'a str>) -> Self {
+        self.team_id = team_id;
+        self
+    }
+
+    /// Sets the page size shift (`0` for unpaged DMG hashing, `12` for 4 KiB pages).
+    pub fn with_page_size_shift(mut self, page_size_shift: u8) -> Self {
+        self.page_size_shift = page_size_shift;
+        self
+    }
+
+    /// Sets the `__TEXT` executable segment bounds and flags.
+    pub fn with_exec_seg(mut self, base: u64, limit: u64, flags: u64) -> Self {
+        self.exec_seg_base = base;
+        self.exec_seg_limit = limit;
+        self.exec_seg_flags = flags;
+        self
+    }
+
+    /// Sets the encoded SDK runtime version (`v0x20500` / `CS_RUNTIME`).
+    pub fn with_runtime_version(mut self, runtime_version: u32) -> Self {
+        self.runtime_version = runtime_version;
+        self
+    }
+
+    /// Sets the special slot digests (`-1` through `-7`).
+    pub fn with_special_slots(mut self, special_slots: SpecialSlotDigests) -> Self {
+        self.special_slots = special_slots;
+        self
+    }
+
     /// Returns the fixed header size in bytes for `self.version`.
     pub fn header_size(&self) -> usize {
         if self.version >= CS_SUPPORTS_LINKAGE {
@@ -619,28 +767,45 @@ pub fn encode_code_directory(
 }
 
 /// Parsed view of a `CS_CodeDirectory` (`v0x20001` through `v0x20600`).
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct ParsedCodeDirectory {
+    /// `CS_CodeDirectory` format version.
     pub version: u32,
+    /// `CS_CodeDirectory` bitflags.
     pub flags: u32,
+    /// Embedded signing identifier string.
     pub identifier: String,
+    /// Optional embedded Apple Team ID string.
     pub team_id: Option<String>,
+    /// Count of occupied negative special slots.
     pub n_special_slots: u32,
+    /// Count of code page hash slots.
     pub n_code_slots: u32,
+    /// Effective 64-bit code limit covered by page hashes.
     pub code_limit: u64,
+    /// Byte width of each digest slot.
     pub hash_size: u8,
+    /// Hash algorithm identifier (`CS_HASHTYPE_*`).
     pub hash_type: u8,
+    /// Log2 page size shift (`0` when unpaged).
     pub page_size_shift: u8,
+    /// File offset of the executable segment (`v0x20400+`).
     pub exec_seg_base: u64,
+    /// Byte size of the executable segment (`v0x20400+`).
     pub exec_seg_limit: u64,
+    /// Executable segment bitflags (`v0x20400+`).
     pub exec_seg_flags: u64,
+    /// Encoded SDK runtime version (`v0x20500+`).
     pub runtime_version: u32,
-    pub special_slot_hashes: Vec<Vec<u8>>, // index 0 = slot -1, index k-1 = slot -k
-    pub code_slot_hashes: Vec<Vec<u8>>,
+    /// Byte offset where code slot 0 starts inside `raw_bytes`.
+    pub hash_offset: usize,
+    /// Complete raw serialized `CS_CodeDirectory` bytes.
     pub raw_bytes: Vec<u8>,
 }
 
 impl ParsedCodeDirectory {
+    /// Returns the full 32-byte SHA-256 CDHash over `raw_bytes`.
     pub fn cdhash_sha256(&self) -> [u8; 32] {
         let d = Sha256::digest(&self.raw_bytes);
         let mut out = [0u8; 32];
@@ -648,6 +813,7 @@ impl ParsedCodeDirectory {
         out
     }
 
+    /// Returns the truncated 20-byte SHA-256 CDHash used by Apple APIs and requirements.
     pub fn cdhash_20(&self) -> [u8; 20] {
         let full = self.cdhash_sha256();
         let mut out = [0u8; 20];
@@ -655,13 +821,53 @@ impl ParsedCodeDirectory {
         out
     }
 
-    pub fn special_slot(&self, neg_index: u32) -> Option<&[u8]> {
-        if neg_index == 0 || neg_index > self.n_special_slots {
+    /// Returns the hash slice for special slot `-(idx + 1)` (`idx = 0` is slot `-1`).
+    pub fn special_slot_hash(&self, idx: usize) -> Option<&[u8]> {
+        if idx >= self.n_special_slots as usize {
             return None;
         }
-        self.special_slot_hashes
-            .get((neg_index - 1) as usize)
-            .map(Vec::as_slice)
+        let hs = self.hash_size as usize;
+        let pos = self.hash_offset.checked_sub((idx + 1).checked_mul(hs)?)?;
+        self.raw_bytes.get(pos..pos + hs)
+    }
+
+    /// Returns the hash slice for code page slot `idx`.
+    pub fn code_slot_hash(&self, idx: usize) -> Option<&[u8]> {
+        if idx >= self.n_code_slots as usize {
+            return None;
+        }
+        let hs = self.hash_size as usize;
+        let pos = self.hash_offset.checked_add(idx.checked_mul(hs)?)?;
+        self.raw_bytes.get(pos..pos + hs)
+    }
+
+    /// Iterates over all code page hash slices without allocating.
+    pub fn code_slot_hashes(&self) -> impl ExactSizeIterator<Item = &[u8]> + '_ {
+        (0..self.n_code_slots as usize).map(move |i| {
+            let hs = self.hash_size as usize;
+            let pos = self.hash_offset + i * hs;
+            &self.raw_bytes[pos..pos + hs]
+        })
+    }
+
+    /// Returns the hash slice for negative special slot `neg_index` (`1` = slot `-1`, `0` returns `None`).
+    pub fn special_slot(&self, neg_index: u32) -> Option<&[u8]> {
+        if neg_index == 0 {
+            return None;
+        }
+        self.special_slot_hash((neg_index - 1) as usize)
+    }
+}
+
+fn min_code_directory_header_len(version: u32) -> usize {
+    match version {
+        0..=0x20001 => 44,
+        0x20002..=0x20100 => 48,
+        0x20101..=0x20200 => 52,
+        0x20201..=0x20300 => 64,
+        0x20301..=0x20400 => 88,
+        0x20401..=0x20500 => 96,
+        _ => 108, // v0x20600 and future versions capped at known v0x20600 header size
     }
 }
 
@@ -707,11 +913,26 @@ pub fn parse_code_directory(blob: &[u8]) -> Result<ParsedCodeDirectory> {
         "Unsupported or mismatched CS_CodeDirectory (hashType={hash_type}, hashSize={hash_size})"
     );
 
+    let min_hdr = min_code_directory_header_len(version);
+    anyhow::ensure!(
+        data.len() >= min_hdr,
+        "CS_CodeDirectory v{version:#x} truncated ({} < {min_hdr} bytes)",
+        data.len()
+    );
+    anyhow::ensure!(
+        ident_offset >= min_hdr,
+        "CS_CodeDirectory identOffset {ident_offset} overlaps header (< {min_hdr})"
+    );
+
     let team_offset = if version >= CS_SUPPORTS_TEAMID && data.len() >= 52 {
         u32::from_be_bytes(data[48..52].try_into().unwrap()) as usize
     } else {
         0
     };
+    anyhow::ensure!(
+        team_offset == 0 || team_offset >= min_hdr,
+        "CS_CodeDirectory teamOffset {team_offset} overlaps header (< {min_hdr})"
+    );
 
     let code_limit = if version >= CS_SUPPORTS_CODELIMIT64 && data.len() >= 64 {
         let cl64 = u64::from_be_bytes(data[56..64].try_into().unwrap());
@@ -762,8 +983,8 @@ pub fn parse_code_directory(blob: &[u8]) -> Result<ParsedCodeDirectory> {
         )
     })?;
     anyhow::ensure!(
-        special_start >= 44,
-        "CS_CodeDirectory special slots start at {special_start}, overlapping 44-byte fixed header"
+        special_start >= min_hdr,
+        "CS_CodeDirectory special slots start at {special_start}, overlapping {min_hdr}-byte fixed header"
     );
     let code_end = hash_offset
         .checked_add(
@@ -777,18 +998,6 @@ pub fn parse_code_directory(blob: &[u8]) -> Result<ParsedCodeDirectory> {
         "CS_CodeDirectory code slots end {code_end} exceeds length {}",
         data.len()
     );
-
-    let mut special_slot_hashes = Vec::with_capacity(n_special_slots as usize);
-    for k in 1..=n_special_slots {
-        let pos = hash_offset - (k as usize) * hs;
-        special_slot_hashes.push(data[pos..pos + hs].to_vec());
-    }
-
-    let mut code_slot_hashes = Vec::with_capacity(n_code_slots as usize);
-    for i in 0..n_code_slots {
-        let pos = hash_offset + (i as usize) * hs;
-        code_slot_hashes.push(data[pos..pos + hs].to_vec());
-    }
 
     Ok(ParsedCodeDirectory {
         version,
@@ -805,8 +1014,7 @@ pub fn parse_code_directory(blob: &[u8]) -> Result<ParsedCodeDirectory> {
         exec_seg_limit,
         exec_seg_flags,
         runtime_version,
-        special_slot_hashes,
-        code_slot_hashes,
+        hash_offset,
         raw_bytes: data.to_vec(),
     })
 }
@@ -853,7 +1061,7 @@ pub fn find_sha256_codedirectory(entries: &[(u32, Vec<u8>)]) -> Option<&[u8]> {
         .map(|(_, blob)| blob.as_slice())
 }
 
-/// Validates the `v0.0.3` SHA-256-only `CS_CodeDirectory` deployment floor:
+/// Validates the SHA-256-only `CS_CodeDirectory` deployment floor:
 /// macOS >= 10.15 and iOS >= 11.0.
 pub fn ensure_sha256_deployment_floor(
     min_macos_version: Option<&str>,
@@ -988,7 +1196,7 @@ mod tests {
         assert_eq!(parsed.special_slot(2), Some([0x22; 32].as_slice()));
         assert_eq!(parsed.special_slot(4), Some([0x00; 32].as_slice()));
         assert_eq!(parsed.special_slot(7), Some([0x77; 32].as_slice()));
-        assert_eq!(parsed.code_slot_hashes.len(), 2);
+        assert_eq!(parsed.code_slot_hashes().len(), 2);
         assert_eq!(parsed.runtime_version, 0x000e_0000);
 
         // Synthesize a v0x20600 (108-byte macOS 15 Sequoia) CodeDirectory and verify dynamic parsing.
@@ -1012,7 +1220,7 @@ mod tests {
         let parsed6 = parse_code_directory(&cd6).unwrap();
         assert_eq!(parsed6.version, CS_SUPPORTS_LINKAGE);
         assert_eq!(parsed6.identifier, "seq.app");
-        assert_eq!(parsed6.code_slot_hashes[0], vec![0x55; 32]);
+        assert_eq!(parsed6.code_slot_hash(0), Some([0x55; 32].as_slice()));
     }
 
     #[test]

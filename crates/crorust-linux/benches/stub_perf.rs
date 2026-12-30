@@ -1,9 +1,10 @@
 use backhand::{FilesystemReader, InnerNode};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use crorust_linux::{
     AppImageContainerBuilder, AppImageOptions, SquashfsBackend, SquashfsCompression, RUNTIME_X86_64,
 };
 use std::fs::File;
+use std::hint::black_box;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
 use std::str::FromStr;
@@ -31,11 +32,10 @@ fn build_fixture_appimage(dir: &Path) -> std::path::PathBuf {
     }
 
     let out = dir.join("BenchApp.AppImage");
-    let options = AppImageOptions {
-        backend: SquashfsBackend::from_str("pure-rust").expect("backend"),
-        compression: SquashfsCompression::from_str("gzip").expect("compression"),
-        ..Default::default()
-    };
+    let options = AppImageOptions::new(
+        SquashfsBackend::from_str("pure-rust").expect("backend"),
+        SquashfsCompression::from_str("gzip").expect("compression"),
+    );
     app.build_with_options(&out, None, &options)
         .expect("build appimage");
     out

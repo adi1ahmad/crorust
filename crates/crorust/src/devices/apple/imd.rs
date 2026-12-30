@@ -140,6 +140,17 @@ impl AppleMobileDeviceBridge {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if let Some(val) = trimmed.strip_prefix("ImagePresent:") {
+                if val.trim().eq_ignore_ascii_case("true") {
+                    return Ok(true);
+                }
+            }
+            if trimmed.starts_with("ImageSignature[") {
+                return Ok(true);
+            }
+        }
         if let Some((_, rest)) = stdout.split_once('[') {
             if let Some((num_str, _)) = rest.split_once(']') {
                 if let Ok(count) = num_str.trim().parse::<u32>() {
@@ -238,7 +249,9 @@ impl AppleMobileDeviceBridge {
             .context("Invalid iOS major version")?;
         let minor = if parts.len() > 1 {
             let minor_cleaned = parts[1].split('-').next().unwrap_or(parts[1]);
-            minor_cleaned.parse::<u32>().unwrap_or(0)
+            minor_cleaned
+                .parse::<u32>()
+                .context("Invalid iOS minor version")?
         } else {
             0
         };
@@ -360,10 +373,17 @@ impl AppleMobileDeviceBridge {
         } else {
             (None, resolve_bundle_executable(path, env.app_name()))
         };
-        let cmd_script_path = work_dir.join("crorust_lldb.cmd");
-        let py_script_path = work_dir.join("crorust_lldb.py");
-        let _cmd_script_guard = crorust_common::TempPathGuard::new(cmd_script_path.clone());
-        let _py_script_guard = crorust_common::TempPathGuard::new(py_script_path.clone());
+        let lldb_session_dir =
+            crorust_common::unique_temp_path(work_dir, "crorust_lldb_session");
+        let _lldb_session_guard = crorust_common::TempPathGuard::new(lldb_session_dir.clone());
+        std::fs::create_dir_all(&lldb_session_dir).with_context(|| {
+            format!(
+                "Failed creating LLDB session temp directory `{}`",
+                lldb_session_dir.display()
+            )
+        })?;
+        let cmd_script_path = lldb_session_dir.join("crorust_lldb.cmd");
+        let py_script_path = lldb_session_dir.join("crorust_lldb.py");
 
         let lldb_commands = format_lldb_script(
             &sdk_path,
@@ -405,7 +425,8 @@ impl AppleMobileDeviceBridge {
                 .unwrap_or_else(|| PathBuf::from("lldb"));
         let status = crorust_common::create_platform_command(&lldb_bin)
             .current_dir(work_dir)
-            .args(["-s", "crorust_lldb.cmd"])
+            .arg("-s")
+            .arg(&cmd_script_path)
             .status()
             .with_context(|| {
                 format!(
@@ -627,5 +648,14 @@ mod tests {
             app_dir.join("custom_macho_bin")
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_smell04_imd_product_version_rejects_non_numeric_minor() {
+        assert_eq!(
+            AppleMobileDeviceBridge::parse_product_version_str("17.4-beta").unwrap(),
+            (17, 4)
+        );
+        assert!(AppleMobileDeviceBridge::parse_product_version_str("17.abc").is_err());
     }
 }

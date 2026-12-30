@@ -27,23 +27,18 @@ pub fn generate_jar_signature(
                 out
             }
             AabEntrySource::FilePath(path) => {
-                let mut file = std::fs::File::open(path).with_context(|| {
-                    format!(
-                        "Failed opening AAB entry for JAR digest: {}",
-                        path.display()
-                    )
-                })?;
-                let mut hasher = Sha256::new();
-                let mut buf = [0u8; 64 * 1024];
-                loop {
-                    let n = std::io::Read::read(&mut file, &mut buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    hasher.update(&buf[..n]);
-                }
+                let (hex_digest, _) =
+                    crorust_common::hash_file_streaming(path).with_context(|| {
+                        format!(
+                            "Failed hashing AAB entry for JAR digest: {}",
+                            path.display()
+                        )
+                    })?;
                 let mut out = [0u8; 32];
-                out.copy_from_slice(&hasher.finalize());
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = u8::from_str_radix(&hex_digest[i * 2..i * 2 + 2], 16)
+                        .context("Invalid hex byte from hash_file_streaming")?;
+                }
                 out
             }
         };

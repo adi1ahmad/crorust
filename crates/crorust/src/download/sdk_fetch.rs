@@ -1,9 +1,7 @@
 use super::atomic::extract_atomic;
 use super::fetcher::SdkToolchainFetcher;
 use super::http::VerifiableDownload;
-use super::{
-    apple_catalog, apple_discovery, apple_pkg, dynamic_platform, manager, xwin, ToolManager,
-};
+use super::{apple_catalog, apple_pkg, dynamic_platform, manager, xwin, ToolManager};
 use crate::toolchain::catalog;
 use crate::{TargetArch, TargetPlatform};
 use anyhow::{Context, Result};
@@ -154,20 +152,7 @@ impl<'a> SdkToolchainFetcher<'a> {
         false
     }
 
-    pub fn is_sdk_valid_with_hash(&self, output: &Path, expected_sha256: &str) -> bool {
-        let marker = output.join(".complete");
-        if let Ok(content) = std::fs::read_to_string(marker) {
-            content.contains(expected_sha256)
-                || content.trim().eq_ignore_ascii_case(expected_sha256)
-        } else {
-            false
-        }
-    }
-
-    /// Only allow falling back from a pinned Android platform artifact to the dynamic Google XML
-    /// repository when the pinned URL returned HTTP 404 (e.g. retired revision). Checksum
-    /// mismatches and arbitrary I/O errors must never silently downgrade to unpinned XML.
-    pub(crate) fn should_fallback_to_dynamic_android_platform(err: &anyhow::Error) -> bool {
+    fn is_http_404(err: &anyhow::Error) -> bool {
         err.chain().any(|cause| {
             matches!(
                 cause.downcast_ref::<super::http::DownloadError>(),
@@ -175,6 +160,13 @@ impl<'a> SdkToolchainFetcher<'a> {
                     if *status == reqwest::StatusCode::NOT_FOUND
             )
         })
+    }
+
+    /// Only allow falling back from a pinned Android platform artifact to the dynamic Google XML
+    /// repository when the pinned URL returned HTTP 404 (e.g. retired revision). Checksum
+    /// mismatches and arbitrary I/O errors must never silently downgrade to unpinned XML.
+    pub(crate) fn should_fallback_to_dynamic_android_platform(err: &anyhow::Error) -> bool {
+        Self::is_http_404(err)
     }
 
     pub fn fetch_android_jar(&self) -> Result<()> {
@@ -282,19 +274,23 @@ impl<'a> SdkToolchainFetcher<'a> {
     pub fn fetch_android_standalone_compilers(&self) -> Result<()> {
         let mut tools_to_fetch = Vec::new();
 
-        if let Some(r8_artifact) = catalog::ToolCatalog::get_r8("9.5.26") {
+        if let Some(r8_artifact) = catalog::ToolCatalog::get_r8(catalog::DEFAULT_R8_VERSION) {
             if self.tool_manager.find_installed(&r8_artifact).is_none() {
                 tools_to_fetch.push(r8_artifact);
             }
         }
 
-        if let Some(desugar_libs) = catalog::ToolCatalog::get_desugar_jdk_libs("2.1.4") {
+        if let Some(desugar_libs) =
+            catalog::ToolCatalog::get_desugar_jdk_libs(catalog::DEFAULT_DESUGAR_VERSION)
+        {
             if self.tool_manager.find_installed(&desugar_libs).is_none() {
                 tools_to_fetch.push(desugar_libs);
             }
         }
 
-        if let Some(desugar_cfg) = catalog::ToolCatalog::get_desugar_jdk_libs_config("2.1.4") {
+        if let Some(desugar_cfg) =
+            catalog::ToolCatalog::get_desugar_jdk_libs_config(catalog::DEFAULT_DESUGAR_VERSION)
+        {
             if self.tool_manager.find_installed(&desugar_cfg).is_none() {
                 tools_to_fetch.push(desugar_cfg);
             }
@@ -329,7 +325,15 @@ impl<'a> SdkToolchainFetcher<'a> {
             .unwrap_or_else(|_| self.env.cache_directory().to_path_buf());
         let external_sdk_ready =
             output.exists() && !crorust_common::is_path_contained(&norm_output, &norm_cache);
-        let cached_arches_ready = if arches.is_empty() {
+        let has_custom_override = self
+            .env
+            .manifest_config()
+            .toolchain()
+            .get_windows_sdk_override()
+            .is_some();
+        let cached_arches_ready = if has_custom_override {
+            false
+        } else if arches.is_empty() {
             xwin::XWinManager::new(self.env).is_installed()
         } else {
             let version = self
@@ -460,13 +464,19 @@ impl<'a> SdkToolchainFetcher<'a> {
             self.env.cache_directory(),
             &output,
             self.env.manifest_config().toolchain().mirror_url.as_deref(),
+            self.env
+                .manifest_config()
+                .toolchain()
+                .allow_mirror_fallback(),
             self.env.skip_artifact_verification(),
         )
     }
 
     pub(crate) fn provision_macos_sdk_to_cache(cache_root: &Path, output: &Path) -> Result<()> {
         let client = crate::core::services::BuildServices::shared_http_client()?;
-        Self::provision_macos_sdk_to_cache_with_options(&client, cache_root, output, None, false)
+        Self::provision_macos_sdk_to_cache_with_options(
+            &client, cache_root, output, None, false, false,
+        )
     }
 
     fn provision_macos_sdk_to_cache_with_options(
@@ -474,8 +484,10 @@ impl<'a> SdkToolchainFetcher<'a> {
         cache_root: &Path,
         output: &Path,
         mirror_url: Option<&str>,
+        allow_mirror_fallback: bool,
         skip_artifact_verification: bool,
     ) -> Result<()> {
+        let has_mirror = mirror_url.is_some_and(|m| !m.trim().is_empty());
         let pinned_url = match mirror_url.map(str::trim).filter(|m| !m.is_empty()) {
             Some(mirror) => format!("{}/CLTools_macOSNMOS_SDK.pkg", mirror.trim_end_matches('/')),
             None => apple_catalog::VERIFIED_FALLBACK_APPLE_SDK_URL.to_string(),
@@ -577,7 +589,7 @@ impl<'a> SdkToolchainFetcher<'a> {
                             "Skipping XAR CMS signature verification for macOS SDK ({}): --skip-artifact-verification enabled",
                             pkg.url
                         );
-                    } else if let Err(err) = apple_pkg::xar_pbzx::verify_xar_cms_signature(
+                    } else if let Err(err) = apple_pkg::xar_pbzx::verify_xar_signature(
                         &pkg_path,
                         apple_catalog::APPLE_SOFTWARE_UPDATE_ROOT_PEM.as_bytes(),
                     ) {
@@ -593,17 +605,14 @@ impl<'a> SdkToolchainFetcher<'a> {
         let (pkg_path, lock_dir) = match download_pkg(&active_pkg) {
             Ok(paths) => paths,
             Err(err) => {
-                let is_404 = err
-                    .downcast_ref::<super::http::DownloadError>()
-                    .is_some_and(|e| {
-                        matches!(
-                            e,
-                            super::http::DownloadError::HttpStatus { status, .. }
-                                if status.as_u16() == 404
-                        )
-                    });
-                if !is_404 {
+                if !Self::is_http_404(&err) {
                     return Err(err);
+                }
+                if has_mirror && !allow_mirror_fallback {
+                    return Err(err).context(
+                        "Configured toolchain mirror returned HTTP 404 for macOS SDK. \
+                         Refusing to fall back to upstream Apple CDN (set `toolchain.allow_mirror_fallback = true` to opt in).",
+                    );
                 }
                 tracing::warn!(
                     "Pinned macOS SDK URL returned HTTP 404 ({}); querying live Apple sucatalog",
@@ -690,24 +699,6 @@ impl<'a> SdkToolchainFetcher<'a> {
                     .unwrap_or("16.5"),
                 override_cfg,
             );
-        }
-
-        // Tier 2: Check host Xcode & Apple SDK discovery (if enabled and distinct from output).
-        if self.env.host_sdk_discovery_enabled() {
-            if let Some(host_sdk) = apple_discovery::AppleSdkDiscovery::locate_ios_device_sdk() {
-                if host_sdk != output {
-                    eprintln!("==> Found host Apple iOS SDK at `{}`", host_sdk.display());
-                    let lock_dir = self.env.cache_directory().join("locks");
-                    extract_atomic(
-                        &host_sdk,
-                        &output,
-                        &lock_dir,
-                        "iPhoneOS.sdk",
-                        crorust_common::copy_dir_all,
-                    )?;
-                }
-                return Ok(());
-            }
         }
 
         // Tier 3: Canonical upstream community catalog (theos/sdks).
@@ -873,27 +864,6 @@ impl<'a> SdkToolchainFetcher<'a> {
                     .unwrap_or("16.5"),
                 override_cfg,
             );
-        }
-
-        // Tier 2: Check host Xcode & Apple SDK discovery (if enabled and distinct from output).
-        if self.env.host_sdk_discovery_enabled() {
-            if let Some(host_sdk) = apple_discovery::AppleSdkDiscovery::locate_ios_simulator_sdk() {
-                if host_sdk != output {
-                    eprintln!(
-                        "==> Found host Apple iOS Simulator SDK at `{}`",
-                        host_sdk.display()
-                    );
-                    let lock_dir = self.env.cache_directory().join("locks");
-                    extract_atomic(
-                        &host_sdk,
-                        &output,
-                        &lock_dir,
-                        "iPhoneSimulator.sdk",
-                        crorust_common::copy_dir_all,
-                    )?;
-                }
-                return Ok(());
-            }
         }
 
         // Tier 3: Actionable diagnostic error
@@ -1299,5 +1269,22 @@ url = "https://mirror.example.invalid/iPhoneOS16.5.sdk.tar.xz"
             "unexpected error: {err:#}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_arch09_is_http_404_unwraps_context_chain() {
+        let inner = super::super::http::DownloadError::HttpStatus {
+            url: "https://example.com/missing".to_string(),
+            status: reqwest::StatusCode::NOT_FOUND,
+        };
+        let wrapped = anyhow::Error::new(inner).context("outer lock context");
+        assert!(SdkToolchainFetcher::should_fallback_to_dynamic_android_platform(&wrapped));
+
+        let other = super::super::http::DownloadError::HttpStatus {
+            url: "https://example.com/err".to_string(),
+            status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        let wrapped_500 = anyhow::Error::new(other).context("outer lock context");
+        assert!(!SdkToolchainFetcher::should_fallback_to_dynamic_android_platform(&wrapped_500));
     }
 }

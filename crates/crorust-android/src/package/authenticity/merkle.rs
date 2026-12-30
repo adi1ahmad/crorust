@@ -136,9 +136,15 @@ pub fn compute_apk_digests_parallel<R: Read + Seek>(
     )?;
 
     // 3. Section 3: EOCD with patched Central Directory offset = signing_block_start
+    const MAX_ZIP_EOCD_BYTES: u64 = 22 + u16::MAX as u64; // 65_557 bytes
     r.seek(SeekFrom::Start(end_of_central_dir_start))?;
     let mut eocd_record = Vec::new();
-    r.read_to_end(&mut eocd_record)?;
+    r.take(MAX_ZIP_EOCD_BYTES + 1)
+        .read_to_end(&mut eocd_record)?;
+    anyhow::ensure!(
+        (eocd_record.len() as u64) <= MAX_ZIP_EOCD_BYTES,
+        "ZIP EOCD exceeds maximum valid size ({MAX_ZIP_EOCD_BYTES} bytes)"
+    );
     if eocd_record.len() >= 20 {
         let mut eocd_cursor = Cursor::new(&mut eocd_record);
         eocd_cursor.seek(SeekFrom::Start(16))?;

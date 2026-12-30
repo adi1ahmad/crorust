@@ -1,3 +1,4 @@
+use super::axml_encoder::MAX_XML_ELEMENT_DEPTH;
 use super::manifest_dom::{
     ActivityAliasDescriptor, ActivityComponentDescriptor, AndroidCustomPermissionDescriptor,
     AndroidFeatureDescriptor, AndroidIntentFilterDataDescriptor, AndroidIntentFilterDescriptor,
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 /// Merges a single in-memory AAR `AndroidManifest.xml` string into `base`.
 pub fn merge_manifest_xml_str(base: &mut AndroidXmlManifestDescriptor, xml: &str) -> Result<()> {
-    let package_name = resolve_base_placeholders(base);
+    let package_name = resolve_base_placeholders(base)?;
     let mut existing_permissions: HashSet<String> = base
         .uses_permission
         .iter()
@@ -34,7 +35,7 @@ pub fn merge_manifest_xml_str(base: &mut AndroidXmlManifestDescriptor, xml: &str
     )
 }
 
-pub(crate) fn resolve_base_placeholders(base: &mut AndroidXmlManifestDescriptor) -> String {
+pub(crate) fn resolve_base_placeholders(base: &mut AndroidXmlManifestDescriptor) -> Result<String> {
     let package_name = base.package.clone().unwrap_or_else(|| "app".to_string());
 
     // Resolve any `${applicationId}` placeholders across the entire base manifest
@@ -74,15 +75,20 @@ pub(crate) fn resolve_base_placeholders(base: &mut AndroidXmlManifestDescriptor)
             }
         }
     };
-    fn sub_raw_node(node: &mut RawXmlNode, pkg: &str) {
+    fn sub_raw_node(node: &mut RawXmlNode, pkg: &str, depth: usize) -> Result<()> {
+        anyhow::ensure!(
+            depth <= MAX_XML_ELEMENT_DEPTH,
+            "Manifest XML nesting depth exceeds maximum ({MAX_XML_ELEMENT_DEPTH})"
+        );
         for (_, v) in &mut node.attrs {
             if v.contains("${applicationId}") {
                 *v = v.replace("${applicationId}", pkg);
             }
         }
         for child in &mut node.children {
-            sub_raw_node(child, pkg);
+            sub_raw_node(child, pkg, depth + 1)?;
         }
+        Ok(())
     }
     for perm in &mut base.uses_permission {
         sub_opt(&mut perm.name);
@@ -114,7 +120,7 @@ pub(crate) fn resolve_base_placeholders(base: &mut AndroidXmlManifestDescriptor)
             sub_app_id(v);
         }
         for child in &mut act.extra_children {
-            sub_raw_node(child, &package_name);
+            sub_raw_node(child, &package_name, 0)?;
         }
     }
     for alias in &mut base.application.activity_aliases {
@@ -128,7 +134,7 @@ pub(crate) fn resolve_base_placeholders(base: &mut AndroidXmlManifestDescriptor)
             sub_app_id(v);
         }
         for child in &mut alias.extra_children {
-            sub_raw_node(child, &package_name);
+            sub_raw_node(child, &package_name, 0)?;
         }
     }
     for svc in &mut base.application.services {
@@ -141,7 +147,7 @@ pub(crate) fn resolve_base_placeholders(base: &mut AndroidXmlManifestDescriptor)
             sub_app_id(v);
         }
         for child in &mut svc.extra_children {
-            sub_raw_node(child, &package_name);
+            sub_raw_node(child, &package_name, 0)?;
         }
     }
     for rcv in &mut base.application.receivers {
@@ -153,7 +159,7 @@ pub(crate) fn resolve_base_placeholders(base: &mut AndroidXmlManifestDescriptor)
             sub_app_id(v);
         }
         for child in &mut rcv.extra_children {
-            sub_raw_node(child, &package_name);
+            sub_raw_node(child, &package_name, 0)?;
         }
     }
     for prov in &mut base.application.providers {
@@ -165,7 +171,7 @@ pub(crate) fn resolve_base_placeholders(base: &mut AndroidXmlManifestDescriptor)
             sub_app_id(v);
         }
         for child in &mut prov.extra_children {
-            sub_raw_node(child, &package_name);
+            sub_raw_node(child, &package_name, 0)?;
         }
     }
     sub_opt(&mut base.application.app_component_factory);
@@ -178,19 +184,19 @@ pub(crate) fn resolve_base_placeholders(base: &mut AndroidXmlManifestDescriptor)
         sub_app_id(v);
     }
     for child in &mut base.application.extra_children {
-        sub_raw_node(child, &package_name);
+        sub_raw_node(child, &package_name, 0)?;
     }
     for child in &mut base.extra_children {
-        sub_raw_node(child, &package_name);
+        sub_raw_node(child, &package_name, 0)?;
     }
-    package_name
+    Ok(package_name)
 }
 
 pub fn merge_manifests(
     base: &mut AndroidXmlManifestDescriptor,
     manifest_paths: &[impl AsRef<Path>],
 ) -> Result<()> {
-    let package_name = resolve_base_placeholders(base);
+    let package_name = resolve_base_placeholders(base)?;
 
     let mut existing_permissions: HashSet<String> = base
         .uses_permission
@@ -1107,6 +1113,10 @@ impl<'a> ManifestMergeState<'a> {
         }
 
         if !self.raw_node_stack.is_empty() {
+            anyhow::ensure!(
+                self.raw_node_stack.len() < MAX_XML_ELEMENT_DEPTH,
+                "Manifest XML nesting depth exceeds maximum ({MAX_XML_ELEMENT_DEPTH})"
+            );
             let node = parse_raw_xml_node(e, self.package_name)?;
             if is_empty {
                 if let Some(parent) = self.raw_node_stack.last_mut() {
@@ -1379,6 +1389,10 @@ impl<'a> ManifestMergeState<'a> {
                 }
             }
             _ => {
+                anyhow::ensure!(
+                    self.raw_node_stack.len() < MAX_XML_ELEMENT_DEPTH,
+                    "Manifest XML nesting depth exceeds maximum ({MAX_XML_ELEMENT_DEPTH})"
+                );
                 let node = parse_raw_xml_node(e, self.package_name)?;
                 if is_empty {
                     self.push_unknown_node(node);

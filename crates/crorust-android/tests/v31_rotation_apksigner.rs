@@ -64,16 +64,14 @@ fn resign_apk_with_v31_rotation_lineage() -> Result<()> {
     // Re-sign with V1V2V3 so any pre-existing `META-INF/*` v1 signature (from the
     // source APK's original debug key) is replaced by the legacy ancestor signer
     // instead of remaining stale and failing `apksigner verify`.
-    let opts = ApkSigningOptions {
-        primary_signer: Some(primary),
-        legacy_v2_signer: Some(legacy),
-        lineage: Some(lineage),
-        min_sdk: 23,
-        scheme: AndroidSigningScheme::V1V2V3,
-        rsa_pss: false,
-        rotation_min_sdk: Some(33),
-        explicit_algorithm_override: None,
-    };
+    let opts = ApkSigningOptions::new()
+        .with_primary_signer(Some(primary))
+        .with_legacy_v2_signer(Some(legacy))
+        .with_lineage(Some(lineage))
+        .with_min_sdk(23)
+        .with_scheme(AndroidSigningScheme::V1V2V3)
+        .with_rsa_pss(false)
+        .with_rotation_min_sdk(Some(33));
     sign_apk_with_options(&output_apk, &opts)
         .with_context(|| format!("Failed signing rotated APK {}", output_apk.display()))?;
 

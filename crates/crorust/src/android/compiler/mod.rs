@@ -203,7 +203,23 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         }
 
         let dex_files = self.compile_dex(config, artifacts)?;
-        let _ = std::fs::write(&stamp_file, &current_fp);
+        let stamp_parent = stamp_file.parent().unwrap_or(Path::new("."));
+        let stamp_tmp = crorust_common::unique_temp_path(stamp_parent, ".dex-stamp");
+        let mut stamp_guard = crorust_common::TempPathGuard::new(stamp_tmp.clone());
+        match std::fs::write(&stamp_tmp, &current_fp)
+            .and_then(|()| {
+                crorust_common::fs::atomic_replace_file(&stamp_tmp, &stamp_file)
+                    .map_err(std::io::Error::other)
+            }) {
+            Ok(()) => stamp_guard.disarm(),
+            Err(err) => {
+                tracing::warn!(
+                    path = %stamp_file.display(),
+                    error = %err,
+                    "Failed persisting Android bytecode incremental stamp"
+                );
+            }
+        }
         Ok(CompiledBytecodeOutput {
             dex_paths: dex_files,
             resource_symbols: symbols,
@@ -442,7 +458,9 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         let tool_mgr = crate::toolchain::manager::ToolManager::new(self.env)?;
 
         let config_artifact =
-            crate::toolchain::catalog::ToolCatalog::get_desugar_jdk_libs_config("2.1.4")
+            crate::toolchain::catalog::ToolCatalog::get_desugar_jdk_libs_config(
+                crate::toolchain::catalog::DEFAULT_DESUGAR_VERSION,
+            )
                 .context("desugar_jdk_libs_configuration 2.1.4 not found in catalog")?;
         let config_dir = tool_mgr.ensure_tool(&config_artifact)?;
         let desugar_json = config_dir
@@ -473,7 +491,9 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         }
         config_classes.sort();
 
-        let libs_artifact = crate::toolchain::catalog::ToolCatalog::get_desugar_jdk_libs("2.1.4")
+        let libs_artifact = crate::toolchain::catalog::ToolCatalog::get_desugar_jdk_libs(
+            crate::toolchain::catalog::DEFAULT_DESUGAR_VERSION,
+        )
             .context("desugar_jdk_libs 2.1.4 not found in catalog")?;
         let libs_dir = tool_mgr.ensure_tool(&libs_artifact)?;
         let desugar_jdk_libs_jar = libs_dir.join("desugar_jdk_libs.jar");
@@ -507,12 +527,16 @@ impl<'a> AndroidBytecodeCompiler<'a> {
         };
 
         let (r8_jar, use_r8_jar) = if desugar_tools.is_some() {
-            let artifact = crate::toolchain::catalog::ToolCatalog::get_r8("9.5.26")
+            let artifact = crate::toolchain::catalog::ToolCatalog::get_r8(
+                crate::toolchain::catalog::DEFAULT_R8_VERSION,
+            )
                 .context("r8 9.5.26 not found in catalog for standalone desugaring")?;
             let tool_mgr = crate::toolchain::manager::ToolManager::new(self.env)?;
             let r8_dir = tool_mgr.ensure_tool(&artifact)?;
             (r8_dir.join("r8.jar"), true)
-        } else if let Some(artifact) = crate::toolchain::catalog::ToolCatalog::get_r8("9.5.26") {
+        } else if let Some(artifact) = crate::toolchain::catalog::ToolCatalog::get_r8(
+            crate::toolchain::catalog::DEFAULT_R8_VERSION,
+        ) {
             let tool_mgr = crate::toolchain::manager::ToolManager::new(self.env)?;
             if let Ok(r8_dir) = tool_mgr.ensure_tool(&artifact) {
                 (r8_dir.join("r8.jar"), true)

@@ -36,6 +36,23 @@ pub fn configure_input_options(ctx: &Context) {
     });
 }
 
+const CHILD_TOUCH_CAPTURED_KEY: &str = "ruxt_child_touch_captured_pass";
+
+/// Marks that an inner canvas/widget is actively handling a touch gesture on this frame
+/// so parent page `assist_touch_scroll` does not apply vertical fling coasting.
+pub fn mark_child_touch_captured(ctx: &Context) {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(Id::new(CHILD_TOUCH_CAPTURED_KEY), pass));
+}
+
+pub fn is_child_touch_captured(ctx: &Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| {
+        d.get_temp::<u64>(Id::new(CHILD_TOUCH_CAPTURED_KEY))
+            .is_some_and(|marked| marked + 1 >= pass)
+    })
+}
+
 /// Applies ergonomic momentum physics to a vertical ScrollArea on mobile/touch interfaces.
 pub fn assist_touch_scroll(
     ctx: &Context,
@@ -47,6 +64,13 @@ pub fn assist_touch_scroll(
     let dt = ctx.input(|i| i.stable_dt).at_most(0.1);
     let physics_id = Id::new("touch_physics").with(scroll_id);
     let mut momentum: MomentumState = ctx.data_mut(|d| *d.get_temp_mut_or_default(physics_id));
+
+    if is_child_touch_captured(ctx) || ctx.input(|i| i.multi_touch().is_some()) {
+        momentum.is_dragging = false;
+        momentum.velocity = 0.0;
+        ctx.data_mut(|d| *d.get_temp_mut_or_default(physics_id) = momentum);
+        return;
+    }
 
     let max_offset_y = (content_size.y - inner_rect.height()).max(0.0);
 

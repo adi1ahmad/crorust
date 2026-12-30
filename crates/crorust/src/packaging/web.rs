@@ -83,28 +83,7 @@ impl PlatformPackager for WebPackager {
         let prev_stamp = PackagingStamp::load(&stamp_path);
 
         let project_root = env.project_root_dir();
-        let mut asset_roots = Vec::new();
-        for dir_name in ["src", "assets", "ui", "static"] {
-            let dir = project_root.join(dir_name);
-            if dir.is_dir() {
-                asset_roots.push(dir);
-            }
-        }
-        let mut input_files = Vec::new();
-        for file_name in [
-            "Trunk.toml",
-            "index.html",
-            "sw.js",
-            "manifest.toml",
-            "Cargo.toml",
-            "Cargo.lock",
-            "build.rs",
-        ] {
-            let path = project_root.join(file_name);
-            if path.is_file() {
-                input_files.push(path);
-            }
-        }
+        let (asset_roots, mut input_files) = collect_web_stamp_inputs(project_root);
         for artifact in ctx
             .compiled_binaries
             .iter()
@@ -155,7 +134,12 @@ impl PlatformPackager for WebPackager {
         // Pre-create .cache directory before starting Trunk so Trunk's internal canonicalize
         // never errors on a missing ignore directory across Linux, macOS, and Windows.
         let cache_dir = env.project_root_dir().join(".cache");
-        let _ = std::fs::create_dir_all(&cache_dir);
+        std::fs::create_dir_all(&cache_dir).with_context(|| {
+            format!(
+                "Failed creating project cache directory `{}`",
+                cache_dir.display()
+            )
+        })?;
 
         if has_trunk_project(env.project_root_dir()) {
             let trunk_bin = find_trunk_binary("Packaging")?;
@@ -184,6 +168,7 @@ impl PlatformPackager for WebPackager {
                 trunk.arg("--features").arg(features.join(","));
             }
 
+            trunk.stdout(std::process::Stdio::from(std::io::stderr()));
             let status = trunk.status().context("Failed to execute trunk build")?;
             anyhow::ensure!(
                 status.success(),
@@ -191,7 +176,24 @@ impl PlatformPackager for WebPackager {
                 status.code()
             );
         } else {
-            // Non-Trunk wasm projects: copy compiled .wasm artifacts and assets/ into out_dir.
+            // Non-Trunk wasm projects: prune stale entries in out_dir, then copy compiled .wasm artifacts and assets/.
+            if out_dir.exists() {
+                for entry in std::fs::read_dir(&out_dir).with_context(|| {
+                    format!("Failed reading web output directory `{}`", out_dir.display())
+                })? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if entry.file_type()?.is_dir() {
+                        std::fs::remove_dir_all(&path).with_context(|| {
+                            format!("Failed pruning stale web output dir `{}`", path.display())
+                        })?;
+                    } else {
+                        std::fs::remove_file(&path).with_context(|| {
+                            format!("Failed pruning stale web output file `{}`", path.display())
+                        })?;
+                    }
+                }
+            }
             let mut copied_wasm = false;
             for artifact in ctx
                 .compiled_binaries
@@ -247,8 +249,6 @@ impl PlatformPackager for WebPackager {
             })?;
         }
 
-        self.verify(&out_dir)?;
-
         if env.build_target().optimization_profile() == TargetOpt::Release {
             precompress_distribution_directory(&out_dir)?;
         }
@@ -256,12 +256,13 @@ impl PlatformPackager for WebPackager {
         let stamp_path = ctx.platform_dir.join(PackagingStamp::file_name_for_format(
             env.build_target().package_format(),
         ));
-        stamp.save(&stamp_path)?;
         let deliverable =
             Deliverable::try_from_path(out_dir.clone(), DeliverableKind::WebBundle, true)?
                 .with_format(crate::core::target::PackageFormat::Web)
                 .with_signing_summary("unsigned");
-        Ok(PackagingOutput::single(out_dir).with_deliverable(deliverable))
+        Ok(PackagingOutput::single(out_dir)
+            .with_deliverable(deliverable)
+            .with_pending_stamp(stamp_path, stamp))
     }
 
     fn verify(&self, artifact: &Path) -> Result<()> {
@@ -473,14 +474,18 @@ pub fn precompress_distribution_directory(dist_dir: &Path) -> Result<()> {
     }
 
     if !to_compress.is_empty() {
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 4);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .context("Failed to build bounded web precompression thread pool")?;
+        static WEB_PRECOMPRESS_POOL: std::sync::OnceLock<rayon::ThreadPool> =
+            std::sync::OnceLock::new();
+        let pool = WEB_PRECOMPRESS_POOL.get_or_init(|| {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 4);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("Failed to build bounded web precompression thread pool")
+        });
         pool.install(|| {
             to_compress
                 .par_iter()
@@ -496,6 +501,84 @@ pub fn precompress_distribution_directory(dist_dir: &Path) -> Result<()> {
     guard.disarm();
 
     Ok(())
+}
+
+fn collect_web_stamp_inputs(
+    project_root: &Path,
+) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let mut asset_roots = Vec::new();
+    for dir_name in ["src", "assets", "ui", "static"] {
+        let dir = project_root.join(dir_name);
+        if dir.is_dir() {
+            asset_roots.push(dir);
+        }
+    }
+    let mut input_files = Vec::new();
+    // Include sibling workspace member `src/` dirs (expanding glob patterns like `crates/*`)
+    // plus workspace-root `Cargo.{toml,lock}` so edits in workspace crates invalidate SkipAll.
+    if let Some(ws_root) = project_root.ancestors().find(|a| {
+        let manifest = a.join("Cargo.toml");
+        manifest.is_file()
+            && std::fs::read_to_string(&manifest).is_ok_and(|s| s.contains("[workspace]"))
+    }) {
+        if ws_root != project_root {
+            for ws_file in ["Cargo.toml", "Cargo.lock"] {
+                let path = ws_root.join(ws_file);
+                if path.is_file() && !input_files.contains(&path) {
+                    input_files.push(path);
+                }
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(ws_root.join("Cargo.toml")) {
+            if let Ok(doc) = toml::from_str::<toml::Value>(&text) {
+                if let Some(members) = doc
+                    .get("workspace")
+                    .and_then(|w| w.get("members"))
+                    .and_then(|m| m.as_array())
+                {
+                    for m in members.iter().filter_map(|v| v.as_str()) {
+                        let pattern = ws_root.join(m);
+                        let matched_dirs: Vec<std::path::PathBuf> =
+                            if m.contains('*') || m.contains('?') || m.contains('[') {
+                                glob::glob(&pattern.to_string_lossy())
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(Result::ok)
+                                    .filter(|p| p.is_dir())
+                                    .collect()
+                            } else {
+                                vec![pattern]
+                            };
+                        for member_dir in matched_dirs {
+                            let member_src = member_dir.join("src");
+                            if member_src.is_dir() && !asset_roots.contains(&member_src) {
+                                asset_roots.push(member_src);
+                            }
+                            let member_manifest = member_dir.join("Cargo.toml");
+                            if member_manifest.is_file() && !input_files.contains(&member_manifest) {
+                                input_files.push(member_manifest);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for file_name in [
+        "Trunk.toml",
+        "index.html",
+        "sw.js",
+        "manifest.toml",
+        "Cargo.toml",
+        "Cargo.lock",
+        "build.rs",
+    ] {
+        let path = project_root.join(file_name);
+        if path.is_file() && !input_files.contains(&path) {
+            input_files.push(path);
+        }
+    }
+    (asset_roots, input_files)
 }
 
 #[cfg(test)]
@@ -634,5 +717,28 @@ mod tests {
         assert!(is_precompressible_extension("Js"));
         assert!(is_precompressible_extension("HTML"));
         assert!(!is_precompressible_extension("PNG"));
+    }
+
+    #[test]
+    fn test_web_stamp_inputs_expand_glob_workspace_members_and_root_manifests() {
+        let ws = tempfile::tempdir().unwrap();
+        let app = ws.path().join("crates/app");
+        let shared = ws.path().join("crates/shared");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir_all(shared.join("src")).unwrap();
+        std::fs::write(
+            ws.path().join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(ws.path().join("Cargo.lock"), "version = 4\n").unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname = \"app\"\n").unwrap();
+        std::fs::write(shared.join("Cargo.toml"), "[package]\nname = \"shared\"\n").unwrap();
+
+        let (asset_roots, input_files) = collect_web_stamp_inputs(&app);
+        assert!(asset_roots.contains(&shared.join("src")));
+        assert!(input_files.contains(&ws.path().join("Cargo.toml")));
+        assert!(input_files.contains(&ws.path().join("Cargo.lock")));
+        assert!(input_files.contains(&shared.join("Cargo.toml")));
     }
 }

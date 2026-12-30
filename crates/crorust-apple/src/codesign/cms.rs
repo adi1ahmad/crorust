@@ -4,6 +4,10 @@
 //! offline-pure RFC 3161 timestamping to `crorust_common::crypto::cms::CmsSignedDataBuilder`.
 
 use crate::codesign::apple_certs::resolve_additional_apple_chain;
+use crate::codesign::blobs::{
+    ParsedCodeDirectory, CS_HASHTYPE_SHA1, CS_HASHTYPE_SHA256, CS_HASHTYPE_SHA256_TRUNCATED,
+    CS_HASHTYPE_SHA384,
+};
 use anyhow::{Context, Result};
 use crorust_common::crypto::cms::{
     encode_asn1_oid_der, encode_cms_attribute, encode_der_tlv, extract_signed_attr_values,
@@ -12,13 +16,17 @@ use crorust_common::crypto::cms::{
 };
 use crorust_common::crypto::pki::parse_x509_certificate_summaries;
 use crorust_common::crypto::trust::{
-    is_default_debug_cert_der, verify_x509_chain, TrustPolicy, TrustStatus, VerificationReport,
-    VerifiedSigner, VerifiedTimestamp, OID_EKU_CODE_SIGNING,
+    evaluate_x509_trust_policy, TrustPolicy, TrustStatus, VerificationReport, VerifiedSigner,
+    VerifiedTimestamp, OID_EKU_CODE_SIGNING,
 };
 use crorust_common::crypto::tsa::{verify_tsa_token, TimestampAttrOid, OID_SHA256};
 use crorust_common::{IdentityKeypair, SigningKeyAlgorithm};
-use sha2::{Digest, Sha256};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha384};
 use std::time::{Duration, UNIX_EPOCH};
+
+const OID_SHA1: &[u32] = &[1, 3, 14, 3, 2, 26];
+const OID_SHA384: &[u32] = &[2, 16, 840, 1, 101, 3, 4, 2, 2];
 
 const OID_DATA: &[u32] = &[1, 2, 840, 113549, 1, 7, 1];
 /// Apple CDHashes XML Plist signed attribute (`1.2.840.113635.100.9.1`).
@@ -82,7 +90,6 @@ pub fn sign_code_directory_cms(
             external_data: code_directory_blob,
         },
         rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
-        extra_signed_attrs: Vec::new(),
         timestamp_attr_oid: Some(TimestampAttrOid::Rfc3161SignatureTimeStampToken),
     };
 
@@ -112,7 +119,7 @@ pub fn verify_apple_cms_cdhash_attrs(signed_attrs_der: &[u8], cd_blob: &[u8]) ->
             "Apple CMS attribute 1.2.840.113635.100.9.1 must be an OCTET STRING"
         );
         let xml_bytes = strip_der_tlv_header(val_tlv)?;
-        let plist_val: plist::Value = plist::from_bytes(xml_bytes)
+        let plist_val: plist::Value = plist::from_reader_xml(std::io::Cursor::new(xml_bytes))
             .context("Failed parsing Apple CMS 1.2.840.113635.100.9.1 cdhashes XML plist")?;
         let cdhashes = plist_val
             .as_dictionary()
@@ -166,14 +173,120 @@ pub fn verify_apple_cms_cdhash_attrs(signed_attrs_der: &[u8], cd_blob: &[u8]) ->
     Ok(())
 }
 
+/// Computes the full digest and its corresponding Hash Agility v2 OID for a `CS_CodeDirectory`
+/// blob based on `hash_type`.
+pub(crate) fn compute_codedirectory_digest(
+    cd_blob: &[u8],
+    hash_type: u8,
+) -> Result<(Vec<u8>, &'static [u32])> {
+    match hash_type {
+        CS_HASHTYPE_SHA1 => Ok((Sha1::digest(cd_blob).to_vec(), OID_SHA1)),
+        CS_HASHTYPE_SHA256 => Ok((Sha256::digest(cd_blob).to_vec(), OID_SHA256)),
+        CS_HASHTYPE_SHA256_TRUNCATED => Ok((Sha256::digest(cd_blob)[..20].to_vec(), OID_SHA256)),
+        CS_HASHTYPE_SHA384 => Ok((Sha384::digest(cd_blob).to_vec(), OID_SHA384)),
+        other => anyhow::bail!("Unsupported CS_CodeDirectory hashType {other}"),
+    }
+}
+
+/// Verifies that an alternate `CS_CodeDirectory` blob's CDHash is authenticated by Apple's
+/// `1.2.840.113635.100.9.1` (`cdhashes` XML plist) and/or `1.2.840.113635.100.9.2`
+/// (Hash Agility v2 DER) CMS signed attributes.
+pub(crate) fn verify_apple_cms_cdhash_attrs_any(
+    signed_attrs_der: &[u8],
+    cd_blob: &[u8],
+    hash_type: u8,
+) -> Result<()> {
+    let (full_digest, alg_oid) = compute_codedirectory_digest(cd_blob, hash_type)?;
+    anyhow::ensure!(
+        full_digest.len() >= 20,
+        "CDHash digest shorter than 20 bytes"
+    );
+    let cdhash_20 = &full_digest[..20];
+
+    let plist_vals = extract_signed_attr_values(signed_attrs_der, OID_APPLE_CD_HASHES_PLIST)?;
+    let der_vals = extract_signed_attr_values(signed_attrs_der, OID_APPLE_CD_HASHES_DER)?;
+    anyhow::ensure!(
+        !plist_vals.is_empty() || !der_vals.is_empty(),
+        "Apple CMS signedAttrs missing both 1.2.840.113635.100.9.1 and 1.2.840.113635.100.9.2"
+    );
+
+    let mut matched_plist = false;
+    for val_tlv in &plist_vals {
+        anyhow::ensure!(
+            val_tlv.first() == Some(&0x04),
+            "Apple CMS attribute 1.2.840.113635.100.9.1 must be an OCTET STRING"
+        );
+        let xml_bytes = strip_der_tlv_header(val_tlv)?;
+        let plist_val: plist::Value = plist::from_reader_xml(std::io::Cursor::new(xml_bytes))
+            .context("Failed parsing Apple CMS 1.2.840.113635.100.9.1 cdhashes XML plist")?;
+        let cdhashes = plist_val
+            .as_dictionary()
+            .and_then(|d| d.get("cdhashes"))
+            .and_then(|v| v.as_array())
+            .context("Apple CMS 1.2.840.113635.100.9.1 plist missing 'cdhashes' array")?;
+        let matched = cdhashes
+            .iter()
+            .filter_map(|v| v.as_data())
+            .any(|d| d == cdhash_20);
+        anyhow::ensure!(
+            matched,
+            "Alternate CS_CodeDirectory CDHash is not authenticated by Apple CMS 1.2.840.113635.100.9.1"
+        );
+        matched_plist = true;
+    }
+
+    let mut matched_der = false;
+    if !der_vals.is_empty() {
+        let expected_oid = encode_asn1_oid_der(alg_oid)?;
+        let mut saw_alg_entry = false;
+        for val_tlv in &der_vals {
+            anyhow::ensure!(
+                val_tlv.first() == Some(&0x30),
+                "Apple CMS attribute 1.2.840.113635.100.9.2 must be a DER SEQUENCE"
+            );
+            let seq_body = strip_der_tlv_header(val_tlv)?;
+            let (oid_tlv, rest) = split_der_tlv(seq_body)?;
+            let (hash_tlv, trailing) = split_der_tlv(rest)?;
+            anyhow::ensure!(
+                trailing.is_empty(),
+                "Trailing bytes in Apple CMS 1.2.840.113635.100.9.2 SEQUENCE"
+            );
+            anyhow::ensure!(
+                hash_tlv.first() == Some(&0x04),
+                "Apple CMS attribute 1.2.840.113635.100.9.2 digest must be an OCTET STRING"
+            );
+            if oid_tlv == expected_oid.as_slice() {
+                saw_alg_entry = true;
+                let actual_hash = strip_der_tlv_header(hash_tlv)?;
+                if actual_hash == full_digest.as_slice() {
+                    matched_der = true;
+                }
+            }
+        }
+        if saw_alg_entry {
+            anyhow::ensure!(
+                matched_der,
+                "Alternate CS_CodeDirectory CDHash mismatch in Apple CMS 1.2.840.113635.100.9.2"
+            );
+        }
+    }
+
+    anyhow::ensure!(
+        matched_plist || matched_der,
+        "Alternate CS_CodeDirectory CDHash is not referenced by CMS signed attributes (.9.1/.9.2)"
+    );
+    Ok(())
+}
+
 /// Cryptographically verifies an Apple detached CMS `SignedData` over `slot0_cd_blob`, checks
-/// Apple's CDHash signed attributes against `sha256_cd_blob`, validates any embedded RFC 3161
-/// timestamp, and evaluates the signer against `policy`.
+/// Apple's CDHash signed attributes against `sha256_cd_blob` and every alternate CodeDirectory
+/// in `alt_cds`, validates any embedded RFC 3161 timestamp, and evaluates the signer against `policy`.
 #[allow(clippy::type_complexity)]
 pub(crate) fn evaluate_apple_cms_trust(
     cms_der: &[u8],
     slot0_cd_blob: &[u8],
     sha256_cd_blob: &[u8],
+    alt_cds: &[(&ParsedCodeDirectory, &[u8])],
     policy: &TrustPolicy,
 ) -> Result<(
     TrustStatus,
@@ -189,6 +302,16 @@ pub(crate) fn evaluate_apple_cms_trust(
         .as_deref()
         .context("Apple CMS SignedData is missing required signedAttrs")?;
     verify_apple_cms_cdhash_attrs(signed_attrs, sha256_cd_blob)?;
+    for (alt_cd, alt_blob) in alt_cds {
+        verify_apple_cms_cdhash_attrs_any(signed_attrs, alt_blob, alt_cd.hash_type).with_context(
+            || {
+                format!(
+                    "Unauthenticated alternate CS_CodeDirectory (hash_type={})",
+                    alt_cd.hash_type
+                )
+            },
+        )?;
+    }
 
     let fingerprint_sha256 = hex::encode(Sha256::digest(&cms_signer.cert_der));
     let key_algorithm = parse_x509_certificate_summaries(&cms_signer.cert_der)
@@ -197,11 +320,11 @@ pub(crate) fn evaluate_apple_cms_trust(
         .map(|s| s.key_algorithm)
         .unwrap_or_else(|| "unknown".to_string());
 
-    let signer_info = VerifiedSigner {
-        subject_dn: cms_signer.subject_dn.clone(),
-        fingerprint_sha256: fingerprint_sha256.clone(),
+    let signer_info = VerifiedSigner::new(
+        cms_signer.subject_dn.clone(),
+        fingerprint_sha256.clone(),
         key_algorithm,
-    };
+    );
 
     let mut diagnostics = Vec::new();
     let mut timestamp: Option<VerifiedTimestamp> = None;
@@ -212,76 +335,35 @@ pub(crate) fn evaluate_apple_cms_trust(
         // Only a trusted TSA timestamp may excuse an expired signing cert.
         if ts_verified.tsa_trusted && ts_verified.gen_time_unix >= 0 {
             tsa_time = Some(UNIX_EPOCH + Duration::from_secs(ts_verified.gen_time_unix as u64));
+        } else if !ts_verified.tsa_trusted {
+            diagnostics.push(
+                "Embedded RFC 3161 TSA timestamp is untrusted; validating signer against current/check time"
+                    .to_string(),
+            );
         }
         timestamp = Some(ts_verified);
     }
 
-    let trust_status = match policy {
-        TrustPolicy::IntegrityOnly => {
-            if is_default_debug_cert_der(&cms_signer.cert_der) {
-                diagnostics.push("Artifact is signed with built-in CroRust debug key".to_string());
-                TrustStatus::DebugKey
-            } else {
-                TrustStatus::IntegrityOnly
-            }
-        }
-        TrustPolicy::PinnedFingerprints(allowed) => {
-            if allowed
-                .iter()
-                .any(|fp| fp.eq_ignore_ascii_case(&fingerprint_sha256))
-            {
-                TrustStatus::Trusted
-            } else if is_default_debug_cert_der(&cms_signer.cert_der) {
-                diagnostics.push("Artifact is signed with built-in CroRust debug key".to_string());
-                TrustStatus::DebugKey
-            } else {
-                diagnostics.push(format!(
-                    "Signer fingerprint {fingerprint_sha256} is not in PinnedFingerprints"
-                ));
-                TrustStatus::Untrusted
-            }
-        }
-        TrustPolicy::X509TrustStore {
-            roots_pem,
-            check_time,
-            clock_skew,
-            ..
-        } => {
-            let intermediates: &[Vec<u8>] = if cms_signer.chain_der.len() > 1 {
-                &cms_signer.chain_der[1..]
-            } else {
-                &[]
-            };
-            let effective_time = tsa_time.or(*check_time);
-            match verify_x509_chain(
-                &cms_signer.cert_der,
-                intermediates,
-                roots_pem,
-                Some(OID_EKU_CODE_SIGNING),
-                effective_time,
-                *clock_skew,
-                false,
-            ) {
-                Ok(chain_diags) => {
-                    diagnostics.extend(chain_diags);
-                    TrustStatus::Trusted
-                }
-                Err(err) => {
-                    diagnostics.push(format!("X.509 trust validation failed: {err:#}"));
-                    if is_default_debug_cert_der(&cms_signer.cert_der) {
-                        TrustStatus::DebugKey
-                    } else {
-                        TrustStatus::Untrusted
-                    }
-                }
-            }
-        }
-        TrustPolicy::PinnedOpenPgpKeys { .. } => {
-            diagnostics
-                .push("OpenPGP trust policy is not applicable to Apple CMS signatures".into());
-            TrustStatus::Untrusted
-        }
+    let intermediates: Vec<Vec<u8>> = cms_signer
+        .chain_der
+        .iter()
+        .filter(|c| c.as_slice() != cms_signer.cert_der.as_slice())
+        .cloned()
+        .collect();
+    let effective_check_time = match policy {
+        TrustPolicy::X509TrustStore { check_time, .. } => tsa_time.or(*check_time),
+        _ => tsa_time,
     };
+    let trust_status = evaluate_x509_trust_policy(
+        &cms_signer.cert_der,
+        &intermediates,
+        policy,
+        Some(&[OID_EKU_CODE_SIGNING]),
+        effective_check_time,
+        false,
+        true,
+        &mut diagnostics,
+    );
 
     Ok((trust_status, Some(signer_info), timestamp, diagnostics))
 }
@@ -295,14 +377,14 @@ pub(crate) fn make_verification_report(
     timestamp: Option<VerifiedTimestamp>,
     diagnostics: Vec<String>,
 ) -> VerificationReport {
-    VerificationReport {
-        artifact_path: artifact_path.to_path_buf(),
+    VerificationReport::new(
+        artifact_path.to_path_buf(),
         verified_integrity,
         trust_status,
         signer,
         timestamp,
-        diagnostics,
-    }
+    )
+    .with_diagnostics(diagnostics)
 }
 
 #[cfg(test)]

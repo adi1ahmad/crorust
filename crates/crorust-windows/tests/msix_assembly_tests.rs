@@ -40,13 +40,7 @@ fn test_assemble_windows_package_end_to_end() {
 
     let signer = IdentityKeypair::new(DEBUG_PEM).expect("load debug pem");
 
-    let spec = WindowsPackageSpec {
-        manifest: &manifest,
-        payload_files: &payload_files,
-        resource_index: None,
-        signing_identity: &signer,
-        output_path: &output_msix,
-    };
+    let spec = WindowsPackageSpec::new(&manifest, &payload_files, &signer, &output_msix);
 
     let descriptor = assemble_windows_package(&spec).expect("assemble windows package");
     assert_eq!(descriptor.path, output_msix);

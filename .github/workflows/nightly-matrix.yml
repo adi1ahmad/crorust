@@ -103,16 +103,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify RUST_NIGHTLY parity with templates/crorust.ruxt/rust-toolchain.toml
+      - name: Verify RUST_NIGHTLY parity with templates/{crorust.ruxt,gpui}/rust-toolchain.toml
         shell: bash
         run: |
           set -euo pipefail
-          PINNED="$(grep -E '^channel\s*=' templates/crorust.ruxt/rust-toolchain.toml | sed -E 's/.*"([^"]+)".*/\1/')"
-          if [[ "$PINNED" != "${RUST_NIGHTLY}" ]]; then
-            echo "FAIL: nightly-matrix.yml RUST_NIGHTLY (${RUST_NIGHTLY}) != templates/crorust.ruxt/rust-toolchain.toml (${PINNED})" >&2
-            exit 1
-          fi
-          echo "OK: RUST_NIGHTLY parity verified (${PINNED})"
+          for tc in templates/crorust.ruxt/rust-toolchain.toml templates/gpui/rust-toolchain.toml; do
+            PINNED="$(grep -E '^channel\s*=' "$tc" | sed -E 's/.*"([^"]+)".*/\1/')"
+            if [[ "$PINNED" != "${RUST_NIGHTLY}" ]]; then
+              echo "FAIL: nightly-matrix.yml RUST_NIGHTLY (${RUST_NIGHTLY}) != $tc (${PINNED})" >&2
+              exit 1
+            fi
+          done
+          echo "OK: RUST_NIGHTLY parity verified (${RUST_NIGHTLY})"
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -297,7 +299,7 @@ jobs:
           set -euo pipefail
           APPIMAGE="$(find downloaded_artifacts/linux-x64-musl -maxdepth 2 -type f -name '*.AppImage' -print | awk 'NR==1{print}')"
           test -n "$APPIMAGE"
-          bash scripts/verify-containers/verify_appimage.sh "$APPIMAGE"
+          bash scripts/verify-containers/verify_appimage.sh --expect-static "$APPIMAGE"
 
       - name: Verify Android x64 APK & AAB
         run: |

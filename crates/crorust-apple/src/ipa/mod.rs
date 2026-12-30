@@ -6,20 +6,10 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use walkdir::WalkDir;
 
+/// Archives an iOS `.app` bundle directory into `Payload/<app_name>.app/` inside an `.ipa` ZIP file.
 pub fn create_ipa(app_dir: &Path, out_ipa: &Path, app_name: &str) -> Result<()> {
     let base = app_name.strip_suffix(".app").unwrap_or(app_name);
-    anyhow::ensure!(
-        !base.is_empty() && !base.contains('/') && !base.contains('\\') && !base.contains('\0'),
-        "Invalid IPA app_name `{app_name}`: must be a single non-empty path component"
-    );
-    let mut components = Path::new(base).components();
-    anyhow::ensure!(
-        matches!(
-            (components.next(), components.next()),
-            (Some(std::path::Component::Normal(_)), None)
-        ),
-        "Invalid IPA app_name `{app_name}`: must be a single normal path component without `.` or `..`"
-    );
+    crate::codesign::bundle::validate_single_path_component(base, "IPA app_name")?;
     let executable_name = match read_bundle_executable(app_dir)? {
         Some(name) => {
             crate::codesign::bundle::validate_bundle_executable_name(&name)?;
@@ -72,7 +62,7 @@ pub fn create_ipa(app_dir: &Path, out_ipa: &Path, app_name: &str) -> Result<()> 
             app_dir.display()
         )
     })?;
-    ipa.finish()?;
+    ipa.finalize_archive()?;
     crorust_common::atomic_replace_file(&tmp, out_ipa)?;
     guard.disarm();
     Ok(())
@@ -95,9 +85,15 @@ pub fn verify_ipa_authenticity(
     .with_context(|| format!("Failed unpacking IPA archive `{}`", ipa_path.display()))?;
 
     let payload_dir = tmp.path().join("Payload");
+    let payload_meta = std::fs::symlink_metadata(&payload_dir).with_context(|| {
+        format!(
+            "IPA archive `{}` is missing required Payload/ directory",
+            ipa_path.display()
+        )
+    })?;
     anyhow::ensure!(
-        payload_dir.is_dir(),
-        "IPA archive `{}` is missing required Payload/ directory",
+        !payload_meta.file_type().is_symlink() && payload_meta.is_dir(),
+        "IPA archive `{}` Payload/ must be a regular directory (not a symlink)",
         ipa_path.display()
     );
 
@@ -107,8 +103,19 @@ pub fn verify_ipa_authenticity(
     {
         let entry = entry?;
         let path = entry.path();
-        if path.is_dir() && path.extension().and_then(|e| e.to_str()) == Some("app") {
-            app_dirs.push(path);
+        let ft = entry
+            .file_type()
+            .with_context(|| format!("Failed inspecting Payload/ entry {}", path.display()))?;
+        if path.extension().and_then(|e| e.to_str()) == Some("app") {
+            anyhow::ensure!(
+                !ft.is_symlink(),
+                "IPA archive `{}` contains symlinked app bundle `{}`",
+                ipa_path.display(),
+                path.display()
+            );
+            if ft.is_dir() {
+                app_dirs.push(path);
+            }
         }
     }
     anyhow::ensure!(
@@ -125,22 +132,29 @@ pub fn verify_ipa_authenticity(
 
 fn read_bundle_executable(app_dir: &Path) -> Result<Option<String>> {
     let plist_path = app_dir.join("Info.plist");
-    let bytes = match std::fs::read(&plist_path) {
-        Ok(b) => b,
+    match std::fs::symlink_metadata(&plist_path) {
+        Ok(meta) => {
+            anyhow::ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "Info.plist at {} must be a regular file (not a symlink)",
+                plist_path.display()
+            );
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
-            return Err(err)
-                .with_context(|| format!("Failed reading Info.plist at {}", plist_path.display()));
+            return Err(err).with_context(|| {
+                format!("Failed inspecting Info.plist at {}", plist_path.display())
+            });
         }
-    };
-    let value: plist::Value = plist::from_bytes(&bytes)
+    }
+    let bytes = crate::codesign::bundle::read_file_bounded(
+        &plist_path,
+        crate::plist::property_list::MAX_PLIST_BYTES,
+    )
+    .with_context(|| format!("Failed reading Info.plist at {}", plist_path.display()))?;
+    let parsed = crate::plist::DarwinPropertyList::from_bytes(&bytes)
         .with_context(|| format!("Failed parsing Info.plist at {}", plist_path.display()))?;
-    Ok(value
-        .as_dictionary()
-        .and_then(|d| d.get("CFBundleExecutable"))
-        .and_then(|v| v.as_string())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string))
+    Ok(parsed.executable_name.filter(|s| !s.is_empty()))
 }
 
 #[cfg(test)]

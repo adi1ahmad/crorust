@@ -71,6 +71,7 @@ zstd.workspace = true
 [dev-dependencies]
 cargo_metadata.workspace = true
 criterion.workspace = true
+crorust-common = { workspace = true, features = ["test-fixtures"] }
 proptest.workspace = true
 
 [[bench]]

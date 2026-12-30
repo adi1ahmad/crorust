@@ -24,8 +24,10 @@ TIER2_CRATES = (
     "crorust-mvn",
 )
 
-ENV_MUTATION_RE = re.compile(r"\b(?:std::)?env::(?:set_var|remove_var)\s*\(")
-ENV_READ_RE = re.compile(r"\b(?:std::)?env::(?:var|var_os)\s*\(")
+ENV_MUTATION_RE = re.compile(
+    r"\b(?:std::)?env::(?:set_var|remove_var)\s*\(|\buse\s+std::env::(?:\{[^}]*\b(?:set_var|remove_var)\b[^}]*\}|(?:set_var|remove_var)\b)"
+)
+ENV_READ_RE = re.compile(r"\b(?:std::)?env::(?:var|var_os|vars|vars_os)\s*\(")
 PROGRESS_STDOUT_RE = re.compile(r"\bProgressDrawTarget::stdout\s*\(")
 CFG_TEST_RE = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 

@@ -1,3 +1,8 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/crorust.png",
+    html_favicon_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/templates/crorust.ruxt/assets/icon_192.png"
+)]
+
 //! # crorust-mvn: Pure-Rust Maven Dependency Resolution Engine
 //!
 //! Part of [crorust](https://crorust.com) · [crates.io](https://crates.io/crates/crorust-mvn) · [GitHub](https://github.com/adi1ahmad/crorust)
@@ -30,7 +35,7 @@
 //! - [`interval`]: Mathematical version interval parsing (`[1.0, 2.0)`).
 //! - [`model`]: Streaming XML Project Object Model (`pom.xml`) reader and dependency models.
 //! - [`registry`]: Remote artifact repository client (Google Maven, Maven Central) with caching.
-//! - [`solver`]: PubGrub version-solving algorithm adaptation.
+//! - `solver`: Internal PubGrub version-solving algorithm adaptation.
 //! - [`manual`]: In-depth architectural guide for pure-Rust Maven dependency resolution.
 //!
 //! Official Website: [crorust.com](https://crorust.com)
@@ -38,18 +43,24 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
+/// Parallel `.aar` and `.jar` extraction helpers.
 pub mod extract;
+/// Maven version-range lexer, parser, and interval algebra.
 pub mod interval;
+/// Reproducible `crorust-mvn.lock` serialization and fingerprinting.
 pub mod lockfile;
+/// In-depth architectural manual for pure-Rust Maven dependency resolution.
 pub mod manual {
     #![doc = include_str!("../docs/mvn.md")]
 }
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 mod readme_doctests {}
+/// Maven coordinates, POM, Gradle module metadata, and dependency models.
 pub mod model;
+/// Remote repository client, metadata parsing, caching, and transport abstractions.
 pub mod registry;
-pub mod solver;
+mod solver;
 
 pub use extract::ParallelAarUnpacker;
 pub use lockfile::{
@@ -58,7 +69,7 @@ pub use lockfile::{
 
 pub use interval::{
     parse_version_constraint, IntervalBoundEndpoint, IntervalLexer, IntervalParser, IntervalToken,
-    VersionConstraint,
+    VersionConstraint, VersionRange,
 };
 
 pub use model::{
@@ -73,8 +84,6 @@ pub use registry::{
     RepositoryClient, RepositoryHttpCredentials, ResolutionOutput, ResolvedArtifact, GOOGLE_MAVEN,
     GRADLE_PLUGIN_PORTAL, MAVEN_CENTRAL,
 };
-
-pub use solver::format_resolution_conflict;
 
 #[cfg(test)]
 mod tests {

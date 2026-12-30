@@ -36,82 +36,205 @@
       {
         "@type": "HowToStep",
         "name": "Audit and stage target toolchains",
-        "text": "Run crorust i to inspect your host and crorust i --fix --platform android to stage only the SDKs you need."
+        "text": "Run crorust i to inspect your host, crorust i --fix to stage SDKs and sysroots for all 6 platforms, or crorust i --fix --platform <target> for a single platform."
       },
       {
         "@type": "HowToStep",
         "name": "Dry-run, test on hardware, and debug",
-        "text": "Preview with crorust build -p android --dry-run --json, list hardware via crorust devices, and run or debug via crorust run / crorust debug."
+        "text": "Preview with crorust build -p <platform> --dry-run --json, list hardware via crorust devices, and run or debug via crorust run / crorust debug."
       },
       {
         "@type": "HowToStep",
-        "name": "Build and verify signed release packages",
-        "text": "Build with crorust build -p android --release --pem release.pem and verify signatures via crorust verify <artifact> --json."
+        "name": "Build and verify signed release packages across all 6 platforms",
+        "text": "Build signed release packages for android, ios, macos, windows, linux, and web with crorust build -p <platform> --release and verify signatures via crorust verify <artifact> --json."
       }
     ]
   }
   </script>
   <style>
-    body { max-width: 820px; margin: 0 auto; padding: 32px 20px; background: #121214; color: #e6edf3; font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-    a { color: #58a6ff; text-decoration: none; }
+    :root {
+      --bg: #0b0d11;
+      --surface: #12151a;
+      --surface-alt: #171f2e;
+      --border: #2a313b;
+      --border-soft: #1e2634;
+      --text: #b5bec9;
+      --text-strong: #f8fafc;
+      --muted: #8a95a3;
+      --subtle: #64748b;
+      --accent: #0d7a6e;
+      --link: #7ac0e0;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    a { color: var(--link); text-decoration: none; }
     a:hover { text-decoration: underline; }
-    code, pre { background: #1c1e24; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; }
-    code { padding: 2px 6px; }
-    pre { padding: 14px; overflow-x: auto; border: 1px solid #30363d; }
-    nav { font-size: 14px; margin-bottom: 24px; color: #8b949e; }
-    footer { margin-top: 36px; padding-top: 16px; border-top: 1px solid #30363d; font-size: 14px; color: #8b949e; }
+    .site-header { position: sticky; top: 0; z-index: 40; background: rgba(18, 18, 20, 0.92); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border-soft); }
+    .site-header-inner { max-width: 1040px; margin: 0 auto; padding: 12px 20px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .brand { font-size: 1.15rem; font-weight: 700; letter-spacing: -0.02em; color: var(--text-strong); white-space: nowrap; }
+    .brand:hover { text-decoration: none; color: var(--accent); }
+    .site-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 14px; }
+    .site-nav a { color: var(--muted); padding: 4px 2px; white-space: nowrap; }
+    .site-nav a:hover { color: var(--text-strong); text-decoration: none; }
+    .site-nav a[aria-current="page"] { color: var(--text-strong); font-weight: 600; box-shadow: inset 0 -2px 0 var(--accent); }
+    .site-nav .nav-sep { color: var(--border); user-select: none; }
+    .site-nav a.ext { color: var(--subtle); }
+    .nav-menu { display: none; position: relative; }
+    .nav-menu summary { list-style: none; cursor: pointer; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text-strong); font-size: 14px; font-weight: 600; user-select: none; }
+    .nav-menu summary::-webkit-details-marker { display: none; }
+    .nav-menu[open] summary { border-color: var(--accent); }
+    .mobile-nav { position: absolute; right: 0; top: calc(100% + 8px); width: min(260px, calc(100vw - 32px)); background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5); display: flex; flex-direction: column; gap: 2px; }
+    .mobile-nav a { display: block; padding: 8px 10px; border-radius: 8px; color: var(--text); font-size: 14px; }
+    .mobile-nav a:hover { background: var(--surface-alt); text-decoration: none; }
+    .mobile-nav a[aria-current="page"] { background: rgba(78, 197, 180, 0.14); color: var(--text-strong); font-weight: 600; }
+    .mobile-nav hr { width: 100%; border: 0; border-top: 1px solid var(--border-soft); margin: 6px 0; }
+    main { max-width: 860px; margin: 0 auto; padding: 36px 20px 56px; }
+    h1 { font-size: clamp(1.7rem, 4vw, 2.2rem); line-height: 1.2; margin: 0 0 12px; color: var(--text-strong); }
+    h2 { font-size: 1.25rem; margin: 0 0 10px; color: var(--text-strong); }
+    .lead { font-size: 1.06rem; color: var(--muted); margin: 0 0 22px; }
+    .pill-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin: 0 0 28px; padding: 0; list-style: none; }
+    .pill-list li { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; font-size: 14.5px; color: var(--muted); }
+    .pill-list strong { display: block; color: var(--text-strong); margin-bottom: 4px; font-size: 15px; }
+    .step-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px 22px; margin-bottom: 18px; }
+    .step-label { display: inline-block; font-size: 12px; font-weight: 600; color: #4ec5b4; background: #181c23; border: 1px solid var(--accent); border-radius: 999px; padding: 2px 10px; margin-bottom: 8px; }
+    .step-card p { margin: 0 0 12px; color: var(--muted); }
+    code, pre { background: var(--surface-alt); border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; }
+    code { padding: 2px 6px; color: var(--text-strong); overflow-wrap: anywhere; }
+    pre { margin: 0; padding: 14px 16px; overflow-x: auto; border: 1px solid var(--border); line-height: 1.55; max-width: 100%; }
+    pre code { padding: 0; background: transparent; overflow-wrap: normal; }
+    .guides-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px 22px; margin-top: 26px; }
+    .guides-card ul { margin: 10px 0 0; padding-left: 20px; }
+    .guides-card li { margin-bottom: 8px; }
+    footer { max-width: 860px; margin: 0 auto; padding: 18px 20px 44px; border-top: 1px solid var(--border); font-size: 14px; color: var(--subtle); }
+    @media (max-width: 768px) {
+      .site-nav { display: none; }
+      .nav-menu { display: block; }
+      main { padding: 24px 16px 40px; }
+      .step-card, .guides-card { padding: 16px; }
+    }
   </style>
 </head>
 <body>
-  <nav><a href="/">crorust.com</a> · <a href="/templates/">Templates</a> · <strong>Existing Projects</strong> · <a href="/platforms.html">Platforms</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust">GitHub</a></nav>
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand" href="/">crorust</a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="/">crorust</a>
+        <a href="/#/workspace">ruxt</a>
+        <a href="/templates/">Templates</a>
+        <a href="/articles/">Articles</a>
+        <a href="/existing-project.html" aria-current="page">Existing Projects</a>
+        <a href="/platforms.html">Platforms</a>
+        <span class="nav-sep" aria-hidden="true">|</span>
+        <a class="ext" href="https://crates.io/crates/crorust" rel="noopener">crates.io</a>
+        <a class="ext" href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a>
+        <a class="ext" href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
+        <a href="/#/existing-project" style="color: var(--accent); font-weight: 600;">⚡ Interactive View</a>
+      </nav>
+      <details class="nav-menu">
+        <summary>☰ Menu</summary>
+        <nav class="mobile-nav" aria-label="Mobile navigation">
+          <a href="/">crorust</a>
+          <a href="/#/workspace">ruxt</a>
+          <a href="/templates/">Templates</a>
+          <a href="/articles/">Articles</a>
+          <a href="/existing-project.html" aria-current="page">Existing Projects</a>
+          <a href="/platforms.html">Platforms</a>
+          <a href="/#/existing-project" style="color: var(--accent); font-weight: 600;">⚡ Open in Interactive App</a>
+          <hr />
+          <a href="https://crates.io/crates/crorust" rel="noopener">crates.io</a>
+          <a href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a>
+          <a href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
+        </nav>
+      </details>
+    </div>
+  </header>
+
   <main>
     <h1>Add crorust to an Existing Rust Project</h1>
-    <p>You do not need a starter template or a specific UI crate to use <code>crorust</code>. Keep your existing <code>Cargo.toml</code>, workspace layout, and dependencies untouched.</p>
-    <ul>
-      <li><strong>Zero framework lock-in:</strong> Works with egui, Bevy, Slint, GPUI, Iced, Dioxus, winit, or plain CLI/engine binaries.</li>
-      <li><strong>Safe to inspect first:</strong> <code>crorust build --dry-run --json</code> prints the full <code>BuildPlan</code> and deliverables without compiling or writing to disk.</li>
-      <li><strong>No host environment mutations:</strong> Synthesizes <code>RUSTFLAGS</code>/<code>CFLAGS</code> per child process and verifies downloaded SDKs with streaming SHA-256.</li>
+    <p class="lead">You do not need a starter template or a specific UI crate to use <code>crorust</code>. Keep your existing <code>Cargo.toml</code>, workspace layout, and dependencies untouched.</p>
+
+    <ul class="pill-list">
+      <li><strong>Zero framework lock-in</strong>Works with egui, Bevy, Slint, GPUI, Iced, Dioxus, winit, or plain CLI/engine binaries.</li>
+      <li><strong>Safe to inspect first</strong><code>crorust build --dry-run --json</code> prints the full <code>BuildPlan</code> and deliverables without compiling or writing to disk.</li>
+      <li><strong>No host environment mutations</strong>Synthesizes <code>RUSTFLAGS</code>/<code>CFLAGS</code> per child process and verifies downloaded SDKs with streaming SHA-256.</li>
     </ul>
 
-    <h2>Step 1 — Add a Minimal <code>manifest.toml</code></h2>
-    <p>Place <code>manifest.toml</code> at your project root (or put the same keys under <code>[package.metadata.crorust]</code> in <code>Cargo.toml</code>):</p>
-    <pre><code>package = "my_app"
-name = "My App"
+    <section class="step-card">
+      <span class="step-label">Step 1</span>
+      <h2>Add a Minimal <code>manifest.toml</code></h2>
+      <p>Place <code>manifest.toml</code> at your project root (or put the same keys under <code>[package.metadata.crorust]</code> in <code>Cargo.toml</code>):</p>
+      <pre><code>package = "my-app"
+name = "my_app"
+bin = "my-app"
 version = "0.1.0"
 version_code = 1
 icon = "assets/icon.png"
 
-[android]
-package_id = "com.example.myapp"
+[android.manifest]
+package = "com.example.myapp"
 
-[apple]
-bundle_id = "com.example.myapp"</code></pre>
+[macos]
+bundle_identifier = "com.example.myapp"
 
-    <h2>Step 2 — Audit &amp; Stage Only the SDKs You Need</h2>
-    <pre><code>cargo install crorust
-crorust i
+[ios]
+bundle_identifier = "com.example.myapp"</code></pre>
+    </section>
+
+    <section class="step-card">
+      <span class="step-label">Step 2</span>
+      <h2>Audit &amp; Stage Toolchains (All 6 Platforms or Single Target)</h2>
+      <p>Run <code>crorust i --fix</code> to stage verified SDKs and sysroots for all 6 target platforms into <code>~/.cache/crorust/</code>, or pass <code>--platform &lt;target&gt;</code> to provision a single platform:</p>
+      <pre><code>cargo install crorust
+crorust i                                    # audit host compilers, linkers &amp; SDKs
+crorust i --fix                              # stage SDKs &amp; sysroots for all 6 platforms
+
+# Or stage a single target platform only (android | ios | macos | windows | linux | web):
 crorust i --fix --platform android</code></pre>
+    </section>
 
-    <h2>Step 3 — Dry-Run, Deploy to Devices &amp; Debug</h2>
-    <pre><code>crorust build -p android --dry-run --json
-crorust devices
-crorust run -p android
-crorust debug -p android</code></pre>
+    <section class="step-card">
+      <span class="step-label">Step 3</span>
+      <h2>Dry-Run, Deploy to Devices &amp; Debug</h2>
+      <pre><code>crorust build -p android --dry-run --json    # preview BuildPlan for any -p &lt;platform&gt;
+crorust devices                              # list host, Android (ADB) &amp; iOS devices/simulators
+crorust run                                  # run on host desktop or auto-selected device
+crorust run -p android                       # or target a specific platform (android | ios | web | ...)
+crorust debug -p android                     # attach interactive LLDB session (android | ios)</code></pre>
+    </section>
 
-    <h2>Step 4 — Build &amp; Verify Signed Release Artifacts</h2>
-    <pre><code>crorust build -p android --release --pem release.pem
-crorust verify target/crorust/android/arm64/my_app.apk --json</code></pre>
+    <section class="step-card">
+      <span class="step-label">Step 4</span>
+      <h2>Build &amp; Verify Signed Release Packages Across All 6 Platforms</h2>
+      <pre><code># Build signed release packages for every target platform from any host OS:
+crorust build -p android --release --pem release.pem                 # .apk (or --format aab)
+crorust build -p ios --release --format ipa --pem release.pem        # .ipa (or .app)
+crorust build -p macos --release --format dmg --pem release.pem      # HFSX UDIF .dmg (or .app)
+crorust build -p windows --release --format msix --pem release.pem   # Authenticode .msix (or .exe)
+crorust build -p linux --release                                     # FUSE-free Type-2 .AppImage
+crorust build -p web --release                                       # optimized WASM dist/ bundle
 
-    <h2>Deep Guides</h2>
-    <ul>
-      <li><a href="https://github.com/adi1ahmad/crorust/blob/main/docs/configuration-guide.md">Configuration Reference (<code>manifest.toml</code>)</a></li>
-      <li><a href="https://github.com/adi1ahmad/crorust/blob/main/docs/devices-and-debugging.md">Devices &amp; LLDB Remote Debugging</a></li>
-      <li><a href="https://github.com/adi1ahmad/crorust/blob/main/docs/signing-and-release.md">Production Signing, Notarization &amp; Verification</a></li>
-      <li><a href="https://github.com/adi1ahmad/crorust/blob/main/docs/cache-and-ci.md">Cache Scoping &amp; CI/CD Pipelines</a></li>
-    </ul>
+# Verify cryptographic signatures &amp; trust policy offline:
+crorust verify target/crorust/release/android/my_app.apk --json
+crorust verify target/crorust/release/macos/my_app.dmg --json
+crorust verify target/crorust/release/windows/my_app.msix --json
+crorust verify target/crorust/release/linux/my_app.AppImage --json</code></pre>
+    </section>
+
+    <section class="guides-card">
+      <h2>Deep Guides</h2>
+      <ul>
+        <li><a href="/articles/ship-existing-rust-app-six-platforms.html">Article: Packaging &amp; Signing an Existing Rust App for 6 Platforms</a></li>
+        <li><a href="https://github.com/adi1ahmad/crorust/blob/main/docs/configuration-guide.md" rel="noopener">Configuration Reference (<code>manifest.toml</code>)</a></li>
+        <li><a href="https://github.com/adi1ahmad/crorust/blob/main/docs/devices-and-debugging.md" rel="noopener">Devices &amp; LLDB Remote Debugging</a></li>
+        <li><a href="https://github.com/adi1ahmad/crorust/blob/main/docs/signing-and-release.md" rel="noopener">Production Signing, Notarization &amp; Verification</a></li>
+        <li><a href="https://github.com/adi1ahmad/crorust/blob/main/docs/cache-and-ci.md" rel="noopener">Cache Scoping &amp; CI/CD Pipelines</a></li>
+      </ul>
+    </section>
   </main>
+
   <footer>
-    Starting from scratch? <a href="/templates/">Browse all 7 starter templates</a> · <a href="/platforms.html">View platform &amp; signing matrix</a>
+    Starting from scratch? <a href="/templates/">Browse all 7 starter templates</a> · <a href="/platforms.html">View platform &amp; signing matrix</a> · <a href="/llms.txt">llms.txt</a>
   </footer>
 </body>
 </html>

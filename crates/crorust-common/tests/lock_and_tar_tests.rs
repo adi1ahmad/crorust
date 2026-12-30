@@ -2,7 +2,7 @@ use crorust_common::boundary_archive::{
     ensure_no_symlink_ancestors, validate_contained_symlink_target, ArchiveExtractionLimits,
 };
 use crorust_common::tar_archive::{
-    for_each_safe_tar_entry, unpack_tar_archive_with_limits, ExtractionPolicy,
+    for_each_safe_tar_entry, unpack_tar_reader_with_limits, ExtractionPolicy,
 };
 use crorust_common::{with_file_lock, ArchiveSecurityError};
 use std::io::Cursor;
@@ -139,11 +139,7 @@ fn test_for_each_safe_tar_entry_rejects_traversal_symlinks_and_bombs() {
     );
 
     // 3. Entry exceeding max_entry_bytes
-    let tight_limits = ArchiveExtractionLimits {
-        max_entry_bytes: 16,
-        max_total_bytes: 32,
-        max_entries: 10,
-    };
+    let tight_limits = ArchiveExtractionLimits::new(16, 32, 10);
     let bomb_tar = build_tar_with_raw_header("big.bin", &[0xAAu8; 64], 0o644);
     let err = for_each_safe_tar_entry(Cursor::new(&bomb_tar), tight_limits, |_, _, _| Ok(()))
         .expect_err("oversized entry must be rejected");
@@ -179,9 +175,8 @@ fn test_unpack_tar_archive_strict_no_links_rejects_symlink_and_hardlink() {
         ("hardlink", tar::EntryType::Link),
     ] {
         let tar_bytes = build_tar_with_link("link_entry", "target.txt", etype);
-        let mut archive = tar::Archive::new(Cursor::new(&tar_bytes));
-        let err = unpack_tar_archive_with_limits(
-            &mut archive,
+        let err = unpack_tar_reader_with_limits(
+            Cursor::new(&tar_bytes),
             &dir.path().join(label),
             0,
             ExtractionPolicy::strict_no_links(),

@@ -1,5 +1,5 @@
 use crorust_common::{
-    FilterType, RasterResizer, ResampleConfigurationBuilder, TransformConstraint,
+    RasterResizer, ResampleConfigurationBuilder, ResizeFilter, TransformConstraint,
 };
 use image::{DynamicImage, GenericImageView, ImageBuffer, Rgba};
 use std::io::Cursor;
@@ -59,7 +59,7 @@ fn test_scaler_downscaling_antialiasing_vs_nearest() -> anyhow::Result<()> {
         image::load_from_memory(&lanczos_bytes).expect("failed to decode lanczos png");
 
     let nearest_bytes =
-        scaler.try_to_vec(TransformConstraint::new(32).with_filter(FilterType::Nearest))?;
+        scaler.try_to_vec(TransformConstraint::new(32).with_filter(ResizeFilter::Nearest))?;
     let nearest_img =
         image::load_from_memory(&nearest_bytes).expect("failed to decode nearest png");
 
@@ -129,7 +129,7 @@ fn test_scaler_color_optimization_and_dimensions() -> anyhow::Result<()> {
     scaler.optimize();
     let out_bytes = scaler.try_to_vec(
         ResampleConfigurationBuilder::new(64, 64)
-            .filter(FilterType::CatmullRom)
+            .filter(ResizeFilter::CatmullRom)
             .build(),
     )?;
     let decoded = image::load_from_memory(&out_bytes)?;

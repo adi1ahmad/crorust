@@ -66,6 +66,9 @@ offline = false
 # Corporate mirror URL rewrite: redirects all upstream downloads to an internal mirror
 # mirror_url = "https://artifactory.internal.corp/mirrors"
 
+# Fail closed when a corporate mirror returns an error; set true to allow upstream fallback
+# allow_mirror_fallback = false
+
 # Accommodate Nix/NixOS environments (automatically inferred by default)
 # nix = false
 

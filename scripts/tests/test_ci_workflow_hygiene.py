@@ -155,6 +155,43 @@ class TestCiWorkflowHygiene(unittest.TestCase):
                 self.assertEqual(len(out), 1, f"Expected 1 web bundle root in {base}, got {out}")
                 self.assertTrue(out[0].endswith("ruxt-web-wasm"), out)
 
+    def test_nightly_musl_appimage_uses_expect_static_smoke_verification(self):
+        nightly = (REPO_ROOT / ".github/workflows/nightly-matrix.yml").read_text(encoding="utf-8")
+        script = (REPO_ROOT / "scripts/verify-containers/verify_appimage.sh").read_text(encoding="utf-8")
+
+        self.assertIn(
+            'bash scripts/verify-containers/verify_appimage.sh --expect-static "$APPIMAGE"',
+            nightly,
+            "nightly-matrix.yml must verify static musl AppImages with --expect-static",
+        )
+        self.assertIn("--expect-static)", script)
+        self.assertIn('"$APPIMAGE" --smoke', script)
+        self.assertIn('"$READELF" -lW "$APP_BIN"', script)
+        self.assertIn("'(NEEDED)'", script)
+
+    def test_dogfood_build_verifies_musl_appdir_with_static_elf_and_smoke(self):
+        action = (REPO_ROOT / ".github/actions/dogfood-build/action.yml").read_text(encoding="utf-8")
+
+        # Must not use the broken arch != arm64 guard that sends x64-musl into xvfb-run.
+        self.assertNotIn(
+            '[ "${{ runner.os }}" = "Linux" ] && [ "${{ inputs.arch }}" != "arm64" ]',
+            action,
+            "dogfood-build must not route static musl targets through xvfb-run",
+        )
+
+        # Must detect musl targets, verify static ELF invariants, and execute --smoke.
+        self.assertIn("*-musl) IS_MUSL=1 ;;", action)
+        self.assertIn('"$READELF" -lW "$APP_ELF_REAL"', action)
+        self.assertIn("'(NEEDED)'", action)
+        self.assertIn('timeout --kill-after=10s 10s "$APPDIR/AppRun" --smoke', action)
+
+        # Must preserve glibc Xvfb headless smoke verification on matching host/target CPU.
+        self.assertIn('elif [ "$HOST_CPU" = "$TARGET_CPU" ]; then', action)
+        self.assertIn(
+            'timeout --kill-after=10s 2s xvfb-run -a -s "-screen 0 1024x768x24 +extension GLX" "$APPDIR/AppRun"',
+            action,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

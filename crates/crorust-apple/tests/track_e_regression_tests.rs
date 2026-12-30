@@ -40,7 +40,6 @@ fn build_provisioning_profile_cms(app_id_key: &str, app_id_value: &str) -> anyho
             data: xml.as_bytes(),
         },
         rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
-        extra_signed_attrs: Vec::new(),
         timestamp_attr_oid: None,
     }
     .build_der(None)
@@ -149,11 +148,9 @@ fn test_versioned_framework_signs_and_excludes_resources_info_plist() -> anyhow:
     );
 
     let signer = IdentityKeypair::debug_identity();
-    let opts = BundleSignOptions {
-        signer: Some(signer),
-        entitlements: None,
-        hardened_runtime: true,
-    };
+    let opts = BundleSignOptions::new()
+        .with_signer(Some(signer))
+        .with_hardened_runtime(true);
     sign_bundle(&fw_dir, &opts, None)?;
 
     let code_resources_path = current_link.join("_CodeSignature").join("CodeResources");
@@ -226,18 +223,8 @@ fn test_dmg_remains_intact_when_tsa_callback_fails() -> anyhow::Result<()> {
 #[test]
 fn test_malformed_macho_dataoff_beyond_eof_returns_err_not_panic() -> anyhow::Result<()> {
     let raw = get_minimal_macho_executable();
-    let (signed, _info) = sign_macho_bytes(
-        &raw,
-        &MachoSignOptions {
-            identifier: "com.example.bounds",
-            signer: None,
-            hardened_runtime: false,
-            info_plist_bytes: None,
-            code_resources_bytes: None,
-            entitlements: None,
-        },
-        None,
-    )?;
+    let (signed, _info) =
+        sign_macho_bytes(&raw, &MachoSignOptions::new("com.example.bounds"), None)?;
 
     // Locate LC_CODE_SIGNATURE (0x1D) in load commands (mach_header_64 is 32 bytes).
     let ncmds = u32::from_le_bytes(signed[16..20].try_into().unwrap()) as usize;
@@ -260,14 +247,7 @@ fn test_malformed_macho_dataoff_beyond_eof_returns_err_not_panic() -> anyhow::Re
     assert!(verify_macho_signature(&beyond_eof).is_err());
     assert!(sign_macho_bytes(
         &beyond_eof,
-        &MachoSignOptions {
-            identifier: "com.example.bounds",
-            signer: None,
-            hardened_runtime: false,
-            info_plist_bytes: None,
-            code_resources_bytes: None,
-            entitlements: None,
-        },
+        &MachoSignOptions::new("com.example.bounds"),
         None,
     )
     .is_err());
@@ -278,14 +258,7 @@ fn test_malformed_macho_dataoff_beyond_eof_returns_err_not_panic() -> anyhow::Re
     assert!(verify_macho_signature(&end_beyond).is_err());
     assert!(sign_macho_bytes(
         &end_beyond,
-        &MachoSignOptions {
-            identifier: "com.example.bounds",
-            signer: None,
-            hardened_runtime: false,
-            info_plist_bytes: None,
-            code_resources_bytes: None,
-            entitlements: None,
-        },
+        &MachoSignOptions::new("com.example.bounds"),
         None,
     )
     .is_err());
@@ -426,11 +399,9 @@ fn test_dmg_trailing_slack_and_unknown_slot_rejected() -> anyhow::Result<()> {
     let signer = IdentityKeypair::debug_identity().clone();
     sign_bundle(
         &app_dir,
-        &BundleSignOptions {
-            signer: Some(&signer),
-            entitlements: None,
-            hardened_runtime: true,
-        },
+        &BundleSignOptions::new()
+            .with_signer(Some(&signer))
+            .with_hardened_runtime(true),
         None,
     )?;
 
@@ -618,7 +589,6 @@ fn test_expired_cert_with_untrusted_tsa_is_untrusted() -> anyhow::Result<()> {
             content_type_oid: &[1, 2, 840, 113549, 1, 9, 16, 1, 4],
             content_mode: CmsContentMode::AttachedRfc5652OctetString { data: &tst_info },
             rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
-            extra_signed_attrs: Vec::new(),
             timestamp_attr_oid: None,
         }
         .build_der_with_extras(None, &[attr_der], &[])?;
@@ -632,14 +602,9 @@ fn test_expired_cert_with_untrusted_tsa_is_untrusted() -> anyhow::Result<()> {
     let macho = get_minimal_macho_executable();
     let (signed, _) = sign_macho_bytes(
         &macho,
-        &MachoSignOptions {
-            identifier: "com.example.tsa",
-            signer: Some(&signer),
-            hardened_runtime: true,
-            info_plist_bytes: None,
-            code_resources_bytes: None,
-            entitlements: None,
-        },
+        &MachoSignOptions::new("com.example.tsa")
+            .with_signer(Some(&signer))
+            .with_hardened_runtime(true),
         Some(&mut tsa_cb),
     )?;
 
@@ -675,14 +640,9 @@ fn test_integrity_only_reports_debug_key_and_signer() -> anyhow::Result<()> {
     let macho = get_minimal_macho_executable();
     let (signed_macho, _) = sign_macho_bytes(
         &macho,
-        &MachoSignOptions {
-            identifier: "com.example.debug",
-            signer: Some(&signer),
-            hardened_runtime: true,
-            info_plist_bytes: None,
-            code_resources_bytes: None,
-            entitlements: None,
-        },
+        &MachoSignOptions::new("com.example.debug")
+            .with_signer(Some(&signer))
+            .with_hardened_runtime(true),
         None,
     )?;
 
@@ -710,11 +670,9 @@ fn test_integrity_only_reports_debug_key_and_signer() -> anyhow::Result<()> {
     )?;
     sign_bundle(
         &app_dir,
-        &BundleSignOptions {
-            signer: Some(&signer),
-            entitlements: None,
-            hardened_runtime: true,
-        },
+        &BundleSignOptions::new()
+            .with_signer(Some(&signer))
+            .with_hardened_runtime(true),
         None,
     )?;
     let dmg_path = temp.path().join("DebugDmg.dmg");
@@ -752,11 +710,9 @@ fn test_bundle_rejects_symlinked_info_plist_and_tampered_ticket() -> anyhow::Res
     let signer = IdentityKeypair::debug_identity().clone();
     sign_bundle(
         &app_dir,
-        &BundleSignOptions {
-            signer: Some(&signer),
-            entitlements: None,
-            hardened_runtime: true,
-        },
+        &BundleSignOptions::new()
+            .with_signer(Some(&signer))
+            .with_hardened_runtime(true),
         None,
     )?;
 
@@ -817,11 +773,7 @@ fn test_windows_copied_framework_signs_and_verifies() -> anyhow::Result<()> {
     let signer = IdentityKeypair::debug_identity().clone();
     sign_bundle(
         &fw_dir,
-        &BundleSignOptions {
-            signer: Some(&signer),
-            entitlements: None,
-            hardened_runtime: false,
-        },
+        &BundleSignOptions::new().with_signer(Some(&signer)),
         None,
     )?;
 
@@ -854,28 +806,17 @@ fn test_provisioning_profile_preserves_caller_entitlements_and_dev_flag() -> any
         plist::Value::Boolean(true),
     );
 
-    let spec = DarwinPackageSpec {
-        bundle_name: "ProfApp",
-        executable_binary: &exe_path,
-        metadata: DarwinPropertyList::new_macos_app(
-            "com.example.profapp",
-            "ProfApp",
-            "prof_app",
-            "1.0.0",
-        ),
-        icon_path: None,
-        frameworks: &[],
-        provisioning_profile: None,
-        output_dir: temp.path(),
-        signing_identity: Some(IdentityKeypair::debug_identity()),
-    };
-    let opts = DarwinPackageOptions {
-        // Explicitly set false even though profile has get-task-allow=true
-        development_signing: Some(false),
-        entitlements: Some(plist::Value::Dictionary(caller_dict)),
-        provisioning_profile_bytes: Some(&profile_cms),
-        ..Default::default()
-    };
+    let spec = DarwinPackageSpec::new(
+        "ProfApp",
+        &exe_path,
+        DarwinPropertyList::new_macos_app("com.example.profapp", "ProfApp", "prof_app", "1.0.0"),
+        temp.path(),
+    )
+    .with_signing_identity(Some(IdentityKeypair::debug_identity()));
+    let opts = DarwinPackageOptions::default()
+        .with_development_signing(Some(false))
+        .with_entitlements(Some(plist::Value::Dictionary(caller_dict)))
+        .with_provisioning_profile_bytes(Some(&profile_cms));
 
     let desc = assemble_darwin_package_with_options(&spec, &opts, None)?;
     let sb = extract_superblob_from_macho_file(&desc.path.join("Contents/MacOS/prof_app"))?;
@@ -919,11 +860,7 @@ fn test_verify_ipa_authenticity_roundtrip() -> anyhow::Result<()> {
     let signer = IdentityKeypair::debug_identity().clone();
     sign_bundle(
         &app_dir,
-        &BundleSignOptions {
-            signer: Some(&signer),
-            entitlements: None,
-            hardened_runtime: false,
-        },
+        &BundleSignOptions::new().with_signer(Some(&signer)),
         None,
     )?;
 

@@ -85,6 +85,7 @@ rfd = { version = "0.17", optional = true }
 # WebAssembly dependencies:
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 console_error_panic_hook = "0.1"
+eframe = { version = "0.36.2", default-features = false, features = ["glow"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -99,6 +100,7 @@ web-sys = { version = "0.3", features = [
     "HtmlCanvasElement",
     "HtmlInputElement",
     "Location",
+    "Node",
     "ProgressEvent",
     "Window",
 ] }

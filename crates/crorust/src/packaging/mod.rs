@@ -18,6 +18,43 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub(crate) type BoxedTsaTransport = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>>>;
+
+/// Builds an HTTP transport closure for RFC 3161 timestamping authorities (shared by Apple and Windows).
+pub(crate) fn build_rfc3161_tsa_transport(
+    url: &str,
+    label: &str,
+    offline: bool,
+) -> Result<BoxedTsaTransport> {
+    anyhow::ensure!(
+        !offline,
+        "Offline mode enabled: cannot contact RFC 3161 timestamp authority `{url}`"
+    );
+    let url = url.to_string();
+    let label = label.to_string();
+    let client = crate::core::services::BuildServices::shared_http_client()?;
+    Ok(Box::new(move |req_der: &[u8]| -> Result<Vec<u8>> {
+        let resp = crate::apple_notary::retry::send_with_retry(
+            crate::apple_notary::retry::RetryPolicy::default(),
+            &format!("{label} request to {url}"),
+            || {
+                client
+                    .post(&url)
+                    .timeout(std::time::Duration::from_secs(30))
+                    .header("Content-Type", "application/timestamp-query")
+                    .body(req_der.to_vec())
+                    .send()
+            },
+        )?;
+        anyhow::ensure!(
+            resp.status().is_success(),
+            "TSA `{url}` returned HTTP {}",
+            resp.status()
+        );
+        crate::download::http::read_response_bytes_limited(resp, 1024 * 1024, &label)
+    }))
+}
+
 /// Enforces `AGENTS.md` Invariant 14: `--release` distribution artifacts that require
 /// cryptographic signing (`Apk`, `Aab`, `Msix`, `Ipa`, `Dmg`) must not
 /// silently fall back to the publicly committed `debug.pem`, unsigned DMGs, or ad-hoc
@@ -97,7 +134,7 @@ pub(crate) fn compute_packaging_config_bytes(
     config: &crate::config::ManifestConfig,
     target: &SessionBuildTarget,
 ) -> Vec<u8> {
-    compute_packaging_config_bytes_with_root(config, target, None, None)
+    compute_packaging_config_bytes_with_root(config, target, None, None, None)
 }
 
 pub(crate) fn compute_packaging_config_bytes_with_root(
@@ -105,6 +142,7 @@ pub(crate) fn compute_packaging_config_bytes_with_root(
     target: &SessionBuildTarget,
     project_root: Option<&Path>,
     app_name: Option<&str>,
+    cargo_session: Option<&crate::cargo::CargoWorkspaceSession>,
 ) -> Vec<u8> {
     let mut hasher = Sha256::new();
 
@@ -230,6 +268,23 @@ pub(crate) fn compute_packaging_config_bytes_with_root(
         );
     }
 
+    if let Some(cargo) = cargo_session {
+        feed_str(
+            "cargo_no_default_features",
+            if cargo.disable_default_features() {
+                "1"
+            } else {
+                "0"
+            },
+        );
+        let mut features = cargo.active_cargo_features().to_vec();
+        features.sort();
+        for feat in &features {
+            feed_str("cargo_feature", feat);
+        }
+        feed_str("cargo_bin", cargo.selected_bin().unwrap_or(""));
+    }
+
     hasher.finalize().to_vec()
 }
 
@@ -265,6 +320,7 @@ impl PackagingContext {
             env.build_target(),
             Some(env.project_root_dir()),
             Some(env.app_name()),
+            Some(env.cargo_session()),
         );
 
         Self {
@@ -287,6 +343,13 @@ impl PackagingContext {
 
 #[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 #[derive(Debug, Clone)]
+pub struct PendingStamp {
+    pub path: PathBuf,
+    pub stamp: PackagingStamp,
+}
+
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
+#[derive(Debug, Clone)]
 pub struct PackagingOutput {
     pub primary_artifact: PathBuf,
 
@@ -295,6 +358,8 @@ pub struct PackagingOutput {
     pub verified: bool,
 
     pub report: PackagingReport,
+
+    pub pending_stamps: Vec<PendingStamp>,
 }
 
 impl PackagingOutput {
@@ -304,7 +369,13 @@ impl PackagingOutput {
             auxiliary_artifacts: Vec::new(),
             verified: false,
             report: PackagingReport::new(),
+            pending_stamps: Vec::new(),
         }
+    }
+
+    pub fn with_pending_stamp(mut self, path: PathBuf, stamp: PackagingStamp) -> Self {
+        self.pending_stamps.push(PendingStamp { path, stamp });
+        self
     }
 
     pub fn with_auxiliary(mut self, aux: PathBuf) -> Self {
@@ -808,7 +879,7 @@ mod tests {
         );
         target.android_lineage_path = Some(lineage_path.clone());
 
-        let base = compute_packaging_config_bytes_with_root(&cfg, &target, Some(temp.path()), None);
+        let base = compute_packaging_config_bytes_with_root(&cfg, &target, Some(temp.path()), None, None);
 
         // Mutating --android-signing-scheme invalidates the stamp.
         let mut scheme_target = target.clone();
@@ -816,7 +887,13 @@ mod tests {
             Some(crate::config::AndroidSigningSchemeConfig::V3Only);
         assert_ne!(
             base,
-            compute_packaging_config_bytes_with_root(&cfg, &scheme_target, Some(temp.path()), None)
+            compute_packaging_config_bytes_with_root(
+                &cfg,
+                &scheme_target,
+                Some(temp.path()),
+                None,
+                None
+            )
         );
 
         // Mutating --android-rsa-pss invalidates the stamp.
@@ -824,7 +901,13 @@ mod tests {
         pss_target.android_rsa_pss = true;
         assert_ne!(
             base,
-            compute_packaging_config_bytes_with_root(&cfg, &pss_target, Some(temp.path()), None)
+            compute_packaging_config_bytes_with_root(
+                &cfg,
+                &pss_target,
+                Some(temp.path()),
+                None,
+                None
+            )
         );
 
         // Mutating --android-rotation-min-sdk invalidates the stamp.
@@ -832,13 +915,24 @@ mod tests {
         rot_target.android_rotation_min_sdk = Some(33);
         assert_ne!(
             base,
-            compute_packaging_config_bytes_with_root(&cfg, &rot_target, Some(temp.path()), None)
+            compute_packaging_config_bytes_with_root(
+                &cfg,
+                &rot_target,
+                Some(temp.path()),
+                None,
+                None
+            )
         );
 
         // Mutating lineage file contents on disk invalidates the stamp.
         std::fs::write(&lineage_path, b"lineage-v2").unwrap();
-        let after_lineage =
-            compute_packaging_config_bytes_with_root(&cfg, &target, Some(temp.path()), None);
+        let after_lineage = compute_packaging_config_bytes_with_root(
+            &cfg,
+            &target,
+            Some(temp.path()),
+            None,
+            None,
+        );
         assert_ne!(base, after_lineage);
     }
 }

@@ -30,6 +30,67 @@ impl CpioExtractor {
         )
     }
 
+    /// Bounded in-memory fuzz entrypoint exercising CPIO (`odc`/`newc`) header and path parsing
+    /// without creating files on disk.
+    #[cfg(feature = "unstable-internals")]
+    pub fn fuzz_headers(data: &[u8]) -> Result<()> {
+        let mut reader = std::io::Cursor::new(data);
+        let mut magic = [0u8; 6];
+        let mut entries = 0usize;
+        while entries < 512 {
+            match reader.read_exact(&mut magic) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e.into()),
+            }
+            entries += 1;
+            let (namesize, filesize, pad_name_boundary, pad_data) = if &magic == b"070707" {
+                let mut rest = [0u8; 70];
+                reader.read_exact(&mut rest)?;
+                let namesize =
+                    usize::from_str_radix(std::str::from_utf8(&rest[53..59])?.trim(), 8)?;
+                let filesize = u64::from_str_radix(std::str::from_utf8(&rest[59..70])?.trim(), 8)?;
+                (namesize, filesize, None, false)
+            } else if &magic == b"070701" || &magic == b"070702" {
+                let mut rest = [0u8; 104];
+                reader.read_exact(&mut rest)?;
+                let filesize = u64::from_str_radix(std::str::from_utf8(&rest[48..56])?.trim(), 16)?;
+                let namesize =
+                    usize::from_str_radix(std::str::from_utf8(&rest[88..96])?.trim(), 16)?;
+                (namesize, filesize, Some(110usize), true)
+            } else {
+                bail!("unknown cpio magic");
+            };
+            anyhow::ensure!(namesize <= 4096, "cpio namesize too large");
+            anyhow::ensure!(filesize <= 1024 * 1024, "cpio filesize too large");
+            let mut name_buf = vec![0u8; namesize];
+            reader.read_exact(&mut name_buf)?;
+            if let Some(boundary) = pad_name_boundary {
+                let total = boundary + namesize;
+                let pad = (4 - (total % 4)) % 4;
+                if pad > 0 {
+                    let mut p = [0u8; 4];
+                    reader.read_exact(&mut p[..pad])?;
+                }
+            }
+            let name_bytes = name_buf.strip_suffix(&[0]).unwrap_or(&name_buf);
+            let name = std::str::from_utf8(name_bytes)?;
+            if name == "TRAILER!!!" {
+                break;
+            }
+            let _ = super::ApplePkgExtractor::prevalidate_raw_sdk_path(name, "CPIO")?;
+            super::copy_exact(&mut reader, &mut std::io::sink(), filesize, "fuzz-cpio")?;
+            if pad_data {
+                let pad = (4 - (filesize % 4)) % 4;
+                if pad > 0 {
+                    let mut p = [0u8; 4];
+                    reader.read_exact(&mut p[..pad as usize])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn extract_with_limits_for_test<R: Read>(
         reader: R,
@@ -57,6 +118,8 @@ impl CpioExtractor {
             (u32, u32, u64),
             Vec<(PathBuf, u32)>,
         > = std::collections::HashMap::new();
+        let mut skipped_inodes: std::collections::HashSet<(u32, u32, u64)> =
+            std::collections::HashSet::new();
         let mut magic = [0u8; 6];
         let mut tracker = crorust_common::ExtractionLimitTracker::new(limits);
         let mut saw_trailer = false;
@@ -194,6 +257,29 @@ impl CpioExtractor {
                 break;
             }
 
+            let file_type = meta.mode & 0o170000;
+            // Pre-validate raw entry structure before skipping documentation or Windows-illegal
+            // filenames (such as Perl manpages like `B::Xref.3pm`), because cross-host
+            // `crorust-path-policy` intentionally rejects any `[A-Za-z]:` segment prefix.
+            let prevalidated =
+                super::ApplePkgExtractor::prevalidate_raw_sdk_path(&raw_name, "CPIO")?;
+            if !prevalidated.is_empty()
+                && (super::ApplePkgExtractor::is_skippable_sdk_entry(&prevalidated)
+                    || super::ApplePkgExtractor::has_invalid_windows_filename_chars(&prevalidated))
+            {
+                if meta.ino != 0 {
+                    skipped_inodes.insert((meta.devmajor, meta.devminor, meta.ino));
+                }
+                Self::skip_entry_payload(
+                    &mut reader,
+                    meta.filesize,
+                    file_type,
+                    meta.pad_data,
+                    &mut tracker,
+                )?;
+                continue;
+            }
+
             let sanitized = crorust_path_policy::sanitize_relative_path(Path::new(&raw_name))
                 .map_err(|e| {
                     anyhow::Error::new(PkgSecurityError(format!(
@@ -214,22 +300,6 @@ impl CpioExtractor {
 
             let clean_unix = sanitized.to_string_lossy().replace('\\', "/");
             let clean = clean_unix.as_str();
-            let file_type = meta.mode & 0o170000;
-
-            // Prune unneeded documentation / manual pages that are never used by compilers or linkers
-            // and skip entries with Windows-illegal filename characters (such as Perl manpages with `::`).
-            if Self::is_skippable_sdk_entry(clean)
-                || (cfg!(windows) && Self::has_invalid_windows_filename_chars(clean))
-            {
-                Self::skip_entry_payload(
-                    &mut reader,
-                    meta.filesize,
-                    file_type,
-                    meta.pad_data,
-                    &mut tracker,
-                )?;
-                continue;
-            }
 
             let target_path = canonical_dest.join(&sanitized);
 
@@ -257,13 +327,16 @@ impl CpioExtractor {
                     Self::skip_payload_padding(&mut reader, meta.filesize)?;
                 }
             } else if file_type == 0o120000 {
-                const MAX_CPIO_SYMLINK_BYTES: u64 = 65_536;
-                if meta.filesize > MAX_CPIO_SYMLINK_BYTES {
-                    return Err(anyhow::Error::new(PkgSecurityError(format!(
-                        "CPIO symlink target length ({}) exceeds safety limit",
-                        meta.filesize
-                    ))));
-                }
+                const MAX_CPIO_SYMLINK_TARGET_BYTES: u64 = 4096;
+                anyhow::ensure!(
+                    meta.filesize <= MAX_CPIO_SYMLINK_TARGET_BYTES,
+                    PkgSecurityError(format!(
+                        "CPIO symlink target exceeds maximum length ({MAX_CPIO_SYMLINK_TARGET_BYTES} bytes)"
+                    ))
+                );
+                tracker
+                    .record_bytes(meta.filesize, "CPIO symlink target")
+                    .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
                 let mut link_target_buf = vec![0u8; meta.filesize as usize];
                 reader.read_exact(&mut link_target_buf)?;
                 if meta.pad_data {
@@ -383,6 +456,20 @@ impl CpioExtractor {
             saw_trailer,
             "Truncated CPIO archive: missing TRAILER!!! record"
         );
+        // Remove hardlinks whose inode belonged to a intentionally skipped doc/man/Windows-illegal entry.
+        deferred_hardlinks.retain(|ino, _| !skipped_inodes.contains(ino));
+        if !deferred_hardlinks.is_empty() {
+            let count: usize = deferred_hardlinks.values().map(Vec::len).sum();
+            let first = deferred_hardlinks
+                .values()
+                .flat_map(|v| v.iter())
+                .map(|(p, _)| p.display().to_string())
+                .next()
+                .unwrap_or_default();
+            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                "CPIO archive contains {count} unresolved deferred hardlink(s) at TRAILER!!! (first: `{first}`)"
+            ))));
+        }
         Self::resolve_symlinks(&canonical_dest, deferred_symlinks, &mut tracker)?;
         Ok(())
     }
@@ -444,27 +531,16 @@ impl CpioExtractor {
     }
 
     /// Check if path belongs to SDK documentation or manual pages that are not needed for compiling or linking.
+    #[cfg(feature = "unstable-internals")]
     pub fn is_skippable_sdk_entry(clean: &str) -> bool {
-        let p = clean.to_ascii_lowercase();
-        p.contains("/share/man/")
-            || p.starts_with("share/man/")
-            || p.starts_with("usr/share/man/")
-            || p.contains("/share/doc/")
-            || p.starts_with("share/doc/")
-            || p.starts_with("usr/share/doc/")
-            || p.contains("/share/info/")
-            || p.starts_with("share/info/")
-            || p.starts_with("usr/share/info/")
+        super::ApplePkgExtractor::is_skippable_sdk_entry(clean)
     }
 
     /// Checks if any segment of the relative entry path contains Windows-reserved characters:
     /// `:`, `<`, `>`, `"`, `|`, `?`, `*`.
+    #[cfg(feature = "unstable-internals")]
     pub fn has_invalid_windows_filename_chars(clean: &str) -> bool {
-        clean.split(['/', '\\']).any(|segment| {
-            segment
-                .chars()
-                .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
-        })
+        super::ApplePkgExtractor::has_invalid_windows_filename_chars(clean)
     }
 
     /// Consumes and discards payload data and padding for skipped archive entries,
@@ -518,7 +594,7 @@ impl CpioExtractor {
         tracker: &mut crorust_common::ExtractionLimitTracker,
     ) -> Result<()> {
         let mut created_links: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let max_passes = 12;
+        let max_passes = crorust_common::MAX_SYMLINK_PASSES;
         for _ in 0..max_passes {
             if deferred.is_empty() {
                 break;
@@ -574,19 +650,25 @@ impl CpioExtractor {
                 let native_ok = {
                     #[cfg(unix)]
                     {
-                        if link_path.exists() || link_path.is_symlink() {
-                            let _ = std::fs::remove_file(&link_path);
-                            let _ = std::fs::remove_dir_all(&link_path);
+                        if let Ok(meta) = std::fs::symlink_metadata(&link_path) {
+                            if !meta.file_type().is_dir() {
+                                if let Err(err) = std::fs::remove_file(&link_path) {
+                                    if err.kind() != std::io::ErrorKind::NotFound {
+                                        return Err(err).with_context(|| {
+                                            format!(
+                                                "Failed replacing pre-existing file at CPIO symlink '{}'",
+                                                link_path.display()
+                                            )
+                                        });
+                                    }
+                                }
+                            }
                         }
                         std::os::unix::fs::symlink(&target_rel, &link_path).is_ok()
                     }
                     #[cfg(windows)]
                     {
                         if let Some(ref target) = resolved {
-                            if link_path.exists() || link_path.is_symlink() {
-                                let _ = std::fs::remove_file(&link_path);
-                                let _ = std::fs::remove_dir_all(&link_path);
-                            }
                             if target.is_dir() {
                                 std::os::windows::fs::symlink_dir(&target_clean, &link_path).is_ok()
                             } else {
@@ -611,10 +693,6 @@ impl CpioExtractor {
                 }
 
                 if let Some(target) = resolved {
-                    if link_path.exists() || link_path.is_symlink() {
-                        let _ = std::fs::remove_file(&link_path);
-                        let _ = std::fs::remove_dir_all(&link_path);
-                    }
                     if target.is_dir() {
                         // Guard 1: Prevent copying an ancestor directory into its own descendant
                         // (e.g. `Ruby.framework/Versions/2.6/Headers/ruby/ruby -> .`), which would
@@ -646,18 +724,23 @@ impl CpioExtractor {
                             continue;
                         }
 
-                        let remaining_budget = tracker
-                            .remaining_total_bytes("CPIO symlink directory copy")
-                            .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
-                        let dir_bytes = super::measure_copy_bytes_within_budget(
+                        crorust_common::copy_dir_all_with_budget(
+                            canonical_dest,
                             &target,
-                            remaining_budget,
-                            "CPIO symlink directory copy fallback",
-                        )?;
-                        crorust_common::copy_dir_all(&target, &link_path)?;
-                        tracker
-                            .record_bytes(dir_bytes, "CPIO symlink directory copy")
-                            .map_err(|e| anyhow::Error::new(PkgSecurityError(e.0)))?;
+                            &link_path,
+                            tracker,
+                            "CPIO symlink directory copy",
+                        )
+                        .map_err(|e| {
+                            if e.chain().any(|c| {
+                                c.downcast_ref::<crorust_common::ArchiveSecurityError>()
+                                    .is_some()
+                            }) {
+                                anyhow::Error::new(PkgSecurityError(format!("{e:#}")))
+                            } else {
+                                e
+                            }
+                        })?;
                     } else {
                         let target_len = std::fs::metadata(&target)?.len();
                         tracker
@@ -751,5 +834,106 @@ mod tests {
         assert_eq!(std::fs::read(tmp.path().join("a.txt"))?, b"hello hardlink");
         assert_eq!(std::fs::read(tmp.path().join("b.txt"))?, b"hello hardlink");
         Ok(())
+    }
+
+    #[test]
+    fn test_skips_perl_manpage_with_double_colon_and_charges_tracker() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let manpage_path = "./Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk/usr/share/man/man3/B::Xref.3pm";
+        let manpage_bytes = b"x".repeat(1024);
+
+        let mut cpio = Vec::new();
+        push_newc_entry(&mut cpio, 1, 0o100644, 1, manpage_path, &manpage_bytes);
+        push_newc_entry(&mut cpio, 2, 0o100644, 1, "usr/include/ok.h", b"// ok\n");
+        push_newc_entry(&mut cpio, 0, 0, 1, "TRAILER!!!", b"");
+
+        CpioExtractor::extract_with_limits_for_test(
+            std::io::Cursor::new(&cpio),
+            tmp.path(),
+            crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
+            false,
+        )?;
+        assert_eq!(
+            std::fs::read(tmp.path().join("usr/include/ok.h"))?,
+            b"// ok\n"
+        );
+        assert!(
+            !tmp.path()
+                .join("Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk/usr/share/man/man3/B::Xref.3pm")
+                .exists(),
+            "skipped manpage must not be extracted"
+        );
+
+        let tight_tmp = tempfile::tempdir()?;
+        let mut tight_limits = crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE;
+        tight_limits.max_total_bytes = 512;
+        let err = CpioExtractor::extract_with_limits_for_test(
+            std::io::Cursor::new(&cpio),
+            tight_tmp.path(),
+            tight_limits,
+            false,
+        )
+        .expect_err("skipped payload must still be charged against ExtractionLimitTracker");
+        assert!(
+            err.downcast_ref::<PkgSecurityError>().is_some(),
+            "expected PkgSecurityError, got: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_rejects_traversal_and_unsafe_chars_in_skippable_manpage_path() {
+        let cases = [
+            "./../Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk/usr/share/man/man3/B::Xref.3pm",
+            "./Library/usr/share/man/man3/B::Xref\0.3pm",
+            r".\..\Library\usr\share\man\man3\B::Xref.3pm",
+        ];
+
+        for bad_path in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cpio = Vec::new();
+            push_newc_entry(&mut cpio, 1, 0o100644, 1, bad_path, b"payload");
+            push_newc_entry(&mut cpio, 0, 0, 1, "TRAILER!!!", b"");
+
+            let err = CpioExtractor::extract_with_limits_for_test(
+                std::io::Cursor::new(cpio),
+                tmp.path(),
+                crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                err.downcast_ref::<PkgSecurityError>().is_some(),
+                "expected PkgSecurityError for `{bad_path}`, got: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rejects_windows_drive_prefix_even_under_man_or_normal_paths() {
+        let cases = [
+            "C:/Windows/System32/cmd.exe",
+            "C:evil.txt",
+            "C:/usr/share/man/man3/B::Xref.3pm",
+        ];
+
+        for bad_path in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut cpio = Vec::new();
+            push_newc_entry(&mut cpio, 1, 0o100644, 1, bad_path, b"payload");
+            push_newc_entry(&mut cpio, 0, 0, 1, "TRAILER!!!", b"");
+
+            let err = CpioExtractor::extract_with_limits_for_test(
+                std::io::Cursor::new(cpio),
+                tmp.path(),
+                crorust_common::ArchiveExtractionLimits::SDK_ARCHIVE,
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                err.downcast_ref::<PkgSecurityError>().is_some(),
+                "expected PkgSecurityError for `{bad_path}`, got: {err:#}"
+            );
+        }
     }
 }

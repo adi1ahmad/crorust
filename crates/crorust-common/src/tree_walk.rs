@@ -11,14 +11,30 @@ pub struct ContainedFileEntry {
     pub canonical_source: PathBuf,
 }
 
+/// Default upper bound on yielded entries to prevent diamond-DAG symlink expansion bombs.
+pub const MAX_WALK_ENTRIES: usize = 500_000;
+/// Default upper bound on directory recursion depth during [`walk_contained_files`].
+pub const MAX_WALK_DEPTH: usize = 128;
+
 /// Deterministic, cycle-safe, symlink-contained directory tree walker.
 ///
 /// - Canonicalizes the root with `dunce::canonicalize` into a [`ContainedRoot`].
 /// - Sorts entries by `file_name()` for cross-OS determinism.
 /// - Tracks only *active* recursion ancestors (popping on exit) so valid DAG
 ///   symlinks succeed while true directory cycles fail closed.
+/// - Enforces [`MAX_WALK_ENTRIES`] and [`MAX_WALK_DEPTH`] so adversarial 0-byte
+///   symlink diamonds cannot hang CPU or exhaust memory.
 /// - Propagates all `read_dir` and `metadata` errors (Invariant 37).
 pub fn walk_contained_files(root_dir: &Path) -> Result<Vec<ContainedFileEntry>> {
+    walk_contained_files_with_limits(root_dir, MAX_WALK_ENTRIES, MAX_WALK_DEPTH)
+}
+
+/// Variant of [`walk_contained_files`] with explicit entry-count and recursion-depth caps.
+pub fn walk_contained_files_with_limits(
+    root_dir: &Path,
+    max_entries: usize,
+    max_depth: usize,
+) -> Result<Vec<ContainedFileEntry>> {
     let canonical_root = ContainedRoot::from_canonical_path(
         dunce::canonicalize(root_dir)
             .with_context(|| format!("Canonicalizing directory root `{}`", root_dir.display()))?,
@@ -26,23 +42,38 @@ pub fn walk_contained_files(root_dir: &Path) -> Result<Vec<ContainedFileEntry>> 
     let mut active_ancestors = HashSet::new();
     active_ancestors.insert(normalize_for_containment(canonical_root.as_path()).into_owned());
     let mut out = Vec::new();
+    let mut visited_entries = 0usize;
     walk_recursive(
         &canonical_root,
         canonical_root.as_path(),
         Path::new(""),
         &mut active_ancestors,
         &mut out,
+        0,
+        &mut visited_entries,
+        max_entries,
+        max_depth,
     )?;
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_recursive(
     root: &ContainedRoot,
     current_dir: &Path,
     rel_prefix: &Path,
     active_ancestors: &mut HashSet<PathBuf>,
     out: &mut Vec<ContainedFileEntry>,
+    depth: usize,
+    visited_entries: &mut usize,
+    max_entries: usize,
+    max_depth: usize,
 ) -> Result<()> {
+    ensure!(
+        depth <= max_depth,
+        "Directory walk depth ({depth}) exceeded maximum ({max_depth}) at `{}`",
+        current_dir.display()
+    );
     let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(current_dir)
         .with_context(|| format!("Reading directory `{}`", current_dir.display()))?
         .collect::<std::io::Result<Vec<_>>>()
@@ -50,6 +81,12 @@ fn walk_recursive(
     entries.sort_by_key(|e| e.file_name());
 
     for item in entries {
+        *visited_entries = visited_entries.saturating_add(1);
+        ensure!(
+            *visited_entries <= max_entries,
+            "Directory walk entry count exceeded maximum ({max_entries}) at `{}`",
+            current_dir.display()
+        );
         let name = item.file_name();
         let child_path = item.path();
         let child_rel = rel_prefix.join(&name);
@@ -73,7 +110,17 @@ fn walk_recursive(
                 "Directory cycle detected at `{}`",
                 child_path.display()
             );
-            let res = walk_recursive(root, &canon_dir, &child_rel, active_ancestors, out);
+            let res = walk_recursive(
+                root,
+                &canon_dir,
+                &child_rel,
+                active_ancestors,
+                out,
+                depth + 1,
+                visited_entries,
+                max_entries,
+                max_depth,
+            );
             active_ancestors.remove(&ancestor_key);
             res?;
         } else if ftype.is_file() {
@@ -105,7 +152,17 @@ fn walk_recursive(
                     child_path.display(),
                     resolved.display()
                 );
-                let res = walk_recursive(root, &resolved, &child_rel, active_ancestors, out);
+                let res = walk_recursive(
+                    root,
+                    &resolved,
+                    &child_rel,
+                    active_ancestors,
+                    out,
+                    depth + 1,
+                    visited_entries,
+                    max_entries,
+                    max_depth,
+                );
                 active_ancestors.remove(&ancestor_key);
                 res?;
             } else if meta.is_file() {
@@ -183,6 +240,33 @@ mod tests {
         std::os::unix::fs::symlink(Path::new(".."), cyc_root.join("sub/back"))?;
         let err = walk_contained_files(&cyc_root).expect_err("cyclic symlink must fail");
         assert!(err.to_string().contains("cycle"), "got: {err:#}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_walk_contained_files_enforces_entry_and_depth_caps() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("dag");
+        let leaf = root.join("leaf");
+        std::fs::create_dir_all(&leaf)?;
+        std::fs::write(leaf.join("a.txt"), b"")?;
+        std::fs::write(leaf.join("b.txt"), b"")?;
+        // 2-level diamond expanding > 4 entries
+        std::fs::create_dir_all(root.join("l1"))?;
+        std::os::unix::fs::symlink("../leaf", root.join("l1/x"))?;
+        std::os::unix::fs::symlink("../leaf", root.join("l1/y"))?;
+
+        let err = walk_contained_files_with_limits(&root, 4, 16)
+            .expect_err("entry cap must stop diamond expansion");
+        assert!(err.to_string().contains("entry count"), "got: {err:#}");
+
+        let depth_err = walk_contained_files_with_limits(&root, 100, 1)
+            .expect_err("depth cap must stop deep recursion");
+        assert!(
+            depth_err.to_string().contains("depth"),
+            "got: {depth_err:#}"
+        );
         Ok(())
     }
 }

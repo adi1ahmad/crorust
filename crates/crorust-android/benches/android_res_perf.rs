@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, Criterion};
 use crorust_android::ResourceTreeIr;
+use std::hint::black_box;
 use std::path::PathBuf;
 
 fn create_synthetic_res_tree(root: &std::path::Path, dir_count: usize) -> Vec<(String, PathBuf)> {

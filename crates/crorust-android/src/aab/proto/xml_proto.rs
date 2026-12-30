@@ -22,134 +22,16 @@ fn write_plain_attr(elem: &mut ProtoWriter, name: &str, value: &str) {
     elem.write_message(XML_ELEMENT_ATTRIBUTE, &attr);
 }
 
-pub(super) fn compiled_attr_to_proto_item(
-    value_str: &str,
-    compiled: CompiledAttrValue,
-    symbols: Option<&ResourceSymbols>,
-) -> Option<ProtoWriter> {
-    compiled_attr_to_proto_item_with_icon(value_str, compiled, symbols, true)
-}
-
 fn compiled_attr_to_proto_item_with_icon(
     value_str: &str,
     compiled: CompiledAttrValue,
     symbols: Option<&ResourceSymbols>,
+    framework_table: Option<&ResourceCatalogTable>,
     has_icon: bool,
 ) -> Option<ProtoWriter> {
-    let mut item = ProtoWriter::new();
-    match compiled {
-        CompiledAttrValue::EscapedString(_) => return None,
-        CompiledAttrValue::String(_) => {
-            // If it's a `@...` or `?attr/...` string that couldn't resolve in permissive mode,
-            // still emit `aapt.pb.Reference` with `name` (and fallback ID if any) for bundletool.
-            if let Some(stripped) = value_str.strip_prefix('@') {
-                let normalized = stripped.strip_prefix('+').unwrap_or(stripped);
-                let mut ref_msg = ProtoWriter::new();
-                if let Some(id_val) =
-                    resolve_proto_ref_id_with_icon(value_str, symbols, None, has_icon)
-                {
-                    ref_msg.write_uint32(2, id_val);
-                }
-                ref_msg.write_string(3, normalized);
-                item.write_message(1, &ref_msg);
-                return Some(item);
-            }
-            if let Some(stripped) = value_str.strip_prefix('?') {
-                let mut ref_msg = ProtoWriter::new();
-                // aapt.pb.Reference.Type.ATTRIBUTE = 1
-                ref_msg.write_uint32(1, 1);
-                if let Some(id_val) =
-                    resolve_proto_ref_id_with_icon(value_str, symbols, None, has_icon)
-                {
-                    ref_msg.write_uint32(2, id_val);
-                }
-                ref_msg.write_string(3, stripped);
-                item.write_message(1, &ref_msg);
-                return Some(item);
-            }
-            return None;
-        }
-        CompiledAttrValue::Reference(id) => {
-            let stripped = value_str.strip_prefix('@').unwrap_or(value_str);
-            let normalized = stripped.strip_prefix('+').unwrap_or(stripped);
-            let mut ref_msg = ProtoWriter::new();
-            ref_msg.write_uint32(2, id);
-            ref_msg.write_string(3, normalized);
-            item.write_message(1, &ref_msg);
-        }
-        CompiledAttrValue::Attribute(id) => {
-            let stripped = value_str.strip_prefix('?').unwrap_or(value_str);
-            let mut ref_msg = ProtoWriter::new();
-            // aapt.pb.Reference.Type.ATTRIBUTE = 1
-            ref_msg.write_uint32(1, 1);
-            ref_msg.write_uint32(2, id);
-            ref_msg.write_string(3, stripped);
-            item.write_message(1, &ref_msg);
-        }
-        CompiledAttrValue::NullUndefined => {
-            let mut prim = ProtoWriter::new();
-            prim.write_message(1, &ProtoWriter::new());
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::NullEmpty => {
-            let mut prim = ProtoWriter::new();
-            prim.write_message(2, &ProtoWriter::new());
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::Float(f) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_float(3, f);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::Dimension(d) => {
-            let mut prim = ProtoWriter::new();
-            // aapt.pb.Primitive.dimension_value = 13 (uint32 varint; field 4 is deprecated float)
-            prim.write_uint32(13, d);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::Fraction(f) => {
-            let mut prim = ProtoWriter::new();
-            // aapt.pb.Primitive.fraction_value = 14 (uint32 varint; field 5 is deprecated float)
-            prim.write_uint32(14, f);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::IntDec(v) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_int32(6, v);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::IntHex(v) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(7, v);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::IntBoolean(b) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_bool(8, b);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::ColorArgb8(c) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(9, c);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::ColorRgb8(c) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(10, c);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::ColorArgb4(c) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(11, c);
-            item.write_message(7, &prim);
-        }
-        CompiledAttrValue::ColorRgb4(c) => {
-            let mut prim = ProtoWriter::new();
-            prim.write_uint32(12, c);
-            item.write_message(7, &prim);
-        }
-    }
-    Some(item)
+    super::wire::write_proto_item_from_compiled(value_str, &compiled, |s| {
+        resolve_proto_ref_id_with_icon(s, symbols, framework_table, has_icon)
+    })
 }
 
 fn build_compiled_item_for_attr(
@@ -157,11 +39,12 @@ fn build_compiled_item_for_attr(
     value: &str,
     res_table: &ResourceCatalogTable,
     symbols: Option<&ResourceSymbols>,
+    framework_table: Option<&ResourceCatalogTable>,
     has_icon: bool,
 ) -> Option<ProtoWriter> {
     let compiled =
         compile_attr_value(name, value, res_table, symbols, Strictness::Permissive).ok()?;
-    compiled_attr_to_proto_item_with_icon(value, compiled, symbols, has_icon)
+    compiled_attr_to_proto_item_with_icon(value, compiled, symbols, framework_table, has_icon)
 }
 
 fn wrap_element_as_child(parent_elem: &mut ProtoWriter, child_elem: &ProtoWriter) {
@@ -204,15 +87,23 @@ pub fn encode_manifest_xml(manifest: &AndroidXmlManifestDescriptor) -> Result<Ve
 
 struct ProtoManifestVisitor<'a> {
     symbols: Option<&'a ResourceSymbols>,
+    framework_table: Option<&'a ResourceCatalogTable>,
+    fallback_empty_table: ResourceCatalogTable,
     has_icon: bool,
     stack: Vec<ProtoWriter>,
     root: Option<ProtoWriter>,
 }
 
 impl<'a> ProtoManifestVisitor<'a> {
-    fn new(symbols: Option<&'a ResourceSymbols>, has_icon: bool) -> Self {
+    fn new(
+        symbols: Option<&'a ResourceSymbols>,
+        framework_table: Option<&'a ResourceCatalogTable>,
+        has_icon: bool,
+    ) -> Self {
         Self {
             symbols,
+            framework_table,
+            fallback_empty_table: ResourceCatalogTable::default(),
             has_icon,
             stack: Vec::new(),
             root: None,
@@ -222,6 +113,10 @@ impl<'a> ProtoManifestVisitor<'a> {
 
 impl ManifestDomVisitor for ProtoManifestVisitor<'_> {
     type Error = anyhow::Error;
+
+    fn max_depth_exceeded(&mut self, max_depth: usize) -> Result<()> {
+        anyhow::bail!("Manifest DOM element nesting depth exceeded limit ({max_depth})")
+    }
 
     fn start_element(
         &mut self,
@@ -253,12 +148,13 @@ impl ManifestDomVisitor for ProtoManifestVisitor<'_> {
                 if let Some(res_id) = attr.resource_id {
                     proto_attr.write_uint32(5, res_id);
                 }
-                let table = ResourceCatalogTable::default();
+                let active_framework = self.framework_table.unwrap_or(&self.fallback_empty_table);
                 if let Some(compiled) = build_compiled_item_for_attr(
                     attr.name,
                     attr.value.as_ref(),
-                    &table,
+                    active_framework,
                     self.symbols,
+                    self.framework_table,
                     self.has_icon,
                 ) {
                     // aapt.pb.XmlAttribute.compiled_item = 6
@@ -292,10 +188,18 @@ pub fn encode_manifest_xml_with_symbols(
     manifest: &AndroidXmlManifestDescriptor,
     symbols: Option<&ResourceSymbols>,
 ) -> Result<Vec<u8>> {
+    encode_manifest_xml_with_symbols_and_framework(manifest, symbols, None)
+}
+
+pub fn encode_manifest_xml_with_symbols_and_framework(
+    manifest: &AndroidXmlManifestDescriptor,
+    symbols: Option<&ResourceSymbols>,
+    framework_table: Option<&ResourceCatalogTable>,
+) -> Result<Vec<u8>> {
     let mut resolved = manifest.clone();
-    crate::manifest::merger::resolve_base_placeholders(&mut resolved);
+    crate::manifest::merger::resolve_base_placeholders(&mut resolved)?;
     let has_icon = resolved.application.icon.is_some();
-    let mut visitor = ProtoManifestVisitor::new(symbols, has_icon);
+    let mut visitor = ProtoManifestVisitor::new(symbols, framework_table, has_icon);
     resolved.visit_dom(ManifestDomOptions::aab_proto(), &mut visitor)?;
     let root_elem = visitor
         .root
@@ -421,7 +325,7 @@ pub fn encode_xml_resource_proto(
                 res_table.lookup_attribute_id(&local).unwrap_or(0)
             } else if is_app_res_ns {
                 symbols
-                    .and_then(|s| s.id_map.get(&("attr".to_string(), local.clone())).copied())
+                    .and_then(|s| s.get_attribute_id(&local))
                     .unwrap_or(0)
             } else {
                 0
@@ -523,5 +427,116 @@ fn build_compiled_item_for_resource_xml_attr(
     if !ns_uri.is_empty() && !is_android_or_app_ns {
         return None;
     }
-    build_compiled_item_for_attr(local_name, val, res_table, symbols, true)
+    build_compiled_item_for_attr(local_name, val, res_table, symbols, Some(res_table), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{AndroidApplicationDescriptor, AndroidXmlManifestDescriptor};
+
+    #[test]
+    fn test_encode_xml_resource_proto_uses_get_attribute_id() -> Result<()> {
+        let mut symbols = ResourceSymbols::default();
+        symbols
+            .id_map
+            .insert(("attr".to_string(), "foo_bar".to_string()), 0x7f04_0123);
+        let xml =
+            r#"<View xmlns:app="http://schemas.android.com/apk/res-auto" app:foo.bar="hello"/>"#;
+        let table = ResourceCatalogTable::default();
+        let proto_bytes = encode_xml_resource_proto(xml, &table, Some(&symbols))?;
+
+        // XmlAttribute.resource_id = field 5 (tag 0x28), varint(0x7f04_0123)
+        let expected_tag_and_id = [0x28, 0xa3, 0x82, 0x90, 0xf8, 0x07];
+        assert!(
+            proto_bytes
+                .windows(expected_tag_and_id.len())
+                .any(|w| w == expected_tag_and_id),
+            "expected encoded proto to contain attr resource_id 0x7f040123 via get_attribute_id"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_encode_manifest_xml_threads_framework_table() -> Result<()> {
+        use crate::protocol::chunks::{
+            AndroidChunk, ResourcePackageHeader, ResourceTableEntry, ResourceTableValue,
+            ResourceTypeHeader,
+        };
+        let fw_pkg = AndroidChunk::TablePackage(
+            ResourcePackageHeader {
+                package_id: 0x01,
+                package_name: "android".to_string(),
+                type_strings_offset: 0,
+                last_public_type_id: 0,
+                key_strings_offset: 0,
+                last_public_key_id: 0,
+                type_id_offset_val: 0,
+            },
+            vec![
+                AndroidChunk::StringPool(vec!["string".to_string()], Vec::new()),
+                AndroidChunk::StringPool(vec!["custom_fw_label".to_string()], Vec::new()),
+                AndroidChunk::TableType(
+                    ResourceTypeHeader {
+                        type_id_number: 1,
+                        configuration_flags: 0,
+                        reserved_word: 0,
+                        total_entry_count: 1,
+                        entries_byte_offset: 0,
+                        config_payload: Vec::new(),
+                    },
+                    vec![0],
+                    vec![Some(ResourceTableEntry {
+                        entry_byte_size: 8,
+                        entry_flags: 0,
+                        key_string_index: 0,
+                        table_value: ResourceTableValue::Simple(
+                            crate::protocol::chunks::TypedResourceValue {
+                                struct_byte_size: 8,
+                                padding_zero: 0,
+                                data_type_tag:
+                                    crate::protocol::chunk_stream::ResourceValueType::IntDec as u8,
+                                data_payload: 1,
+                            },
+                        ),
+                    })],
+                ),
+            ],
+        );
+        let mut fw_table = ResourceCatalogTable::default();
+        fw_table.import_chunk(&AndroidChunk::Table(1, vec![fw_pkg]));
+        let expected_id = 0x0101_0000u32;
+
+        let manifest = AndroidXmlManifestDescriptor {
+            package: Some("com.example.fw".to_string()),
+            application: AndroidApplicationDescriptor {
+                label: Some("@android:string/custom_fw_label".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let with_fw =
+            encode_manifest_xml_with_symbols_and_framework(&manifest, None, Some(&fw_table))?;
+        let without_fw = encode_manifest_xml_with_symbols_and_framework(&manifest, None, None)?;
+        assert_ne!(
+            with_fw, without_fw,
+            "threading framework_table must compile @android:string/* references into compiled_item"
+        );
+
+        let expected_le = expected_id.to_le_bytes();
+        let mut varint = vec![0x10];
+        let mut v = expected_id;
+        while v >= 0x80 {
+            varint.push((v as u8 & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        varint.push(v as u8);
+        assert!(
+            with_fw.windows(varint.len()).any(|w| w == varint)
+                || with_fw.windows(4).any(|w| w == expected_le),
+            "expected framework resource id 0x{expected_id:08x} in compiled manifest proto"
+        );
+        Ok(())
+    }
 }

@@ -37,6 +37,7 @@ impl std::fmt::Display for CacheScope {
 pub struct ToolchainConfig {
     pub offline: Option<bool>,
     pub mirror_url: Option<String>,
+    pub allow_mirror_fallback: Option<bool>,
     pub nix: Option<bool>,
     pub cache_scope: Option<CacheScope>,
     pub cache_dir: Option<PathBuf>,
@@ -46,6 +47,12 @@ pub struct ToolchainConfig {
     pub windows: Option<ToolchainWindowsConfig>,
     #[serde(default)]
     pub apple: Option<ToolchainAppleConfig>,
+}
+
+impl ToolchainConfig {
+    pub fn allow_mirror_fallback(&self) -> bool {
+        self.allow_mirror_fallback.unwrap_or(false)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

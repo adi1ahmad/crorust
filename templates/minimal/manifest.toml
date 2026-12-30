@@ -38,6 +38,9 @@ offline = false
 # Optional custom mirror URL base for downloading toolchains (e.g. corporate proxy or air-gapped mirror):
 # mirror_url = "https://mirror.internal.company.com/crorust/toolchains"
 
+# Allow falling back to upstream CDNs (e.g. Apple CDN) if `mirror_url` returns HTTP 404:
+# allow_mirror_fallback = false
+
 # Optional Nix environment integration flag:
 # nix = false
 

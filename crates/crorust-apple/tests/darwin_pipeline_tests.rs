@@ -27,16 +27,8 @@ fn test_assemble_darwin_package_macos_end_to_end() {
         ..Default::default()
     };
 
-    let spec = DarwinPackageSpec {
-        bundle_name: "PureDarwinApp",
-        executable_binary: &dummy_exe,
-        metadata: info,
-        icon_path: Some(&icon_path),
-        frameworks: &[],
-        provisioning_profile: None,
-        output_dir: tmp.path(),
-        signing_identity: None,
-    };
+    let spec = DarwinPackageSpec::new("PureDarwinApp", &dummy_exe, info, tmp.path())
+        .with_icon_path(Some(&icon_path));
 
     let descriptor = assemble_darwin_package(&spec).expect("assemble darwin package");
     assert_eq!(descriptor.path, tmp.path().join("PureDarwinApp.app"));

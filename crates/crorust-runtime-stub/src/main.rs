@@ -19,14 +19,39 @@ mod signals {
     static CHILD_PID: AtomicI32 = AtomicI32::new(0);
     static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "emscripten"))]
     unsafe fn errno_ptr() -> *mut libc::c_int {
         libc::__errno_location()
     }
 
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly"
+    ))]
     unsafe fn errno_ptr() -> *mut libc::c_int {
         libc::__error()
+    }
+
+    #[cfg(any(target_os = "netbsd", target_os = "openbsd"))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        libc::__errno()
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "emscripten",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    unsafe fn errno_ptr() -> *mut libc::c_int {
+        std::ptr::null_mut()
     }
 
     pub fn set_child_pid(pid: u32) {
@@ -58,7 +83,8 @@ mod signals {
     }
 
     extern "C" fn forward_signal(sig: libc::c_int) {
-        let saved_errno = unsafe { *errno_ptr() };
+        let ep = unsafe { errno_ptr() };
+        let saved_errno = if !ep.is_null() { unsafe { *ep } } else { 0 };
         RECEIVED_SIGNAL.store(sig, Ordering::SeqCst);
         let pid = CHILD_PID.load(Ordering::SeqCst);
         if pid > 0 {
@@ -66,9 +92,56 @@ mod signals {
                 libc::kill(pid, sig);
             }
         }
-        unsafe {
-            *errno_ptr() = saved_errno;
+        if !ep.is_null() {
+            unsafe {
+                *ep = saved_errno;
+            }
         }
+    }
+
+    /// Waits for `child` to exit while keeping `SIGINT`/`SIGTERM`/`SIGHUP` unblocked so signals
+    /// are forwarded immediately, then blocks those signals around `clear_child_pid()` + reaping
+    /// so a late signal can never be sent to a recycled PID.
+    pub fn wait_and_clear_child(
+        child: &mut std::process::Child,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(not(target_os = "openbsd"))]
+        {
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            loop {
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        child.id() as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
+        }
+
+        let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        let mut old_mask: libc::sigset_t = unsafe { std::mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut mask);
+            libc::sigaddset(&mut mask, libc::SIGINT);
+            libc::sigaddset(&mut mask, libc::SIGTERM);
+            libc::sigaddset(&mut mask, libc::SIGHUP);
+            libc::sigprocmask(libc::SIG_BLOCK, &mask, &mut old_mask);
+        }
+        clear_child_pid();
+        let status = child.wait();
+        unsafe {
+            libc::sigprocmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+        }
+        status
     }
 
     pub fn install_handlers() {
@@ -234,7 +307,11 @@ fn run() -> Result<ExitStatus, Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = fs::symlink_metadata(&apprun_path) {
             if !meta.file_type().is_symlink() {
-                let _ = fs::set_permissions(&apprun_path, fs::Permissions::from_mode(0o755));
+                match fs::set_permissions(&apprun_path, fs::Permissions::from_mode(0o755)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
     }
@@ -276,10 +353,10 @@ fn run() -> Result<ExitStatus, Box<dyn std::error::Error>> {
         }
     }
 
-    let status = child.wait()?;
-
     #[cfg(unix)]
-    signals::clear_child_pid();
+    let status = signals::wait_and_clear_child(&mut child)?;
+    #[cfg(not(unix))]
+    let status = child.wait()?;
 
     Ok(status)
 }
@@ -334,8 +411,8 @@ fn read_elf64_section_trimmed(
     let mut file = File::open(exe_path)?;
     let file_len = file.metadata()?.len();
     match elf_squashfs::read_elf64_section_trimmed(&mut file, file_len, target_name) {
-        Ok(bytes) => Ok(bytes),
-        Err(msg) if msg.ends_with("not found") => Ok(Vec::new()),
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Ok(Vec::new()),
         Err(e) => Err(format!("ELF64 section `{target_name}` error: {e}").into()),
     }
 }
@@ -405,7 +482,11 @@ fn write_extracted_file_with_limit<R: Read>(
         use std::os::unix::fs::PermissionsExt;
         // Strip SUID/SGID/sticky bits (0o7000) via fchmod on the open FD to prevent
         // privilege escalation and path-based TOCTOU races in /tmp/.mount_*.
-        let _ = out_file.set_permissions(fs::Permissions::from_mode(permissions & 0o0777));
+        match out_file.set_permissions(fs::Permissions::from_mode(permissions & 0o0777)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     #[cfg(not(unix))]
     {
@@ -595,7 +676,11 @@ fn extract_squashfs(
         let mut sorted_dirs: Vec<(PathBuf, u32)> = deferred_dir_perms.into_iter().collect();
         sorted_dirs.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
         for (dir_path, mode) in sorted_dirs {
-            let _ = fs::set_permissions(&dir_path, fs::Permissions::from_mode(mode & 0o0777));
+            match fs::set_permissions(&dir_path, fs::Permissions::from_mode(mode & 0o0777)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
 
@@ -621,6 +706,28 @@ fn materialize_and_validate_symlinks(
     canonical_out: &Path,
     pending_symlinks: &[(PathBuf, PathBuf)],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let mut virtual_links = std::collections::HashMap::with_capacity(pending_symlinks.len());
+    for (link_path, target) in pending_symlinks {
+        let key = crorust_path_policy::normalize_for_containment(link_path).into_owned();
+        if virtual_links.insert(key, target.clone()).is_some() {
+            return Err(format!(
+                "Security violation: Duplicate symlink entry in SquashFS image at `{}`",
+                link_path.display()
+            )
+            .into());
+        }
+    }
+
+    // Pre-validate every symlink against the full virtual link graph before mutating the filesystem.
+    for (link_path, target) in pending_symlinks {
+        validate_contained_symlink_with_virtual_links(
+            canonical_out,
+            link_path,
+            target,
+            &virtual_links,
+        )?;
+    }
+
     let mut rollback = SymlinkRollbackGuard {
         created: Vec::with_capacity(pending_symlinks.len()),
         armed: true,
@@ -638,7 +745,11 @@ fn materialize_and_validate_symlinks(
                     )
                     .into());
                 }
-                let _ = fs::remove_file(link_path);
+                match fs::remove_file(link_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
             std::os::unix::fs::symlink(target, link_path)?;
             rollback.created.push(link_path.as_path());
@@ -660,6 +771,21 @@ fn validate_contained_symlink(
     link_path: &Path,
     raw_target: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let empty_links = std::collections::HashMap::new();
+    validate_contained_symlink_with_virtual_links(
+        canonical_root,
+        link_path,
+        raw_target,
+        &empty_links,
+    )
+}
+
+fn validate_contained_symlink_with_virtual_links(
+    canonical_root: &Path,
+    link_path: &Path,
+    raw_target: &Path,
+    virtual_links: &std::collections::HashMap<PathBuf, PathBuf>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let root =
         crorust_path_policy::ContainedRoot::from_canonical_path(canonical_root.to_path_buf());
     if raw_target.is_absolute() {
@@ -671,23 +797,8 @@ fn validate_contained_symlink(
         .into());
     }
 
-    let parent = link_path.parent().unwrap_or(canonical_root);
-    let start_dir = if parent.exists() {
-        fs::canonicalize(parent)?
-    } else {
-        parent.to_path_buf()
-    };
-    if !root.contains(&start_dir) {
-        return Err(format!(
-            "Security violation: symlink parent escapes mount root: `{}`",
-            start_dir.display()
-        )
-        .into());
-    }
-
-    let mut hops = 0usize;
-    root.resolve_contained_path(&start_dir, raw_target, &mut hops)
-        .map_err(|err| match err {
+    let map_policy_err = |err: crorust_path_policy::PathPolicyError| -> Box<dyn std::error::Error> {
+        match err {
             crorust_path_policy::PathPolicyError::EscapesRoot { .. } => format!(
                 "Security violation: escaping symlink in SquashFS: `{}` -> `{}`",
                 link_path.display(),
@@ -713,15 +824,48 @@ fn validate_contained_symlink(
                 .into()
             }
             crorust_path_policy::PathPolicyError::SymlinkLoop { path, max_hops } => format!(
-                "Security violation: symlink loop (> {max_hops} hops) detected in SquashFS at `{}`",
-                path.display()
+                "Security violation: symlink loop detected at `{}` after {} hops",
+                path.display(),
+                max_hops
             )
             .into(),
             crorust_path_policy::PathPolicyError::Io { source, .. } => {
                 Box::new(source) as Box<dyn std::error::Error>
             }
             other => format!("Security violation: {other}").into(),
-        })
+        }
+    };
+
+    let parent = link_path.parent().unwrap_or(canonical_root);
+    let start_dir = if let Ok(rel_parent) = parent.strip_prefix(canonical_root) {
+        if rel_parent.as_os_str().is_empty() {
+            canonical_root.to_path_buf()
+        } else {
+            let mut parent_hops = 0usize;
+            root.resolve_contained_path_with_virtual_links(
+                canonical_root,
+                rel_parent,
+                &mut parent_hops,
+                virtual_links,
+            )
+            .map_err(map_policy_err)?
+        }
+    } else if parent.exists() {
+        fs::canonicalize(parent)?
+    } else {
+        parent.to_path_buf()
+    };
+    if !root.contains(&start_dir) {
+        return Err(format!(
+            "Security violation: symlink parent escapes mount root: `{}`",
+            start_dir.display()
+        )
+        .into());
+    }
+
+    let mut hops = 0usize;
+    root.resolve_contained_path_with_virtual_links(&start_dir, raw_target, &mut hops, virtual_links)
+        .map_err(map_policy_err)
 }
 
 #[cfg(test)]
@@ -1110,5 +1254,52 @@ mod tests {
                 "unexpected error for `{bad_target:?}`: {err}"
             );
         }
+    }
+
+    #[test]
+    fn test_runtime_stub_prevalidates_chained_escape_before_unlink() {
+        let dir = create_exclusive_mount_dir().expect("temp dir");
+        let _guard = TempMountGuard(dir.clone());
+        let root = fs::canonicalize(&dir).expect("canonical root");
+
+        let sentinel = root.join("sentinel.txt");
+        fs::write(&sentinel, b"must-not-be-unlinked").expect("write sentinel");
+
+        // Reverse-order chained escape: `sentinel.txt` -> `hop/../../outside`, `hop` -> `sub`
+        let pending = vec![
+            (sentinel.clone(), PathBuf::from("hop/../../outside")),
+            (root.join("hop"), PathBuf::from("sub")),
+        ];
+        let err = materialize_and_validate_symlinks(&root, &pending)
+            .expect_err("chained escaping symlink must fail");
+        assert!(
+            err.to_string().contains("Security violation"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            sentinel.exists(),
+            "pre-existing sentinel file must not be deleted when pre-validation fails"
+        );
+    }
+
+    #[test]
+    fn test_materialize_symlinks_rejects_duplicate_entries() {
+        let dir = create_exclusive_mount_dir().expect("temp dir");
+        let _guard = TempMountGuard(dir.clone());
+        let root = fs::canonicalize(&dir).expect("canonical root");
+        fs::write(root.join("a.txt"), b"a").expect("write a");
+        fs::write(root.join("b.txt"), b"b").expect("write b");
+
+        let dup = root.join("link");
+        let pending = vec![
+            (dup.clone(), PathBuf::from("a.txt")),
+            (dup.clone(), PathBuf::from("b.txt")),
+        ];
+        let err = materialize_and_validate_symlinks(&root, &pending)
+            .expect_err("duplicate symlink entries must be rejected");
+        assert!(
+            err.to_string().contains("Duplicate symlink"),
+            "unexpected error: {err}"
+        );
     }
 }

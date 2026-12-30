@@ -71,7 +71,7 @@ pub fn sign_udif_dmg(
     file.seek(SeekFrom::Start(0))?;
     let mut hasher = Sha256::new();
     let mut remaining = sig_offset;
-    let mut buf = [0u8; STREAM_CHUNK_SIZE];
+    let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
     while remaining > 0 {
         let to_read = remaining.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..to_read])?;
@@ -108,23 +108,14 @@ pub fn sign_udif_dmg(
     } else {
         CS_SUPPORTS_TEAMID
     };
-    let cd_params = CodeDirectoryParams {
-        version: cd_version,
-        flags: 0,
-        identifier: bundle_id,
-        team_id: team_id.as_deref(),
-        code_limit: sig_offset,
-        page_size_shift: 0, // Unpaged single-digest mode (Page size=none)
-        exec_seg_base: 0,
-        exec_seg_limit: 0,
-        exec_seg_flags: 0,
-        runtime_version: 0,
-        special_slots: SpecialSlotDigests {
-            requirements: Some(req_hash),
-            rep_specific: Some(rep_specific_hash),
-            ..Default::default()
-        },
-    };
+    let cd_params = CodeDirectoryParams::new(cd_version, 0, bundle_id, sig_offset)
+        .with_team_id(team_id.as_deref())
+        .with_page_size_shift(0) // Unpaged single-digest mode (Page size=none)
+        .with_special_slots(
+            SpecialSlotDigests::new()
+                .with_requirements(Some(req_hash))
+                .with_rep_specific(Some(rep_specific_hash)),
+        );
     let cd_blob = encode_code_directory(&cd_params, &[code_slot_0])?;
 
     // 7. Sign CS_CodeDirectory with detached CMS SignedData + optional RFC 3161 TSA.
@@ -152,7 +143,11 @@ pub fn sign_udif_dmg(
         let mut writer = BufWriter::with_capacity(STREAM_CHUNK_SIZE, out_file);
         file.seek(SeekFrom::Start(0))?;
         let mut limited = (&mut file).take(sig_offset);
-        std::io::copy(&mut limited, &mut writer)?;
+        let copied = std::io::copy(&mut limited, &mut writer)?;
+        anyhow::ensure!(
+            copied == sig_offset,
+            "Short read while copying DMG payload prefix ({copied} of {sig_offset} bytes)"
+        );
         writer.write_all(&superblob)?;
         writer.write_all(&koly)?;
         let out_file = writer

@@ -134,8 +134,15 @@ def main() -> int:
 
                 if anchor and target_path.is_file() and target_path.suffix.lower() == ".md":
                     if anchor not in get_anchors(target_path):
+                        try:
+                            rel_target = target_path.relative_to(REPO_ROOT)
+                        except ValueError:
+                            errors.append(
+                                f"{rel_md}:{lineno}: link target '{target}' escapes repository root"
+                            )
+                            continue
                         errors.append(
-                            f"{rel_md}:{lineno}: broken anchor '#{anchor}' in {target_path.relative_to(REPO_ROOT)}"
+                            f"{rel_md}:{lineno}: broken anchor '#{anchor}' in {rel_target}"
                         )
 
     if errors:

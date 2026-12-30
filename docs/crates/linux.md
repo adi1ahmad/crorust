@@ -87,7 +87,8 @@ Traditional packaging runs `mksquashfs`, which requires external C tools and fai
 
 `crorust-linux` embeds spec-compliant RFC 4880 OpenPGP v4 detached signatures directly inside the 16 KiB `.sha256_sig` and `.sig_key` ELF sections of the runtime stub:
 - Computes the SHA-256 digest of the AppImage with `.sha256_sig`, `.sig_key`, and `.digest_md5` zeroed, formats the 64-byte lowercase ASCII hex digest, and signs it into an OpenPGP v4 packet.
-- Verifiable by both `crorust-linux::verify_appimage_signature` and upstream `gpg` / `validate` / `AppImageUpdate`.
+- Verifiable by both `crorust_linux::verify_appimage_signature` / `verify_appimage_authenticity` (against `TrustPolicy::PinnedOpenPgpKeys` or `PinnedFingerprints`, with optional deterministic `signing_timestamp`) and upstream `gpg` / `validate` / `AppImageUpdate`.
+- During SquashFS packing, `appimage::LazyFile` defers opening staged files until `backhand` reads each entry so large AppDirs never exhaust host file descriptor limits.
 
 ---
 

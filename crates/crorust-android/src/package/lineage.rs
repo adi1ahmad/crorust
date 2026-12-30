@@ -1,7 +1,7 @@
 use crate::package::authenticity::{apk_alg_id_to_signing_key, select_apk_signing_algorithm};
 use anyhow::{Context, Result};
+use crorust_common::crypto::{extract_x509_spki_der, validate_x509_certificate_der};
 use crorust_common::identity_keypair::IdentityKeypair;
-use rasn_pkix::Certificate;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -197,12 +197,28 @@ impl SigningCertificateLineage {
 
     /// Loads an external `apksigner` binary lineage file from disk.
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path).with_context(|| {
+        use std::io::Read as _;
+        const MAX_LINEAGE_FILE_BYTES: u64 = 1024 * 1024;
+        let file = std::fs::File::open(path).with_context(|| {
             format!(
-                "Failed reading Proof-of-Rotation lineage file `{}`",
+                "Failed opening Proof-of-Rotation lineage file `{}`",
                 path.display()
             )
         })?;
+        let mut bytes = Vec::new();
+        file.take(MAX_LINEAGE_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| {
+                format!(
+                    "Failed reading Proof-of-Rotation lineage file `{}`",
+                    path.display()
+                )
+            })?;
+        anyhow::ensure!(
+            (bytes.len() as u64) <= MAX_LINEAGE_FILE_BYTES,
+            "Proof-of-Rotation lineage file `{}` exceeds maximum size ({MAX_LINEAGE_FILE_BYTES} bytes)",
+            path.display()
+        );
         Self::from_disk_bytes(&bytes)
             .with_context(|| format!("Failed parsing lineage file `{}`", path.display()))
     }
@@ -305,8 +321,8 @@ impl SigningCertificateLineage {
         let mut last_sig_alg: u32 = 0;
 
         for (idx, node) in self.nodes.iter().enumerate() {
-            let cert = rasn::der::decode::<Certificate>(&node.cert_der).map_err(|e| {
-                anyhow::anyhow!("Failed decoding X.509 certificate at lineage node {idx}: {e}")
+            validate_x509_certificate_der(&node.cert_der).with_context(|| {
+                format!("Failed decoding X.509 certificate at lineage node {idx}")
             })?;
             anyhow::ensure!(
                 seen_certs.insert(node.cert_der.as_slice()),
@@ -356,10 +372,9 @@ impl SigningCertificateLineage {
                 })?;
             }
 
-            let spki_der = rasn::der::encode(&cert.tbs_certificate.subject_public_key_info)
-                .map_err(|e| {
-                    anyhow::anyhow!("Failed encoding SPKI DER for lineage node {idx}: {e}")
-                })?;
+            let spki_der = extract_x509_spki_der(&node.cert_der)
+                .with_context(|| format!("Failed extracting SPKI DER for lineage node {idx}"))?
+                .to_vec();
             prev_spki_der = Some(spki_der);
             last_sig_alg = node.sig_algorithm_id;
         }

@@ -55,14 +55,7 @@ fn bench_macho_stream_sign_and_verify(c: &mut Criterion) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let macho_path = tmp.path().join("BenchApp");
 
-    let opts = MachoSignOptions {
-        identifier: "com.crorust.bench.macho",
-        signer: None,
-        hardened_runtime: false,
-        info_plist_bytes: None,
-        code_resources_bytes: None,
-        entitlements: None,
-    };
+    let opts = MachoSignOptions::new("com.crorust.bench.macho");
 
     let mut group = c.benchmark_group("apple_macho_stream");
     group.throughput(Throughput::Bytes(payload_size as u64));

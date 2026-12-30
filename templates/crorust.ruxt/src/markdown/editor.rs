@@ -98,35 +98,59 @@ impl Editor {
             let _response = ui.button("Hotkeys").on_hover_ui(nested_hotkeys_ui);
             ui.checkbox(&mut self.show_rendered, "Show rendered");
             ui.checkbox(&mut self.highlight_editor, "Highlight editor");
-            ui.menu_button("📄 Load Template", |ui| {
-                if ui.button("📋 Architecture Decision Record").clicked() {
-                    self.code = "# ADR 001: Pure-Rust Cross-Target Packaging\n\n\
+            ui.menu_button(
+                format!(
+                    "{} Load Template",
+                    crate::ui::icons::UiIcon::FileText.glyph()
+                ),
+                |ui| {
+                    if ui
+                        .button(format!(
+                            "{} Architecture Decision Record",
+                            crate::ui::icons::UiIcon::Copy.glyph()
+                        ))
+                        .clicked()
+                    {
+                        self.code = "# ADR 001: Pure-Rust Cross-Target Packaging\n\n\
 ## Status\nAccepted\n\n\
 ## Context\nTraditional toolchains require 30GB+ of platform IDEs.\n\n\
 ## Decision\nWe compile and sign native artifacts using in-tree member crates.\n\n\
 ## Consequences\nZero external toolchain dependency; identical commands on all hosts."
-                        .to_owned();
-                    ui.close();
-                }
-                if ui.button("📦 Project Release Notes").clicked() {
-                    self.code = "# Release v0.1.0\n\n\
+                            .to_owned();
+                        ui.close();
+                    }
+                    if ui
+                        .button(format!(
+                            "{} Project Release Notes",
+                            crate::ui::icons::UiIcon::Package.glyph()
+                        ))
+                        .clicked()
+                    {
+                        self.code = "# Release v0.1.0\n\n\
 ## Highlights\n\
 - Initial release of *ruxt* cross-platform template\n\
 - Full support for Android, iOS, macOS, Windows, Linux, and Web\n\
 - Built-in living manual and widget catalog"
-                        .to_owned();
-                    ui.close();
-                }
-                if ui.button("📖 Quickstart Guide").clicked() {
-                    self.code = "# Getting Started with ruxt\n\n\
+                            .to_owned();
+                        ui.close();
+                    }
+                    if ui
+                        .button(format!(
+                            "{} Quickstart Guide",
+                            crate::ui::icons::UiIcon::BookOpen.glyph()
+                        ))
+                        .clicked()
+                    {
+                        self.code = "# Getting Started with ruxt\n\n\
 1. Run `crorust build -p android` for Android APK\n\
-2. Run `crorust build -p windows` for Windows MSIX\n\
-3. Run `crorust build -p linux` for Linux AppImage\n\
-4. Run `crorust run --device <id>` to launch directly on hardware."
-                        .to_owned();
-                    ui.close();
-                }
-            });
+2. Run `crorust build -p windows --format msix` for Windows MSIX\n\
+3. Run `crorust build -p linux --release` for Linux AppImage\n\
+4. Run `crorust verify <artifact> --json` to verify signatures."
+                            .to_owned();
+                        ui.close();
+                    }
+                },
+            );
             if ui.button("Reset").clicked() {
                 *self = Self::default();
             }
@@ -138,8 +162,16 @@ impl Editor {
 
         if is_compact && self.show_rendered {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.mobile_tab, MobileEditorTab::Source, "✏ Source");
-                ui.selectable_value(&mut self.mobile_tab, MobileEditorTab::Preview, "👁 Preview");
+                ui.selectable_value(
+                    &mut self.mobile_tab,
+                    MobileEditorTab::Source,
+                    format!("{} Source", crate::ui::icons::UiIcon::Pencil.glyph()),
+                );
+                ui.selectable_value(
+                    &mut self.mobile_tab,
+                    MobileEditorTab::Preview,
+                    format!("{} Preview", crate::ui::icons::UiIcon::Eye.glyph()),
+                );
             });
             ui.separator();
             match self.mobile_tab {

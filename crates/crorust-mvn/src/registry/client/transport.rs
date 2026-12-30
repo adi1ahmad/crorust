@@ -10,6 +10,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 
 /// Structured error categories for Maven artifact and metadata downloads.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum DownloadError {
     NotFound {
@@ -64,6 +65,7 @@ impl std::fmt::Display for DownloadError {
 impl Error for DownloadError {}
 
 /// A single download request within a batch download operation.
+#[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct DownloadBatchItem {
     pub url: String,
@@ -134,19 +136,27 @@ impl<D: Download> RepositoryClient<D> {
     /// Stages batch downloads into lock-free `.mvn-part` temporary files and acquires the
     /// per-artifact lock sidecar only at atomic promotion into the cache. Anything another process
     /// finished while we waited is skipped instead of being downloaded twice.
-    pub(super) fn download_batch_locked(&self, items: &[DownloadBatchItem]) -> Result<()> {
+    ///
+    /// Computes SHA-256 (and SHA-1 when `expected_checksum` is `Sha1`) in a single streaming pass
+    /// before atomic replace and returns a map from promoted destination path to lowercase SHA-256 hex.
+    pub(super) fn download_batch_locked(
+        &self,
+        items: &[DownloadBatchItem],
+    ) -> Result<std::collections::HashMap<PathBuf, String>> {
         let mut staged: Vec<(&DownloadBatchItem, crorust_common::TempPathGuard)> = Vec::new();
+        let mut verified_sha256: std::collections::HashMap<PathBuf, String> =
+            std::collections::HashMap::new();
 
         for item in items {
             let force_refresh = self.refresh_dependencies && item.url.contains("-SNAPSHOT");
-            let already_valid = !force_refresh
-                && item.dest.is_file()
-                && item
-                    .expected_checksum
-                    .as_ref()
-                    .is_none_or(|exp| verify_file_digest(&item.dest, exp).is_ok());
-            if already_valid {
-                continue;
+            if !force_refresh && item.dest.is_file() {
+                if let Ok(digest) = super::checksum::hash_and_verify_file_single_pass(
+                    &item.dest,
+                    item.expected_checksum.as_ref(),
+                ) {
+                    verified_sha256.insert(item.dest.clone(), digest);
+                    continue;
+                }
             }
             let parent = item
                 .dest
@@ -163,7 +173,7 @@ impl<D: Download> RepositoryClient<D> {
         }
 
         if staged.is_empty() {
-            return Ok(());
+            return Ok(verified_sha256);
         }
 
         let batch_requests: Vec<DownloadBatchItem> = staged
@@ -179,17 +189,19 @@ impl<D: Download> RepositoryClient<D> {
         // Write exclusively to unique .mvn-part files with zero locks held across network I/O.
         self.fetcher.download_batch(&batch_requests)?;
 
-        // Verify checksums on staged files and atomically commit each item under its own lock.
+        // Verify checksums and compute SHA-256 on staged files in one pass, then commit atomically.
         for (item, mut guard) in staged {
             let part_path = guard.path().to_path_buf();
-            if let Some(ref exp) = item.expected_checksum {
-                verify_file_digest(&part_path, exp).with_context(|| {
-                    format!(
-                        "Checksum verification failed for downloaded Maven artifact `{}`",
-                        item.dest.display()
-                    )
-                })?;
-            }
+            let sha256_hex = super::checksum::hash_and_verify_file_single_pass(
+                &part_path,
+                item.expected_checksum.as_ref(),
+            )
+            .with_context(|| {
+                format!(
+                    "Checksum verification failed for downloaded Maven artifact `{}`",
+                    item.dest.display()
+                )
+            })?;
             let parent = item
                 .dest
                 .parent()
@@ -199,15 +211,19 @@ impl<D: Download> RepositoryClient<D> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .context("Maven cache destination has a non-UTF-8 file name")?;
-            crorust_common::with_file_lock(parent, lock_name, || {
-                let force_refresh = self.refresh_dependencies && item.url.contains("-SNAPSHOT");
-                let already_valid = !force_refresh
-                    && item.dest.is_file()
-                    && item
-                        .expected_checksum
-                        .as_ref()
-                        .is_none_or(|exp| verify_file_digest(&item.dest, exp).is_ok());
-                if !already_valid {
+            let final_digest =
+                crorust_common::with_file_lock(parent, lock_name, || -> Result<Option<String>> {
+                    let force_refresh = self.refresh_dependencies && item.url.contains("-SNAPSHOT");
+                    if !force_refresh && item.dest.is_file() {
+                        if let Ok(existing_digest) =
+                            super::checksum::hash_and_verify_file_single_pass(
+                                &item.dest,
+                                item.expected_checksum.as_ref(),
+                            )
+                        {
+                            return Ok(Some(existing_digest));
+                        }
+                    }
                     crorust_common::atomic_replace_file(&part_path, &item.dest).with_context(
                         || {
                             format!(
@@ -217,13 +233,17 @@ impl<D: Download> RepositoryClient<D> {
                             )
                         },
                     )?;
-                }
-                Ok(())
-            })?;
-            guard.disarm();
+                    Ok(None)
+                })?;
+            if let Some(existing_digest) = final_digest {
+                verified_sha256.insert(item.dest.clone(), existing_digest);
+            } else {
+                guard.disarm();
+                verified_sha256.insert(item.dest.clone(), sha256_hex);
+            }
         }
 
-        Ok(())
+        Ok(verified_sha256)
     }
 
     /// Downloads `url` into a unique sibling temp file under both an in-process per-key `Mutex`
@@ -314,9 +334,7 @@ impl<D: Download> RepositoryClient<D> {
         if let Ok(guard) = self.persistent_cache.read() {
             if let Some(entry) = guard.metadata_cache.get(&cache_key) {
                 if !is_stale_timestamp(entry.fetched_timestamp_utc) {
-                    if let Ok(doc) =
-                        quick_xml::de::from_str::<MavenMetadataDocument>(&entry.xml_payload)
-                    {
+                    if let Ok(doc) = MavenMetadataDocument::from_xml(&entry.xml_payload) {
                         return Ok(doc);
                     }
                 }
@@ -378,10 +396,11 @@ impl<D: Download> RepositoryClient<D> {
             }
         }
 
-        let xml_raw = std::fs::read_to_string(&cached_path).with_context(|| {
-            format!("Failed reading cached metadata: {}", cached_path.display())
-        })?;
-        let doc: MavenMetadataDocument = quick_xml::de::from_str(&xml_raw)
+        let xml_raw = super::read_to_string_bounded(&cached_path, super::MAX_METADATA_XML_BYTES)
+            .with_context(|| {
+                format!("Failed reading cached metadata: {}", cached_path.display())
+            })?;
+        let doc: MavenMetadataDocument = MavenMetadataDocument::from_xml(&xml_raw)
             .with_context(|| format!("Failed parsing metadata XML for {package}"))?;
 
         if let Ok(mut guard) = self.persistent_cache.write() {
@@ -534,9 +553,7 @@ impl<D: Download> RepositoryClient<D> {
         if let Ok(guard) = self.persistent_cache.read() {
             if let Some(entry) = guard.metadata_cache.get(&cache_key) {
                 if !is_stale(entry.fetched_timestamp_utc) {
-                    if let Ok(doc) =
-                        quick_xml::de::from_str::<MavenMetadataDocument>(&entry.xml_payload)
-                    {
+                    if let Ok(doc) = MavenMetadataDocument::from_xml(&entry.xml_payload) {
                         return Some(doc);
                     }
                 }
@@ -562,8 +579,9 @@ impl<D: Download> RepositoryClient<D> {
             return None;
         }
 
-        let xml_raw = std::fs::read_to_string(&cached_path).ok()?;
-        let doc: MavenMetadataDocument = quick_xml::de::from_str(&xml_raw).ok()?;
+        let xml_raw =
+            super::read_to_string_bounded(&cached_path, super::MAX_METADATA_XML_BYTES).ok()?;
+        let doc: MavenMetadataDocument = MavenMetadataDocument::from_xml(&xml_raw).ok()?;
         if let Ok(mut guard) = self.persistent_cache.write() {
             guard.metadata_cache.insert(
                 cache_key,

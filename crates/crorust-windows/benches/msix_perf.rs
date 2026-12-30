@@ -38,20 +38,14 @@ fn bench_msix_small_rolling(c: &mut Criterion) {
 
     c.bench_function("msix_assemble_small_rolling_axpc", |b| {
         b.iter(|| {
-            let spec = WindowsPackageSpec {
-                manifest: &manifest,
-                payload_files: &payload,
-                resource_index: None,
-                signing_identity: &signer,
-                output_path: &out_path,
-            };
+            let spec = WindowsPackageSpec::new(&manifest, &payload, &signer, &out_path);
             let desc = assemble_windows_package_with_options(
                 &spec,
                 &WindowsPackageOptions::default(),
                 None,
             )
             .expect("assemble small msix");
-            criterion::black_box(desc);
+            std::hint::black_box(desc);
         });
     });
 }
@@ -83,20 +77,12 @@ fn bench_msix_streamed_spill_fallback(c: &mut Criterion) {
         &streaming,
         |b, streaming_files| {
             b.iter(|| {
-                let spec = WindowsPackageSpec {
-                    manifest: &manifest,
-                    payload_files: &[],
-                    resource_index: None,
-                    signing_identity: &signer,
-                    output_path: &out_path,
-                };
-                let opts = WindowsPackageOptions {
-                    streaming_files,
-                    ..Default::default()
-                };
+                let spec = WindowsPackageSpec::new(&manifest, &[], &signer, &out_path);
+                let mut opts = WindowsPackageOptions::default();
+                opts.streaming_files = streaming_files;
                 let desc =
                     assemble_windows_package_with_options(&spec, &opts, None).expect("assemble");
-                criterion::black_box(desc);
+                std::hint::black_box(desc);
             });
         },
     );

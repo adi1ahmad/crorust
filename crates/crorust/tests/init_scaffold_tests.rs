@@ -239,6 +239,7 @@ fn test_all_templates_scaffold_cleanly() {
 
     let variants = [
         TemplateVariant::Minimal,
+        TemplateVariant::Showcase,
         TemplateVariant::Bevy,
         TemplateVariant::Slint,
         TemplateVariant::Gpui,
@@ -274,6 +275,19 @@ fn test_all_templates_scaffold_cleanly() {
             tokens.app_type.as_str(),
             tokens.package_id.as_str(),
         ];
+
+        if variant == TemplateVariant::Showcase {
+            let cargo_raw = fs::read_to_string(dest.join("Cargo.toml")).unwrap();
+            assert!(
+                cargo_raw.contains("name = \"smoke-test-app\""),
+                "Showcase Cargo.toml must be rewritten to smoke-test-app"
+            );
+            assert!(
+                manifest_raw.contains("package = \"com.example.smoke_test_app\""),
+                "Showcase manifest.toml must be rewritten to com.example.smoke_test_app"
+            );
+            continue;
+        }
 
         let mut files = Vec::new();
         collect_text_files(&dest, &mut files);
@@ -464,7 +478,7 @@ fn test_scaffold_showcase_preserves_github_template_urls() {
             continue;
         };
         assert!(
-            !content.contains("/templates/com.example.myapp"),
+            !content.contains("templates/com.example.myapp"),
             "GitHub template URL in {} must not be corrupted by package_id replacement",
             entry.path().display()
         );

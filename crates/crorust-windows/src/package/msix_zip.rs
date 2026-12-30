@@ -1,5 +1,4 @@
 use anyhow::{ensure, Context, Result};
-use byteorder::{LittleEndian, WriteBytesExt};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
@@ -111,29 +110,55 @@ impl MsixZipWriter {
     /// bytes are written, returning the current archive position.
     fn preflight_zip32_entry(
         &mut self,
-        name: &str,
+        normalized_name: &str,
         known_payload_bytes: Option<u64>,
+        compress: bool,
     ) -> Result<u64> {
         ensure!(
             self.records.len() < self.max_zip32_entries,
-            "MSIX ZIP32 entry-count limit ({}) exceeded before adding `{name}`. \
+            "MSIX ZIP32 entry-count limit ({}) exceeded before adding `{normalized_name}`. \
              Individual MSIX entries use 32-bit LFH/CDH headers without per-entry ZIP64 extra \
              fields so AppxBlockMap LfhSize stays deterministic; split large asset trees into \
              external MSIX optional packages or resource bundles.",
             self.max_zip32_entries
         );
         let pos = self.file.stream_position()?;
-        let lfh_bytes = 30u64.saturating_add(name.len() as u64);
-        let projected = pos
-            .saturating_add(lfh_bytes)
-            .saturating_add(known_payload_bytes.unwrap_or(0));
+        let lfh_bytes = 30u64
+            .checked_add(normalized_name.len() as u64)
+            .context("MSIX ZIP32 LFH length overflow")?;
+        let header_end = pos
+            .checked_add(lfh_bytes)
+            .context("MSIX ZIP32 archive offset overflow")?;
         ensure!(
-            pos <= self.max_zip32_bytes && projected <= self.max_zip32_bytes,
-            "MSIX ZIP32 4 GiB limit ({} bytes) exceeded before adding `{name}` (projected {} bytes). \
+            pos <= self.max_zip32_bytes && header_end <= self.max_zip32_bytes,
+            "MSIX ZIP32 4 GiB limit ({} bytes) exceeded before adding `{normalized_name}` (header end {} bytes). \
              Split large media/assets into external MSIX asset bundles or optional packages.",
             self.max_zip32_bytes,
-            projected
+            header_end
         );
+        if let Some(len) = known_payload_bytes {
+            if compress {
+                // Uncompressed input itself must fit in ZIP32's 32-bit uncompressed_size field;
+                // streaming writes enforce the actual compressed archive size <= max_zip32_bytes.
+                ensure!(
+                    len <= self.max_zip32_bytes,
+                    "MSIX ZIP32 4 GiB limit ({} bytes) exceeded before adding `{normalized_name}` ({len} uncompressed bytes). \
+                     Split large media/assets into external MSIX asset bundles or optional packages.",
+                    self.max_zip32_bytes
+                );
+            } else {
+                let projected = header_end
+                    .checked_add(len)
+                    .context("MSIX ZIP32 projected archive offset overflow")?;
+                ensure!(
+                    projected <= self.max_zip32_bytes,
+                    "MSIX ZIP32 4 GiB limit ({} bytes) exceeded before adding `{normalized_name}` (projected {} bytes). \
+                     Split large media/assets into external MSIX asset bundles or optional packages.",
+                    self.max_zip32_bytes,
+                    projected
+                );
+            }
+        }
         Ok(pos)
     }
 
@@ -170,10 +195,11 @@ impl MsixZipWriter {
         uncompressed_size: u32,
         payload: &[u8],
     ) -> Result<u32> {
-        self.preflight_zip32_entry(name, Some(payload.len() as u64))?;
         let (normalized_name, entry_key) = self.check_unique_entry_key(name)?;
-        let local_header_offset = u32::try_from(self.file.stream_position()?)
-            .context("MSIX entry offset exceeds ZIP32 limits")?;
+        let pos =
+            self.preflight_zip32_entry(&normalized_name, Some(payload.len() as u64), false)?;
+        let local_header_offset =
+            u32::try_from(pos).context("MSIX entry offset exceeds ZIP32 limits")?;
         let name_bytes = normalized_name.as_bytes();
         let name_len =
             u16::try_from(name_bytes.len()).context("MSIX entry filename exceeds ZIP32 limits")?;
@@ -275,9 +301,9 @@ impl MsixZipWriter {
         use base64::prelude::*;
         use std::io::SeekFrom;
 
-        self.preflight_zip32_entry(name, known_len)?;
         let (normalized_name, entry_key) = self.check_unique_entry_key(name)?;
-        let local_header_offset_u64 = self.file.stream_position()?;
+        let local_header_offset_u64 =
+            self.preflight_zip32_entry(&normalized_name, known_len, compress)?;
         let local_header_offset = u32::try_from(local_header_offset_u64)
             .context("MSIX entry offset exceeds ZIP32 limits")?;
         let name_bytes = normalized_name.as_bytes();
@@ -293,6 +319,7 @@ impl MsixZipWriter {
         let max_zip32_bytes = self.max_zip32_bytes;
         let mut small_buf: Vec<u8> = Vec::new();
         let mut spilled_to_disk = false;
+        let mut current_pos: u64 = 0;
 
         let mut emit_chunk = |slice: &[u8], total_uncompressed_so_far: u64| -> Result<()> {
             if !spilled_to_disk {
@@ -313,34 +340,33 @@ impl MsixZipWriter {
                 // Entry exceeded 4 MiB: flush placeholder LFH + buffered bytes to disk,
                 // free the buffer, and stream remaining chunks directly.
                 spilled_to_disk = true;
+                self.axpc_dirty = true;
                 let placeholder_lfh = serialize_local_file_header(method, 0, 0, 0, name_len)?;
                 self.file.write_all(&placeholder_lfh)?;
                 self.file.write_all(name_bytes)?;
                 self.file.write_all(&small_buf)?;
+                current_pos = local_header_offset_u64 + lfh_total_len + small_buf.len() as u64;
                 small_buf.clear();
                 small_buf.shrink_to_fit();
             }
 
-            let pos = self.file.stream_position()?;
+            let next_pos = current_pos
+                .checked_add(slice.len() as u64)
+                .context("MSIX ZIP32 archive offset overflow")?;
             Self::ensure_zip32_bounds_for_limit(
                 max_zip32_bytes,
                 name,
-                pos,
+                next_pos,
                 total_uncompressed_so_far,
             )?;
             self.file.write_all(slice)?;
-            let pos = self.file.stream_position()?;
-            Self::ensure_zip32_bounds_for_limit(
-                max_zip32_bytes,
-                name,
-                pos,
-                total_uncompressed_so_far,
-            )
+            current_pos = next_pos;
+            Ok(())
         };
 
         let (crc32, total_uncompressed, blocks) = if compress {
             let (crc32, total_uncompressed, blocks) =
-                super::block_map::stream_deflate_blocks_sync_flush(
+                super::block_map::stream_deflate_blocks_full_flush(
                     reader,
                     algorithm,
                     record_blocks,
@@ -404,7 +430,7 @@ impl MsixZipWriter {
         } else {
             self.axpc_dirty = true;
             let data_start = local_header_offset_u64 + lfh_total_len;
-            let data_end = self.file.stream_position()?;
+            let data_end = current_pos;
             self.ensure_zip32_bounds(name, data_end, total_uncompressed)?;
             let compressed_size = u32::try_from(data_end - data_start)
                 .context("MSIX entry compressed payload exceeds ZIP32 limits")?;
@@ -414,9 +440,9 @@ impl MsixZipWriter {
             // Patch CRC32, compressed_size, and uncompressed_size in the Local File Header (offset +14)
             self.file
                 .seek(SeekFrom::Start(local_header_offset_u64 + 14))?;
-            self.file.write_u32::<LittleEndian>(crc32)?;
-            self.file.write_u32::<LittleEndian>(compressed_size)?;
-            self.file.write_u32::<LittleEndian>(uncompressed_size)?;
+            self.file.write_all(&crc32.to_le_bytes())?;
+            self.file.write_all(&compressed_size.to_le_bytes())?;
+            self.file.write_all(&uncompressed_size.to_le_bytes())?;
             self.file.seek(SeekFrom::Start(data_end))?;
             (compressed_size, uncompressed_size)
         };
@@ -444,24 +470,24 @@ impl MsixZipWriter {
             let name_bytes = rec.name.as_bytes();
             let name_len = u16::try_from(name_bytes.len())
                 .context("MSIX entry filename exceeds ZIP32 limits")?;
-            buf.write_u32::<LittleEndian>(CDH_SIGNATURE)?;
-            buf.write_u16::<LittleEndian>(ZIP_VERSION_MADE_BY_ZIP64)?;
-            buf.write_u16::<LittleEndian>(ZIP_VERSION_NEEDED_STANDARD)?;
-            buf.write_u16::<LittleEndian>(0x0800)?;
-            buf.write_u16::<LittleEndian>(rec.method)?;
-            buf.write_u16::<LittleEndian>(0)?;
-            buf.write_u16::<LittleEndian>(0x0021)?;
-            buf.write_u32::<LittleEndian>(rec.crc32)?;
-            buf.write_u32::<LittleEndian>(rec.compressed_size)?;
-            buf.write_u32::<LittleEndian>(rec.uncompressed_size)?;
-            buf.write_u16::<LittleEndian>(name_len)?;
-            buf.write_u16::<LittleEndian>(0)?;
-            buf.write_u16::<LittleEndian>(0)?;
-            buf.write_u16::<LittleEndian>(0)?;
-            buf.write_u16::<LittleEndian>(0)?;
-            buf.write_u32::<LittleEndian>(0)?;
-            buf.write_u32::<LittleEndian>(rec.local_header_offset)?;
-            buf.write_all(name_bytes)?;
+            buf.extend_from_slice(&CDH_SIGNATURE.to_le_bytes());
+            buf.extend_from_slice(&ZIP_VERSION_MADE_BY_ZIP64.to_le_bytes());
+            buf.extend_from_slice(&ZIP_VERSION_NEEDED_STANDARD.to_le_bytes());
+            buf.extend_from_slice(&0x0800u16.to_le_bytes());
+            buf.extend_from_slice(&rec.method.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0x0021u16.to_le_bytes());
+            buf.extend_from_slice(&rec.crc32.to_le_bytes());
+            buf.extend_from_slice(&rec.compressed_size.to_le_bytes());
+            buf.extend_from_slice(&rec.uncompressed_size.to_le_bytes());
+            buf.extend_from_slice(&name_len.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&rec.local_header_offset.to_le_bytes());
+            buf.extend_from_slice(name_bytes);
         }
         Ok(buf)
     }
@@ -633,22 +659,21 @@ fn serialize_local_file_header(
     name_len: u16,
 ) -> Result<[u8; 30]> {
     let mut lfh = [0u8; 30];
-    let mut cursor = std::io::Cursor::new(&mut lfh[..]);
-    cursor.write_u32::<LittleEndian>(LFH_SIGNATURE)?;
-    cursor.write_u16::<LittleEndian>(20)?; // version needed: 2.0
-    cursor.write_u16::<LittleEndian>(0x0800)?; // UTF-8 filename flag
-    cursor.write_u16::<LittleEndian>(method)?;
-    cursor.write_u16::<LittleEndian>(0)?;
-    cursor.write_u16::<LittleEndian>(0x0021)?; // 1980-01-01
-    cursor.write_u32::<LittleEndian>(crc32)?;
-    cursor.write_u32::<LittleEndian>(compressed_size)?;
-    cursor.write_u32::<LittleEndian>(uncompressed_size)?;
-    cursor.write_u16::<LittleEndian>(name_len)?;
-    cursor.write_u16::<LittleEndian>(0)?;
+    lfh[0..4].copy_from_slice(&LFH_SIGNATURE.to_le_bytes());
+    lfh[4..6].copy_from_slice(&20u16.to_le_bytes()); // version needed: 2.0
+    lfh[6..8].copy_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+    lfh[8..10].copy_from_slice(&method.to_le_bytes());
+    lfh[10..12].copy_from_slice(&0u16.to_le_bytes());
+    lfh[12..14].copy_from_slice(&0x0021u16.to_le_bytes()); // 1980-01-01
+    lfh[14..18].copy_from_slice(&crc32.to_le_bytes());
+    lfh[18..22].copy_from_slice(&compressed_size.to_le_bytes());
+    lfh[22..26].copy_from_slice(&uncompressed_size.to_le_bytes());
+    lfh[26..28].copy_from_slice(&name_len.to_le_bytes());
+    lfh[28..30].copy_from_slice(&0u16.to_le_bytes());
     Ok(lfh)
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn encode_hex_lower(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -671,35 +696,34 @@ fn serialize_zip64_eocd_tail(
         .checked_add(cd_size)
         .context("MSIX ZIP64 EOCD offset overflow")?;
     let mut buf = [0u8; ZIP64_EOCD_TAIL_LEN];
-    let mut cursor = std::io::Cursor::new(&mut buf[..]);
 
     // 1. ZIP64 End of Central Directory Record (56 bytes)
-    cursor.write_u32::<LittleEndian>(ZIP64_EOCD_SIGNATURE)?;
-    cursor.write_u64::<LittleEndian>(ZIP64_EOCD_RECORD_SIZE)?;
-    cursor.write_u16::<LittleEndian>(ZIP_VERSION_MADE_BY_ZIP64)?;
-    cursor.write_u16::<LittleEndian>(ZIP_VERSION_MADE_BY_ZIP64)?;
-    cursor.write_u32::<LittleEndian>(0)?;
-    cursor.write_u32::<LittleEndian>(0)?;
-    cursor.write_u64::<LittleEndian>(entry_count)?;
-    cursor.write_u64::<LittleEndian>(entry_count)?;
-    cursor.write_u64::<LittleEndian>(cd_size)?;
-    cursor.write_u64::<LittleEndian>(cd_start)?;
+    buf[0..4].copy_from_slice(&ZIP64_EOCD_SIGNATURE.to_le_bytes());
+    buf[4..12].copy_from_slice(&ZIP64_EOCD_RECORD_SIZE.to_le_bytes());
+    buf[12..14].copy_from_slice(&ZIP_VERSION_MADE_BY_ZIP64.to_le_bytes());
+    buf[14..16].copy_from_slice(&ZIP_VERSION_MADE_BY_ZIP64.to_le_bytes());
+    buf[16..20].copy_from_slice(&0u32.to_le_bytes());
+    buf[20..24].copy_from_slice(&0u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&entry_count.to_le_bytes());
+    buf[32..40].copy_from_slice(&entry_count.to_le_bytes());
+    buf[40..48].copy_from_slice(&cd_size.to_le_bytes());
+    buf[48..56].copy_from_slice(&cd_start.to_le_bytes());
 
     // 2. ZIP64 End of Central Directory Locator (20 bytes)
-    cursor.write_u32::<LittleEndian>(ZIP64_EOCD_LOCATOR_SIGNATURE)?;
-    cursor.write_u32::<LittleEndian>(0)?;
-    cursor.write_u64::<LittleEndian>(z64_eocd_offset)?;
-    cursor.write_u32::<LittleEndian>(1)?;
+    buf[56..60].copy_from_slice(&ZIP64_EOCD_LOCATOR_SIGNATURE.to_le_bytes());
+    buf[60..64].copy_from_slice(&0u32.to_le_bytes());
+    buf[64..72].copy_from_slice(&z64_eocd_offset.to_le_bytes());
+    buf[72..76].copy_from_slice(&1u32.to_le_bytes());
 
     // 3. End of Central Directory Record (22 bytes, ZIP64 sentinels)
-    cursor.write_u32::<LittleEndian>(EOCD_SIGNATURE)?;
-    cursor.write_u16::<LittleEndian>(0)?;
-    cursor.write_u16::<LittleEndian>(0)?;
-    cursor.write_u16::<LittleEndian>(u16::MAX)?;
-    cursor.write_u16::<LittleEndian>(u16::MAX)?;
-    cursor.write_u32::<LittleEndian>(u32::MAX)?;
-    cursor.write_u32::<LittleEndian>(u32::MAX)?;
-    cursor.write_u16::<LittleEndian>(0)?;
+    buf[76..80].copy_from_slice(&EOCD_SIGNATURE.to_le_bytes());
+    buf[80..82].copy_from_slice(&0u16.to_le_bytes());
+    buf[82..84].copy_from_slice(&0u16.to_le_bytes());
+    buf[84..86].copy_from_slice(&u16::MAX.to_le_bytes());
+    buf[86..88].copy_from_slice(&u16::MAX.to_le_bytes());
+    buf[88..92].copy_from_slice(&u32::MAX.to_le_bytes());
+    buf[92..96].copy_from_slice(&u32::MAX.to_le_bytes());
+    buf[96..98].copy_from_slice(&0u16.to_le_bytes());
     Ok(buf)
 }
 

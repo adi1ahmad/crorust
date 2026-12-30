@@ -38,7 +38,7 @@ class VerifyAgentSkillsTests(unittest.TestCase):
                     "compatibility: Linux, macOS, Windows\n"
                     "metadata:\n"
                     "  author: crorust\n"
-                    '  version: "0.0.4"\n'
+                    '  version: "0.0.5"\n'
                     "---\n\n"
                     "# croRust\n\n"
                     "See [CLI](references/cli.md#flags).\n"

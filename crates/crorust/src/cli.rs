@@ -42,7 +42,7 @@ pub enum CliSubcommand {
         #[clap(long)]
         dry_run: bool,
 
-        /// Emit machine-readable JSON output (used with --dry-run)
+        /// Emit machine-readable JSON output (BuildPlan with --dry-run, PackagingReport on live build)
         #[clap(long)]
         json: bool,
     },
@@ -235,7 +235,7 @@ pub enum TemplateCommands {
     /// Run a reference template in development mode on connected device or host
     #[clap(name = "run")]
     Run {
-        /// Template variant to run (minimal or showcase)
+        /// Template variant to run (minimal, showcase, bevy, slint, gpui, iced, dioxus)
         #[clap(long, value_enum, default_value_t = commands::template::TemplateVariant::Minimal)]
         template: commands::template::TemplateVariant,
 
@@ -249,7 +249,7 @@ pub enum TemplateCommands {
     /// Compile, package, and launch a reference template in release mode
     #[clap(name = "deploy")]
     Deploy {
-        /// Template variant to deploy (minimal or showcase)
+        /// Template variant to deploy (minimal, showcase, bevy, slint, gpui, iced, dioxus)
         #[clap(long, value_enum, default_value_t = commands::template::TemplateVariant::Minimal)]
         template: commands::template::TemplateVariant,
 
@@ -263,7 +263,7 @@ pub enum TemplateCommands {
     /// Compile and package reference template artifacts
     #[clap(name = "build")]
     Build {
-        /// Template variant to build (minimal or showcase)
+        /// Template variant to build (minimal, showcase, bevy, slint, gpui, iced, dioxus)
         #[clap(long, value_enum, default_value_t = commands::template::TemplateVariant::Minimal)]
         template: commands::template::TemplateVariant,
 
@@ -274,7 +274,7 @@ pub enum TemplateCommands {
     /// Fast typecheck a reference template across host, Android, and Web targets
     #[clap(name = "check")]
     Check {
-        /// Template variant to typecheck (minimal or showcase)
+        /// Template variant to typecheck (minimal, showcase, bevy, slint, gpui, iced, dioxus)
         #[clap(long, value_enum, default_value_t = commands::template::TemplateVariant::Minimal)]
         template: commands::template::TemplateVariant,
 

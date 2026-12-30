@@ -29,22 +29,7 @@ pub fn resolve_ndk_sysroot(path: &Path) -> PathBuf {
     dunce::simplified(path).to_path_buf()
 }
 
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct AndroidSdkRoot(pub PathBuf);
-
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct AndroidNdkRoot(pub PathBuf);
-
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct AppleSdkSysroot(pub PathBuf);
-
-#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
-#[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct WindowsSdkDirectory(pub PathBuf);
-
+/// Mutable execution context holding resolved project metadata, target plan, and workspace paths.
 pub struct SessionExecutionContext {
     pub(crate) project: ResolvedProject,
     pub(crate) plan: BuildPlan,
@@ -59,10 +44,12 @@ pub struct SessionExecutionContext {
 }
 
 impl SessionExecutionContext {
+    /// Builds a session execution context from CLI arguments using [`BuildMode::Build`].
     pub fn new(args: ProjectBuildArguments) -> Result<Self> {
         Self::new_with_mode(args, BuildMode::Build)
     }
 
+    /// Builds a session execution context for deploy or run mode.
     pub fn new_with_context(args: ProjectBuildArguments, is_deploy: bool) -> Result<Self> {
         let mode = if is_deploy {
             BuildMode::Deploy
@@ -72,6 +59,7 @@ impl SessionExecutionContext {
         Self::new_with_mode(args, mode)
     }
 
+    /// Builds a session execution context from CLI arguments and an explicit [`BuildMode`].
     pub fn new_with_mode(args: ProjectBuildArguments, mode: BuildMode) -> Result<Self> {
         let verbose = args.verbose;
         let skip_artifact_verification = args.cargo.skip_artifact_verification;
@@ -110,6 +98,7 @@ impl SessionExecutionContext {
         self
     }
 
+    /// Computes the effective cache directory path from CLI flags, environment, and manifest config.
     pub fn resolve_cache_dir_from_options(
         project_root: Option<&Path>,
         config: Option<&crate::config::ManifestConfig>,
@@ -176,6 +165,7 @@ impl SessionExecutionContext {
         Self::global_cache_dir()
     }
 
+    /// Computes the effective cache directory path for `project_root` from `config` and `args`.
     pub fn resolve_cache_dir(
         project_root: &Path,
         config: &crate::config::ManifestConfig,
@@ -190,93 +180,110 @@ impl SessionExecutionContext {
         )
     }
 
+    /// Returns the default machine-wide `crorust` cache directory (`~/.cache/crorust`).
     pub fn global_cache_dir() -> PathBuf {
         dirs::cache_dir()
             .unwrap_or_else(|| PathBuf::from(".cache"))
             .join("crorust")
     }
 
+    /// Returns the resolved application display name.
     pub fn app_name(&self) -> &str {
         &self.project.app_name
     }
 
+    /// Returns the Cargo package identifier.
     pub fn package_name(&self) -> &str {
         self.project.cargo.package_identifier()
     }
 
+    /// Returns the explicitly selected binary target name, if any.
     pub fn bin_name(&self) -> Option<&str> {
         self.project.cargo.selected_bin()
     }
 
+    /// Returns the resolved build target configuration for this session.
     pub fn build_target(&self) -> &SessionBuildTarget {
         &self.build_target
     }
 
+    /// Returns a cloned immutable [`BuildPlan`] snapshot for this session.
     pub fn build_plan(&self) -> BuildPlan {
         self.plan.clone()
     }
 
+    /// Extracts live signing secrets and provisioning material for this session.
     pub fn signing_material(&self) -> SigningMaterial {
         SigningMaterial::from_build_target(&self.build_target)
     }
 
+    /// Returns `true` if the Cargo package exposes a binary target.
     pub fn has_bin(&self) -> bool {
         self.project.has_bin
     }
 
+    /// Returns `true` if the Cargo package exposes a library target.
     pub fn has_lib(&self) -> bool {
         self.project.has_lib
     }
 
+    /// Returns `true` if the Cargo package exposes a `cdylib` target.
     pub fn has_cdylib(&self) -> bool {
         self.project.has_cdylib
     }
 
+    /// Returns `true` when verbose logging is enabled.
     pub fn is_verbose(&self) -> bool {
         self.verbose
     }
 
+    /// Returns `true` when offline mode is enforced by CLI flag or manifest config.
     pub fn is_offline(&self) -> bool {
         self.offline || self.project.config.toolchain.is_offline_enforced()
     }
 
+    /// Returns `true` when SDK archive checksum verification is disabled.
     pub fn skip_artifact_verification(&self) -> bool {
         self.skip_artifact_verification
     }
 
+    /// Returns the package root directory containing `Cargo.toml`.
     pub fn project_root_dir(&self) -> &Path {
         self.project.cargo.package_root_path()
     }
 
+    /// Returns the `target/crorust` build output root directory.
     pub fn build_directory(&self) -> &Path {
         &self.build_dir
     }
 
+    /// Returns the cached generated icons directory.
     pub fn icon_cache_dir(&self) -> PathBuf {
         self.build_directory().join("cache").join("icons")
     }
 
+    /// Returns the resolved toolchain cache directory.
     pub fn cache_directory(&self) -> &Path {
         &self.cache_dir
     }
 
+    /// Returns the cached task state directory inside the toolchain cache.
     pub fn task_cache_dir(&self) -> PathBuf {
         self.cache_directory().join("tasks")
     }
 
-    pub fn task_reporter(&self) -> crate::task::CliTaskReporter {
-        crate::task::CliTaskReporter::new(self.is_verbose())
-    }
-
+    /// Returns the detected host Rust target triple.
     pub fn host_triple(&self) -> &'static str {
         self.project.cargo.host_triple()
     }
 
+    /// Returns the optimization profile output directory (`debug` or `release`).
     pub fn optimization_directory(&self) -> PathBuf {
         self.build_directory()
             .join(self.build_target().optimization_profile().to_string())
     }
 
+    /// Returns the target platform output directory under the active profile.
     pub fn target_platform_dir(&self) -> PathBuf {
         self.optimization_directory()
             .join(self.build_target().target_platform().to_string())
@@ -299,10 +306,12 @@ impl SessionExecutionContext {
         ]
     }
 
+    /// Returns the architecture-specific output directory under the target platform directory.
     pub fn target_arch_dir(&self, arch: TargetArch) -> PathBuf {
         self.target_platform_dir().join(arch.to_string())
     }
 
+    /// Returns the primary planned deliverable output path.
     pub fn output_path(&self) -> PathBuf {
         crate::packaging::deliverable::plan_deliverables(&self.project, self.build_target())
             .into_iter()
@@ -317,6 +326,7 @@ impl SessionExecutionContext {
             })
     }
 
+    /// Returns the runnable executable path inside the packaged output (or `AppRun` / Mach-O binary).
     pub fn executable_path(&self) -> PathBuf {
         let package_output = self.output_path();
         match (
@@ -350,18 +360,22 @@ impl SessionExecutionContext {
         }
     }
 
+    /// Returns the resolved application icon path, if configured or discovered.
     pub fn app_icon_path(&self) -> Option<&Path> {
         self.project.icon.as_deref()
     }
 
+    /// Returns the active `CargoWorkspaceSession`.
     pub fn cargo_session(&self) -> &CargoWorkspaceSession {
         &self.project.cargo
     }
 
+    /// Returns the harmonized [`ManifestConfig`] for this session.
     pub fn manifest_config(&self) -> &ManifestConfig {
         &self.project.config
     }
 
+    /// Returns the effective Android `compileSdk` API level.
     pub fn android_compile_sdk_version(&self) -> u32 {
         self.manifest_config()
             .android_platform_config()
@@ -369,6 +383,7 @@ impl SessionExecutionContext {
             .compile_sdk
     }
 
+    /// Returns the effective Android `targetSdk` API level.
     pub fn android_target_sdk_version(&self) -> u32 {
         self.manifest_config()
             .android_platform_config()
@@ -376,6 +391,7 @@ impl SessionExecutionContext {
             .target_sdk
     }
 
+    /// Returns the effective Android `minSdk` API level.
     pub fn android_min_sdk_version(&self) -> u32 {
         self.manifest_config()
             .android_platform_config()

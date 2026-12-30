@@ -1,5 +1,7 @@
 use crate::manual::widgets::ManualPlaygroundState;
-use egui::{Color32, RichText, Stroke, Ui};
+use crate::site::views::content_pages::SitePalette;
+use crate::ui::icons::UiIcon;
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2};
 
 pub fn render_chapter(
     ui: &mut Ui,
@@ -7,23 +9,15 @@ pub fn render_chapter(
     _target_to_launch: &mut Option<&'static str>,
 ) {
     // 1. Chapter Header Banner
-    ui.heading(
-        RichText::new("Chapter 3: The Immediate-Mode GUI (IMGUI) Architecture")
-            .size(24.0)
-            .strong(),
+    super::render_chapter_header(
+        ui,
+        3,
+        15,
+        UiIcon::Lightning,
+        "The Immediate-Mode GUI (IMGUI) Architecture",
+        "Deconstruct the stateless execution pulse, the mathematical projection UI = f(State), \
+         cross-framework paradigms, deterministic 64-bit Id hashing, and generational memory garbage collection.",
     );
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new(
-            "Deconstruct the stateless execution pulse, the mathematical projection UI = f(State), \
-             cross-framework paradigms, deterministic 64-bit Id hashing, and generational memory garbage collection.",
-        )
-        .size(13.5)
-        .color(ui.visuals().weak_text_color()),
-    );
-    ui.add_space(12.0);
-    ui.separator();
-    ui.add_space(12.0);
 
     // 2. High-Level Concept Diagram (SVG)
     let viewer = crate::manual::widgets::diagram_viewer::InteractiveDiagramViewer::new(
@@ -56,12 +50,12 @@ pub fn render_chapter(
 }
 
 fn render_subsection_3_1(ui: &mut Ui) {
-    ui.heading(
-        RichText::new("3.1 Retained Mode vs. Immediate Mode: A Clear Mental Model")
-            .size(18.0)
-            .strong(),
+    let p = SitePalette::from_ui(ui);
+    super::render_subsection_header(
+        ui,
+        "3.1",
+        "Retained Mode vs. Immediate Mode: A Clear Mental Model",
     );
-    ui.add_space(8.0);
 
     ui.label(
         "In traditional retained-mode GUI toolkits (Win32, Qt, HTML DOM, AppKit, UIKit), \
@@ -142,11 +136,7 @@ fn render_subsection_3_1(ui: &mut Ui) {
                     ui.label("Heavy Widget boilerplate");
                     ui.end_row();
 
-                    ui.label(
-                        RichText::new("Ruxt (egui)")
-                            .strong()
-                            .color(Color32::from_rgb(31, 111, 235)),
-                    );
+                    ui.label(RichText::new("Ruxt (egui)").strong().color(p.link));
                     ui.label(RichText::new("Pure Immediate").strong());
                     ui.label("Nowhere (Transient stack)");
                     ui.label("Direct parameter binding");
@@ -178,12 +168,11 @@ ui.label(format!("Count: {}", state.count)); // Automatically renders new state 
 }
 
 fn render_subsection_3_2(ui: &mut Ui) {
-    ui.heading(
-        RichText::new("3.2 The Frame Execution Loop & The Three-Phase Pulse")
-            .size(18.0)
-            .strong(),
+    super::render_subsection_header(
+        ui,
+        "3.2",
+        "The Frame Execution Loop & The Three-Phase Pulse",
     );
-    ui.add_space(8.0);
 
     ui.label(
         "Each tick of the engine executes a deterministic 3-phase pulse that transforms physical hardware \
@@ -239,12 +228,12 @@ impl eframe::App for MyRuxtApp {
 }
 
 fn render_subsection_3_3(ui: &mut Ui, state: &mut ManualPlaygroundState) {
-    ui.heading(
-        RichText::new("3.3 State Retention in a Stateless World: egui::Id & egui::Memory")
-            .size(18.0)
-            .strong(),
+    let p = SitePalette::from_ui(ui);
+    super::render_subsection_header(
+        ui,
+        "3.3",
+        "State Retention in a Stateless World: egui::Id & egui::Memory",
     );
-    ui.add_space(8.0);
 
     ui.label(
         "If widgets exist only as transient stack frames for microseconds during app.update(), \
@@ -278,7 +267,11 @@ fn render_subsection_3_3(ui: &mut Ui, state: &mut ManualPlaygroundState) {
     ui.label(
         RichText::new("The ID Collision Trap in Dynamic Loops")
             .strong()
-            .color(Color32::from_rgb(239, 68, 68)),
+            .color(if p.is_dark {
+                Color32::from_rgb(248, 113, 113)
+            } else {
+                Color32::from_rgb(185, 28, 28)
+            }),
     );
     ui.label(
         "When rendering dynamic lists with identical labels (e.g. for item in items { ui.button(\"Delete\"); }), \
@@ -312,28 +305,50 @@ ui.add(egui::Button::new("Delete").id_salt(item.id));"#,
 }
 
 fn render_id_collision_playground(ui: &mut Ui, state: &mut ManualPlaygroundState) {
-    egui::Frame::group(ui.style())
-        .fill(ui.visuals().faint_bg_color)
-        .stroke(Stroke::new(1.0, Color32::from_rgb(31, 111, 235)))
-        .inner_margin(14.0)
-        .corner_radius(8.0)
+    let p = SitePalette::from_ui(ui);
+
+    Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.blue_border))
+        .inner_margin(Margin::same(14))
+        .corner_radius(CornerRadius::same(10))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new("🧪 Interactive Lab: Live ID Collision Playground")
-                    .strong()
-                    .size(16.0)
-                    .color(Color32::from_rgb(31, 111, 235)),
-            );
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.set_max_width(w);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                ui.label(UiIcon::Flask.rich(16.0, p.link));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Interactive Lab: Live ID Collision Playground")
+                            .strong()
+                            .size(15.5)
+                            .color(p.heading),
+                    )
+                    .wrap(),
+                );
+            });
             ui.add_space(6.0);
-            ui.label(
-                "Toggle unique ID scoping below to witness how identical widget labels trigger \
-                 state collisions in egui::Memory, and how push_id and id_salt resolve them:",
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Toggle unique ID scoping below to witness how identical widget labels trigger \
+                         state collisions in egui::Memory, and how push_id and id_salt resolve them:",
+                    )
+                    .size(13.0)
+                    .color(p.text),
+                )
+                .wrap(),
             );
 
             ui.add_space(10.0);
             ui.checkbox(
                 &mut state.collision_scoping_enabled,
-                RichText::new("Enable Unique ID Scoping (ui.push_id)").strong(),
+                RichText::new("Enable Unique ID Scoping (ui.push_id)")
+                    .strong()
+                    .color(p.heading),
             );
 
             ui.add_space(12.0);
@@ -350,64 +365,128 @@ fn render_id_collision_playground(ui: &mut Ui, state: &mut ManualPlaygroundState
                 ui.make_persistent_id("Action Item")
             };
 
-            // High-Contrast Accessible Diagnostic Banner
+            // High-Contrast Accessible Diagnostic Banner (Light & Dark Mode)
             if state.collision_scoping_enabled {
-                egui::Frame::group(ui.style())
-                    .fill(Color32::from_rgb(13, 40, 24))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(34, 197, 94)))
-                    .inner_margin(12.0)
-                    .corner_radius(6.0)
+                Frame::new()
+                    .fill(p.emerald_soft)
+                    .stroke(Stroke::new(1.0, p.emerald_border))
+                    .inner_margin(Margin::same(12))
+                    .corner_radius(CornerRadius::same(8))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("✅ SCOPED IDS ACTIVE: Distinct 64-bit Identifiers")
-                                .strong()
-                                .color(Color32::from_rgb(74, 222, 128)),
-                        );
-                        ui.label(
-                            RichText::new(format!("Item 0: egui::Id(0x{:016X})", id_a.value()))
-                                .monospace()
-                                .color(Color32::WHITE),
-                        );
-                        ui.label(
-                            RichText::new(format!("Item 1: egui::Id(0x{:016X})", id_b.value()))
-                                .monospace()
-                                .color(Color32::WHITE),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Expanding one header has zero effect on the other. State is completely isolated.",
+                        let bw = ui.available_width();
+                        ui.set_width(bw);
+                        ui.set_max_width(bw);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            ui.label(UiIcon::CheckCircle.rich(15.0, p.emerald));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "SCOPED IDS ACTIVE: Distinct 64-bit Identifiers",
+                                    )
+                                    .strong()
+                                    .color(p.emerald),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Item 0: egui::Id(0x{:016X})", id_a.value()))
+                                    .monospace()
+                                    .color(p.heading),
                             )
-                            .color(Color32::from_rgb(220, 252, 231)),
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Item 1: egui::Id(0x{:016X})", id_b.value()))
+                                    .monospace()
+                                    .color(p.heading),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Expanding one header has zero effect on the other. State is completely isolated.",
+                                )
+                                .size(12.5)
+                                .color(p.text),
+                            )
+                            .wrap(),
                         );
                     });
             } else {
-                egui::Frame::group(ui.style())
-                    .fill(Color32::from_rgb(35, 12, 14))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(239, 68, 68)))
-                    .inner_margin(12.0)
-                    .corner_radius(6.0)
+                let (err_bg, err_border, err_fg) = if p.is_dark {
+                    (
+                        Color32::from_rgba_unmultiplied(239, 68, 68, 30),
+                        Color32::from_rgba_unmultiplied(248, 113, 113, 110),
+                        Color32::from_rgb(248, 113, 113),
+                    )
+                } else {
+                    (
+                        Color32::from_rgba_unmultiplied(220, 38, 38, 22),
+                        Color32::from_rgba_unmultiplied(220, 38, 38, 95),
+                        Color32::from_rgb(185, 28, 28),
+                    )
+                };
+
+                Frame::new()
+                    .fill(err_bg)
+                    .stroke(Stroke::new(1.0, err_border))
+                    .inner_margin(Margin::same(12))
+                    .corner_radius(CornerRadius::same(8))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("⚠️ ID COLLISION ACTIVE: Duplicate 64-bit Identifiers!")
-                                .strong()
-                                .color(Color32::from_rgb(248, 113, 113)),
-                        );
-                        ui.label(
-                            RichText::new(format!("Item 0: egui::Id(0x{:016X})", id_a.value()))
-                                .monospace()
-                                .color(Color32::WHITE),
-                        );
-                        ui.label(
-                            RichText::new(format!("Item 1: egui::Id(0x{:016X})", id_b.value()))
-                                .monospace()
-                                .color(Color32::WHITE),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Notice that both items share the exact same hash! Try expanding Item 0 below: \
-                                 Item 1 will expand simultaneously because egui::Memory cannot distinguish them!",
+                        let bw = ui.available_width();
+                        ui.set_width(bw);
+                        ui.set_max_width(bw);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            ui.label(UiIcon::Warning.rich(15.0, err_fg));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(
+                                        "ID COLLISION ACTIVE: Duplicate 64-bit Identifiers!",
+                                    )
+                                    .strong()
+                                    .color(err_fg),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Item 0: egui::Id(0x{:016X})", id_a.value()))
+                                    .monospace()
+                                    .color(p.heading),
                             )
-                            .color(Color32::from_rgb(254, 202, 202)),
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Item 1: egui::Id(0x{:016X})", id_b.value()))
+                                    .monospace()
+                                    .color(p.heading),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Notice that both items share the exact same hash! Try expanding Item 0 below: \
+                                     Item 1 will expand simultaneously because egui::Memory cannot distinguish them!",
+                                )
+                                .size(12.5)
+                                .color(p.text),
+                            )
+                            .wrap(),
                         );
                     });
             }

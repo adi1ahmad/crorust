@@ -100,6 +100,9 @@ In enterprise networks or secure air-gapped CI environments, build machines are 
 # Rewrite all upstream tool URLs to point to your internal artifact mirror
 mirror_url = "https://artifactory.internal.corp/crorust-mirrors"
 
+# Fail closed on mirror errors; opt in to true only if upstream fallback is permitted
+allow_mirror_fallback = false
+
 # Strictly forbid network calls; fail fast if any tool is missing
 offline = true
 ```

@@ -843,6 +843,15 @@ pub(crate) fn build_hfsx_volume_to_tempfile(
     let mut folder_idx_by_cnid: HashMap<u32, usize> = HashMap::new();
     folder_idx_by_cnid.insert(K_HFS_ROOT_FOLDER_ID, 0);
 
+    let canonical_app_dir = crorust_common::ContainedRoot::from_canonical_path(
+        dunce::canonicalize(app_dir).with_context(|| {
+            format!(
+                "Failed canonicalizing HFSX source directory `{}`",
+                app_dir.display()
+            )
+        })?,
+    );
+
     // Walk app_dir without following symlinks, preserving POSIX modes and native symlinks.
     for entry_res in WalkDir::new(app_dir)
         .follow_links(false)
@@ -896,6 +905,18 @@ pub(crate) fn build_hfsx_volume_to_tempfile(
         if file_type.is_symlink() {
             let target_path = std::fs::read_link(path)
                 .with_context(|| format!("Failed reading symlink target `{}`", path.display()))?;
+            crorust_common::boundary_archive::validate_contained_symlink_target(
+                canonical_app_dir.as_path(),
+                path,
+                &target_path,
+            )
+            .with_context(|| {
+                format!(
+                    "HFSX symlink `{}` escapes volume root `{}`",
+                    path.display(),
+                    app_dir.display()
+                )
+            })?;
             let target_str = target_path.to_str().with_context(|| {
                 format!(
                     "Symlink `{}` points to non-UTF-8 target `{}`",
@@ -1466,6 +1487,47 @@ mod tests {
             .count();
         assert_eq!(file_records, 120);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_hfsx_three_level_catalog_btree_boundary_and_empty_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = dir.path().join("DeepTree.app");
+        let res = app.join("Contents/Resources");
+        std::fs::create_dir_all(&res)?;
+
+        // 0-byte file, multi-block remainder file (4096 + 137 bytes), and exact 255-UTF-16-unit name.
+        std::fs::write(res.join("empty_file.bin"), b"")?;
+        let mut remainder_payload = vec![0x5Au8; 4096 + 137];
+        remainder_payload[4096] = 0xA5;
+        std::fs::write(res.join("remainder_block.bin"), &remainder_payload)?;
+        let max_name = "m".repeat(255);
+        std::fs::write(res.join(&max_name), b"boundary-255")?;
+
+        // 400 files with 220-char ASCII names force 3-level Catalog B-Tree splits
+        // (leaf records ~1.1 KiB -> ~57 leaf nodes -> index split into depth >= 3).
+        let long_prefix = "x".repeat(212);
+        for i in 0..400 {
+            let name = format!("{long_prefix}_{i:04}.d");
+            std::fs::write(res.join(name), if i % 5 == 0 { b"" as &[u8] } else { b"v" })?;
+        }
+
+        let mut img = build_hfsx_volume_to_tempfile(&app, "DeepTree", false, None)?;
+        let mut vol_bytes = Vec::new();
+        img.file.read_to_end(&mut vol_bytes)?;
+
+        let (tree_depth, root_node, records) = traverse_catalog_btree(&vol_bytes);
+        assert!(
+            tree_depth >= 3,
+            "Expected 3-level Catalog B-Tree, got depth={tree_depth} (root={root_node})"
+        );
+
+        let file_records = records
+            .iter()
+            .filter(|(_, _, p)| read_u16_be(p, 0) == K_HFS_FILE_RECORD)
+            .count();
+        assert_eq!(file_records, 403);
         Ok(())
     }
 

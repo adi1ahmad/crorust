@@ -8,6 +8,7 @@ use std::path::Path;
 pub const MAVEN_LOCKFILE_NAME: &str = "crorust-mvn.lock";
 pub const MAVEN_LOCKFILE_VERSION: u32 = 1;
 
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MavenLockfile {
     pub version: u32,
@@ -16,6 +17,18 @@ pub struct MavenLockfile {
     pub artifacts: Vec<LockedMavenArtifact>,
 }
 
+impl MavenLockfile {
+    /// Creates a new lockfile with [`MAVEN_LOCKFILE_VERSION`].
+    pub fn new(root_fingerprint: impl Into<String>, artifacts: Vec<LockedMavenArtifact>) -> Self {
+        Self {
+            version: MAVEN_LOCKFILE_VERSION,
+            root_fingerprint: root_fingerprint.into(),
+            artifacts,
+        }
+    }
+}
+
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LockedMavenArtifact {
     pub group: String,
@@ -33,6 +46,46 @@ pub struct LockedMavenArtifact {
 }
 
 impl LockedMavenArtifact {
+    /// Creates a new locked Maven artifact entry.
+    pub fn new(
+        group: impl Into<String>,
+        name: impl Into<String>,
+        version: impl Into<String>,
+        packaging: impl Into<String>,
+        scope: impl Into<String>,
+        sha256: impl Into<String>,
+    ) -> Self {
+        Self {
+            group: group.into(),
+            name: name.into(),
+            version: version.into(),
+            packaging: packaging.into(),
+            classifier: None,
+            scope: scope.into(),
+            sha256: sha256.into(),
+            url: None,
+            topo_order: None,
+        }
+    }
+
+    /// Sets the optional artifact classifier.
+    pub fn with_classifier(mut self, classifier: Option<String>) -> Self {
+        self.classifier = classifier;
+        self
+    }
+
+    /// Sets the optional source repository URL.
+    pub fn with_url(mut self, url: Option<String>) -> Self {
+        self.url = url;
+        self
+    }
+
+    /// Sets the optional topological order index.
+    pub fn with_topo_order(mut self, topo_order: Option<u32>) -> Self {
+        self.topo_order = topo_order;
+        self
+    }
+
     pub fn parsed_scope(&self) -> DependencyScopeKind {
         DependencyScopeKind::parse_opt(Some(&self.scope))
     }
@@ -65,24 +118,24 @@ impl MavenLockfile {
         sorted_exclusions.sort();
         let mut sorted_deps = dependencies.to_vec();
         sorted_deps.sort();
-        let mut sorted_repos = repositories.to_vec();
-        sorted_repos.sort();
 
         let mut hasher = Sha256::new();
-        hasher.update(b"kotlin:");
-        hasher.update(kotlin_version.as_bytes());
+        let feed = |h: &mut Sha256, tag: &[u8], val: &str| {
+            h.update(tag);
+            h.update((val.len() as u64).to_le_bytes());
+            h.update(val.as_bytes());
+        };
+        feed(&mut hasher, b"kotlin:", kotlin_version);
         for d in &sorted_deps {
-            hasher.update(b"\ndep:");
-            hasher.update(d.as_bytes());
+            feed(&mut hasher, b"dep:", d);
         }
-        for r in &sorted_repos {
-            hasher.update(b"\nrepo:");
-            hasher.update(r.as_bytes());
+        // Hash repositories in declared order so swapping mirror priority invalidates the lockfile.
+        for r in repositories {
+            feed(&mut hasher, b"repo:", r);
         }
         // Appended only when present so fingerprints of exclusion-free projects stay stable.
         for e in &sorted_exclusions {
-            hasher.update(b"\nexclude:");
-            hasher.update(e.as_bytes());
+            feed(&mut hasher, b"exclude:", e);
         }
         hex::encode(hasher.finalize())
     }

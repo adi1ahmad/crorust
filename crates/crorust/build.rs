@@ -243,7 +243,7 @@ fn pack_directory_deterministic<W: std::io::Write>(
 ) -> Result<()> {
     println!("cargo:rerun-if-changed={}", current_dir.display());
 
-    let mut entries: Vec<_> = fs::read_dir(current_dir)?.filter_map(Result::ok).collect();
+    let mut entries: Vec<_> = fs::read_dir(current_dir)?.collect::<std::io::Result<Vec<_>>>()?;
 
     entries.sort_by_key(|e| e.file_name());
 

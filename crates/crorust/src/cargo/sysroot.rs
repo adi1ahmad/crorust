@@ -103,13 +103,14 @@ impl CargoCompilationEnvironment {
         let include_ucrt = resolve_case_insensitive("sdk/include/ucrt");
         let include_shared = resolve_case_insensitive("sdk/include/shared");
 
-        // Route `-imsvc` and `-vfsoverlay` via `CL` so `clang-cl` receives them while
-        // GNU-driver `clang` (invoked directly by crates like `ring`) ignores `CL`
-        // instead of failing on unknown `-imsvc` arguments in `CFLAGS`.
-        // `bindgen` (libclang, GNU-driver) receives `-isystem` / `-ivfsoverlay` via
-        // `BINDGEN_EXTRA_CLANG_ARGS`.
+        // Export staged SDK include paths via semicolon-separated `INCLUDE` so both `clang-cl`
+        // and GNU-driver `clang --target=*-pc-windows-msvc` (invoked directly by crates like `ring`)
+        // find CRT/UCRT/Win32 headers (e.g. `assert.h`). Route `-imsvc` and `-vfsoverlay` via `CL`
+        // for `clang-cl` and `-isystem` / `-ivfsoverlay` via `BINDGEN_EXTRA_CLANG_ARGS` for
+        // `bindgen` (libclang, GNU-driver) without placing MSVC-only flags into `CFLAGS`.
         for inc in [&include_crt, &include_um, &include_ucrt, &include_shared] {
             let clean = crorust_common::sanitize_path(inc);
+            self.append_msvc_include_dir(&clean);
             self.append_msvc_cl_flag(&format!("-imsvc{clean}"));
             self.append_bindgen_clang_flag("-isystem");
             self.append_bindgen_clang_flag(&clean);
@@ -210,7 +211,7 @@ impl CargoCompilationEnvironment {
         min_os_release: &str,
     ) -> Result<()> {
         let canonical_sdk = dunce::canonicalize(sdk_root)?;
-        let triple_name = target.rust_target_triple()?;
+        let clang_triple = target.clang_target_triple()?;
 
         // Set SDKROOT unconditionally (including on macOS hosts) so a shell-level
         // `SDKROOT=<MacOSX.sdk>` cannot leak into iOS C/Obj-C dependency builds.
@@ -230,9 +231,9 @@ impl CargoCompilationEnvironment {
             .unwrap_or_else(|| format!("-miphoneos-version-min={min_os_release}"));
 
         self.append_c_compiler_flag(&version_flag);
-        self.append_c_compiler_flag(&format!("--target={triple_name}"));
+        self.append_c_compiler_flag(&format!("--target={clang_triple}"));
 
-        self.append_linker_arg(&format!("--target={triple_name}"));
+        self.append_linker_arg(&format!("--target={clang_triple}"));
         self.append_linker_arg(&version_flag);
         self.append_linker_arg("-rpath");
         self.append_linker_arg("@executable_path/Frameworks");
@@ -370,7 +371,15 @@ impl CargoCompilationEnvironment {
         if let Some(sysroot) = musl_sysroot {
             if sysroot.exists() {
                 let canonical = dunce::canonicalize(sysroot)?;
-                self.configure_sysroot_path(&canonical);
+                let effective_sysroot = resolve_musl_sysroot_root(&canonical, target.target_arch());
+                self.configure_sysroot_path(&effective_sysroot);
+                if !effective_sysroot.join("usr").join("include").is_dir()
+                    && effective_sysroot.join("include").is_dir()
+                {
+                    let inc_dir = effective_sysroot.join("include");
+                    self.append_c_compiler_flag("-isystem");
+                    self.append_c_compiler_flag(&crorust_common::sanitize_path(&inc_dir));
+                }
             }
         } else if cfg!(target_os = "linux") && allow_host_discovery {
             let musl_inc_arch = match target.target_arch() {
@@ -382,7 +391,7 @@ impl CargoCompilationEnvironment {
                 self.append_c_compiler_flag("-isystem");
                 self.append_c_compiler_flag(&crorust_common::sanitize_path(&host_musl_inc));
             }
-        } else {
+        } else if !cfg!(target_os = "linux") {
             tracing::warn!(
                 target = %triple_name,
                 "Cross-compiling Linux musl without an explicit musl sysroot on a non-Linux host; \
@@ -392,6 +401,76 @@ impl CargoCompilationEnvironment {
 
         Ok(())
     }
+}
+
+/// Resolves the effective sysroot directory containing `usr/include` for both flat musl
+/// sysroots and nested Bootlin/Buildroot toolchain archives (where headers live under
+/// `<extracted>/<arch>-buildroot-linux-musl/sysroot/usr/include`).
+pub(crate) fn resolve_musl_sysroot_root(base: &Path, arch: TargetArch) -> PathBuf {
+    if base.join("usr").join("include").is_dir() {
+        return base.to_path_buf();
+    }
+
+    let (arch_prefix, candidates) = match arch {
+        TargetArch::X64 => (
+            "x86_64-",
+            [
+                "x86_64-buildroot-linux-musl/sysroot",
+                "x86_64-linux-musl/sysroot",
+            ],
+        ),
+        TargetArch::Arm64 => (
+            "aarch64-",
+            [
+                "aarch64-buildroot-linux-musl/sysroot",
+                "aarch64-linux-musl/sysroot",
+            ],
+        ),
+    };
+
+    for rel in candidates {
+        let candidate = base.join(rel);
+        if candidate.join("usr").join("include").is_dir() {
+            return candidate;
+        }
+    }
+
+    if let Ok(entries) = std::fs::read_dir(base) {
+        let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Depth 1: `<base>/<dir>/sysroot/usr/include`
+            let sysroot = path.join("sysroot");
+            if sysroot.join("usr").join("include").is_dir() {
+                subdirs.push((name, sysroot));
+                continue;
+            }
+            // Depth 2: `<base>/<wrapper>/<arch>-buildroot-linux-musl/sysroot/usr/include`
+            if path.is_dir() {
+                if let Ok(inner_entries) = std::fs::read_dir(&path) {
+                    for inner in inner_entries.flatten() {
+                        let inner_name = inner.file_name().to_string_lossy().into_owned();
+                        let inner_sysroot = inner.path().join("sysroot");
+                        if inner_sysroot.join("usr").join("include").is_dir() {
+                            subdirs.push((inner_name, inner_sysroot));
+                        }
+                    }
+                }
+            }
+        }
+        subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if let Some((_, preferred)) = subdirs.iter().find(|(name, _)| name.starts_with(arch_prefix))
+        {
+            return preferred.clone();
+        }
+        if let Some((_, first)) = subdirs.into_iter().next() {
+            return first;
+        }
+    }
+
+    base.to_path_buf()
 }
 
 pub fn find_ndk_clang_lib_dir(ndk_sysroot: &Path, arch: TargetArch) -> Option<PathBuf> {
@@ -687,6 +766,24 @@ mod tests {
             "CL must contain -vfsoverlay on non-Windows: {cl}"
         );
 
+        let include = envs
+            .get("INCLUDE")
+            .expect("INCLUDE env var must be set for clang and clang-cl");
+        let include_entries: Vec<&str> = include.split(';').collect();
+        for expected_suffix in [
+            "crt/include",
+            "sdk/include/um",
+            "sdk/include/ucrt",
+            "sdk/include/shared",
+        ] {
+            assert!(
+                include_entries
+                    .iter()
+                    .any(|entry| entry.ends_with(expected_suffix)),
+                "INCLUDE must contain `{expected_suffix}`, got: {include}"
+            );
+        }
+
         let bindgen = envs
             .get("BINDGEN_EXTRA_CLANG_ARGS_aarch64_pc_windows_msvc")
             .expect("BINDGEN_EXTRA_CLANG_ARGS must be set");
@@ -737,6 +834,190 @@ mod tests {
         assert!(
             rustflags.contains("crt/lib/aarch64") && rustflags.contains("sdk/lib/ucrt/aarch64"),
             "expected xwin aarch64 lib dirs in RUSTFLAGS, got: {rustflags}"
+        );
+    }
+
+    #[test]
+    fn linux_musl_resolves_bootlin_nested_sysroot_for_x64_and_arm64() {
+        for (arch, nested_rel, expected_triple) in [
+            (
+                TargetArch::X64,
+                "x86_64-buildroot-linux-musl/sysroot",
+                "x86_64-unknown-linux-musl",
+            ),
+            (
+                TargetArch::Arm64,
+                "aarch64-buildroot-linux-musl/sysroot",
+                "aarch64-unknown-linux-musl",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().join("musl-sysroot");
+            let nested = base.join(nested_rel);
+            std::fs::create_dir_all(nested.join("usr/include")).unwrap();
+            std::fs::write(nested.join("usr/include/assert.h"), "/* assert */\n").unwrap();
+
+            let target = TargetCompilationUnit::new(TargetPlatform::Linux, arch, TargetOpt::Release)
+                .with_linux_libc(crate::core::target::LinuxLibcVariant::Musl);
+            let mut env = CargoCompilationEnvironment::new(
+                target,
+                &[],
+                false,
+                temp.path(),
+                &temp.path().join("target"),
+                true,
+                None,
+                None,
+            )
+            .unwrap();
+            env.attach_linux_musl_toolchain(target, Some(&base), false)
+                .unwrap();
+            env.finalize_environment().unwrap();
+
+            let expected_sysroot = crorust_common::sanitize_path(&dunce::canonicalize(&nested).unwrap());
+            let expected_flag = format!("--sysroot={expected_sysroot}");
+            let envs: std::collections::HashMap<String, String> = env
+                .command_envs_for_test()
+                .into_iter()
+                .filter_map(|(k, v)| v.map(|val| (k, val)))
+                .collect();
+            let cflags_key = format!("CFLAGS_{expected_triple}");
+            let cflags = envs
+                .get(&cflags_key)
+                .unwrap_or_else(|| panic!("{cflags_key} must be set"));
+            assert!(
+                cflags.contains(&expected_flag),
+                "expected `{expected_flag}` in {cflags_key}, got: {cflags}"
+            );
+            let rustflags = env.build_encoded_rustflags();
+            assert!(
+                rustflags.contains(&expected_flag),
+                "expected `{expected_flag}` in RUSTFLAGS, got: {rustflags}"
+            );
+        }
+    }
+
+    #[test]
+    fn linux_musl_preserves_flat_usr_include_sysroot() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("flat-musl");
+        std::fs::create_dir_all(base.join("usr/include")).unwrap();
+        std::fs::write(base.join("usr/include/assert.h"), "/* assert */\n").unwrap();
+
+        let target = TargetCompilationUnit::new(
+            TargetPlatform::Linux,
+            TargetArch::X64,
+            TargetOpt::Release,
+        )
+        .with_linux_libc(crate::core::target::LinuxLibcVariant::Musl);
+        let mut env = CargoCompilationEnvironment::new(
+            target,
+            &[],
+            false,
+            temp.path(),
+            &temp.path().join("target"),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        env.attach_linux_musl_toolchain(target, Some(&base), false)
+            .unwrap();
+
+        let expected_sysroot = crorust_common::sanitize_path(&dunce::canonicalize(&base).unwrap());
+        let expected_flag = format!("--sysroot={expected_sysroot}");
+        assert!(
+            env.c_compiler_flags_for_test().contains(&expected_flag),
+            "expected `{expected_flag}` in CFLAGS, got: {}",
+            env.c_compiler_flags_for_test()
+        );
+    }
+
+    #[test]
+    fn ios_simulator_uses_clang_simulator_triple_with_rust_env_keys() {
+        use crate::core::target::AppleTargetEnv;
+
+        let arm64_sim =
+            TargetCompilationUnit::new(TargetPlatform::Ios, TargetArch::Arm64, TargetOpt::Debug)
+                .with_apple_env(AppleTargetEnv::Simulator);
+        let x64_sim =
+            TargetCompilationUnit::new(TargetPlatform::Ios, TargetArch::X64, TargetOpt::Debug)
+                .with_apple_env(AppleTargetEnv::Simulator);
+        let arm64_dev =
+            TargetCompilationUnit::new(TargetPlatform::Ios, TargetArch::Arm64, TargetOpt::Debug);
+
+        assert_eq!(
+            arm64_sim.clang_target_triple().unwrap(),
+            "arm64-apple-ios-simulator"
+        );
+        assert_eq!(
+            x64_sim.clang_target_triple().unwrap(),
+            "x86_64-apple-ios-simulator"
+        );
+        assert_eq!(
+            arm64_dev.clang_target_triple().unwrap(),
+            "aarch64-apple-ios"
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let sdk_root = temp.path().join("iPhoneSimulator.sdk");
+        std::fs::create_dir_all(sdk_root.join("usr/lib")).unwrap();
+        std::fs::create_dir_all(sdk_root.join("usr/include")).unwrap();
+        std::fs::create_dir_all(sdk_root.join("System/Library/Frameworks")).unwrap();
+
+        let mut env = CargoCompilationEnvironment::new(
+            arm64_sim,
+            &[],
+            false,
+            temp.path(),
+            &temp.path().join("target"),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        env.attach_ios_sdk_sysroot(&sdk_root, arm64_sim, "15.0")
+            .unwrap();
+        env.finalize_environment().unwrap();
+
+        let envs: std::collections::HashMap<String, String> = env
+            .command_envs_for_test()
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|val| (k, val)))
+            .collect();
+
+        let cflags = envs
+            .get("CFLAGS_aarch64-apple-ios-sim")
+            .expect("CFLAGS_aarch64-apple-ios-sim must be set");
+        assert!(
+            cflags.contains("--target=arm64-apple-ios-simulator"),
+            "expected Clang simulator triple in CFLAGS: {cflags}"
+        );
+        assert!(
+            !cflags.contains("--target=aarch64-apple-ios-sim"),
+            "must not emit Rust simulator triple to Clang in CFLAGS: {cflags}"
+        );
+
+        let bindgen = envs
+            .get("BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios_sim")
+            .expect("BINDGEN_EXTRA_CLANG_ARGS_aarch64_apple_ios_sim must be set");
+        assert!(
+            bindgen.contains("--target=arm64-apple-ios-simulator"),
+            "expected Clang simulator triple in BINDGEN_EXTRA_CLANG_ARGS: {bindgen}"
+        );
+        assert!(
+            !bindgen.contains("--target=aarch64-apple-ios-sim"),
+            "must not emit Rust simulator triple to Clang in BINDGEN_EXTRA_CLANG_ARGS: {bindgen}"
+        );
+
+        let rustflags = env.build_encoded_rustflags();
+        assert!(
+            rustflags.contains("-Clink-arg=--target=arm64-apple-ios-simulator"),
+            "expected Clang simulator triple in RUSTFLAGS: {rustflags}"
+        );
+        assert!(
+            !rustflags.contains("--target=aarch64-apple-ios-sim"),
+            "must not emit Rust simulator triple in RUSTFLAGS: {rustflags}"
         );
     }
 }

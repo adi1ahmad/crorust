@@ -1,6 +1,6 @@
 # Crate: `crorust` (CLI & Workflow Orchestrator)
 
-> **Ecosystem Links:** [Official Website (crorust.com)](https://crorust.com) | [Crates.io: crorust](https://crates.io/crates/crorust) | [Docs.rs: crorust API v0.0.4](https://docs.rs/crorust/latest/crorust/) | [GitHub Repository](https://github.com/adi1ahmad/crorust)
+> **Ecosystem Links:** [Official Website (crorust.com)](https://crorust.com) | [Crates.io: crorust](https://crates.io/crates/crorust) | [Docs.rs: crorust API v0.0.5](https://docs.rs/crorust/latest/crorust/) | [GitHub Repository](https://github.com/adi1ahmad/crorust)
 
 ## 1. Overview & Architectural Role
 

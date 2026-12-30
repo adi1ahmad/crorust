@@ -27,6 +27,7 @@ cache_scope = "global"      # "global" (default, machine-wide) or "project" (<ro
 # cache_dir = "/shared/cache/crorust"  # Explicit override (takes precedence over cache_scope)
 offline = false             # true forbids all network calls; fails fast on missing SDKs
 # mirror_url = "https://artifactory.internal.corp/crorust-mirrors"
+# allow_mirror_fallback = false  # Fail closed by default; opt in to allow upstream fallback
 # nix = false               # Auto-detected on NixOS / IN_NIX_SHELL
 
 # Optional custom air-gapped SDK archive overrides (each accepts url + sha256):

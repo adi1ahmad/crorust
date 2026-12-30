@@ -53,7 +53,9 @@ impl ProgressIndicator {
     fn complete_phase_internal(&mut self, skipped: bool, clear_last: bool) {
         if let ActivePhase::Running { ref name, started } = self.active_phase {
             if clear_last {
-                let _ = self.terminal.clear_last_lines(1);
+                if let Err(err) = self.terminal.clear_last_lines(1) {
+                    tracing::debug!("Failed clearing terminal progress line: {err}");
+                }
             }
             let status = if skipped {
                 style("[SKIPPED]").dim().to_string()
@@ -78,16 +80,6 @@ impl ProgressIndicator {
     }
 }
 
-pub struct CliTaskReporter {
-    pub verbose: bool,
-}
-
-impl CliTaskReporter {
-    pub fn new(verbose: bool) -> Self {
-        Self { verbose }
-    }
-}
-
 pub fn run(command: &mut Command) -> Result<()> {
     fn format_subprocess_error(command: &Command, status: Option<i32>) -> String {
         let status = if let Some(code) = status {
@@ -97,6 +89,7 @@ pub fn run(command: &mut Command) -> Result<()> {
         };
         format!("{} `{:?}`{}", style("[ERROR]").red(), command, status)
     }
+    command.stdout(std::process::Stdio::from(std::io::stderr()));
     let status = command
         .status()
         .with_context(|| format_subprocess_error(command, None))?;

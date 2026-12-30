@@ -13,7 +13,7 @@ use super::{
 };
 use crate::core::env::SessionExecutionContext;
 use crate::core::plan::SigningMaterial;
-use crate::core::target::{PackageFormat, TargetPlatform};
+use crate::core::target::TargetPlatform;
 use crate::packaging_cache::{IncrementalDecision, PackagingStamp};
 use anyhow::{ensure, Context, Result};
 use crorust_android::AndroidPackageContainer;
@@ -48,7 +48,9 @@ impl PlatformPackager for AndroidPackager {
             env.app_name(),
             env.build_target().package_format()
         ));
-        let stamp_path = ctx.platform_dir.join(PackagingStamp::FILE_NAME);
+        let stamp_path = ctx.platform_dir.join(PackagingStamp::file_name_for_format(
+            env.build_target().package_format(),
+        ));
 
         let asset_roots: Vec<PathBuf> = env
             .manifest_config()
@@ -76,9 +78,7 @@ impl PlatformPackager for AndroidPackager {
             Some(dex_stamp.fingerprint()?),
             prev_stamp.as_ref(),
         )?;
-        let decision = if env.build_target().package_format() == PackageFormat::Apk
-            && !env.build_target().is_android_gradle_enabled()
-        {
+        let decision = if !env.build_target().is_android_gradle_enabled() {
             current_stamp.evaluate(prev_stamp.as_ref(), &out)
         } else {
             IncrementalDecision::FullRebuild
@@ -147,8 +147,9 @@ impl PlatformPackager for AndroidPackager {
             return Ok(PackagingOutput::single(out).with_deliverable(deliverable));
         }
 
-        let stamp_path = ctx.platform_dir.join(PackagingStamp::FILE_NAME);
+        let stamp_path = ctx.platform_dir.join(PackagingStamp::file_name_for_format(format));
         let mut report = PackagingReport::new();
+        let mut output = PackagingOutput::single(out.clone());
 
         match decision {
             IncrementalDecision::SkipAll => unreachable!("handled above"),
@@ -158,8 +159,6 @@ impl PlatformPackager for AndroidPackager {
                     &out,
                     libraries,
                     signing,
-                    &stamp,
-                    &stamp_path,
                 )?;
                 report.push_descriptor(
                     &desc,
@@ -168,10 +167,11 @@ impl PlatformPackager for AndroidPackager {
                     Some(format),
                     Some(signing_summary),
                 );
+                output = output.with_pending_stamp(stamp_path, stamp);
             }
             IncrementalDecision::FullRebuild => {
                 let bundle = bytecode::prepare_bytecode_and_resources(env, &mut libraries)?;
-                let desc = assemble::assemble_full_package(
+                let (desc, effective_stamp) = assemble::assemble_full_package(
                     env,
                     ctx,
                     &out,
@@ -187,10 +187,11 @@ impl PlatformPackager for AndroidPackager {
                     Some(format),
                     Some(signing_summary),
                 );
+                output = output.with_pending_stamp(stamp_path, effective_stamp);
             }
         }
 
-        Ok(PackagingOutput::single(out).with_report(report))
+        Ok(output.with_report(report))
     }
 
     fn verify(&self, artifact: &Path) -> Result<()> {

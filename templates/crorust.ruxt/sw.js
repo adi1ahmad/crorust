@@ -1,4 +1,4 @@
-const CACHE_NAME = 'crorust-ruxt-v1';
+const CACHE_NAME = 'crorust-v4';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -31,19 +31,58 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+function isHtmlRequest(request) {
+  if (request.mode === 'navigate') {
+    return true;
+  }
+  const url = new URL(request.url);
+  return url.pathname.endsWith('/') || url.pathname.endsWith('.html');
+}
+
 self.addEventListener('fetch', (event) => {
-  event.respondWith(
-    caches.match(event.request).then((response) => {
-      return response || fetch(event.request).then((fetchResponse) => {
-        return caches.open(CACHE_NAME).then((cache) => {
-          if (event.request.method === 'GET' && fetchResponse.status === 200) {
-            cache.put(event.request, fetchResponse.clone());
+  const { request } = event;
+  if (request.method !== 'GET') {
+    return;
+  }
+
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) {
+    return;
+  }
+
+  if (isHtmlRequest(request)) {
+    // Network-first for HTML & navigations so updated docs and pages appear immediately.
+    event.respondWith(
+      fetch(request)
+        .then((networkResponse) => {
+          if (networkResponse && networkResponse.status === 200) {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
           }
-          return fetchResponse;
-        });
+          return networkResponse;
+        })
+        .catch(() => {
+          return caches.match(request).then((cached) => {
+            return cached || (request.mode === 'navigate' ? caches.match('./index.html') : undefined);
+          });
+        })
+    );
+    return;
+  }
+
+  // Cache-first for static / hashed assets (WASM, JS bundles, icons, images).
+  event.respondWith(
+    caches.match(request).then((cached) => {
+      if (cached) {
+        return cached;
+      }
+      return fetch(request).then((networkResponse) => {
+        if (networkResponse && networkResponse.status === 200) {
+          const copy = networkResponse.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+        }
+        return networkResponse;
       });
-    }).catch(() => {
-      return caches.match('./index.html');
     })
   );
 });

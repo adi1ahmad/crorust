@@ -1,7 +1,8 @@
 use super::merkle::{compute_apk_digests_parallel, ApkContentDigests};
 use super::v2_v3_codec::{
-    inspect_signing_block_envelope, read_signed_data_payload, read_v2_signature_block,
-    read_v3_signature_block, ParsedSig, ParsedV2Block, ParsedV3Block,
+    inspect_signing_block_envelope, read_signed_data_payload_with_budget,
+    read_v2_signature_block_with_budget, read_v3_signature_block_with_budget, ParsedSig,
+    ParsedSignedData, ParsedV2Block, ParsedV3Block,
 };
 use super::{
     apk_alg_id_to_signing_key, apk_alg_strength_rank, apk_alg_uses_sha512, APK_MAX_SDK_SIGNED_INT,
@@ -12,10 +13,10 @@ use super::{
 use crate::package::lineage::SigningCertificateLineage;
 use anyhow::{bail, Context, Result};
 use crorust_common::crypto::{
-    parse_x509_certificate_summaries, TrustPolicy, TrustStatus, VerificationReport, VerifiedSigner,
+    extract_x509_spki_der, parse_x509_certificate_summaries, validate_x509_certificate_der,
+    TrustPolicy, TrustStatus, VerificationReport, VerifiedSigner,
 };
 use crorust_common::identity_keypair::IdentityKeypair;
-use rasn_pkix::Certificate;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
@@ -33,30 +34,23 @@ struct VerifiedSignerInfo {
 }
 
 struct VerifiedSchemeResult {
-    certs: Vec<Certificate>,
+    certs: Vec<Vec<u8>>,
     signers: Vec<VerifiedSignerInfo>,
 }
 
 /// Verifies all present APK Signature Scheme blocks (v2, v3.0, v3.1) and v1 JAR signature (if present),
 /// enforcing cross-scheme downgrade/stripping protection, AOSP algorithm-list parity, SDK range
-/// invariants, and Proof-of-Rotation cryptographic chains.
-pub fn verify_apk_signature(path: &Path) -> Result<Vec<Certificate>> {
+/// invariants, and Proof-of-Rotation cryptographic chains. Returns DER-encoded X.509 certificates.
+pub fn verify_apk_signature(path: &Path) -> Result<Vec<Vec<u8>>> {
     let file =
         File::open(path).with_context(|| format!("Failed opening APK `{}`", path.display()))?;
-    let file_len = file
-        .metadata()
-        .with_context(|| format!("Failed reading APK metadata `{}`", path.display()))?
-        .len();
-    verify_apk_signature_reader(file, file_len)
+    verify_apk_signature_reader(file)
 }
 
 /// Verifies all present APK Signature Scheme blocks (v2, v3.0, v3.1) and v1 JAR signature
-/// (if present) from an arbitrary seekable reader.
-pub fn verify_apk_signature_reader<R: Read + Seek>(
-    mut reader: R,
-    file_len: u64,
-) -> Result<Vec<Certificate>> {
-    let (certs, _) = verify_apk_signature_detailed_reader(&mut reader, file_len)?;
+/// (if present) from an arbitrary seekable reader. Returns DER-encoded X.509 certificates.
+pub fn verify_apk_signature_reader<R: Read + Seek>(mut reader: R) -> Result<Vec<Vec<u8>>> {
+    let (certs, _) = verify_apk_signature_detailed_reader(&mut reader)?;
     Ok(certs)
 }
 
@@ -64,11 +58,7 @@ pub fn verify_apk_signature_reader<R: Read + Seek>(
 pub fn verify_apk_authenticity(path: &Path, policy: &TrustPolicy) -> Result<VerificationReport> {
     let mut file =
         File::open(path).with_context(|| format!("Failed opening APK `{}`", path.display()))?;
-    let file_len = file
-        .metadata()
-        .with_context(|| format!("Failed reading APK metadata `{}`", path.display()))?
-        .len();
-    let (_certs, signer_chains) = verify_apk_signature_detailed_reader(&mut file, file_len)?;
+    let (_certs, signer_chains) = verify_apk_signature_detailed_reader(&mut file)?;
     evaluate_x509_trust_policy(path, &signer_chains, policy)
 }
 
@@ -78,10 +68,7 @@ pub fn verify_apk_authenticity_reader<R: Read + Seek>(
     mut reader: R,
     policy: &TrustPolicy,
 ) -> Result<VerificationReport> {
-    let start = reader.stream_position()?;
-    let file_len = reader.seek(SeekFrom::End(0))?;
-    reader.seek(SeekFrom::Start(start))?;
-    let (_certs, signer_chains) = verify_apk_signature_detailed_reader(&mut reader, file_len)?;
+    let (_certs, signer_chains) = verify_apk_signature_detailed_reader(&mut reader)?;
     evaluate_x509_trust_policy(Path::new("<reader>"), &signer_chains, policy)
 }
 
@@ -111,11 +98,11 @@ pub(crate) fn evaluate_x509_trust_policy(
             .next()
             .context("Failed summarizing leaf X.509 certificate")?;
 
-        let signer_info = VerifiedSigner {
-            subject_dn: summary.subject,
-            fingerprint_sha256: summary.sha256_fingerprint,
-            key_algorithm: summary.key_algorithm,
-        };
+        let signer_info = VerifiedSigner::new(
+            summary.subject,
+            summary.sha256_fingerprint,
+            summary.key_algorithm,
+        );
         if primary_signer.is_none() {
             primary_signer = Some(signer_info);
         }
@@ -136,20 +123,19 @@ pub(crate) fn evaluate_x509_trust_policy(
         });
     }
 
-    Ok(VerificationReport {
-        artifact_path: artifact_path.to_path_buf(),
-        verified_integrity: true,
-        trust_status: overall_status.unwrap_or(TrustStatus::Untrusted),
-        signer: primary_signer,
-        timestamp: None,
-        diagnostics,
-    })
+    Ok(VerificationReport::new(
+        artifact_path.to_path_buf(),
+        true,
+        overall_status.unwrap_or(TrustStatus::Untrusted),
+        primary_signer,
+        None,
+    )
+    .with_diagnostics(diagnostics))
 }
 
 fn verify_apk_signature_detailed_reader<R: Read + Seek>(
     raw_reader: &mut R,
-    _file_len: u64,
-) -> Result<(Vec<Certificate>, Vec<SignerCertChainDer>)> {
+) -> Result<(Vec<Vec<u8>>, Vec<SignerCertChainDer>)> {
     let mut reader = BufReader::new(raw_reader);
     let env_meta = inspect_signing_block_envelope(&mut reader)?;
 
@@ -175,24 +161,37 @@ fn verify_apk_signature_detailed_reader<R: Read + Seek>(
         bail!("APK contains a standalone v3.1 signing block (0x1b93ad61) without a companion v3.0 block (0xf05368c0)");
     }
 
+    let mut block_budget = crorust_common::ParseBudget::new(64 * 1024 * 1024, 8);
     let parsed_v2 = match v2_rec {
         Some(rec) => {
             reader.seek(SeekFrom::Start(rec.start))?;
-            Some(read_v2_signature_block(&mut reader, rec.length)?)
+            Some(read_v2_signature_block_with_budget(
+                &mut reader,
+                rec.length,
+                &mut block_budget,
+            )?)
         }
         None => None,
     };
     let parsed_v30 = match v30_rec {
         Some(rec) => {
             reader.seek(SeekFrom::Start(rec.start))?;
-            Some(read_v3_signature_block(&mut reader, rec.length)?)
+            Some(read_v3_signature_block_with_budget(
+                &mut reader,
+                rec.length,
+                &mut block_budget,
+            )?)
         }
         None => None,
     };
     let parsed_v31 = match v31_rec {
         Some(rec) => {
             reader.seek(SeekFrom::Start(rec.start))?;
-            Some(read_v3_signature_block(&mut reader, rec.length)?)
+            Some(read_v3_signature_block_with_budget(
+                &mut reader,
+                rec.length,
+                &mut block_budget,
+            )?)
         }
         None => None,
     };
@@ -335,38 +334,7 @@ fn verify_apk_signature_detailed_reader<R: Read + Seek>(
         }
     }
     if let (Some(ref v30), Some(ref v31)) = (&v30_res, &v31_res) {
-        for v31_signer in &v31.signers {
-            if let Some(ref lin) = v31_signer.lineage {
-                let root = lin.root_cert_der();
-                anyhow::ensure!(
-                    v30.signers
-                        .iter()
-                        .any(|s| root == Some(s.leaf_cert_der.as_slice())),
-                    "APK v3.0 signer certificate does not match root ancestor of v3.1 Proof-of-Rotation lineage"
-                );
-            } else {
-                anyhow::ensure!(
-                    v30.signers
-                        .iter()
-                        .any(|s| s.leaf_cert_der == v31_signer.leaf_cert_der),
-                    "APK v3.0 signer certificate does not match APK v3.1 signer certificate"
-                );
-            }
-        }
-        for v30_signer in &v30.signers {
-            let accounted = v31.signers.iter().any(|v31_s| {
-                v31_s.leaf_cert_der == v30_signer.leaf_cert_der
-                    || v31_s.lineage.as_ref().is_some_and(|lin| {
-                        lin.nodes
-                            .iter()
-                            .any(|node| node.cert_der == v30_signer.leaf_cert_der)
-                    })
-            });
-            anyhow::ensure!(
-                accounted,
-                "APK contains an extra v3.0 signer certificate not accounted for in APK v3.1 continuity"
-            );
-        }
+        verify_v30_v31_continuity(v30, v31)?;
     }
 
     // 4. Reject duplicate ZIP Central Directory entries unconditionally on every APK,
@@ -405,7 +373,7 @@ fn verify_apk_signature_detailed_reader<R: Read + Seek>(
 /// Strictly verifies that an APK carries **both** a valid v1 JAR signature (with
 /// `X-Android-APK-Signed` downgrade protection declaring scheme `2`) and valid v2/v3
 /// APK Signing Block(s), signed by consistent X.509 certificates.
-pub fn verify_apk_v1_and_v2(path: &Path) -> Result<Vec<Certificate>> {
+pub fn verify_apk_v1_and_v2(path: &Path) -> Result<Vec<Vec<u8>>> {
     let certs = verify_apk_signature(path)?;
     let all_v1 = crate::package::jar_sign::verify_jar_signature_archive_all(path)?;
     anyhow::ensure!(
@@ -568,6 +536,84 @@ fn verify_signer_signatures_and_digests(
     Ok(())
 }
 
+fn verify_parsed_signer_certs(
+    signed_data: &[u8],
+    parsed_data: &ParsedSignedData,
+    signatures: &[ParsedSig],
+    public_key: &[u8],
+    expected_digests: &ApkContentDigests,
+    label: &str,
+    certs_out: &mut Vec<Vec<u8>>,
+) -> Result<Vec<u8>> {
+    verify_signer_signatures_and_digests(
+        signed_data,
+        signatures,
+        public_key,
+        &parsed_data.digests,
+        expected_digests,
+        label,
+    )?;
+
+    anyhow::ensure!(
+        !parsed_data.certificates.is_empty(),
+        "found no X.509 certificates in APK {label} signed data"
+    );
+    let mut signer_leaf_der = Vec::new();
+    for (idx, der) in parsed_data.certificates.iter().enumerate() {
+        validate_x509_certificate_der(der).context("failed decoding X.509 certificate")?;
+        if idx == 0 {
+            let cert_spki_der =
+                extract_x509_spki_der(der).context("failed extracting certificate SPKI")?;
+            anyhow::ensure!(
+                cert_spki_der == public_key,
+                "APK {label} security violation: first certificate SPKI does not match signer public key"
+            );
+            signer_leaf_der = der.clone();
+        }
+        certs_out.push(der.clone());
+    }
+    let mut seen_attr_ids = HashSet::with_capacity(parsed_data.additional_attributes.len());
+    for (attr_id, _) in &parsed_data.additional_attributes {
+        anyhow::ensure!(
+            seen_attr_ids.insert(*attr_id),
+            "APK {label} signed_data contains duplicate additional attribute ID 0x{attr_id:08x}"
+        );
+    }
+    Ok(signer_leaf_der)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_and_verify_signer_certs(
+    signed_data: &[u8],
+    signatures: &[ParsedSig],
+    public_key: &[u8],
+    is_v3: bool,
+    expected_digests: &ApkContentDigests,
+    label: &str,
+    certs_out: &mut Vec<Vec<u8>>,
+    budget: &mut crorust_common::ParseBudget,
+) -> Result<(ParsedSignedData, Vec<u8>)> {
+    let mut data_slice = Cursor::new(signed_data);
+    let parsed_data = read_signed_data_payload_with_budget(&mut data_slice, is_v3, budget)?;
+    anyhow::ensure!(
+        data_slice.position() as usize == signed_data.len(),
+        "Malformed APK SignedData: {} trailing unparsed bytes",
+        signed_data
+            .len()
+            .saturating_sub(data_slice.position() as usize)
+    );
+    let signer_leaf_der = verify_parsed_signer_certs(
+        signed_data,
+        &parsed_data,
+        signatures,
+        public_key,
+        expected_digests,
+        label,
+        certs_out,
+    )?;
+    Ok((parsed_data, signer_leaf_der))
+}
+
 fn verify_v2_block(
     block: &ParsedV2Block,
     expected_digests: &ApkContentDigests,
@@ -579,56 +625,22 @@ fn verify_v2_block(
 
     let mut certs = Vec::new();
     let mut signers = Vec::with_capacity(block.signers.len());
+    let mut budget = crorust_common::ParseBudget::new(64 * 1024 * 1024, 8);
 
     for signer_item in &block.signers {
-        let mut data_slice = Cursor::new(&signer_item.signed_data[..]);
-        let parsed_data = read_signed_data_payload(&mut data_slice, false)?;
-        anyhow::ensure!(
-            data_slice.position() as usize == signer_item.signed_data.len(),
-            "Malformed APK SignedData: {} trailing unparsed bytes",
-            signer_item
-                .signed_data
-                .len()
-                .saturating_sub(data_slice.position() as usize)
-        );
-
-        verify_signer_signatures_and_digests(
+        let (parsed_data, signer_leaf_der) = parse_and_verify_signer_certs(
             &signer_item.signed_data,
             &signer_item.signatures,
             &signer_item.public_key,
-            &parsed_data.digests,
+            false,
             expected_digests,
             "v2",
+            &mut certs,
+            &mut budget,
         )?;
 
-        anyhow::ensure!(
-            !parsed_data.certificates.is_empty(),
-            "found no X.509 certificates in APK v2 signed data"
-        );
-        let mut signer_leaf_der = Vec::new();
-        for (idx, der) in parsed_data.certificates.iter().enumerate() {
-            let c = rasn::der::decode::<Certificate>(der)
-                .map_err(|e| anyhow::anyhow!("failed decoding X.509 certificate: {e}"))?;
-            if idx == 0 {
-                let cert_spki_der =
-                    rasn::der::encode(&c.tbs_certificate.subject_public_key_info)
-                        .map_err(|e| anyhow::anyhow!("failed encoding certificate SPKI: {e}"))?;
-                anyhow::ensure!(
-                    cert_spki_der == signer_item.public_key,
-                    "APK v2 security violation: first certificate SPKI does not match signer public key"
-                );
-                signer_leaf_der = der.clone();
-            }
-            certs.push(c);
-        }
-
         let mut stripping_protection_scheme = None;
-        let mut seen_attr_ids = HashSet::with_capacity(parsed_data.additional_attributes.len());
         for (attr_id, attr_val) in &parsed_data.additional_attributes {
-            anyhow::ensure!(
-                seen_attr_ids.insert(*attr_id),
-                "APK v2 signed_data contains duplicate additional attribute ID 0x{attr_id:08x}"
-            );
             if *attr_id == STRIPPING_PROTECTION_ATTR_ID {
                 anyhow::ensure!(
                     attr_val.len() == 4,
@@ -667,10 +679,11 @@ fn verify_v3_block(
     let mut certs = Vec::new();
     let mut signers = Vec::with_capacity(block.signers.len());
     let mut sdk_ranges: Vec<(u32, u32)> = Vec::with_capacity(block.signers.len());
+    let mut budget = crorust_common::ParseBudget::new(64 * 1024 * 1024, 8);
 
     for signer_item in &block.signers {
         let mut data_slice = Cursor::new(&signer_item.signed_data[..]);
-        let parsed_data = read_signed_data_payload(&mut data_slice, true)?;
+        let parsed_data = read_signed_data_payload_with_budget(&mut data_slice, true, &mut budget)?;
         anyhow::ensure!(
             data_slice.position() as usize == signer_item.signed_data.len(),
             "Malformed APK SignedData: {} trailing unparsed bytes",
@@ -679,7 +692,6 @@ fn verify_v3_block(
                 .len()
                 .saturating_sub(data_slice.position() as usize)
         );
-
         let inner_min = parsed_data
             .min_sdk
             .context("Missing inner min_sdk in v3 signed_data")?;
@@ -716,44 +728,19 @@ fn verify_v3_block(
         }
         sdk_ranges.push((inner_min, inner_max));
 
-        verify_signer_signatures_and_digests(
+        let signer_leaf_der = verify_parsed_signer_certs(
             &signer_item.signed_data,
+            &parsed_data,
             &signer_item.signatures,
             &signer_item.public_key,
-            &parsed_data.digests,
             expected_digests,
             label,
+            &mut certs,
         )?;
-
-        anyhow::ensure!(
-            !parsed_data.certificates.is_empty(),
-            "found no X.509 certificates in APK {label} signed data"
-        );
-        let mut signer_leaf_der = Vec::new();
-        for (idx, der) in parsed_data.certificates.iter().enumerate() {
-            let c = rasn::der::decode::<Certificate>(der)
-                .map_err(|e| anyhow::anyhow!("failed decoding X.509 certificate: {e}"))?;
-            if idx == 0 {
-                let cert_spki_der =
-                    rasn::der::encode(&c.tbs_certificate.subject_public_key_info)
-                        .map_err(|e| anyhow::anyhow!("failed encoding certificate SPKI: {e}"))?;
-                anyhow::ensure!(
-                    cert_spki_der == signer_item.public_key,
-                    "APK {label} security violation: first certificate SPKI does not match signer public key"
-                );
-                signer_leaf_der = der.clone();
-            }
-            certs.push(c);
-        }
 
         let mut rotation_min_sdk_attr = None;
         let mut lineage: Option<SigningCertificateLineage> = None;
-        let mut seen_attr_ids = HashSet::with_capacity(parsed_data.additional_attributes.len());
         for (attr_id, attr_val) in &parsed_data.additional_attributes {
-            anyhow::ensure!(
-                seen_attr_ids.insert(*attr_id),
-                "APK {label} signed_data contains duplicate additional attribute ID 0x{attr_id:08x}"
-            );
             match *attr_id {
                 PROOF_OF_ROTATION_ATTR_ID => {
                     let parsed_lineage = SigningCertificateLineage::from_por_attr_bytes(attr_val)
@@ -796,6 +783,57 @@ fn verify_v3_block(
     }
 
     Ok(VerifiedSchemeResult { certs, signers })
+}
+
+fn verify_v30_v31_continuity(v30: &VerifiedSchemeResult, v31: &VerifiedSchemeResult) -> Result<()> {
+    for v31_signer in &v31.signers {
+        if let Some(ref v31_lin) = v31_signer.lineage {
+            let Some(matched_v30) = v30.signers.iter().find(|s30| {
+                v31_lin
+                    .nodes
+                    .iter()
+                    .any(|node| node.cert_der == s30.leaf_cert_der)
+            }) else {
+                anyhow::bail!(
+                    "APK v3.1 signer lineage does not contain any v3.0 signer certificate"
+                );
+            };
+            if let Some(v30_lin) = matched_v30.lineage.as_ref() {
+                let prefix_matches = v31_lin.nodes.len() >= v30_lin.nodes.len()
+                    && v30_lin
+                        .nodes
+                        .iter()
+                        .zip(v31_lin.nodes.iter())
+                        .all(|(a, b)| a.cert_der == b.cert_der && a.flags == b.flags);
+                anyhow::ensure!(
+                    prefix_matches,
+                    "APK v3.0 signing lineage is not a valid prefix of v3.1 lineage"
+                );
+            }
+        } else {
+            anyhow::ensure!(
+                v30.signers
+                    .iter()
+                    .any(|s| s.leaf_cert_der == v31_signer.leaf_cert_der),
+                "APK v3.0 signer certificate does not match APK v3.1 signer certificate"
+            );
+        }
+    }
+    for v30_signer in &v30.signers {
+        let accounted = v31.signers.iter().any(|v31_s| {
+            v31_s.leaf_cert_der == v30_signer.leaf_cert_der
+                || v31_s.lineage.as_ref().is_some_and(|lin| {
+                    lin.nodes
+                        .iter()
+                        .any(|node| node.cert_der == v30_signer.leaf_cert_der)
+                })
+        });
+        anyhow::ensure!(
+            accounted,
+            "APK contains an extra v3.0 signer certificate not accounted for in APK v3.1 continuity"
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -859,20 +897,16 @@ mod tests {
         let certs = verify_apk_signature(&signed_apk)?;
         assert_eq!(certs.len(), 1);
 
-        let mut spoofed_cert = key_a.x509_certificate().clone();
-        let mut spk_bytes = spoofed_cert
-            .tbs_certificate
-            .subject_public_key_info
-            .subject_public_key
-            .as_raw_slice()
-            .to_vec();
-        spk_bytes[0] ^= 0xFF;
-        spoofed_cert
-            .tbs_certificate
-            .subject_public_key_info
-            .subject_public_key = rasn::types::BitString::from_vec(spk_bytes);
-        let cert_b_der = rasn::der::encode(&spoofed_cert)
-            .map_err(|e| anyhow::anyhow!("encode spoofed cert: {e}"))?;
+        let orig_der = key_a.leaf_certificate_der().to_vec();
+        let orig_spki = extract_x509_spki_der(&orig_der)?;
+        let spki_len = orig_spki.len();
+        let spki_offset = orig_der
+            .windows(spki_len)
+            .position(|w| w == orig_spki)
+            .context("locate SPKI inside leaf cert DER")?;
+        let mut cert_b_der = orig_der;
+        let last_idx = spki_offset + spki_len - 1;
+        cert_b_der[last_idx] ^= 0xFF;
 
         let apk_bytes = std::fs::read(&raw_apk)?;
         let mut cursor = Cursor::new(&apk_bytes);
@@ -1778,6 +1812,133 @@ mod tests {
         assert!(
             err.to_string().contains("Duplicate ZIP entry"),
             "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_v30_to_v31_multihop_lineage_continuity() -> Result<()> {
+        let key_a = IdentityKeypair::debug_identity().clone();
+        let key_b = IdentityKeypair::test_ecdsa_p256_identity();
+        let key_c = IdentityKeypair::test_ecdsa_p384_identity();
+
+        let lin_ab = SigningCertificateLineage::create_rotation(&key_a, &key_b, None)?;
+        let mut lin_abc = lin_ab.clone();
+        lin_abc.extend_rotation(&key_b, &key_c, None)?;
+        let lin_ac = SigningCertificateLineage::create_rotation(&key_a, &key_c, None)?;
+
+        let mk_signer = |key: &IdentityKeypair, lin: Option<SigningCertificateLineage>| {
+            let der = key.leaf_certificate_der().to_vec();
+            VerifiedSignerInfo {
+                leaf_cert_der: der.clone(),
+                cert_chain_der: vec![der],
+                stripping_protection_scheme: None,
+                rotation_min_sdk_attr: None,
+                lineage: lin,
+                min_sdk: Some(28),
+            }
+        };
+        let mk_res = |signer: VerifiedSignerInfo| VerifiedSchemeResult {
+            certs: Vec::new(),
+            signers: vec![signer],
+        };
+
+        let v30_ab = mk_res(mk_signer(&key_b, Some(lin_ab)));
+        let v31_abc = mk_res(mk_signer(&key_c, Some(lin_abc)));
+        verify_v30_v31_continuity(&v30_ab, &v31_abc)?;
+
+        let v30_ac = mk_res(mk_signer(&key_c, Some(lin_ac)));
+        let err = verify_v30_v31_continuity(&v30_ac, &v31_abc)
+            .expect_err("mismatched v3.0 lineage [A->C] must fail against v3.1 [A->B->C]");
+        assert!(
+            err.to_string().contains("lineage"),
+            "unexpected error: {err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_v3_multi_signer_disjoint_and_overlapping_sdk_ranges() -> Result<()> {
+        use super::super::select_apk_signing_algorithm;
+
+        let dir = tempfile::tempdir()?;
+        let raw_apk = dir.path().join("disjoint_v3.apk");
+        make_dummy_apk(&raw_apk)?;
+        let apk_bytes = std::fs::read(&raw_apk)?;
+        let mut cursor = Cursor::new(&apk_bytes);
+        let meta = inspect_signing_block_envelope(&mut cursor)?;
+        let digests = compute_apk_digests_parallel(
+            &mut cursor,
+            meta.sb_start,
+            meta.cd_start,
+            meta.cde_start,
+            true,
+            false,
+        )?;
+
+        let key_a = IdentityKeypair::debug_identity().clone();
+        let key_b = IdentityKeypair::test_ecdsa_p256_identity();
+        let (alg_a_id, alg_a) = select_apk_signing_algorithm(&key_a, false);
+        let (alg_b_id, alg_b) = select_apk_signing_algorithm(&key_b, false);
+
+        let build_multi_v3_val = |ranges: &[(
+            u32,
+            u32,
+            &IdentityKeypair,
+            u32,
+            SigningKeyAlgorithm,
+        )]|
+         -> Result<Vec<u8>> {
+            let mut entries = Vec::new();
+            for &(min_sdk, max_sdk, key, alg_id, alg) in ranges {
+                let mut single = Vec::new();
+                build_apk_v3_signature_block(
+                    &digests,
+                    key,
+                    alg_id,
+                    alg,
+                    min_sdk,
+                    max_sdk,
+                    &[],
+                    &mut single,
+                )?;
+                // `build_apk_v3_signature_block` prepends the 4-byte outer signers-sequence length;
+                // strip it so multiple signers share one outer sequence length prefix.
+                entries.extend_from_slice(&single[4..]);
+            }
+            let mut val = Vec::with_capacity(4 + entries.len());
+            write_u32_le(&mut val, entries.len() as u32)?;
+            val.extend_from_slice(&entries);
+            Ok(val)
+        };
+
+        // 1. Disjoint ranges [28..=32] and [33..=i32::MAX] must pass verification.
+        let disjoint_val = build_multi_v3_val(&[
+            (28, 32, &key_a, alg_a_id, alg_a),
+            (33, APK_MAX_SDK_SIGNED_INT, &key_b, alg_b_id, alg_b),
+        ])?;
+        let parsed_disjoint = super::super::v2_v3_codec::read_v3_signature_block(
+            &mut Cursor::new(&disjoint_val),
+            disjoint_val.len() as u64,
+        )?;
+        let res = verify_v3_block(&parsed_disjoint, &digests, "v3", 28)?;
+        assert_eq!(res.signers.len(), 2);
+
+        // 2. Overlapping ranges [28..=33] and [33..=i32::MAX] must be rejected.
+        let overlap_val = build_multi_v3_val(&[
+            (28, 33, &key_a, alg_a_id, alg_a),
+            (33, APK_MAX_SDK_SIGNED_INT, &key_b, alg_b_id, alg_b),
+        ])?;
+        let parsed_overlap = super::super::v2_v3_codec::read_v3_signature_block(
+            &mut Cursor::new(&overlap_val),
+            overlap_val.len() as u64,
+        )?;
+        let err = verify_v3_block(&parsed_overlap, &digests, "v3", 28)
+            .err()
+            .expect("overlapping SDK ranges must fail");
+        assert!(
+            err.to_string().contains("overlapping"),
+            "unexpected error: {err:#}"
         );
         Ok(())
     }

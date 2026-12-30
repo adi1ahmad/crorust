@@ -5,11 +5,10 @@ use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use tar::Archive;
 
 const TEMPLATE_ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/template.tar.zst"));
 
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg(feature = "unstable-internals")]
 /// Returns the deterministic `.tar.zst` bytes for `templates/minimal` embedded at build time.
 pub fn embedded_minimal_template_archive() -> &'static [u8] {
     TEMPLATE_ARCHIVE
@@ -180,11 +179,9 @@ fn template_zstd_stream_cap() -> u64 {
 
 fn extract_zst_reader<R: Read>(reader: R, dest_dir: &Path) -> Result<()> {
     let limits = crorust_common::ArchiveExtractionLimits::TEMPLATE_ARCHIVE;
-    let stream_cap = template_zstd_stream_cap();
-    let zstd_reader = zstd::stream::Decoder::new(reader)?.take(stream_cap);
-    let mut archive = Archive::new(zstd_reader);
-    crorust_common::tar_archive::unpack_tar_archive_with_limits(
-        &mut archive,
+    let zstd_reader = zstd::stream::Decoder::new(reader)?;
+    crorust_common::tar_archive::unpack_tar_reader_with_limits(
+        zstd_reader,
         dest_dir,
         0,
         crorust_common::tar_archive::ExtractionPolicy::strict_no_links(),
@@ -280,7 +277,7 @@ pub struct ScaffoldEngine<'a> {
 }
 
 impl<'a> ScaffoldEngine<'a> {
-    #[cfg(any(test, feature = "unstable-internals"))]
+    #[cfg(feature = "unstable-internals")]
     pub fn new(names: &'a ProjectNames, root: &'a Path) -> Self {
         Self::new_with_variant(names, root, TemplateVariant::Minimal)
     }
@@ -357,7 +354,10 @@ impl<'a> ScaffoldEngine<'a> {
     }
 
     fn walk_source_dir(&self, base_dir: &Path, current_dir: &Path) -> Result<()> {
-        let mut entries: Vec<_> = fs::read_dir(current_dir)?.filter_map(Result::ok).collect();
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(current_dir)? {
+            entries.push(entry?);
+        }
         entries.sort_by_key(|e| e.file_name());
 
         for entry in entries {
@@ -622,9 +622,9 @@ impl<'a> ScaffoldEngine<'a> {
         }
 
         const SHOWCASE_URL_SENTINEL: &str = "__CRORUST_SHOWCASE_URL_PATH__";
-        *text = text.replace("/templates/crorust.ruxt", SHOWCASE_URL_SENTINEL);
+        *text = text.replace("templates/crorust.ruxt", SHOWCASE_URL_SENTINEL);
         *text = text.replace(t.package_id.as_str(), &self.names.package_id);
-        *text = text.replace(SHOWCASE_URL_SENTINEL, "/templates/crorust.ruxt");
+        *text = text.replace(SHOWCASE_URL_SENTINEL, "templates/crorust.ruxt");
         *text = text.replace(t.jni_path.as_str(), &self.names.jni_path);
         *text = text.replace(
             t.jni_prefix.as_str(),
@@ -724,7 +724,8 @@ pub fn scaffold_project_hygiene(project_root: &Path) -> Result<()> {
     std::fs::create_dir_all(&cache_dir)?;
     let gitkeep_path = cache_dir.join(".gitkeep");
     if !gitkeep_path.exists() {
-        let _ = std::fs::write(&gitkeep_path, b"");
+        std::fs::write(&gitkeep_path, b"")
+            .with_context(|| format!("Failed writing {}", gitkeep_path.display()))?;
     }
 
     let vscode_dir = project_root.join(".vscode");

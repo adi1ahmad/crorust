@@ -9,10 +9,14 @@ use std::path::{Path, PathBuf};
 use tar::Archive;
 
 /// Controls platform-specific filtering and link handling during TAR extraction.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ExtractionPolicy {
     pub skip_symlinks_on_non_linux: bool,
-    pub skip_colons_on_windows: bool,
+    /// When `true`, skips TAR entries whose path contains `:` (e.g. Perl manpages like
+    /// `B::Xref.3pm`) deterministically across Linux, macOS, and Windows so extracted
+    /// SDK trees stay identical across hosts while keeping NTFS ADS rejection intact.
+    pub skip_colon_entries: bool,
     /// When `true`, any symbolic link or hard link entry is rejected as a security violation.
     pub reject_links: bool,
 }
@@ -22,9 +26,27 @@ impl ExtractionPolicy {
     pub const fn strict_no_links() -> Self {
         Self {
             skip_symlinks_on_non_linux: false,
-            skip_colons_on_windows: false,
+            skip_colon_entries: false,
             reject_links: true,
         }
+    }
+
+    /// Sets whether symlinks are skipped on non-Linux hosts.
+    pub const fn with_skip_symlinks_on_non_linux(mut self, skip: bool) -> Self {
+        self.skip_symlinks_on_non_linux = skip;
+        self
+    }
+
+    /// Sets whether entries containing `:` are skipped deterministically on all hosts.
+    pub const fn with_skip_colon_entries(mut self, skip: bool) -> Self {
+        self.skip_colon_entries = skip;
+        self
+    }
+
+    /// Sets whether symlink and hardlink entries are rejected as security violations.
+    pub const fn with_reject_links(mut self, reject: bool) -> Self {
+        self.reject_links = reject;
+        self
     }
 }
 
@@ -109,22 +131,6 @@ where
     Ok(())
 }
 
-/// Unpacks a TAR archive into `staging_dir` using default `SDK_ARCHIVE` limits.
-pub fn unpack_tar_archive_with_strip<R: Read>(
-    archive: &mut Archive<R>,
-    staging_dir: &Path,
-    strip: usize,
-    policy: ExtractionPolicy,
-) -> Result<()> {
-    unpack_tar_archive_with_limits(
-        archive,
-        staging_dir,
-        strip,
-        policy,
-        ArchiveExtractionLimits::SDK_ARCHIVE,
-    )
-}
-
 /// Unpacks a TAR stream into `staging_dir` using default `SDK_ARCHIVE` limits, wrapping
 /// `reader` in a decompressed-stream byte budget before handing it to the TAR parser.
 pub fn unpack_tar_reader_with_strip<R: Read>(
@@ -157,13 +163,13 @@ pub fn unpack_tar_reader_with_limits<R: Read>(
         .saturating_mul(2)
         .max(16 * 1024 * 1024);
     let mut archive = Archive::new(reader.take(stream_cap));
-    unpack_tar_archive_with_limits(&mut archive, staging_dir, strip, policy, limits)
+    unpack_tar_archive_inner(&mut archive, staging_dir, strip, policy, limits)
 }
 
 /// Unpacks a TAR archive into `staging_dir` under explicit `policy` and `limits`, enforcing
 /// traversal containment, symlink ancestor verification, entry/byte caps, and deferred link
 /// validation.
-pub fn unpack_tar_archive_with_limits<R: Read>(
+fn unpack_tar_archive_inner<R: Read>(
     archive: &mut Archive<R>,
     staging_dir: &Path,
     strip: usize,
@@ -184,7 +190,7 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
     })?;
 
     let skip_symlinks = policy.skip_symlinks_on_non_linux && !cfg!(target_os = "linux");
-    let skip_colons = policy.skip_colons_on_windows && cfg!(target_os = "windows");
+    let skip_colons = policy.skip_colon_entries;
     let mut deferred_symlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut deferred_hardlinks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut tracker = ExtractionLimitTracker::new(limits);
@@ -238,6 +244,23 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
         if stripped_path.as_os_str().is_empty() {
             continue;
         }
+        let link_target =
+            if entry_type == tar::EntryType::Symlink || entry_type == tar::EntryType::Link {
+                Some(
+                    entry
+                        .link_name()?
+                        .ok_or_else(|| {
+                            anyhow::Error::new(ArchiveSecurityError(format!(
+                                "TAR link entry `{}` is missing a link target",
+                                path.display()
+                            )))
+                        })?
+                        .into_owned(),
+                )
+            } else {
+                None
+            };
+
         let out_path = canonical_staging.join(&stripped_path);
         if let Some(parent) = out_path.parent() {
             ensure_no_symlink_ancestors(&canonical_staging, parent)?;
@@ -269,12 +292,12 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
         if entry_type.is_dir() {
             std::fs::create_dir_all(&out_path)?;
         } else if entry_type == tar::EntryType::Symlink {
-            if let Some(target) = entry.link_name()? {
-                deferred_symlinks.push((out_path, target.into_owned()));
+            if let Some(target) = link_target {
+                deferred_symlinks.push((out_path, target));
             }
         } else if entry_type == tar::EntryType::Link {
-            if let Some(target) = entry.link_name()? {
-                deferred_hardlinks.push((out_path, target.into_owned()));
+            if let Some(target) = link_target {
+                deferred_hardlinks.push((out_path, target));
             }
         } else if entry_type.is_file() {
             let effective_cap = tracker.remaining_entry_cap("TAR archive")?;
@@ -309,7 +332,11 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                 // archives) so the file keeps its OS umask default instead of becoming 0000.
                 let safe_mode = mode & 0o0777;
                 if safe_mode != 0 {
-                    let _ = out_file.set_permissions(std::fs::Permissions::from_mode(safe_mode));
+                    out_file
+                        .set_permissions(std::fs::Permissions::from_mode(safe_mode))
+                        .with_context(|| {
+                            format!("Failed setting permissions on `{}`", out_path.display())
+                        })?;
                 }
             }
             #[cfg(not(unix))]
@@ -340,12 +367,26 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
             ))));
         }
         let resolved_target = canonical_staging.join(&stripped_target);
-        if let Ok(canon_target) = dunce::canonicalize(&resolved_target) {
-            if !is_path_contained(&canon_target, &canonical_staging) {
-                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
-                    "TAR hardlink target `{}` escapes staging directory",
-                    canon_target.display()
-                ))));
+        if let Some(target_parent) = resolved_target.parent() {
+            ensure_no_symlink_ancestors(&canonical_staging, target_parent)?;
+        }
+        match dunce::canonicalize(&resolved_target) {
+            Ok(canon_target) => {
+                if !is_path_contained(&canon_target, &canonical_staging) {
+                    return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                        "TAR hardlink target `{}` escapes staging directory",
+                        canon_target.display()
+                    ))));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed canonicalizing TAR hardlink target `{}`",
+                        resolved_target.display()
+                    )
+                });
             }
         }
         if let Some(parent) = hardlink_path.parent() {
@@ -359,7 +400,22 @@ pub fn unpack_tar_archive_with_limits<R: Read>(
                     hardlink_path.display()
                 ))));
             }
-            let _ = std::fs::remove_file(&hardlink_path);
+            if meta.file_type().is_symlink() {
+                return Err(anyhow::Error::new(ArchiveSecurityError(format!(
+                    "TAR hardlink `{}` refuses to overwrite existing symlink",
+                    hardlink_path.display()
+                ))));
+            }
+            if let Err(err) = std::fs::remove_file(&hardlink_path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed removing existing file at TAR hardlink destination `{}`",
+                            hardlink_path.display()
+                        )
+                    });
+                }
+            }
         }
         if let Ok(meta) = std::fs::symlink_metadata(&resolved_target) {
             if !meta.file_type().is_file() {
@@ -419,7 +475,7 @@ mod tests {
 
         let out_dir = tempfile::tempdir()?;
         let mut archive = tar::Archive::new(std::io::Cursor::new(tar_bytes));
-        unpack_tar_archive_with_limits(
+        unpack_tar_archive_inner(
             &mut archive,
             out_dir.path(),
             0,
@@ -551,6 +607,33 @@ mod stream_budget_tests {
             seen,
             vec![(PathBuf::from("src/main.rs"), b"hello-pax".to_vec())]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_skip_colon_entries_skips_perl_manpage_on_all_oses() -> Result<()> {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (name, body) in [
+                ("sdk/share/man/man3/B::Xref.3pm", &b"manpage"[..]),
+                ("sdk/include/ok.h", &b"header"[..]),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(body.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_entry_type(tar::EntryType::Regular);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, name, body)?;
+            }
+            builder.finish()?;
+        }
+
+        let dir = tempfile::tempdir()?;
+        let policy = ExtractionPolicy::default().with_skip_colon_entries(true);
+        unpack_tar_reader_with_strip(std::io::Cursor::new(tar_bytes), dir.path(), 1, policy)?;
+        assert!(dir.path().join("include/ok.h").is_file());
+        assert!(!dir.path().join("share/man/man3/B::Xref.3pm").exists());
         Ok(())
     }
 }

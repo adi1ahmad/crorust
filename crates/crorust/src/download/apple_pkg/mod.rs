@@ -6,6 +6,8 @@ pub(crate) mod xar_pbzx;
 mod yaa;
 
 pub use cpio::CpioExtractor;
+#[cfg(feature = "unstable-internals")]
+pub use yaa::fuzz_yaa_records;
 pub use yaa::YaaExtractor;
 
 use anyhow::{bail, Context, Result};
@@ -41,51 +43,6 @@ pub(crate) fn copy_exact<R: std::io::Read, W: std::io::Write>(
         "Truncated archive entry '{label}': expected {expected} bytes, got {copied}"
     );
     Ok(())
-}
-
-/// Computes the byte count that copying `path` (file or directory tree) would materialize,
-/// aborting early with [`PkgSecurityError`] if the total exceeds `remaining_budget`.
-pub(crate) fn measure_copy_bytes_within_budget(
-    path: &Path,
-    remaining_budget: u64,
-    label: &str,
-) -> Result<u64> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_file() {
-        let len = meta.len();
-        if len > remaining_budget {
-            return Err(anyhow::Error::new(PkgSecurityError(format!(
-                "{label} for '{}' ({len} bytes) exceeds remaining byte budget ({remaining_budget} bytes)",
-                path.display()
-            ))));
-        }
-        return Ok(len);
-    }
-    if meta.file_type().is_dir() {
-        let mut total: u64 = 0;
-        for entry in walkdir::WalkDir::new(path).follow_links(false) {
-            let entry = entry.with_context(|| {
-                format!(
-                    "Failed traversing `{}` while measuring {label}",
-                    path.display()
-                )
-            })?;
-            if entry.file_type().is_file() {
-                let len = entry.metadata()?.len();
-                total = total.checked_add(len).ok_or_else(|| {
-                    anyhow::Error::new(PkgSecurityError(format!("{label} byte count overflow")))
-                })?;
-                if total > remaining_budget {
-                    return Err(anyhow::Error::new(PkgSecurityError(format!(
-                        "{label} for '{}' exceeds remaining byte budget ({remaining_budget} bytes)",
-                        path.display()
-                    ))));
-                }
-            }
-        }
-        return Ok(total);
-    }
-    Ok(0)
 }
 
 impl ApplePkgExtractor {
@@ -178,32 +135,100 @@ impl ApplePkgExtractor {
     }
 
     pub(crate) fn unpack_payload_archive(payload_path: &Path, destination: &Path) -> Result<()> {
-        let mut magic = [0u8; 4];
-        if let Ok(mut f) = File::open(payload_path) {
-            if f.read_exact(&mut magic).is_ok() && (&magic == b"YAA1" || &magic == b"AA01") {
-                return Self::unpack_yaa_archive(payload_path, destination);
-            }
-        }
-        Self::unpack_cpio_archive(payload_path, destination)
-    }
-
-    /// Extracts Apple Archive (`YAA1` / `AA01`) payloads using the pure-Rust `YaaExtractor`.
-    fn unpack_yaa_archive(yaa_path: &Path, destination: &Path) -> Result<()> {
-        std::fs::create_dir_all(destination)?;
-        YaaExtractor::extract(yaa_path, destination)
-    }
-
-    fn unpack_cpio_archive(cpio_path: &Path, destination: &Path) -> Result<()> {
-        let file = File::open(cpio_path)?;
+        let file = File::open(payload_path)?;
         let reader = std::io::BufReader::new(file);
-        if let Err(e) = CpioExtractor::extract(reader, destination) {
+        Self::unpack_payload_reader(reader, destination)
+    }
+
+    pub(crate) fn unpack_payload_reader<R: Read>(mut reader: R, destination: &Path) -> Result<()> {
+        let mut magic = [0u8; 4];
+        let mut filled = 0usize;
+        while filled < magic.len() {
+            let n = reader.read(&mut magic[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        let prefix = std::io::Cursor::new(magic[..filled].to_vec());
+        let chained = prefix.chain(reader);
+        if filled == 4 && (&magic == b"YAA1" || &magic == b"AA01") {
+            std::fs::create_dir_all(destination)?;
+            return YaaExtractor::extract_reader(chained, destination);
+        }
+        if let Err(e) = CpioExtractor::extract(chained, destination) {
             let _ = std::fs::remove_dir_all(destination);
             return Err(e);
         }
         Ok(())
     }
 
-    #[cfg(any(test, feature = "unstable-internals"))]
+    /// Rejects structurally unsafe raw SDK entry paths (NUL bytes, `..` traversal across `/` or
+    /// `\`, and leading Windows drive prefixes such as `C:`) before checking skip rules, without
+    /// rejecting POSIX filenames like Perl manpages (`B::Xref.3pm`) inside nested directories or
+    /// valid backslash-separated relative paths matching `crorust-path-policy`.
+    pub(crate) fn prevalidate_raw_sdk_path(raw_name: &str, format: &str) -> Result<String> {
+        if raw_name.contains('\0') {
+            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                "Unsafe {format} entry path `{raw_name}`: contains NUL byte"
+            ))));
+        }
+        if raw_name.starts_with(r"\\") || raw_name.starts_with("//") {
+            return Err(anyhow::Error::new(PkgSecurityError(format!(
+                "Unsafe {format} entry path `{raw_name}`: UNC/device prefix is prohibited"
+            ))));
+        }
+
+        let mut segments = Vec::new();
+        for seg in raw_name.split(['/', '\\']) {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                    "Unsafe {format} entry path `{raw_name}`: parent directory traversal ('..') is prohibited"
+                ))));
+            }
+            segments.push(seg);
+        }
+
+        if let Some(first) = segments.first() {
+            let b = first.as_bytes();
+            if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+                return Err(anyhow::Error::new(PkgSecurityError(format!(
+                    "Unsafe {format} entry path `{raw_name}`: Windows drive prefix is prohibited"
+                ))));
+            }
+        }
+
+        Ok(segments.join("/"))
+    }
+
+    /// Check if path belongs to SDK documentation or manual pages that are not needed for compiling or linking.
+    pub(crate) fn is_skippable_sdk_entry(clean: &str) -> bool {
+        let p = clean.to_ascii_lowercase();
+        p.contains("/share/man/")
+            || p.starts_with("share/man/")
+            || p.starts_with("usr/share/man/")
+            || p.contains("/share/doc/")
+            || p.starts_with("share/doc/")
+            || p.starts_with("usr/share/doc/")
+            || p.contains("/share/info/")
+            || p.starts_with("share/info/")
+            || p.starts_with("usr/share/info/")
+    }
+
+    /// Checks if any segment of the relative entry path contains Windows-reserved characters:
+    /// `:`, `<`, `>`, `"`, `|`, `?`, `*`.
+    pub(crate) fn has_invalid_windows_filename_chars(clean: &str) -> bool {
+        clean.split(['/', '\\']).any(|segment| {
+            segment
+                .chars()
+                .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+        })
+    }
+
+    #[cfg(feature = "unstable-internals")]
     pub fn find_named_sdk_directory(root: &Path, sdk_prefix: &str) -> Option<PathBuf> {
         match Self::try_find_named_sdk_directory(root, sdk_prefix) {
             Ok(found) => found,
@@ -341,16 +366,30 @@ impl ApplePkgExtractor {
                         } else {
                             crorust_common::copy_dir_all(sdk_src, &staged_sdk)?;
                         }
-                        std::fs::write(staged_sdk.join(".complete"), b"ok\n")?;
 
                         if dest.exists() {
-                            let _ = std::fs::remove_dir_all(&dest);
+                            std::fs::remove_dir_all(&dest).with_context(|| {
+                                format!(
+                                    "Failed removing prior SDK directory `{}` before replacement",
+                                    dest.display()
+                                )
+                            })?;
                         }
                         if std::fs::rename(&staged_sdk, &dest).is_ok() {
                             staged_guard.disarm();
                         } else {
                             crorust_common::copy_dir_all(&staged_sdk, &dest)?;
                         }
+                        // Stamp `.complete` atomically ONLY after the SDK tree is fully in place.
+                        let complete_path = dest.join(".complete");
+                        let complete_tmp = crorust_common::unique_temp_path(&dest, ".complete.tmp");
+                        let mut complete_guard =
+                            crorust_common::TempPathGuard::new(complete_tmp.clone());
+                        std::fs::write(&complete_tmp, b"ok\n").with_context(|| {
+                            format!("Failed writing staging stamp `{}`", complete_tmp.display())
+                        })?;
+                        crorust_common::fs::atomic_replace_file(&complete_tmp, &complete_path)?;
+                        complete_guard.disarm();
                         Ok(())
                     },
                 )?;
@@ -647,9 +686,11 @@ mod tests {
         let trailing_metadata =
             b"<?xml version=\"1.0\"?><plist><dict><key>Version</key><string>16.0</string></dict></plist>";
 
+        let pbzx_digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&pbzx));
         let toc_xml = format!(
-            r#"<xar><toc><checksum style="sha256"><offset>0</offset><size>32</size></checksum><file id="1"><name>Content</name><data><offset>32</offset><length>{}</length></data></file><file id="2"><name>Metadata</name><data><offset>{}</offset><length>{}</length></data></file></toc></xar>"#,
+            r#"<xar><toc><checksum style="sha256"><offset>0</offset><size>32</size></checksum><file id="1"><name>Content</name><data><offset>32</offset><length>{}</length><archived-checksum style="sha256">{}</archived-checksum></data></file><file id="2"><name>Metadata</name><data><offset>{}</offset><length>{}</length></data></file></toc></xar>"#,
             pbzx.len(),
+            pbzx_digest,
             32 + pbzx.len(),
             trailing_metadata.len()
         );
@@ -796,8 +837,8 @@ mod tests {
         archive.extend_from_slice(trailer_name);
         std::fs::write(&cpio_path, &archive)?;
 
-        let err = ApplePkgExtractor::unpack_cpio_archive(&cpio_path, &dest).expect_err(
-            "unpack_cpio_archive must never fall back to bsdtar/cpio on security violation",
+        let err = ApplePkgExtractor::unpack_payload_archive(&cpio_path, &dest).expect_err(
+            "unpack_payload_archive must never fall back to bsdtar/cpio on security violation",
         );
         assert!(
             ApplePkgExtractor::is_security_error(&err),
@@ -908,7 +949,7 @@ mod tests {
         archive.extend_from_slice(name);
         std::fs::write(&cpio_path, &archive)?;
 
-        let err = ApplePkgExtractor::unpack_cpio_archive(&cpio_path, &dest)
+        let err = ApplePkgExtractor::unpack_payload_archive(&cpio_path, &dest)
             .expect_err("oversized CPIO entry must fail without falling back to bsdtar/cpio");
         assert!(
             ApplePkgExtractor::is_security_error(&err),
@@ -934,11 +975,7 @@ mod tests {
         // With max_total_bytes = 100 and OS hardlinks disabled (forcing copy fallback),
         // extracting a.bin (64 B) + copying b.bin (64 B) = 128 B > 100 B must fail with PkgSecurityError.
         let dir_fail = tempfile::tempdir()?;
-        let tight_limits = crorust_common::ArchiveExtractionLimits {
-            max_entry_bytes: 100,
-            max_total_bytes: 100,
-            max_entries: 10,
-        };
+        let tight_limits = crorust_common::ArchiveExtractionLimits::new(100, 100, 10);
         let err = CpioExtractor::extract_with_limits_for_test(
             std::io::Cursor::new(&archive),
             dir_fail.path(),
@@ -953,11 +990,7 @@ mod tests {
 
         // With max_total_bytes = 192 (3 * 64), all three copies must succeed.
         let dir_ok = tempfile::tempdir()?;
-        let sufficient_limits = crorust_common::ArchiveExtractionLimits {
-            max_entry_bytes: 100,
-            max_total_bytes: 192,
-            max_entries: 10,
-        };
+        let sufficient_limits = crorust_common::ArchiveExtractionLimits::new(100, 192, 10);
         CpioExtractor::extract_with_limits_for_test(
             std::io::Cursor::new(&archive),
             dir_ok.path(),

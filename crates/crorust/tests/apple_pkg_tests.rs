@@ -885,3 +885,82 @@ fn test_yaa_rejects_parent_traversal_and_ancestor_symlink_copy() {
         "symlink ancestor write must never escape destination: {err2:#}"
     );
 }
+
+#[test]
+fn test_yaa_skips_perl_manpage_and_cpio_rejects_orphaned_hardlink_and_oversized_symlink() {
+    // 1. YAA skips `MacOSX.sdk/usr/share/man/man3/B::Xref.3pm` cleanly without failing path-policy.
+    let dir = tempdir().unwrap();
+    let mut yaa = Vec::new();
+    yaa.extend_from_slice(&make_yaa_file_entry(
+        "MacOSX.sdk/usr/share/man/man3/B::Xref.3pm",
+        b"manpage",
+    ));
+    yaa.extend_from_slice(&make_yaa_file_entry("MacOSX.sdk/usr/lib/ok.txt", b"ok"));
+    let pkg = dir.path().join("man.pkg");
+    fs::write(&pkg, make_xar_pkg(&yaa)).unwrap();
+    let out = dir.path().join("out");
+    crorust::toolchain::ApplePkgExtractor::extract_pkg(&pkg, &out)
+        .expect("YAA must skip skippable Perl manpages cleanly");
+    assert_eq!(fs::read(out.join("usr/lib/ok.txt")).unwrap(), b"ok");
+    assert!(!out.join("usr/share/man/man3/B::Xref.3pm").exists());
+
+    // 2. Orphaned CPIO deferred hardlink (nlink=2, filesize=0, no matching payload) fails closed.
+    let mut orphan = Vec::new();
+    let name = "missing_target.txt";
+    let namesize = name.len() + 1;
+    let hdr = format!(
+        "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+        42, 0o100644, 0, 0, 2, 0, 0, 0, 0, 0, 0, namesize, 0
+    );
+    orphan.extend_from_slice(hdr.as_bytes());
+    orphan.extend_from_slice(name.as_bytes());
+    orphan.push(0);
+    let pad = ((110 + namesize + 3) & !3) - (110 + namesize);
+    orphan.resize(orphan.len() + pad, 0);
+    orphan.extend(make_trailer());
+    let orphan_err = CpioExtractor::extract(&orphan[..], tempdir().unwrap().path())
+        .expect_err("orphaned deferred hardlink must fail closed at TRAILER!!!");
+    assert!(
+        orphan_err
+            .to_string()
+            .contains("unresolved deferred hardlink"),
+        "unexpected error: {orphan_err:#}"
+    );
+
+    // 3. CPIO symlink target > 4096 bytes rejected.
+    let mut big_sym = Vec::new();
+    big_sym.extend(make_cpio_entry("link", 0o120777, &vec![b'a'; 5000]));
+    big_sym.extend(make_trailer());
+    let sym_err = CpioExtractor::extract(&big_sym[..], tempdir().unwrap().path())
+        .expect_err("symlink target > 4096 bytes must be rejected");
+    assert!(
+        sym_err.to_string().contains("maximum length"),
+        "unexpected error: {sym_err:#}"
+    );
+}
+
+#[test]
+fn test_sec12_xar_toc_rejects_invalid_base64_cert() {
+    let xml = r#"<xar><toc><signature style="CMS"><KeyInfo><X509Data><X509Certificate>!!!not_base64!!!</X509Certificate></X509Data></KeyInfo></signature></toc></xar>"#;
+    assert!(
+        crorust::parse_toc_metadata_for_fuzz(xml).is_err(),
+        "invalid base64 X509Certificate must fail closed"
+    );
+}
+
+#[test]
+fn test_cpio_rejects_leading_unc_path_matching_skip_list() {
+    let mut archive = Vec::new();
+    archive.extend(make_cpio_entry(
+        r"\\server\share\share\man\foo.1",
+        0o100644,
+        b"unc",
+    ));
+    archive.extend(make_trailer());
+    let err = CpioExtractor::extract(&archive[..], tempdir().unwrap().path())
+        .expect_err("leading UNC path matching skip list must fail closed");
+    assert!(
+        err.to_string().contains("UNC/device prefix"),
+        "unexpected error: {err:#}"
+    );
+}

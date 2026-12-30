@@ -1,4 +1,6 @@
 use crorust_linux::appimage::pipeline::{assemble_linux_package, LinuxPackageSpec};
+#[cfg(unix)]
+use crorust_linux::appimage::pipeline::{assemble_linux_package_with_options, LinuxPackageOptions};
 use crorust_linux::appimage::{AppImageOptions, SquashfsBackend, SquashfsCompression};
 use tempfile::tempdir;
 
@@ -17,21 +19,12 @@ fn test_assemble_linux_package_end_to_end() {
 
     let output_appimage = tmp.path().join("MyPureLinuxApp.AppImage");
 
-    let spec = LinuxPackageSpec {
-        application_name: "MyPureLinuxApp",
-        target_arch: "x86_64",
-        binary_path: &dummy_bin,
-        icon_path: Some(&dummy_icon),
-        shared_libraries: &[],
-        desktop_file_content: None,
-        output_path: &output_appimage,
-        options: Some(AppImageOptions {
-            backend: SquashfsBackend::PureRust,
-            compression: SquashfsCompression::Gzip,
-            ..Default::default()
-        }),
-        signing_identity: None,
-    };
+    let spec = LinuxPackageSpec::new("MyPureLinuxApp", "x86_64", &dummy_bin, &output_appimage)
+        .with_icon_path(Some(&dummy_icon))
+        .with_options(Some(AppImageOptions::new(
+            SquashfsBackend::PureRust,
+            SquashfsCompression::Gzip,
+        )));
 
     let descriptor = assemble_linux_package(&spec).expect("assemble linux package");
     assert_eq!(descriptor.path, output_appimage);
@@ -70,21 +63,12 @@ fn test_appimage_openpgp_v4_signing_rsa_p256_p384_and_tamper_detection() {
 
     for (label, signer) in &identities {
         let out = tmp.path().join(format!("Signed_{label}.AppImage"));
-        let spec = LinuxPackageSpec {
-            application_name: "SignedApp",
-            target_arch: "x86_64",
-            binary_path: &dummy_bin,
-            icon_path: None,
-            shared_libraries: &[],
-            desktop_file_content: None,
-            output_path: &out,
-            options: Some(AppImageOptions {
-                backend: SquashfsBackend::PureRust,
-                compression: SquashfsCompression::Gzip,
-                ..Default::default()
-            }),
-            signing_identity: Some(signer),
-        };
+        let spec = LinuxPackageSpec::new("SignedApp", "x86_64", &dummy_bin, &out)
+            .with_options(Some(AppImageOptions::new(
+                SquashfsBackend::PureRust,
+                SquashfsCompression::Gzip,
+            )))
+            .with_signing_identity(Some(signer));
         assemble_linux_package(&spec)
             .unwrap_or_else(|e| panic!("assemble signed AppImage ({label}) failed: {e:#}"));
 
@@ -339,5 +323,180 @@ fn test_embedded_runtime_x86_64_double_extract_over_0555_dir() {
     let _ = std::fs::set_permissions(
         work_dir.join("squashfs-root/ro_dir"),
         std::fs::Permissions::from_mode(0o755),
+    );
+}
+
+#[test]
+fn test_purerust_squashfs_root_mode_is_0755() {
+    use std::io::Cursor;
+
+    let tmp = tempdir().expect("tempdir");
+    let dummy_bin = tmp.path().join("root_mode_bin");
+    std::fs::write(&dummy_bin, b"#!/bin/sh\necho ok\n").expect("write bin");
+    let output_appimage = tmp.path().join("RootModeApp.AppImage");
+
+    let spec = LinuxPackageSpec::new("RootModeApp", "x86_64", &dummy_bin, &output_appimage)
+        .with_options(Some(AppImageOptions::new(
+            SquashfsBackend::PureRust,
+            SquashfsCompression::Gzip,
+        )));
+
+    assemble_linux_package(&spec).expect("assemble linux package");
+    let mut file = std::fs::File::open(&output_appimage).expect("open appimage");
+    let file_len = file.metadata().expect("metadata").len();
+    let layout =
+        crorust_path_policy::elf_squashfs::scan_elf64_appimage_layout(&mut file, file_len, false)
+            .expect("scan elf");
+    let offset = crorust_path_policy::elf_squashfs::locate_squashfs_v4_offset(
+        &mut file,
+        layout.image_end,
+        file_len,
+    )
+    .expect("locate squashfs");
+    let bytes = std::fs::read(&output_appimage).expect("read appimage");
+    let reader = backhand::FilesystemReader::from_reader_with_offset(Cursor::new(bytes), offset)
+        .expect("open squashfs");
+    let root_node = reader
+        .files()
+        .find(|n| n.fullpath == std::path::Path::new("/"))
+        .expect("root node");
+    assert_eq!(
+        root_node.header.permissions, 0o755,
+        "SquashFS root `/` permissions must be 0o755, got 0o{:o}",
+        root_node.header.permissions
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_validate_bundle_symlinks_rejects_escape() {
+    let tmp = tempdir().expect("tempdir");
+    let make_app_with_escape = |root: &std::path::Path| {
+        let app = crorust_linux::appimage::AppImageContainerBuilder::new(
+            root,
+            "EscapeApp".to_string(),
+            "x86_64".to_string(),
+        )
+        .expect("init builder");
+        let bin = root.join("bin");
+        std::fs::write(&bin, b"#!/bin/sh\necho ok\n").expect("write bin");
+        app.install_file(&bin, std::path::Path::new("EscapeApp"))
+            .expect("install bin");
+        app.configure_apprun_entrypoint().expect("apprun");
+
+        let usr_lib = app.bundle_appdir().join("usr").join("lib");
+        std::fs::create_dir_all(&usr_lib).expect("mkdir usr/lib");
+        std::os::unix::fs::symlink("/etc/passwd", usr_lib.join("bad.so"))
+            .expect("create bad symlink");
+        app
+    };
+
+    let out_purerust = tmp.path().join("out_pr.AppImage");
+    let err = make_app_with_escape(tmp.path())
+        .build_with_options(
+            &out_purerust,
+            None,
+            &AppImageOptions::new(SquashfsBackend::PureRust, SquashfsCompression::Gzip),
+        )
+        .expect_err("PureRust backend must reject escaping symlink");
+    assert!(
+        err.to_string().contains("escaping symlink"),
+        "unexpected error: {err:#}"
+    );
+
+    if which::which("mksquashfs").is_ok() {
+        let sys_tmp = tempdir().expect("sys tempdir");
+        let out_sys = sys_tmp.path().join("out_sys.AppImage");
+        let err_sys = make_app_with_escape(sys_tmp.path())
+            .build_with_options(
+                &out_sys,
+                None,
+                &AppImageOptions::new(SquashfsBackend::System, SquashfsCompression::Gzip),
+            )
+            .expect_err("System backend must reject escaping symlink");
+        assert!(
+            err_sys.to_string().contains("escaping symlink"),
+            "unexpected error: {err_sys:#}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_install_directory_rejects_escaping_symlink_in_appdir_only_and_full_build() {
+    use std::path::Path;
+
+    let tmp = tempdir().expect("tempdir");
+    let secret = tmp.path().join("secret.txt");
+    std::fs::write(&secret, b"top-secret").expect("write secret");
+
+    let assets_dir = tmp.path().join("assets");
+    std::fs::create_dir_all(assets_dir.join("sub")).expect("mkdir assets/sub");
+    std::fs::write(assets_dir.join("ok.txt"), b"ok").expect("write ok.txt");
+    std::os::unix::fs::symlink(secret.as_path(), assets_dir.join("sub").join("leak.txt"))
+        .expect("create escaping symlink");
+
+    let bin_path = tmp.path().join("AssetEscapeApp");
+    std::fs::write(&bin_path, b"#!/bin/sh\necho ok\n").expect("write bin");
+
+    // 1. Direct install_directory check must fail before writing any files into AppDir.
+    let builder = crorust_linux::appimage::AppImageContainerBuilder::new(
+        tmp.path(),
+        "DirectEscape".to_string(),
+        "x86_64".to_string(),
+    )
+    .expect("init builder");
+    let direct_err = builder
+        .install_directory(&assets_dir, Path::new("assets"))
+        .expect_err("install_directory must reject escaping symlink");
+    assert!(
+        format!("{direct_err:#}").contains("outside root"),
+        "expected containment error from direct install_directory, got: {direct_err:#}"
+    );
+    assert!(
+        !builder.bundle_appdir().join("assets").exists(),
+        "rejected install_directory must not leave partial assets directory behind"
+    );
+
+    // 2. Pipeline mode with appdir_only: true must reject escaping symlink.
+    let out_appdir = tmp.path().join("AssetEscapeApp.AppDir");
+    let appdir_spec = LinuxPackageSpec::new("AssetEscapeApp", "x86_64", &bin_path, &out_appdir)
+        .with_options(Some(AppImageOptions::new(
+            SquashfsBackend::PureRust,
+            SquashfsCompression::Gzip,
+        )));
+    let appdir_opts = LinuxPackageOptions::new()
+        .with_assets_dir(Some(&assets_dir))
+        .with_appdir_only(true);
+    let appdir_err = assemble_linux_package_with_options(&appdir_spec, &appdir_opts)
+        .expect_err("appdir_only build must reject escaping symlink in assets_dir");
+    assert!(
+        format!("{appdir_err:#}").contains("outside root"),
+        "expected containment error for appdir_only, got: {appdir_err:#}"
+    );
+    assert!(
+        !out_appdir.exists(),
+        "rejected appdir_only build must not commit output AppDir"
+    );
+
+    // 3. Full AppImage build mode (appdir_only: false) must reject escaping symlink.
+    let out_appimage = tmp.path().join("AssetEscapeApp.AppImage");
+    let full_spec = LinuxPackageSpec::new("AssetEscapeApp", "x86_64", &bin_path, &out_appimage)
+        .with_options(Some(AppImageOptions::new(
+            SquashfsBackend::PureRust,
+            SquashfsCompression::Gzip,
+        )));
+    let full_opts = LinuxPackageOptions::new()
+        .with_assets_dir(Some(&assets_dir))
+        .with_appdir_only(false);
+    let full_err = assemble_linux_package_with_options(&full_spec, &full_opts)
+        .expect_err("full AppImage build must reject escaping symlink in assets_dir");
+    assert!(
+        format!("{full_err:#}").contains("outside root"),
+        "expected containment error for full build, got: {full_err:#}"
+    );
+    assert!(
+        !out_appimage.exists(),
+        "rejected full build must not write output AppImage"
     );
 }

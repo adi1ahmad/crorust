@@ -19,6 +19,6 @@ pub trait AppView {
 
     fn logic(&mut self, _ctx: &egui::Context) {}
 
-    #[cfg(feature = "glow")]
+    #[cfg(any(feature = "glow", target_arch = "wasm32"))]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {}
 }

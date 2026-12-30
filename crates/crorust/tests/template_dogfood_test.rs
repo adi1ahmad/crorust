@@ -3,7 +3,7 @@ use std::process::Command;
 use tempfile::tempdir;
 
 #[test]
-#[ignore = "Requires nightly toolchain installed; covered by Tier 3 E2E CI"]
+#[ignore = "Requires network/cargo check; covered by Tier 3 E2E CI"]
 fn test_template_scaffold_and_compile() {
     let temp = tempdir().expect("Failed to create temporary directory");
     let project_dir = temp.path().join("dogfood_test_app");

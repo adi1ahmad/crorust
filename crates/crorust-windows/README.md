@@ -61,8 +61,8 @@ Add `crorust-windows` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crorust-windows = "0.0.4"
-crorust-common = "0.0.4"
+crorust-windows = "0.0.5"
+crorust-common = "0.0.5"
 ```
 
 ### Programmatic MSIX Creation Example
@@ -91,14 +91,14 @@ fn create_msix() -> anyhow::Result<()> {
         data: std::fs::read("target/x86_64-pc-windows-msvc/release/myapp.exe")?,
     }];
 
-    let spec = WindowsPackageSpec {
-        manifest: &manifest,
-        payload_files: &payload_files,
-        // Optional, opt-in experimental MRM PRI bytes (`experimental-mrm` feature).
-        resource_index: None,
-        signing_identity: IdentityKeypair::debug_identity(),
-        output_path: Path::new("target/dist/myapp.msix"),
-    };
+    let spec = WindowsPackageSpec::new(
+        &manifest,
+        &payload_files,
+        IdentityKeypair::debug_identity(),
+        Path::new("target/dist/myapp.msix"),
+    )
+    // Optional, opt-in experimental MRM PRI bytes (`experimental-mrm` feature).
+    .with_resource_index(None);
 
     let descriptor = assemble_windows_package(&spec)?;
     println!(
@@ -108,13 +108,11 @@ fn create_msix() -> anyhow::Result<()> {
 
     // For large assets, pass `WindowsPackageOptions::streaming_files` to stream directly
     // from disk in 64 KiB chunks without loading payloads into memory:
-    let _opts = crorust_windows::WindowsPackageOptions {
-        streaming_files: &[(
-            Path::new("assets/large.pak"),
-            "assets/large.pak".to_string(),
-        )],
-        ..Default::default()
-    };
+    let mut _opts = crorust_windows::WindowsPackageOptions::default();
+    _opts.streaming_files = &[(
+        Path::new("assets/large.pak"),
+        "assets/large.pak".to_string(),
+    )];
     Ok(())
 }
 ```

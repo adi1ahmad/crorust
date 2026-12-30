@@ -11,6 +11,7 @@
 use anyhow::{bail, Context, Result};
 use std::io::Write;
 
+/// 4-byte ASCII magic header at the start of every Apple `.icns` file.
 pub const ICNS_MAGIC: &[u8; 4] = b"icns";
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -62,6 +63,7 @@ pub struct IcnsWriter {
 }
 
 impl IcnsWriter {
+    /// Creates an empty `IcnsWriter`.
     pub fn new() -> Self {
         Self::default()
     }

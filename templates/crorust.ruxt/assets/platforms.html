@@ -26,86 +26,206 @@
   }
   </script>
   <style>
-    body { max-width: 880px; margin: 0 auto; padding: 32px 20px; background: #121214; color: #e6edf3; font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-    a { color: #58a6ff; text-decoration: none; }
+    :root {
+      --bg: #0b0d11;
+      --surface: #12151a;
+      --surface-alt: #171f2e;
+      --border: #2a313b;
+      --border-soft: #1e2634;
+      --text: #b5bec9;
+      --text-strong: #f8fafc;
+      --muted: #8a95a3;
+      --subtle: #64748b;
+      --accent: #0d7a6e;
+      --link: #7ac0e0;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    a { color: var(--link); text-decoration: none; }
     a:hover { text-decoration: underline; }
-    code, pre { background: #1c1e24; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 14px; }
-    code { padding: 2px 6px; }
-    nav { font-size: 14px; margin-bottom: 24px; color: #8b949e; }
-    table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 15px; }
-    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #30363d; }
-    footer { margin-top: 36px; padding-top: 16px; border-top: 1px solid #30363d; font-size: 14px; color: #8b949e; }
+    .site-header { position: sticky; top: 0; z-index: 40; background: rgba(18, 18, 20, 0.92); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border-soft); }
+    .site-header-inner { max-width: 1040px; margin: 0 auto; padding: 12px 20px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .brand { font-size: 1.15rem; font-weight: 700; letter-spacing: -0.02em; color: var(--text-strong); white-space: nowrap; }
+    .brand:hover { text-decoration: none; color: var(--accent); }
+    .site-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 14px; }
+    .site-nav a { color: var(--muted); padding: 4px 2px; white-space: nowrap; }
+    .site-nav a:hover { color: var(--text-strong); text-decoration: none; }
+    .site-nav a[aria-current="page"] { color: var(--text-strong); font-weight: 600; box-shadow: inset 0 -2px 0 var(--accent); }
+    .site-nav .nav-sep { color: var(--border); user-select: none; }
+    .site-nav a.ext { color: var(--subtle); }
+    .nav-menu { display: none; position: relative; }
+    .nav-menu summary { list-style: none; cursor: pointer; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text-strong); font-size: 14px; font-weight: 600; user-select: none; }
+    .nav-menu summary::-webkit-details-marker { display: none; }
+    .nav-menu[open] summary { border-color: var(--accent); }
+    .mobile-nav { position: absolute; right: 0; top: calc(100% + 8px); width: min(260px, calc(100vw - 32px)); background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5); display: flex; flex-direction: column; gap: 2px; }
+    .mobile-nav a { display: block; padding: 8px 10px; border-radius: 8px; color: var(--text); font-size: 14px; }
+    .mobile-nav a:hover { background: var(--surface-alt); text-decoration: none; }
+    .mobile-nav a[aria-current="page"] { background: rgba(78, 197, 180, 0.14); color: var(--text-strong); font-weight: 600; }
+    .mobile-nav hr { width: 100%; border: 0; border-top: 1px solid var(--border-soft); margin: 6px 0; }
+    main { max-width: 920px; margin: 0 auto; padding: 36px 20px 56px; }
+    h1 { font-size: clamp(1.7rem, 4vw, 2.2rem); line-height: 1.2; margin: 0 0 12px; color: var(--text-strong); }
+    h2 { font-size: 1.38rem; margin: 34px 0 14px; color: var(--text-strong); }
+    h3 { font-size: 1.06rem; margin: 0 0 8px; color: var(--text-strong); }
+    .lead { font-size: 1.05rem; color: var(--muted); margin: 0 0 24px; }
+    code { background: var(--surface-alt); border-radius: 6px; padding: 2px 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; color: var(--text-strong); overflow-wrap: anywhere; }
+    .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; margin: 14px 0 28px; }
+    table { width: 100%; min-width: 600px; border-collapse: collapse; font-size: 14.5px; }
+    thead { background: var(--surface-alt); }
+    th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--border-soft); vertical-align: top; }
+    th { color: var(--text-strong); font-weight: 600; white-space: nowrap; }
+    tbody tr:last-child td { border-bottom: 0; }
+    .engine-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin: 14px 0 28px; }
+    .engine-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px 20px; }
+    .engine-card p { margin: 0; color: var(--muted); font-size: 14.5px; }
+    .engine-crates { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    .verify-box { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 20px 22px; }
+    .verify-box h2 { margin-top: 0; }
+    .verify-box p { margin: 0; color: var(--muted); }
+    footer { max-width: 920px; margin: 0 auto; padding: 18px 20px 44px; border-top: 1px solid var(--border); font-size: 14px; color: var(--subtle); }
+    @media (max-width: 768px) {
+      .site-nav { display: none; }
+      .nav-menu { display: block; }
+      main { padding: 24px 16px 40px; }
+      .engine-card, .verify-box { padding: 16px; }
+    }
   </style>
 </head>
 <body>
-  <nav><a href="/">crorust.com</a> · <a href="/templates/">Templates</a> · <a href="/existing-project.html">Existing Projects</a> · <strong>Platforms</strong> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust">GitHub</a></nav>
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand" href="/">crorust</a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="/">crorust</a>
+        <a href="/#/workspace">ruxt</a>
+        <a href="/templates/">Templates</a>
+        <a href="/articles/">Articles</a>
+        <a href="/existing-project.html">Existing Projects</a>
+        <a href="/platforms.html" aria-current="page">Platforms</a>
+        <span class="nav-sep" aria-hidden="true">|</span>
+        <a class="ext" href="https://crates.io/crates/crorust" rel="noopener">crates.io</a>
+        <a class="ext" href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a>
+        <a class="ext" href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
+        <a href="/#/platforms" style="color: var(--accent); font-weight: 600;">⚡ Interactive View</a>
+      </nav>
+      <details class="nav-menu">
+        <summary>☰ Menu</summary>
+        <nav class="mobile-nav" aria-label="Mobile navigation">
+          <a href="/">crorust</a>
+          <a href="/#/workspace">ruxt</a>
+          <a href="/templates/">Templates</a>
+          <a href="/articles/">Articles</a>
+          <a href="/existing-project.html">Existing Projects</a>
+          <a href="/platforms.html" aria-current="page">Platforms</a>
+          <a href="/#/platforms" style="color: var(--accent); font-weight: 600;">⚡ Open in Interactive App</a>
+          <hr />
+          <a href="https://crates.io/crates/crorust" rel="noopener">crates.io</a>
+          <a href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a>
+          <a href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
+        </nav>
+      </details>
+    </div>
+  </header>
+
   <main>
     <h1>Cross-Platform Rust Packaging &amp; Signing Matrix</h1>
-    <p>Any host workstation (Linux, macOS, or Windows) can compile, bundle, and sign distribution artifacts for all 6 targets using pure-Rust packagers. Platform-native execution limits are listed plainly below.</p>
+    <p class="lead">Any host workstation (Linux, macOS, or Windows) can compile, bundle, and sign distribution artifacts for all 6 targets using pure-Rust packagers. Platform-native execution limits are listed plainly below.</p>
 
     <h2>Host-to-Target Compatibility</h2>
-    <table>
-      <thead>
-        <tr>
-          <th>Target</th>
-          <th>Outputs</th>
-          <th>Build &amp; Sign Host</th>
-          <th>Run / Simulator Notes</th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <td><strong>Android</strong></td>
-          <td><code>.apk</code>, <code>.aab</code></td>
-          <td>Linux, macOS, Windows</td>
-          <td>Physical phone or emulator via ADB on all 3 hosts</td>
-        </tr>
-        <tr>
-          <td><strong>iOS</strong></td>
-          <td><code>.app</code>, <code>.ipa</code></td>
-          <td>Linux, macOS, Windows</td>
-          <td>Physical iPhone via <code>libimobiledevice</code> on all 3 hosts; <strong>iOS Simulator requires macOS</strong></td>
-        </tr>
-        <tr>
-          <td><strong>macOS</strong></td>
-          <td><code>.app</code>, <code>.dmg</code></td>
-          <td>Linux, macOS, Windows</td>
-          <td>Native execution on macOS only</td>
-        </tr>
-        <tr>
-          <td><strong>Windows</strong></td>
-          <td><code>.exe</code>, <code>.msix</code></td>
-          <td>Linux, macOS, Windows</td>
-          <td>Native execution on Windows only</td>
-        </tr>
-        <tr>
-          <td><strong>Linux</strong></td>
-          <td>AppDir, <code>.AppImage</code></td>
-          <td>Linux, macOS, Windows</td>
-          <td>Native execution on Linux only</td>
-        </tr>
-        <tr>
-          <td><strong>Web (WASM)</strong></td>
-          <td>Static <code>dist/</code></td>
-          <td>Linux, macOS, Windows</td>
-          <td>Any browser via Trunk</td>
-        </tr>
-      </tbody>
-    </table>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Target</th>
+            <th>Outputs</th>
+            <th>Build &amp; Sign Host</th>
+            <th>Run / Simulator Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Android</strong></td>
+            <td><code>.apk</code>, <code>.aab</code></td>
+            <td>Linux, macOS, Windows</td>
+            <td>Physical phone or emulator via ADB on all 3 hosts</td>
+          </tr>
+          <tr>
+            <td><strong>iOS</strong></td>
+            <td><code>.app</code>, <code>.ipa</code></td>
+            <td>Linux, macOS, Windows</td>
+            <td>Physical iPhone via <code>libimobiledevice</code> on all 3 hosts; <strong>iOS Simulator requires macOS</strong></td>
+          </tr>
+          <tr>
+            <td><strong>macOS</strong></td>
+            <td><code>.app</code>, <code>.dmg</code></td>
+            <td>Linux, macOS, Windows</td>
+            <td>Native execution on macOS only</td>
+          </tr>
+          <tr>
+            <td><strong>Windows</strong></td>
+            <td><code>.exe</code>, <code>.msix</code></td>
+            <td>Linux, macOS, Windows</td>
+            <td>Native execution on Windows only</td>
+          </tr>
+          <tr>
+            <td><strong>Linux</strong></td>
+            <td>AppDir, <code>.AppImage</code></td>
+            <td>Linux, macOS, Windows</td>
+            <td>Native execution on Linux only</td>
+          </tr>
+          <tr>
+            <td><strong>Web (WASM)</strong></td>
+            <td>Static <code>dist/</code></td>
+            <td>Linux, macOS, Windows</td>
+            <td>Any browser via Trunk</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
 
     <h2>Pure-Rust Format Engines</h2>
-    <ul>
-      <li><strong>Android (<a href="https://docs.rs/crorust-android"><code>crorust-android</code></a> + <a href="https://docs.rs/crorust-mvn"><code>crorust-mvn</code></a>):</strong> Standalone <code>kotlinc</code>/<code>javac</code> + D8 + PubGrub Maven solver (no Gradle by default; <code>--gradle</code> opt-in). Pure-Rust AXML/ProtoXML/ARSC compiler, <code>.9.png</code> <code>npTc</code> crunching, 16KB <code>mmap</code> alignment, and APK Signature Scheme v2/v3/v3.1 (key rotation, ECDSA/RSA-PSS).</li>
-      <li><strong>macOS &amp; iOS (<a href="https://docs.rs/crorust-apple"><code>crorust-apple</code></a>):</strong> <code>.app</code>, <code>.ipa</code>, streaming Read-Only HFSX UDIF <code>.dmg</code>, clean-room Mach-O <code>CS_SuperBlob</code> (<code>v0x20500</code>), offline CloudKit ticket stapling, and Apple Notary v2.</li>
-      <li><strong>Windows (<a href="https://docs.rs/crorust-windows"><code>crorust-windows</code></a>):</strong> <code>.exe</code> default; <code>--format msix</code> or <code>--store microsoft</code> builds OPC containers with 64 KiB <code>Z_FULL_FLUSH</code> block maps, PKCS#7 Authenticode + RFC 3161 TSA, and opt-in <code>experimental-mrm</code> PRI.</li>
-      <li><strong>Linux (<a href="https://docs.rs/crorust-linux"><code>crorust-linux</code></a>):</strong> Debug AppDir; release Type-2 FUSE-free AppImage with Gzip SquashFS (<code>backhand</code>), static-PIE musl stub, and OpenPGP v4 ELF signatures.</li>
-    </ul>
+    <div class="engine-grid">
+      <section class="engine-card">
+        <h3>Android</h3>
+        <div class="engine-crates">
+          <a href="https://docs.rs/crorust-android" rel="noopener"><code>crorust-android</code></a>
+          <a href="https://docs.rs/crorust-mvn" rel="noopener"><code>crorust-mvn</code></a>
+        </div>
+        <p>Standalone <code>kotlinc</code>/<code>javac</code> + D8 + PubGrub Maven solver (no Gradle by default; <code>--gradle</code> opt-in). Pure-Rust AXML/ProtoXML/ARSC compiler, <code>.9.png</code> <code>npTc</code> crunching, 16KB <code>mmap</code> alignment, and APK Signature Scheme v2/v3/v3.1 (key rotation, ECDSA/RSA-PSS).</p>
+      </section>
 
-    <h2>Verification &amp; Caching</h2>
-    <p>Verify any built artifact with <code>crorust verify &lt;artifact&gt; --json</code>. Share verified SDKs across projects in the default global cache (<code>~/.cache/crorust/</code>), isolate with <code>--project-cache</code>, or lock CI builds with <code>--offline</code>.</p>
+      <section class="engine-card">
+        <h3>macOS &amp; iOS</h3>
+        <div class="engine-crates">
+          <a href="https://docs.rs/crorust-apple" rel="noopener"><code>crorust-apple</code></a>
+        </div>
+        <p><code>.app</code>, <code>.ipa</code>, streaming Read-Only HFSX UDIF <code>.dmg</code>, clean-room Mach-O <code>CS_SuperBlob</code> (<code>v0x20500</code>), offline CloudKit ticket stapling, and Apple Notary v2.</p>
+      </section>
+
+      <section class="engine-card">
+        <h3>Windows</h3>
+        <div class="engine-crates">
+          <a href="https://docs.rs/crorust-windows" rel="noopener"><code>crorust-windows</code></a>
+        </div>
+        <p><code>.exe</code> default; <code>--format msix</code> or <code>--store microsoft</code> builds OPC containers with 64 KiB <code>Z_FULL_FLUSH</code> block maps, PKCS#7 Authenticode + RFC 3161 TSA, and opt-in <code>experimental-mrm</code> PRI.</p>
+      </section>
+
+      <section class="engine-card">
+        <h3>Linux</h3>
+        <div class="engine-crates">
+          <a href="https://docs.rs/crorust-linux" rel="noopener"><code>crorust-linux</code></a>
+        </div>
+        <p>Debug AppDir; release Type-2 FUSE-free AppImage with Gzip SquashFS (<code>backhand</code>), static-PIE musl stub, and OpenPGP v4 ELF signatures.</p>
+      </section>
+    </div>
+
+    <section class="verify-box">
+      <h2>Verification &amp; Caching</h2>
+      <p>Verify any built artifact with <code>crorust verify &lt;artifact&gt; --json</code>. Share verified SDKs across projects in the default global cache (<code>~/.cache/crorust/</code>), isolate with <code>--project-cache</code>, or lock CI builds with <code>--offline</code>.</p>
+    </section>
   </main>
+
   <footer>
-    <a href="/templates/">Compare all 7 starter templates</a> · <a href="/existing-project.html">Add crorust to an existing Rust project</a> · <a href="https://github.com/adi1ahmad/crorust/blob/main/docs/signing-and-release.md">Signing &amp; Release Guide</a>
+    <a href="/articles/pure-rust-packaging-signing-deep-dive.html">Deep Dive: Pure-Rust Packaging &amp; Signing</a> · <a href="/templates/">Compare all 7 starter templates</a> · <a href="/existing-project.html">Add crorust to an existing Rust project</a> · <a href="https://github.com/adi1ahmad/crorust/blob/main/docs/signing-and-release.md" rel="noopener">Signing &amp; Release Guide</a> · <a href="/llms.txt">llms.txt</a>
   </footer>
 </body>
 </html>

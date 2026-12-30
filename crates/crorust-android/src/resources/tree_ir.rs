@@ -4,6 +4,7 @@ use crate::resources::values_parser::{
     strip_android_resource_extension, ResourceTableIr, ResourceValueIr,
 };
 use anyhow::{Context, Result};
+use crorust_common::{normalize_for_containment, ContainedRoot};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -76,6 +77,42 @@ impl ResourceTreeIr {
             }
         }
 
+        let canonical_res_dir = std::fs::canonicalize(res_dir)
+            .with_context(|| format!("Failed canonicalizing res dir `{}`", res_dir.display()))?;
+        let root = ContainedRoot::from_canonical_path(canonical_res_dir);
+
+        let verify_contained = |entry_path: &Path| -> Result<std::fs::Metadata> {
+            let sym_meta = std::fs::symlink_metadata(entry_path).with_context(|| {
+                format!(
+                    "Failed inspecting resource entry `{}`",
+                    entry_path.display()
+                )
+            })?;
+            if sym_meta.file_type().is_symlink() {
+                let target_canon = std::fs::canonicalize(entry_path).with_context(|| {
+                    format!(
+                        "Failed resolving symlink `{}` inside res dir `{}`",
+                        entry_path.display(),
+                        res_dir.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    root.contains(normalize_for_containment(&target_canon).as_ref()),
+                    "Resource symlink `{}` escapes res dir `{}` (resolved to `{}`)",
+                    entry_path.display(),
+                    res_dir.display(),
+                    target_canon.display()
+                );
+                return std::fs::metadata(&target_canon).with_context(|| {
+                    format!(
+                        "Failed inspecting symlink target `{}`",
+                        target_canon.display()
+                    )
+                });
+            }
+            Ok(sym_meta)
+        };
+
         let mut subdirs = Vec::new();
         for entry in std::fs::read_dir(res_dir)
             .with_context(|| format!("Failed reading res dir `{}`", res_dir.display()))?
@@ -86,7 +123,8 @@ impl ResourceTreeIr {
                     res_dir.display()
                 )
             })?;
-            if entry.path().is_dir() {
+            let meta = verify_contained(&entry.path())?;
+            if meta.is_dir() {
                 subdirs.push(entry);
             }
         }
@@ -124,7 +162,8 @@ impl ResourceTreeIr {
                         subdir_path.display()
                     )
                 })?;
-                if entry.path().is_file() {
+                let meta = verify_contained(&entry.path())?;
+                if meta.is_file() {
                     files.push(entry);
                 }
             }

@@ -38,7 +38,7 @@ fn test_extract_zip_prevents_directory_escape() -> Result<()> {
             ArchiveEntryOptions::Unaligned,
             b"hello inside",
         )?;
-        zip.finish()?;
+        zip.finalize_archive()?;
     }
 
     let extract_dir = temp.path().join("output");
@@ -118,7 +118,7 @@ fn test_dangling_symlink_in_dest_dir_rejected() -> Result<()> {
 fn test_oversized_alignment_rejected() -> Result<()> {
     let temp = TempDir::new()?;
     let zip_path = temp.path().join("align.zip");
-    let mut sink = crorust_common::boundary_archive::AlignedArchiveSink::create_target(&zip_path)?;
+    let mut sink = crorust_common::boundary_archive::AlignedArchiveSink::new_path(&zip_path)?;
     let err = sink
         .write_entry(
             "foo.bin",
@@ -266,11 +266,7 @@ fn test_zip_bomb_entry_and_total_limits_rejected_and_partial_deleted() {
         zw.finish().unwrap();
     }
     let out = dir.path().join("out");
-    let limits = crorust_common::ArchiveExtractionLimits {
-        max_entry_bytes: 4096,
-        max_total_bytes: 8192,
-        max_entries: 16,
-    };
+    let limits = crorust_common::ArchiveExtractionLimits::new(4096, 8192, 16);
     let err =
         crorust_common::unpack_archive_stream_with_limits(&zip_path, &out, 0, limits).unwrap_err();
     assert!(err.to_string().contains("exceeded extraction byte limit"));

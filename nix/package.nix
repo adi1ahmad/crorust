@@ -9,7 +9,7 @@
 
 rustPlatform.buildRustPackage rec {
   pname = "crorust";
-  version = "0.0.3";
+  version = "0.0.5";
 
   src = lib.cleanSourceWith {
     src = ../.;
@@ -50,7 +50,7 @@ rustPlatform.buildRustPackage rec {
   # Setting CARGO_TARGET_DIR here overrides the file config inside the isolated Nix build sandbox.
   CARGO_TARGET_DIR = "target";
 
-  # Explicitly test all 8 workspace crates (do NOT omit cargoTestFlags, because nixpkgs
+  # Explicitly test all 9 workspace crates (do NOT omit cargoTestFlags, because nixpkgs
   # cargoCheckHook otherwise inherits cargoBuildFlags = [ "-p" "crorust" ]).
   cargoTestFlags = [ "--workspace" ];
 

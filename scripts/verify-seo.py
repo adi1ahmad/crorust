@@ -32,6 +32,19 @@ BANNED_HYPE_PHRASES = (
     "seamless",
     "effortless",
     "delve into",
+    "tapestry",
+    "testament",
+    "beacon",
+    "supercharge",
+    "in today's fast-paced",
+    "at its core",
+    "without fluff",
+    "30-second architecture summary",
+    "in 30 seconds",
+)
+
+ROBOT_TAG_RE = re.compile(
+    r"\[(?:\d+\.\d+\s*·\s*[A-Z0-9 /&,+-]+|[A-Z][A-Z0-9-]{1,}(?:\s+[A-Z0-9/&,+%-]+){1,4})\](?!\()"
 )
 
 INVISIBLE_CHARS = (
@@ -87,6 +100,75 @@ def check_hype_phrases(path: Path, text: str, errors: list[str]) -> None:
     for phrase in BANNED_HYPE_PHRASES:
         if phrase in lowered:
             errors.append(f"{path}: contains hype/cliche phrase `{phrase}`")
+
+
+def check_robot_taxonomy_tags(path: Path, text: str, errors: list[str]) -> None:
+    # Strip fenced code blocks and <pre> sections so Rust attributes or array literals never false-positive
+    prose_only = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    prose_only = re.sub(r"<pre\b.*?</pre>", "", prose_only, flags=re.DOTALL | re.IGNORECASE)
+    for match in ROBOT_TAG_RE.finditer(prose_only):
+        errors.append(f"{path}: contains robotic bracket tag `{match.group(0)}`")
+
+
+def normalize_title(raw: str) -> str:
+    return re.sub(r"\s+", " ", raw.replace("`", "").strip())
+
+
+def check_article_parity(repo_root: Path, errors: list[str]) -> None:
+    md_dir = repo_root / "docs" / "articles"
+    html_dir = repo_root / "templates" / "crorust.ruxt" / "assets" / "articles"
+    if not html_dir.is_dir():
+        return
+    for html_file in sorted(html_dir.glob("*.html")):
+        if html_file.name == "index.html":
+            continue
+        slug = html_file.stem
+        md_file = md_dir / f"{slug}.md"
+        if not md_file.is_file():
+            errors.append(f"{html_file}: missing matching Markdown draft {md_file}")
+            continue
+        md_text = md_file.read_text(encoding="utf-8")
+        check_hype_phrases(md_file, md_text, errors)
+        check_robot_taxonomy_tags(md_file, md_text, errors)
+        check_invisible_unicode(md_file, md_text, errors)
+
+        h1_match = re.search(r"^#\s+(.+)$", md_text, flags=re.MULTILINE)
+        if not h1_match:
+            errors.append(f"{md_file}: missing H1 `# ...` title")
+            continue
+        md_title = normalize_title(h1_match.group(1))
+
+        html_text = html_file.read_text(encoding="utf-8")
+        canonical_url = f"https://crorust.com/articles/{slug}.html"
+        canonical_re = re.compile(
+            rf'<link\s+rel="canonical"\s+href="{re.escape(canonical_url)}"\s*/?>',
+            flags=re.IGNORECASE,
+        )
+        if not canonical_re.search(html_text):
+            errors.append(f"{html_file}: missing canonical tag for {canonical_url}")
+
+        check_robot_taxonomy_tags(html_file, html_text, errors)
+        blocks = re.findall(
+            r'<script\s+type="application/ld\+json"\s*>(.*?)</script>',
+            html_text,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        headline = None
+        for block in blocks:
+            try:
+                data = json.loads(block)
+            except json.JSONDecodeError:
+                continue
+            if data.get("@type") == "TechArticle":
+                headline = data.get("headline")
+                break
+        if headline is None:
+            errors.append(f"{html_file}: missing TechArticle JSON-LD headline")
+        elif normalize_title(str(headline)) != md_title:
+            errors.append(
+                f"{html_file}: title drift between HTML TechArticle headline ({headline!r}) "
+                f"and {md_file.name} H1 ({h1_match.group(1)!r})"
+            )
 
 
 def check_json_ld(path: Path, html: str, errors: list[str]) -> None:
@@ -152,6 +234,9 @@ def validate_repo(repo_root: Path) -> list[str]:
                 elif loc == "https://crorust.com/templates/":
                     if not (assets_dir / "templates" / "index.html").is_file():
                         errors.append(f"{sitemap_path}: {loc} target assets/templates/index.html missing")
+                elif loc == "https://crorust.com/articles/":
+                    if not (assets_dir / "articles" / "index.html").is_file():
+                        errors.append(f"{sitemap_path}: {loc} target assets/articles/index.html missing")
                 elif loc.startswith("https://crorust.com/"):
                     rel = loc.removeprefix("https://crorust.com/")
                     if not (assets_dir / rel).is_file():
@@ -176,6 +261,29 @@ def validate_repo(repo_root: Path) -> list[str]:
             check_invisible_unicode(html_file, content, errors)
             check_hype_phrases(html_file, content, errors)
 
+    # No orphan static HTML pages under assets/articles/
+    articles_html_dir = assets_dir / "articles"
+    if articles_html_dir.is_dir():
+        for html_file in sorted(articles_html_dir.glob("*.html")):
+            expected_url = (
+                "https://crorust.com/articles/"
+                if html_file.name == "index.html"
+                else f"https://crorust.com/articles/{html_file.name}"
+            )
+            if expected_url not in sitemap_locs:
+                errors.append(f"{html_file}: orphan article page missing from sitemap.xml ({expected_url})")
+            content = html_file.read_text(encoding="utf-8")
+            check_json_ld(html_file, content, errors)
+            check_stale_cli(html_file, content, errors)
+            check_invisible_unicode(html_file, content, errors)
+            check_hype_phrases(html_file, content, errors)
+        articles_assets_dir = articles_html_dir / "assets"
+        if articles_assets_dir.is_dir():
+            for og_file in sorted(articles_assets_dir.glob("*-og.png")):
+                check_png_dimensions(og_file, EXPECTED_OG_CARD_DIMS, errors)
+
+    check_article_parity(repo_root, errors)
+
     for static_name in ("existing-project.html", "platforms.html"):
         static_file = assets_dir / static_name
         expected_url = f"https://crorust.com/{static_name}"
@@ -197,6 +305,9 @@ def validate_repo(repo_root: Path) -> list[str]:
         robots_text = robots_path.read_text(encoding="utf-8")
         if "Sitemap: https://crorust.com/sitemap.xml" not in robots_text:
             errors.append(f"{robots_path}: missing Sitemap: https://crorust.com/sitemap.xml")
+        for bot in ("GPTBot", "CCBot", "OAI-SearchBot", "ClaudeBot", "PerplexityBot"):
+            if f"User-agent: {bot}" not in robots_text:
+                errors.append(f"{robots_path}: missing explicit crawler rule for {bot}")
 
     # 3. llms.txt & llms-full.txt
     for llms_path in (llms_txt_path, llms_full_path):
@@ -279,6 +390,43 @@ def validate_repo(repo_root: Path) -> list[str]:
                 errors.append(f"{md_path}: missing Web target mention")
             if "[Documentation](https://crorust.com)" in md_text:
                 errors.append(f"{md_path}: contains placeholder generic [Documentation](https://crorust.com) link")
+
+    # 7. Interactive showcase Rust UI parity (prevent stale CLI flags, version drift, or missing crates)
+    workspace_cargo = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
+    workspace_version = workspace_cargo["workspace"]["package"]["version"]
+    workspace_crates = sorted(
+        tomllib.loads(p.read_text(encoding="utf-8"))["package"]["name"]
+        for p in (repo_root / "crates").glob("*/Cargo.toml")
+    )
+
+    showcase_ui_files = [
+        *(web_root / "src" / "site").rglob("*.rs"),
+        web_root / "src" / "content" / "templates.rs",
+        web_root / "src" / "content" / "articles.rs",
+        web_root / "src" / "workspace" / "views" / "about.rs",
+        web_root / "src" / "markdown" / "editor.rs",
+    ]
+    for rs_file in sorted(showcase_ui_files):
+        if not rs_file.is_file():
+            continue
+        rs_text = rs_file.read_text(encoding="utf-8")
+        # Ignore unit-test assertion blocks that intentionally list banned strings to guard against them
+        prod_text = rs_text.split("#[cfg(test)]", 1)[0]
+        check_stale_cli(rs_file, prod_text, errors)
+        check_invisible_unicode(rs_file, rs_text, errors)
+        if rs_file.name in ("templates.rs", "articles.rs"):
+            check_hype_phrases(rs_file, prod_text, errors)
+
+    hero_rs = web_root / "src" / "site" / "hero.rs"
+    if hero_rs.is_file() and f"v{workspace_version}" not in hero_rs.read_text(encoding="utf-8"):
+        errors.append(f"{hero_rs}: missing live workspace version `v{workspace_version}`")
+
+    crate_data_rs = web_root / "src" / "site" / "views" / "crate_data.rs"
+    if crate_data_rs.is_file():
+        crate_data_text = crate_data_rs.read_text(encoding="utf-8")
+        for crate_name in workspace_crates:
+            if f'"{crate_name}"' not in crate_data_text:
+                errors.append(f"{crate_data_rs}: missing workspace crate `{crate_name}`")
 
     return errors
 

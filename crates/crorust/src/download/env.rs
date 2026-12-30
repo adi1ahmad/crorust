@@ -53,7 +53,7 @@ pub enum LinuxDistro {
 }
 
 impl LinuxDistro {
-    #[cfg(any(test, feature = "unstable-internals"))]
+    #[cfg(feature = "unstable-internals")]
     pub fn is_nixos(&self) -> bool {
         matches!(self, Self::NixOs { .. })
     }
@@ -103,12 +103,12 @@ pub fn detect_linux_environment() -> LinuxDistro {
     detect_linux_environment_in_root(Path::new("/"), std::env::consts::ARCH)
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg(feature = "unstable-internals")]
 pub fn is_nix_store_path<P: AsRef<Path>>(path: P) -> bool {
     path.as_ref().starts_with("/nix/store")
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 pub fn format_nixos_tool_error(tool_name: &str, nix_pkg: &str) -> String {
     format!(
         "\n======================== [crorust: NixOS Detected] ========================\n\
@@ -125,7 +125,7 @@ pub fn format_nixos_tool_error(tool_name: &str, nix_pkg: &str) -> String {
     )
 }
 
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 pub fn check_nixos_tool_execution_for_distro(
     env: LinuxDistro,
     tool_name: &str,

@@ -546,7 +546,7 @@ impl AndroidDebugBridgeController {
         Ok(local_port)
     }
 
-    #[cfg(any(test, feature = "unstable-internals"))]
+    #[cfg(feature = "unstable-internals")]
     pub fn lldb(&self, serial: &str, executable: &Path, lldb_server: &Path) -> Result<()> {
         self.lldb_with_apk(serial, executable, lldb_server, None)
     }

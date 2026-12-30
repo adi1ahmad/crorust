@@ -316,12 +316,10 @@ edition = "2021"
         let unreachable = "http://127.0.0.1:1/never";
         fetcher.download_with_auth(unreachable, &cached, None)?;
         fetcher.download_quiet(unreachable, &cached, None)?;
-        fetcher.download_batch(&[crorust_mvn::DownloadBatchItem {
-            url: unreachable.to_string(),
-            dest: cached.clone(),
-            expected_checksum: None,
-            auth: None,
-        }])?;
+        fetcher.download_batch(&[crorust_mvn::DownloadBatchItem::new(
+            unreachable.to_string(),
+            cached.clone(),
+        )])?;
         Ok(())
     }
 
@@ -351,12 +349,10 @@ edition = "2021"
         );
 
         let err_batch = fetcher
-            .download_batch(&[crorust_mvn::DownloadBatchItem {
-                url: unreachable.to_string(),
-                dest: missing,
-                expected_checksum: None,
-                auth: None,
-            }])
+            .download_batch(&[crorust_mvn::DownloadBatchItem::new(
+                unreachable.to_string(),
+                missing,
+            )])
             .unwrap_err();
         assert!(
             err_batch.to_string().contains("Offline mode enabled"),

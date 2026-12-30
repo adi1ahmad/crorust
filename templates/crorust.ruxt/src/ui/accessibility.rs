@@ -67,7 +67,10 @@ impl egui::Plugin for AccessibilityPlugin {
         ui.enable_accesskit();
 
         Panel::right("accessibility_inspector").show(ui, |ui| {
-            ui.heading("🔎 AccessKit Inspector");
+            ui.heading(format!(
+                "{} AccessKit Inspector",
+                super::icons::UiIcon::Search.glyph()
+            ));
             if let Some(selected_node) = self.selected_node {
                 Panel::bottom("details_panel")
                     .frame(Frame::new())

@@ -16,6 +16,7 @@ pub const SHA384_HASH_METHOD: &str = "http://www.w3.org/2001/04/xmldsig-more#sha
 /// Microsoft `AppXDeployment-Server` rejects packages with `0x8007000B` (Event ID 151)
 /// if `AppxBlockMap.xml`'s `HashMethod` does not match the Authenticode signature digest.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MsixDigestAlgorithm {
     #[default]
     Sha256,
@@ -248,7 +249,7 @@ pub(crate) fn read_full_chunk<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) 
 
 /// Streaming 64 KiB `Z_FULL_FLUSH` raw-Deflate + `BlockRecord` encoder shared by
 /// in-memory block-map generation and streaming MSIX ZIP emission.
-pub(crate) struct SyncFlushBlockDeflator {
+pub(crate) struct FullFlushBlockDeflator {
     compressor: flate2::Compress,
     scratch: Vec<u8>,
     crc_hasher: flate2::Crc,
@@ -258,7 +259,7 @@ pub(crate) struct SyncFlushBlockDeflator {
     blocks: Vec<BlockRecord>,
 }
 
-impl SyncFlushBlockDeflator {
+impl FullFlushBlockDeflator {
     pub(crate) fn new(algorithm: MsixDigestAlgorithm, record_blocks: bool) -> Self {
         Self {
             compressor: flate2::Compress::new(flate2::Compression::default(), false),
@@ -358,11 +359,11 @@ impl SyncFlushBlockDeflator {
     }
 }
 
-/// Streams `reader` in 64 KiB (`BLOCK_SIZE`) chunks through `SyncFlushBlockDeflator`,
-/// double-buffering one block ahead to distinguish intermediate `Z_SYNC_FLUSH` blocks from
-/// the final `Z_FINISH` block. Returns `(0, 0, Vec::new())` without calling `on_compressed`
-/// when `reader` yields 0 bytes.
-pub(crate) fn stream_deflate_blocks_sync_flush<R, F>(
+/// Streams `reader` in 64 KiB (`BLOCK_SIZE`) chunks through `FullFlushBlockDeflator`,
+/// double-buffering one block ahead to distinguish intermediate `Z_FULL_FLUSH`
+/// (`FlushCompress::Full`) blocks from the final `Z_FINISH` block. Returns `(0, 0, Vec::new())`
+/// without calling `on_compressed` when `reader` yields 0 bytes.
+pub(crate) fn stream_deflate_blocks_full_flush<R, F>(
     reader: &mut R,
     algorithm: MsixDigestAlgorithm,
     record_blocks: bool,
@@ -378,7 +379,7 @@ where
         return Ok((0, 0, Vec::new()));
     }
 
-    let mut deflator = SyncFlushBlockDeflator::new(algorithm, record_blocks);
+    let mut deflator = FullFlushBlockDeflator::new(algorithm, record_blocks);
     let mut next_buf = vec![0u8; BLOCK_SIZE];
     loop {
         let next_len = read_full_chunk(reader, &mut next_buf)?;
@@ -394,25 +395,26 @@ where
     Ok(deflator.finish())
 }
 
-/// Compresses `data` into a raw Deflate stream with `Z_SYNC_FLUSH` boundaries every 64 KiB
-/// (`BLOCK_SIZE`), returning `(deflated_bytes, crc32, blocks)` where each `BlockRecord` holds
-/// the SHA-256 of the uncompressed chunk and the exact compressed byte size of that block.
-pub fn deflate_blocks_sync_flush(data: &[u8]) -> Result<(Vec<u8>, u32, Vec<BlockRecord>)> {
-    deflate_blocks_sync_flush_with_algorithm(data, MsixDigestAlgorithm::Sha256)
+/// Compresses `data` into a raw Deflate stream with `Z_FULL_FLUSH` (`FlushCompress::Full`)
+/// boundaries every 64 KiB (`BLOCK_SIZE`), returning `(deflated_bytes, crc32, blocks)` where
+/// each `BlockRecord` holds the digest of the uncompressed chunk and the exact compressed byte
+/// size of that block.
+pub fn deflate_blocks_full_flush(data: &[u8]) -> Result<(Vec<u8>, u32, Vec<BlockRecord>)> {
+    deflate_blocks_full_flush_with_algorithm(data, MsixDigestAlgorithm::Sha256)
 }
 
-pub fn deflate_blocks_sync_flush_with_algorithm(
+pub fn deflate_blocks_full_flush_with_algorithm(
     data: &[u8],
     algorithm: MsixDigestAlgorithm,
 ) -> Result<(Vec<u8>, u32, Vec<BlockRecord>)> {
     if data.is_empty() {
-        return SyncFlushBlockDeflator::new(algorithm, true).finish_empty();
+        return FullFlushBlockDeflator::new(algorithm, true).finish_empty();
     }
 
     let mut compressed_out = Vec::with_capacity(data.len() / 2 + 64);
     let mut cursor = std::io::Cursor::new(data);
     let (crc32, _total_uncompressed, records) =
-        stream_deflate_blocks_sync_flush(&mut cursor, algorithm, true, |slice, _| {
+        stream_deflate_blocks_full_flush(&mut cursor, algorithm, true, |slice, _| {
             compressed_out.extend_from_slice(slice);
             Ok(())
         })?;
@@ -435,7 +437,7 @@ mod tests {
         }
         payload.truncate(150 * 1024);
 
-        let (compressed, _crc, blocks) = deflate_blocks_sync_flush(&payload)?;
+        let (compressed, _crc, blocks) = deflate_blocks_full_flush(&payload)?;
         assert_eq!(blocks.len(), 3);
 
         // Slice block 1 (offset = blocks[0].size, len = blocks[1].size) and inflate with a

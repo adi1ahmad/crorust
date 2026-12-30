@@ -32,15 +32,14 @@ fn test_assemble_android_package_arsc_uncompressed_and_4byte_aligned() -> Result
         ..Default::default()
     };
 
-    let spec = AndroidPackageSpec {
-        manifest: &manifest,
-        bytecode_dex: b"dex\n035\0dummy_dex_payload",
-        native_libraries: &[],
-        assets_directory: None,
-        resource_catalog: Some(&symbols),
-        signing_identity: IdentityKeypair::debug_identity(),
-        output_path: &out_apk,
-    };
+    let spec = AndroidPackageSpec::new(
+        &manifest,
+        b"dex\n035\0dummy_dex_payload",
+        &[],
+        IdentityKeypair::debug_identity(),
+        &out_apk,
+    )
+    .with_resource_catalog(Some(&symbols));
 
     assemble_android_package(&spec)?;
     assert!(verify_apk_boundary_alignments(&out_apk)?);

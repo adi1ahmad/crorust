@@ -1,6 +1,11 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
+#![cfg_attr(windows, deny(unsafe_code))]
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 #![allow(missing_docs)]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/crorust.png",
+    html_favicon_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/templates/crorust.ruxt/assets/icon_192.png"
+)]
 
 //! # crorust-common: Cross-Cutting Primitives & Systems Utilities
 //!
@@ -71,6 +76,8 @@ pub mod path;
 pub mod process;
 #[cfg(feature = "imaging")]
 pub mod raster_transform;
+#[cfg(feature = "imaging")]
+pub use raster_transform::synthesize_transparent_png;
 pub mod symlink;
 #[cfg(feature = "tar")]
 pub mod tar_archive;
@@ -79,7 +86,7 @@ pub mod tree_walk;
 
 /// Structured non-fatal warning emitted by any format packager or dependency resolver (ADR-0002).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "crypto", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BuildWarning {
     pub code: String,
     pub message: String,
@@ -115,16 +122,16 @@ impl PackageOutputDescriptor {
 pub use archive_directory::{locate_central_directory_anchor, CentralDirectoryLocator};
 #[cfg(feature = "archive")]
 pub use boundary_archive::{
-    normalize_zip_entry_path, unpack_archive_stream, unpack_archive_stream_with_limits,
-    unpack_archive_stream_with_strip, unpack_single_entry_secure,
-    unpack_single_entry_to_file_secure, AlignedArchiveSink, ArchiveEntryOptions,
-    ArchiveExtractionLimits, ArchiveSecurityError, BoundaryZipArchive, EntryCompressionStrategy,
-    ExtractionLimitTracker,
+    copy_dir_all_with_budget, normalize_zip_entry_path, unpack_archive_stream,
+    unpack_archive_stream_with_limits, unpack_archive_stream_with_strip,
+    unpack_single_entry_secure, unpack_single_entry_to_file_secure, AlignedArchiveSink,
+    ArchiveEntryOptions, ArchiveExtractionLimits, ArchiveSecurityError, BoundaryZipArchive,
+    EntryCompressionStrategy, ExtractionLimitTracker, MAX_SYMLINK_PASSES,
 };
 pub use crorust_path_policy::ContainedRoot;
 #[cfg(feature = "crypto")]
 pub use crypto::identity_keypair::{
-    extract_x509_name_rdns, parse_rfc4514_dn_to_rdns, rdns_match_windows_publisher,
+    parse_rfc4514_dn_to_rdns, rdns_match_windows_publisher, validate_x509_certificate_der,
     verify_cert_rsa_pkcs1_signature, verify_rsa_pkcs1_sha256, IdentityKeypair,
     RawPublicKeyComponents, RsaPkcs1HashAlg, SigningKeyAlgorithm, DEFAULT_DEBUG_PEM,
 };
@@ -138,15 +145,14 @@ pub use crypto::trust::{
 #[cfg(feature = "elf")]
 pub use elf_resolver::{
     locate_shared_object, query_dt_needed_entries, read_elf_dt_needed_direct,
-    scan_directory_for_libraries, trace_dynamic_dependencies, DynamicLibraryResolution,
+    scan_directory_for_libraries, trace_available_dynamic_dependencies, trace_dynamic_dependencies,
+    AvailableDynamicLibraryResolution, DynamicLibraryResolution,
 };
 pub use fs::{
     atomic_replace_file, case_fold_lookup, create_file_nofollow, create_temp_file_nofollow,
     generate_clang_vfs_overlay, hash_file_streaming, hash_file_streaming_zeroing_ranges,
     unique_temp_path, write_secret_file, CaseFoldCache,
 };
-#[cfg(feature = "imaging")]
-pub use image::imageops::FilterType;
 #[cfg(feature = "lock")]
 pub use lock::with_file_lock;
 pub use parse_budget::ParseBudget;
@@ -157,19 +163,20 @@ pub use path::{
 pub use process::create_platform_command;
 #[cfg(feature = "imaging")]
 pub use raster_transform::{
-    decode_image_bounded, RasterResizer, ResampleConfigurationBuilder, TransformConstraint,
-    MAX_RASTER_SOURCE_DIM,
+    decode_image_bounded, RasterResizer, ResampleConfigurationBuilder, ResizeFilter,
+    TransformConstraint, MAX_RASTER_SOURCE_DIM,
 };
 pub use symlink::{
     copy_dir_all, copy_symlink_entry, safe_symlink_or_copy, symlink, SymlinkRollbackGuard,
 };
 pub use temp::TempPathGuard;
-pub use tree_walk::{walk_contained_files, ContainedFileEntry};
+pub use tree_walk::{
+    walk_contained_files, walk_contained_files_with_limits, ContainedFileEntry, MAX_WALK_DEPTH,
+    MAX_WALK_ENTRIES,
+};
 
 #[cfg(feature = "archive")]
 pub use ::zip::read::ZipFile;
-#[cfg(feature = "crypto")]
-pub use rasn_pkix::Certificate;
 
 #[cfg(all(test, feature = "crypto"))]
 mod tests {

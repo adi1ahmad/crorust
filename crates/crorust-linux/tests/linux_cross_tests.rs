@@ -58,11 +58,7 @@ fn test_end_to_end_pure_rust_appimage_and_squashfs_payload() -> anyhow::Result<(
     let out_appimage = temp_dir.path().join("DemoApp.AppImage");
     let stub_len = app.runtime_stub()?.len();
 
-    let options = AppImageOptions {
-        backend: SquashfsBackend::PureRust,
-        compression: SquashfsCompression::Gzip,
-        ..Default::default()
-    };
+    let options = AppImageOptions::new(SquashfsBackend::PureRust, SquashfsCompression::Gzip);
 
     app.build_with_options(&out_appimage, None, &options)?;
 

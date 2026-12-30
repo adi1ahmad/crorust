@@ -14,11 +14,11 @@ use crate::utils::AndroidAbi;
 use anyhow::{bail, Context, Result};
 use crorust_common::{
     atomic_replace_file, hash_file_streaming, normalize_zip_entry_path, unique_temp_path,
-    ArchiveEntryOptions, BoundaryZipArchive, BuildWarning, Certificate, IdentityKeypair,
+    ArchiveEntryOptions, BoundaryZipArchive, BuildWarning, IdentityKeypair,
     PackageOutputDescriptor, RasterResizer, TempPathGuard, TransformConstraint,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -79,6 +79,7 @@ pub struct AndroidPackageContainer {
     zip: BoundaryZipArchive,
     icon_cache_dir: Option<PathBuf>,
     entry_digests: BTreeMap<String, [u8; 32]>,
+    seen_entries: BTreeSet<String>,
 }
 
 impl AndroidPackageContainer {
@@ -109,7 +110,12 @@ impl AndroidPackageContainer {
             zip,
             icon_cache_dir: None,
             entry_digests: BTreeMap::new(),
+            seen_entries: BTreeSet::new(),
         })
+    }
+
+    fn mark_entry_emitted(&mut self, normalized_path: &str) -> bool {
+        self.seen_entries.insert(normalized_path.to_string())
     }
 
     fn record_bytes_digest(&mut self, dest: &Path, data: &[u8]) -> Result<()> {
@@ -129,8 +135,12 @@ impl AndroidPackageContainer {
         options: ArchiveEntryOptions,
     ) -> Result<()> {
         let name = normalize_zip_entry_path(dest)?;
+        anyhow::ensure!(
+            self.mark_entry_emitted(&name),
+            "Duplicate APK entry path `{name}`"
+        );
         if is_jar_signature_file(&name) {
-            self.zip.add_file(src, dest, options)?;
+            self.zip.write_file_entry(src, dest, options)?;
         } else {
             let digest = stream_file_into_zip_with_sha256(&mut self.zip, src, dest, options)?;
             self.entry_digests.insert(name, digest);
@@ -174,6 +184,25 @@ impl AndroidPackageContainer {
         theme: Option<&str>,
         symbols: Option<&ResourceSymbols>,
     ) -> Result<ResourceCatalogTable> {
+        self.bundle_resources_with_symbols_framework_and_overrides(
+            icon,
+            android,
+            framework_table,
+            theme,
+            symbols,
+            &BTreeSet::new(),
+        )
+    }
+
+    pub(crate) fn bundle_resources_with_symbols_framework_and_overrides(
+        &mut self,
+        icon: Option<&Path>,
+        android: Option<&Path>,
+        framework_table: Option<&ResourceCatalogTable>,
+        theme: Option<&str>,
+        symbols: Option<&ResourceSymbols>,
+        overridden_paths: &BTreeSet<String>,
+    ) -> Result<ResourceCatalogTable> {
         let mut table = ResourceCatalogTable::default();
         if let Some(fw) = framework_table {
             table.merge_from(fw);
@@ -194,6 +223,10 @@ impl AndroidPackageContainer {
 
         let mut buf = Vec::new();
         res_chunk.write(&mut buf)?;
+        anyhow::ensure!(
+            self.mark_entry_emitted("resources.arsc"),
+            "Duplicate APK entry path `resources.arsc`"
+        );
         self.zip.create_file(
             Path::new("resources.arsc"),
             ArchiveEntryOptions::Aligned(4),
@@ -204,28 +237,39 @@ impl AndroidPackageContainer {
         table.import_chunk(&res_chunk);
 
         if let Some(path) = icon {
-            let mut scaler = RasterResizer::open(path)?;
-            if let Some(cache_dir) = &self.icon_cache_dir {
-                scaler.set_cache_dir(Some(cache_dir.clone()));
-            }
-            scaler.optimize();
-
             let mipmap = compile_mipmap_resources(&package, "icon")?;
-            let variant_specs: Vec<(String, TransformConstraint)> = mipmap
-                .variants()
-                .map(|(name, size)| (name, TransformConstraint::new(size)))
-                .collect();
+            let mut variant_specs: Vec<(String, TransformConstraint)> = Vec::new();
+            for (name, size) in mipmap.variants() {
+                let norm = normalize_zip_entry_path(Path::new(&name))?;
+                if !overridden_paths.contains(&norm) {
+                    variant_specs.push((name, TransformConstraint::new(size)));
+                }
+            }
 
-            let constraints: Vec<TransformConstraint> = variant_specs.iter().map(|v| v.1).collect();
-            let rendered_images = scaler.render_batch_parallel(&constraints)?;
+            if !variant_specs.is_empty() {
+                let mut scaler = RasterResizer::open(path)?;
+                if let Some(cache_dir) = &self.icon_cache_dir {
+                    scaler.set_cache_dir(Some(cache_dir.clone()));
+                }
+                scaler.optimize();
 
-            for ((name, _), (_, png_bytes)) in variant_specs.into_iter().zip(rendered_images) {
-                self.zip.create_file(
-                    Path::new(&name),
-                    ArchiveEntryOptions::Aligned(4),
-                    &png_bytes,
-                )?;
-                self.record_bytes_digest(Path::new(&name), &png_bytes)?;
+                let constraints: Vec<TransformConstraint> =
+                    variant_specs.iter().map(|v| v.1).collect();
+                let rendered_images = scaler.render_batch_parallel(&constraints)?;
+
+                for ((name, _), (_, png_bytes)) in variant_specs.into_iter().zip(rendered_images) {
+                    let norm = normalize_zip_entry_path(Path::new(&name))?;
+                    anyhow::ensure!(
+                        self.mark_entry_emitted(&norm),
+                        "Duplicate APK entry path `{norm}`"
+                    );
+                    self.zip.create_file(
+                        Path::new(&name),
+                        ArchiveEntryOptions::Aligned(4),
+                        &png_bytes,
+                    )?;
+                    self.record_bytes_digest(Path::new(&name), &png_bytes)?;
+                }
             }
             self.manifest.application.icon = Some("@mipmap/icon".into());
         }
@@ -239,6 +283,10 @@ impl AndroidPackageContainer {
         buf.clear();
         manifest_chunk.write(&mut buf)?;
 
+        anyhow::ensure!(
+            self.mark_entry_emitted("AndroidManifest.xml"),
+            "Duplicate APK entry path `AndroidManifest.xml`"
+        );
         self.zip.create_file(
             Path::new("AndroidManifest.xml"),
             ArchiveEntryOptions::Compressed,
@@ -255,6 +303,11 @@ impl AndroidPackageContainer {
         options: ArchiveEntryOptions,
         data: &[u8],
     ) -> Result<()> {
+        let name = normalize_zip_entry_path(dest)?;
+        anyhow::ensure!(
+            self.mark_entry_emitted(&name),
+            "Duplicate APK entry path `{name}`"
+        );
         self.zip.create_file(dest, options, data)?;
         self.record_bytes_digest(dest, data)?;
         Ok(())
@@ -287,6 +340,7 @@ impl AndroidPackageContainer {
             add_directory_recursive(
                 &mut self.zip,
                 &mut self.entry_digests,
+                &mut self.seen_entries,
                 path,
                 &target_in_apk,
                 options,
@@ -356,6 +410,11 @@ impl AndroidPackageContainer {
         })
     }
 
+    /// Replaces native libraries inside an existing APK and re-signs it.
+    ///
+    /// Native libraries are always stored uncompressed and aligned to `alignment` bytes
+    /// (required for Android `mmap` / 16 KiB page alignment); `compress` is retained for API
+    /// compatibility and ignored for native libraries.
     pub fn repackage_libs(
         apk_path: &Path,
         libs: &[(AndroidAbi, PathBuf)],
@@ -363,27 +422,42 @@ impl AndroidPackageContainer {
         alignment: u32,
         compress: bool,
     ) -> Result<PackageOutputDescriptor> {
-        let has_existing_v1 = std::fs::File::open(apk_path)
-            .ok()
-            .and_then(|f| zip::ZipArchive::new(f).ok())
-            .map(|mut a| a.by_name("META-INF/MANIFEST.MF").is_ok())
-            .unwrap_or(false);
-        let opts = ApkSigningOptions {
+        let base_opts = ApkSigningOptions {
             primary_signer: signer,
-            min_sdk: if has_existing_v1 { 21 } else { 24 },
+            min_sdk: 24,
             scheme: AndroidSigningScheme::Auto,
             ..Default::default()
         };
-        Self::repackage_libs_with_options(apk_path, libs, &opts, alignment, compress)
+        Self::repackage_libs_inner(apk_path, libs, &base_opts, alignment, compress, true)
     }
 
+    /// Replaces native libraries inside an existing APK using explicit [`ApkSigningOptions`].
+    ///
+    /// Native libraries are always stored uncompressed and aligned to `alignment` bytes;
+    /// `compress` is retained for API compatibility and ignored for native libraries.
     pub fn repackage_libs_with_options(
         apk_path: &Path,
         libs: &[(AndroidAbi, PathBuf)],
         opts: &ApkSigningOptions,
         alignment: u32,
-        _compress: bool,
+        compress: bool,
     ) -> Result<PackageOutputDescriptor> {
+        Self::repackage_libs_inner(apk_path, libs, opts, alignment, compress, false)
+    }
+
+    fn repackage_libs_inner(
+        apk_path: &Path,
+        libs: &[(AndroidAbi, PathBuf)],
+        opts: &ApkSigningOptions,
+        alignment: u32,
+        compress: bool,
+        auto_detect_v1_min_sdk: bool,
+    ) -> Result<PackageOutputDescriptor> {
+        if compress {
+            tracing::debug!(
+                "Ignoring compress=true for native libraries in repackage_libs (Android requires uncompressed aligned .so entries)"
+            );
+        }
         let mut warnings = Vec::new();
         if opts.primary_signer.is_none() {
             warnings.push(BuildWarning {
@@ -392,23 +466,38 @@ impl AndroidPackageContainer {
                 remediation: Some("Pass `--pem` / `--keystore` or set `CRORUST_PEM` for release distribution.".to_string()),
             });
         }
-        let sign_v1 = opts.should_sign_v1();
         let align_u16 = u16::try_from(alignment)
             .context("ZIP entry alignment exceeds u16::MAX (65535 bytes)")?;
-        let parent_dir = apk_path.parent().unwrap_or_else(|| Path::new("."));
+        let parent_dir = apk_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let mut staging_guard = crorust_common::TempPathGuard::new(
             crorust_common::unique_temp_path(parent_dir, ".apk-repack"),
         );
         let staging_path = staging_guard.path().to_path_buf();
+        let effective_opts: std::borrow::Cow<'_, ApkSigningOptions>;
         {
-            let src_file = std::fs::File::open(apk_path)
+            let mut src_file = std::fs::File::open(apk_path)
                 .with_context(|| format!("Failed to open existing APK `{}`", apk_path.display()))?;
+            crate::package::jar_sign::reject_duplicate_zip_cd_entries(&mut src_file)?;
             let mut archive = zip::ZipArchive::new(src_file).with_context(|| {
                 format!(
                     "Failed parsing existing APK `{}` as ZIP",
                     apk_path.display()
                 )
             })?;
+            effective_opts = if auto_detect_v1_min_sdk {
+                let has_existing_v1 = archive
+                    .file_names()
+                    .any(|n| n.is_ok_and(|s| s.eq_ignore_ascii_case("META-INF/MANIFEST.MF")));
+                let mut cloned = opts.clone();
+                cloned.min_sdk = if has_existing_v1 { 21 } else { 24 };
+                std::borrow::Cow::Owned(cloned)
+            } else {
+                std::borrow::Cow::Borrowed(opts)
+            };
+            let sign_v1 = effective_opts.should_sign_v1();
             let mut new_zip = BoundaryZipArchive::new(&staging_path).with_context(|| {
                 format!("Failed creating staged APK `{}`", staging_path.display())
             })?;
@@ -421,7 +510,7 @@ impl AndroidPackageContainer {
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
 
             for i in 0..archive.len() {
-                let (name, is_lib, is_stored, is_dir, data_start, declared_size) = {
+                let (name, is_lib, is_stored, is_dir, declared_size, compressed_size) = {
                     let entry = archive.by_index_raw(i)?;
                     let name = entry.name()?.into_owned();
                     let is_lib = name.starts_with("lib/");
@@ -430,8 +519,8 @@ impl AndroidPackageContainer {
                         is_lib,
                         entry.compression() == zip::CompressionMethod::Stored,
                         entry.is_dir(),
-                        entry.data_start(),
                         entry.size(),
+                        entry.compressed_size(),
                     )
                 };
                 if is_dir || is_lib || is_jar_signature_file(&name) {
@@ -444,18 +533,10 @@ impl AndroidPackageContainer {
                     .remaining_entry_cap(&name)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 if is_stored {
-                    let alignment = if data_start.is_some_and(|off| off % 16384 == 0) {
-                        16384
-                    } else if data_start.is_some_and(|off| off % 4096 == 0) {
-                        4096
-                    } else {
-                        4
-                    };
                     let mut entry = archive.by_index(i)?;
                     let mut limited =
                         std::io::Read::take(&mut entry, effective_cap.saturating_add(1));
-                    new_zip
-                        .start_file(Path::new(&name), ArchiveEntryOptions::Aligned(alignment))?;
+                    new_zip.start_file(Path::new(&name), ArchiveEntryOptions::Aligned(4))?;
                     let copied = if sign_v1 {
                         let (digest, n) = copy_and_hash_counted(&mut limited, &mut new_zip)?;
                         entry_digests.insert(name.clone(), digest);
@@ -502,12 +583,13 @@ impl AndroidPackageContainer {
                         out.copy_from_slice(&hasher.finalize());
                         entry_digests.insert(name.clone(), out);
                     } else {
+                        let charged_size = compressed_size.max(declared_size);
                         anyhow::ensure!(
-                            declared_size <= effective_cap,
-                            "APK entry `{name}` declared size ({declared_size} bytes) exceeded repackage byte limit ({effective_cap} bytes)"
+                            charged_size <= effective_cap,
+                            "APK entry `{name}` size ({charged_size} bytes) exceeded repackage byte limit ({effective_cap} bytes)"
                         );
                         tracker
-                            .record_bytes(declared_size, "APK repackage")
+                            .record_bytes(charged_size, "APK repackage")
                             .map_err(|e| anyhow::anyhow!("{e}"))?;
                     }
                     let entry = archive.by_index_raw(i)?;
@@ -520,11 +602,23 @@ impl AndroidPackageContainer {
                 }
             }
 
+            let mut emitted_libs: BTreeSet<String> = BTreeSet::new();
             for (target, lib_path) in libs {
                 let name = lib_path
                     .file_name()
-                    .context("invalid native library path")?;
+                    .context("invalid native library path")?
+                    .to_str()
+                    .context("Non-UTF8 native library filename")?;
+                crate::package::container::validate_single_path_segment(
+                    name,
+                    "native library filename",
+                )?;
                 let dest = Path::new("lib").join(target.as_str()).join(name);
+                let norm = normalize_zip_entry_path(&dest)?;
+                anyhow::ensure!(
+                    emitted_libs.insert(norm.clone()),
+                    "Duplicate native library destination `{norm}` in repackage_libs"
+                );
                 if sign_v1 {
                     let digest = stream_file_into_zip_with_sha256(
                         &mut new_zip,
@@ -532,16 +626,19 @@ impl AndroidPackageContainer {
                         &dest,
                         ArchiveEntryOptions::Aligned(align_u16),
                     )?;
-                    let norm = normalize_zip_entry_path(&dest)?;
                     entry_digests.insert(norm, digest);
                 } else {
-                    new_zip.add_file(lib_path, &dest, ArchiveEntryOptions::Aligned(align_u16))?;
+                    new_zip.write_file_entry(
+                        lib_path,
+                        &dest,
+                        ArchiveEntryOptions::Aligned(align_u16),
+                    )?;
                 }
             }
 
             if sign_v1 {
-                let v1_signer = opts.resolved_v1_signer();
-                let jar_opts = opts.v1_jar_options();
+                let v1_signer = effective_opts.resolved_v1_signer();
+                let jar_opts = effective_opts.v1_jar_options();
                 let jar_entries = generate_jar_signature_from_digests(
                     &entry_digests,
                     Some(v1_signer),
@@ -559,7 +656,7 @@ impl AndroidPackageContainer {
             new_zip.finalize_archive()?;
         }
 
-        seal_apk_signing_block_with_options(&staging_path, opts)?;
+        seal_apk_signing_block_with_options(&staging_path, &effective_opts)?;
         crorust_common::atomic_replace_file(&staging_path, apk_path)?;
         staging_guard.disarm();
 
@@ -577,7 +674,8 @@ impl AndroidPackageContainer {
         Ok(())
     }
 
-    pub fn verify_apk_target(path: &Path) -> Result<Vec<Certificate>> {
+    /// Verifies the APK signature blocks and returns DER-encoded X.509 certificates.
+    pub fn verify_apk_target(path: &Path) -> Result<Vec<Vec<u8>>> {
         verify_apk_signature(path)
     }
 
@@ -764,6 +862,7 @@ pub(crate) fn stream_file_into_zip_with_sha256(
 fn add_directory_recursive(
     zip: &mut BoundaryZipArchive,
     entry_digests: &mut BTreeMap<String, [u8; 32]>,
+    seen_entries: &mut BTreeSet<String>,
     root: &Path,
     target_base: &Path,
     options: ArchiveEntryOptions,
@@ -771,8 +870,12 @@ fn add_directory_recursive(
     for entry in crorust_common::walk_contained_files(root)? {
         let full_dest = target_base.join(&entry.relative_path);
         let norm = normalize_zip_entry_path(&full_dest)?;
+        anyhow::ensure!(
+            seen_entries.insert(norm.clone()),
+            "Duplicate APK entry path `{norm}`"
+        );
         if is_jar_signature_file(&norm) {
-            zip.add_file(&entry.canonical_source, &full_dest, options)?;
+            zip.write_file_entry(&entry.canonical_source, &full_dest, options)?;
         } else {
             let digest = stream_file_into_zip_with_sha256(
                 zip,

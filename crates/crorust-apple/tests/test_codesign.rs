@@ -13,7 +13,7 @@ use crorust_apple::codesign::macho::{
 use crorust_apple::codesign::staple::{KOLY_SIG_OFFSET_POS, KOLY_SIG_SIZE_POS, KOLY_SIZE};
 use crorust_apple::{
     create_disk_image, extract_cdhash_20_hex, sign_disk_image_with_tsa, staple_ticket_to_dmg,
-    AppleBundleContainer, DarwinPropertyList,
+    AppBundleDirector, DarwinPropertyList,
 };
 use crorust_common::crypto::cms::{
     verify_cms_signed_data, CmsContentMode, CmsSignedDataBuilder, RsaCmsSigOidMode,
@@ -93,8 +93,8 @@ fn test_apple_appbundle_codesigning_and_entitlements_linux() -> anyhow::Result<(
         ..Default::default()
     };
 
-    let mut bundle = AppleBundleContainer::new(temp.path(), info)?;
-    bundle.stage_executable_binary(&exe_path)?;
+    let mut bundle = AppBundleDirector::new(temp.path(), info)?;
+    bundle.stage_bundle_executable(&exe_path)?;
 
     let entitlements_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -114,7 +114,7 @@ fn test_apple_appbundle_codesigning_and_entitlements_linux() -> anyhow::Result<(
     bundle.set_development_signing(true);
 
     let signer = IdentityKeypair::debug_identity().clone();
-    bundle.finalize_bundle(Some(signer))?;
+    bundle.seal_and_sign(Some(signer))?;
 
     let signed_exe = bundle.bundle_appdir().join("Contents/MacOS/demo_app");
     assert!(signed_exe.is_file(), "Signed executable must exist");
@@ -178,14 +178,7 @@ fn test_universal_fat32_and_fat64_and_adhoc_resigning() -> anyhow::Result<()> {
         let fat = build_synthetic_fat_macho(is_fat64);
 
         // 1. Ad-hoc sign
-        let adhoc_opts = MachoSignOptions {
-            identifier: "com.example.universal",
-            signer: None,
-            hardened_runtime: false,
-            info_plist_bytes: None,
-            code_resources_bytes: None,
-            entitlements: None,
-        };
+        let adhoc_opts = MachoSignOptions::new("com.example.universal");
         let (adhoc_signed, _) = sign_macho_bytes(&fat, &adhoc_opts, None)?;
         let adhoc_cds = verify_macho_signature(&adhoc_signed)?;
         assert_eq!(adhoc_cds.len(), 2);
@@ -195,14 +188,9 @@ fn test_universal_fat32_and_fat64_and_adhoc_resigning() -> anyhow::Result<()> {
         }
 
         // 2. Re-sign the already ad-hoc-signed Universal binary with RSA + Hardened Runtime
-        let rsa_opts = MachoSignOptions {
-            identifier: "com.example.universal",
-            signer: Some(&signer_rsa),
-            hardened_runtime: true,
-            info_plist_bytes: None,
-            code_resources_bytes: None,
-            entitlements: None,
-        };
+        let rsa_opts = MachoSignOptions::new("com.example.universal")
+            .with_signer(Some(&signer_rsa))
+            .with_hardened_runtime(true);
         let (rsa_signed, _) = sign_macho_bytes(&adhoc_signed, &rsa_opts, None)?;
         let rsa_cds = verify_macho_signature(&rsa_signed)?;
         assert_eq!(rsa_cds.len(), 2);
@@ -213,14 +201,9 @@ fn test_universal_fat32_and_fat64_and_adhoc_resigning() -> anyhow::Result<()> {
         }
 
         // 3. Re-sign with ECDSA P-256
-        let ec_opts = MachoSignOptions {
-            identifier: "com.example.universal",
-            signer: Some(&signer_p256),
-            hardened_runtime: true,
-            info_plist_bytes: None,
-            code_resources_bytes: None,
-            entitlements: None,
-        };
+        let ec_opts = MachoSignOptions::new("com.example.universal")
+            .with_signer(Some(&signer_p256))
+            .with_hardened_runtime(true);
         let (ec_signed, _) = sign_macho_bytes(&rsa_signed, &ec_opts, None)?;
         let ec_cds = verify_macho_signature(&ec_signed)?;
         assert_eq!(ec_cds.len(), 2);
@@ -241,21 +224,21 @@ fn test_inside_out_bundle_signing_nested_dylib_rules2_and_stapled_ticket_cleanup
 
     let info =
         DarwinPropertyList::new_macos_app("com.example.nested", "NestedApp", "main_bin", "1.0.0");
-    let mut bundle = AppleBundleContainer::new(temp.path(), info)?;
-    bundle.stage_executable_binary(&exe_path)?;
-    bundle.stage_library(&dylib_path)?;
+    let mut bundle = AppBundleDirector::new(temp.path(), info)?;
+    bundle.stage_bundle_executable(&exe_path)?;
+    bundle.add_framework_or_dylib(&dylib_path)?;
 
     // Place a regular resource file and a pre-existing fake stapled Contents/CodeResources ticket.
     let asset_src = temp.path().join("hello.txt");
     std::fs::write(&asset_src, b"hello bundle resource")?;
-    bundle.install_resource_file(&asset_src, std::path::Path::new("hello.txt"))?;
+    bundle.add_resource_file(&asset_src, std::path::Path::new("hello.txt"))?;
     std::fs::write(
         bundle.bundle_appdir().join("Contents/CodeResources"),
         b"stale-stapled-ticket",
     )?;
 
     let signer = IdentityKeypair::debug_identity().clone();
-    bundle.finalize_bundle(Some(signer))?;
+    bundle.seal_and_sign(Some(signer))?;
 
     // Stale Contents/CodeResources must be removed so it is not sealed into files2.
     assert!(
@@ -341,10 +324,10 @@ fn test_udif_dmg_cleanroom_koly_signing_and_stapling_roundtrip() -> anyhow::Resu
 
     let info =
         DarwinPropertyList::new_macos_app("com.example.dmgapp", "DmgApp", "dmg_app", "1.0.0");
-    let mut bundle = AppleBundleContainer::new(temp.path(), info)?;
-    bundle.stage_executable_binary(&exe_path)?;
+    let mut bundle = AppBundleDirector::new(temp.path(), info)?;
+    bundle.stage_bundle_executable(&exe_path)?;
     let signer = IdentityKeypair::debug_identity().clone();
-    bundle.finalize_bundle(Some(signer.clone()))?;
+    bundle.seal_and_sign(Some(signer.clone()))?;
 
     let dmg_path = temp.path().join("DmgApp.dmg");
     create_disk_image(bundle.bundle_appdir(), &dmg_path, "DmgApp")?;
@@ -384,10 +367,7 @@ fn test_udif_dmg_cleanroom_koly_signing_and_stapling_roundtrip() -> anyhow::Resu
 
     // Verify code slot 0 matches SHA-256 of [0 .. sig_offset).
     let expected_data_hash = Sha256::digest(&dmg_bytes[..sig_offset]);
-    assert_eq!(
-        cd.code_slot_hashes[0].as_slice(),
-        expected_data_hash.as_slice()
-    );
+    assert_eq!(cd.code_slot_hash(0), Some(expected_data_hash.as_slice()));
 
     // Verify special slot -6 matches koly copy with sig_size = 0.
     let mut koly_zeroed = koly.to_vec();
@@ -420,7 +400,6 @@ fn test_udif_dmg_cleanroom_koly_signing_and_stapling_roundtrip() -> anyhow::Resu
             data: &s8ch_payload,
         },
         rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
-        extra_signed_attrs: Vec::new(),
         timestamp_attr_oid: None,
     }
     .build_der(None)?;
@@ -473,11 +452,7 @@ fn test_ios_shallow_bundle_code_resources_uses_no_resources_rules() -> anyhow::R
     )?;
     std::fs::write(app_dir.join("en.lproj/locversion.plist"), b"<plist/>")?;
 
-    let opts = crorust_apple::codesign::BundleSignOptions {
-        signer: None,
-        entitlements: None,
-        hardened_runtime: false,
-    };
+    let opts = crorust_apple::codesign::BundleSignOptions::new();
     crorust_apple::codesign::sign_bundle(&app_dir, &opts, None)?;
 
     let cr_bytes = std::fs::read(app_dir.join("_CodeSignature/CodeResources"))?;
@@ -551,11 +526,9 @@ fn test_verify_bundle_and_authenticity_rejects_tamper_unsealed_escape_and_nested
     std::fs::write(contents.join("Resources/hello.txt"), b"hello world")?;
 
     let signer = IdentityKeypair::debug_identity().clone();
-    let opts = BundleSignOptions {
-        signer: Some(&signer),
-        entitlements: None,
-        hardened_runtime: true,
-    };
+    let opts = BundleSignOptions::new()
+        .with_signer(Some(&signer))
+        .with_hardened_runtime(true);
     crorust_apple::codesign::sign_bundle(&app_dir, &opts, None)?;
 
     // 1. Positive check under IntegrityOnly and PinnedFingerprints.
@@ -590,14 +563,9 @@ fn test_verify_bundle_and_authenticity_rejects_tamper_unsealed_escape_and_nested
     std::fs::write(&other_dylib_path, &dylib_bytes)?;
     crorust_apple::codesign::sign_macho_file(
         &other_dylib_path,
-        &MachoSignOptions {
-            identifier: "com.example.other",
-            signer: Some(&signer),
-            hardened_runtime: true,
-            info_plist_bytes: None,
-            code_resources_bytes: None,
-            entitlements: None,
-        },
+        &MachoSignOptions::new("com.example.other")
+            .with_signer(Some(&signer))
+            .with_hardened_runtime(true),
         None,
     )?;
     std::fs::copy(
@@ -638,14 +606,11 @@ fn test_verify_bundle_and_authenticity_rejects_tamper_unsealed_escape_and_nested
     let info_bytes = std::fs::read(contents.join("Info.plist"))?;
     crorust_apple::codesign::sign_macho_file(
         &contents.join("MacOS/verify_suite"),
-        &MachoSignOptions {
-            identifier: "com.example.verifysuite",
-            signer: Some(&signer),
-            hardened_runtime: true,
-            info_plist_bytes: Some(&info_bytes),
-            code_resources_bytes: Some(&evil_cr),
-            entitlements: None,
-        },
+        &MachoSignOptions::new("com.example.verifysuite")
+            .with_signer(Some(&signer))
+            .with_hardened_runtime(true)
+            .with_info_plist_bytes(Some(&info_bytes))
+            .with_code_resources_bytes(Some(&evil_cr)),
         None,
     )?;
     let err_escape = verify_bundle(&app_dir, &TrustPolicy::IntegrityOnly)
@@ -670,14 +635,7 @@ fn test_verify_bundle_and_authenticity_rejects_tamper_unsealed_escape_and_nested
     std::fs::write(&adhoc_path, &exe_bytes)?;
     crorust_apple::codesign::sign_macho_file(
         &adhoc_path,
-        &MachoSignOptions {
-            identifier: "com.example.adhoc",
-            signer: None,
-            hardened_runtime: false,
-            info_plist_bytes: None,
-            code_resources_bytes: None,
-            entitlements: None,
-        },
+        &MachoSignOptions::new("com.example.adhoc"),
         None,
     )?;
     let x509_policy = TrustPolicy::X509TrustStore {
@@ -757,27 +715,14 @@ fn test_verify_dmg_rejects_unsigned_under_policy_and_stripped_slot_6() -> anyhow
     let req_hash: [u8; 32] = Sha256::digest(&req_blob).into();
 
     let slots_32: Vec<[u8; 32]> = cd
-        .code_slot_hashes
-        .iter()
-        .map(|s| s.as_slice().try_into().unwrap())
+        .code_slot_hashes()
+        .map(|s| s.try_into().unwrap())
         .collect();
     let new_cd = encode_code_directory(
-        &CodeDirectoryParams {
-            identifier: &cd.identifier,
-            team_id: cd.team_id.as_deref(),
-            flags: CS_RUNTIME,
-            version: 0x0002_0500,
-            page_size_shift: cd.page_size_shift,
-            code_limit: cd.code_limit,
-            special_slots: SpecialSlotDigests {
-                requirements: Some(req_hash),
-                ..Default::default() // slot -6 omitted!
-            },
-            exec_seg_base: 0,
-            exec_seg_limit: 0,
-            exec_seg_flags: 0,
-            runtime_version: 0,
-        },
+        &CodeDirectoryParams::new(0x0002_0500, CS_RUNTIME, &cd.identifier, cd.code_limit)
+            .with_team_id(cd.team_id.as_deref())
+            .with_page_size_shift(cd.page_size_shift)
+            .with_special_slots(SpecialSlotDigests::new().with_requirements(Some(req_hash))), // slot -6 omitted!
         &slots_32,
     )?;
     let _ = (

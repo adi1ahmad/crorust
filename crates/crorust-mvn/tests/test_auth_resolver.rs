@@ -48,6 +48,7 @@ impl Download for TestHttpClient {
                 RepositoryHttpCredentials::Bearer { token } => {
                     req.push_str(&format!("Authorization: Bearer {}\r\n", token.as_str()));
                 }
+                _ => anyhow::bail!("Unsupported RepositoryHttpCredentials variant in test"),
             }
         }
         req.push_str("\r\n");

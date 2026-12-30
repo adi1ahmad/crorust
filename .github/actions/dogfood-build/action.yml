@@ -417,6 +417,7 @@ runs:
         echo "AppRun type: $APPRUN_TYPE"
         if echo "$APPRUN_TYPE" | grep -qE "ELF 64-bit"; then
           echo "AppRun points directly to an ELF 64-bit binary."
+          APP_ELF="$APPDIR/AppRun"
         else
           if ! echo "$APPRUN_TYPE" | grep -qE "POSIX shell script|shell script"; then
             echo "::error::AppRun is neither an ELF 64-bit binary nor a shell wrapper: $APPRUN_TYPE"
@@ -430,9 +431,61 @@ runs:
           fi
           file -L "$APPDIR/$APP_BIN" | grep -E "ELF 64-bit"
           grep -q "$APP_BIN" "$APPDIR/AppRun"
+          APP_ELF="$APPDIR/$APP_BIN"
         fi
-        if [ "${{ runner.os }}" = "Linux" ] && [ "${{ inputs.arch }}" != "arm64" ]; then
-          timeout 2s xvfb-run -a -s "-screen 0 1024x768x24 +extension GLX" "$APPDIR/AppRun" || [ $? -eq 124 ]
+        if [ "${{ runner.os }}" = "Linux" ]; then
+          HOST_CPU="$(uname -m)"
+          case "$HOST_CPU" in
+            arm64) HOST_CPU="aarch64" ;;
+          esac
+          case "${{ inputs.rust_target }}" in
+            x86_64-*)  TARGET_CPU="x86_64" ;;
+            aarch64-*) TARGET_CPU="aarch64" ;;
+            *)         TARGET_CPU="unknown" ;;
+          esac
+          IS_MUSL=0
+          case "${{ inputs.arch }}" in
+            *-musl) IS_MUSL=1 ;;
+          esac
+          case "${{ inputs.rust_target }}" in
+            *-musl) IS_MUSL=1 ;;
+          esac
+
+          if [ "$IS_MUSL" -eq 1 ]; then
+            READELF="$(command -v readelf || command -v llvm-readelf || true)"
+            if [ -z "$READELF" ]; then
+              echo "::error::Neither 'readelf' nor 'llvm-readelf' found in PATH for static musl ELF verification."
+              exit 1
+            fi
+            APP_ELF_REAL="$(readlink -f "$APP_ELF")"
+            if "$READELF" -lW "$APP_ELF_REAL" | awk '$1 == "INTERP" { found=1 } END { exit !found }'; then
+              echo "::error::Static musl binary unexpectedly contains a PT_INTERP dynamic linker segment ($APP_ELF_REAL)"
+              exit 1
+            fi
+            if "$READELF" -dW "$APP_ELF_REAL" 2>/dev/null | grep -q '(NEEDED)'; then
+              echo "::error::Static musl binary unexpectedly declares DT_NEEDED shared libraries ($APP_ELF_REAL)"
+              exit 1
+            fi
+            if [ "$HOST_CPU" = "$TARGET_CPU" ]; then
+              # Static musl binaries (+crt-static) cannot dlopen host X11/Wayland
+              # shared libraries under Xvfb; run deterministic --smoke execution instead.
+              SMOKE_OUT="$(timeout --kill-after=10s 10s "$APPDIR/AppRun" --smoke)"
+              if [ -z "$SMOKE_OUT" ]; then
+                echo "::error::Static musl AppRun --smoke produced empty output"
+                exit 1
+              fi
+              echo "Static musl AppRun --smoke verified: $SMOKE_OUT"
+            fi
+          elif [ "$HOST_CPU" = "$TARGET_CPU" ]; then
+            set +e
+            timeout --kill-after=10s 2s xvfb-run -a -s "-screen 0 1024x768x24 +extension GLX" "$APPDIR/AppRun"
+            RC=$?
+            set -e
+            if [ "$RC" -ne 124 ] && [ "$RC" -ne 0 ]; then
+              echo "::error::Linux glibc AppRun exited abnormally during headless Xvfb smoke launch with code $RC"
+              exit "$RC"
+            fi
+          fi
         fi
         echo "Linux AppDir verified successfully at $APPDIR." >> "$GITHUB_STEP_SUMMARY"
 

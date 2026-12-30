@@ -8,11 +8,40 @@ enum RunMode {
     Continuous,
 }
 
-#[derive(Default)]
+const DIAGRAM_HINTS_CTX_ID: &str = "ruxt_show_diagram_hints";
+const DIAGRAM_HINTS_DIRTY_CTX_ID: &str = "ruxt_show_diagram_hints_dirty";
+
+fn default_true() -> bool {
+    true
+}
+
+/// Returns whether platform-aware diagram interaction hints are currently enabled.
+pub fn show_diagram_hints_enabled(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<bool>(egui::Id::new(DIAGRAM_HINTS_CTX_ID))
+            .unwrap_or(true)
+    })
+}
+
+/// Updates the shared diagram interaction hints preference across the active `egui::Context`
+/// and marks it for persistence by `SettingsPanel`.
+pub fn set_show_diagram_hints_enabled(ctx: &egui::Context, enabled: bool) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(DIAGRAM_HINTS_CTX_ID), enabled);
+        d.insert_temp(egui::Id::new(DIAGRAM_HINTS_DIRTY_CTX_ID), enabled);
+    });
+}
+
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(default))]
 pub struct SettingsPanel {
     pub open: bool,
+
+    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+    pub show_diagram_hints: bool,
+
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub inverted_pigeon_logo: bool,
 
     #[cfg_attr(feature = "serde", serde(skip))]
     run_mode: RunMode,
@@ -29,10 +58,30 @@ pub struct SettingsPanel {
     egui_windows: EguiWindows,
 }
 
+impl Default for SettingsPanel {
+    fn default() -> Self {
+        Self {
+            open: false,
+            show_diagram_hints: true,
+            inverted_pigeon_logo: false,
+            run_mode: RunMode::default(),
+            frame_history: FrameHistory::default(),
+            cached_fps_str: String::new(),
+            last_fps_val: 0.0,
+            egui_windows: EguiWindows::default(),
+        }
+    }
+}
+
 impl SettingsPanel {
     pub fn end_of_top_bar(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let is_compact = super::ScreenTier::from_ui(ui).is_compact();
-        let label = if is_compact { "⚙" } else { "⚙ Settings" };
+        let gear = super::icons::UiIcon::Gear.glyph();
+        let label = if is_compact {
+            gear.to_string()
+        } else {
+            format!("{gear} Settings")
+        };
         ui.toggle_value(&mut self.open, label)
             .on_hover_text("Configure display, rendering, and diagnostic preferences");
     }
@@ -66,6 +115,15 @@ impl SettingsPanel {
         if self.run_mode == RunMode::Continuous {
             ctx.request_repaint();
         }
+
+        let dirty =
+            ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(DIAGRAM_HINTS_DIRTY_CTX_ID)));
+        if let Some(updated) = dirty {
+            self.show_diagram_hints = updated;
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::new(DIAGRAM_HINTS_CTX_ID), self.show_diagram_hints)
+        });
     }
 
     pub fn end_of_frame(&mut self, ctx: &egui::Context) {
@@ -99,7 +157,7 @@ impl SettingsPanel {
                 let panel_height = (screen_rect.height() - 64.0).clamp(200.0, 520.0);
 
                 let mut modal_open = self.open;
-                egui::Window::new("⚙ Settings")
+                egui::Window::new(format!("{} Settings", super::icons::UiIcon::Gear.glyph()))
                     .collapsible(false)
                     .resizable(false)
                     .pivot(egui::Align2::CENTER_CENTER)
@@ -209,6 +267,31 @@ impl SettingsPanel {
         if ui.button("Reset Scale").clicked() {
             ui.ctx().set_pixels_per_point(1.0);
         }
+
+        ui.add_space(6.0);
+        ui.label("Interactive Diagrams:");
+        if ui
+            .checkbox(
+                &mut self.show_diagram_hints,
+                "Show diagram interaction hints",
+            )
+            .on_hover_text(
+                "Display platform-aware gesture and keyboard tips above interactive diagrams",
+            )
+            .changed()
+        {
+            set_show_diagram_hints_enabled(ui.ctx(), self.show_diagram_hints);
+        }
+
+        ui.add_space(6.0);
+        ui.label("Brand Emblem:");
+        ui.checkbox(
+            &mut self.inverted_pigeon_logo,
+            "🐦 Inverted Ruxt Logo (White Pigeon mode)",
+        )
+        .on_hover_text(
+            "Switch the topbar emblem between the original black crow medallion and the classic inverted white-pigeon wordmark (assets/ruxt-logo.svg)",
+        );
     }
 
     fn run_mode_ui(&mut self, ui: &mut egui::Ui) {
@@ -246,7 +329,7 @@ impl SettingsPanel {
                     );
             });
 
-            #[cfg(feature = "glow")]
+            #[cfg(any(feature = "glow", target_arch = "wasm32"))]
             if _frame.gl().is_some() {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;

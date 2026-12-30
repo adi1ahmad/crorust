@@ -5,10 +5,9 @@ use crorust_common::crypto::cms::{
     split_der_tlv, strip_der_tlv_header, verify_cms_signed_data_detailed, CmsContentMode,
     CmsSignedDataBuilder, RsaCmsSigOidMode,
 };
-use crorust_common::crypto::{TrustPolicy, VerificationReport};
+use crorust_common::crypto::{validate_x509_certificate_der, TrustPolicy, VerificationReport};
 use crorust_common::identity_keypair::{IdentityKeypair, SigningKeyAlgorithm};
 use crorust_common::{atomic_replace_file, ArchiveEntryOptions, BoundaryZipArchive};
-use rasn_pkix::Certificate;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -16,6 +15,7 @@ use std::path::Path;
 
 const OID_PKCS7_DATA: &[u32] = &[1, 2, 840, 113549, 1, 7, 1];
 
+#[non_exhaustive]
 #[derive(Clone, Debug, Default)]
 pub struct JarSignOptions {
     /// APK signature scheme IDs to declare in `X-Android-APK-Signed` inside `META-INF/CERT.SF`.
@@ -48,11 +48,14 @@ impl JarSignOptions {
     }
 }
 
+#[non_exhaustive]
 #[derive(Debug)]
 pub struct JarVerificationResult {
+    /// APK signature scheme IDs declared in `X-Android-APK-Signed`.
     pub x_android_apk_signed: Vec<u32>,
-    pub certificate: Certificate,
+    /// DER-encoded matched signer leaf certificate.
     pub certificate_der: Vec<u8>,
+    /// DER-encoded signer certificate chain ordered `[leaf, intermediates...]`.
     pub certificate_chain_der: Vec<Vec<u8>>,
 }
 
@@ -321,6 +324,86 @@ pub fn generate_jar_signature_from_digests(
     ])
 }
 
+fn rewrite_apk_entries_without_v1(
+    apk_path: &Path,
+    staging_path: &Path,
+    extra_entries: &[(String, Vec<u8>)],
+    label: &str,
+) -> Result<()> {
+    let mut src_file = std::fs::File::open(apk_path)
+        .with_context(|| format!("Failed opening APK `{}` for {label}", apk_path.display()))?;
+    reject_duplicate_zip_cd_entries(&mut src_file)?;
+    let mut archive = zip::ZipArchive::new(src_file)
+        .with_context(|| format!("Failed parsing APK `{}` as ZIP", apk_path.display()))?;
+    let mut new_zip = BoundaryZipArchive::new(staging_path)
+        .with_context(|| format!("Failed creating staged APK `{}`", staging_path.display()))?;
+
+    let mut tracker = crorust_common::ExtractionLimitTracker::new(
+        crorust_common::ArchiveExtractionLimits::DEFAULT,
+    );
+    tracker
+        .check_entry_count(archive.len(), label)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    for i in 0..archive.len() {
+        let (name, is_stored, is_dir, declared_size, compressed_size) = {
+            let entry = archive.by_index_raw(i)?;
+            (
+                entry.name()?.into_owned(),
+                entry.compression() == zip::CompressionMethod::Stored,
+                entry.is_dir(),
+                entry.size(),
+                entry.compressed_size(),
+            )
+        };
+        if is_dir || is_jar_signature_file(&name) {
+            continue;
+        }
+        tracker
+            .record_entry(&name)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let effective_cap = tracker
+            .remaining_entry_cap(&name)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if is_stored {
+            let align = if name.starts_with("lib/") && name.ends_with(".so") {
+                16384
+            } else {
+                4
+            };
+            let mut entry = archive.by_index(i)?;
+            let mut limited = std::io::Read::take(&mut entry, effective_cap.saturating_add(1));
+            new_zip.start_file(Path::new(&name), ArchiveEntryOptions::Aligned(align))?;
+            let copied = std::io::copy(&mut limited, &mut new_zip)
+                .with_context(|| format!("Failed copying APK entry `{name}` during {label}"))?;
+            anyhow::ensure!(
+                copied <= effective_cap,
+                "APK entry `{name}` exceeded extraction byte limit ({effective_cap} bytes)"
+            );
+            tracker
+                .record_bytes(copied, label)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        } else {
+            let charged_size = compressed_size.max(declared_size);
+            anyhow::ensure!(
+                charged_size <= effective_cap,
+                "APK entry `{name}` size ({charged_size} bytes) exceeded extraction byte limit ({effective_cap} bytes)"
+            );
+            tracker
+                .record_bytes(charged_size, label)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let entry = archive.by_index_raw(i)?;
+            new_zip.add_zip_file(entry)?;
+        }
+    }
+
+    for (name, data) in extra_entries {
+        new_zip.create_file(Path::new(name), ArchiveEntryOptions::Compressed, data)?;
+    }
+    new_zip.finalize_archive()?;
+    Ok(())
+}
+
 /// Rewrites an existing APK archive with fresh v1 JAR signature files using explicit `JarSignOptions`.
 pub fn inject_v1_jar_signature_with_options(
     apk_path: &Path,
@@ -330,61 +413,16 @@ pub fn inject_v1_jar_signature_with_options(
     let digests = compute_zip_entry_digests(apk_path)?;
     let jar_entries = generate_jar_signature_from_digests(&digests, Some(signer), opts)?;
 
-    let parent_dir = apk_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent_dir = apk_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let mut staging_guard = crorust_common::TempPathGuard::new(crorust_common::unique_temp_path(
         parent_dir,
         ".apk-v1sign",
     ));
     let staging_path = staging_guard.path().to_path_buf();
-    let write_res = (|| -> Result<()> {
-        let src_file = std::fs::File::open(apk_path).with_context(|| {
-            format!("Failed opening APK `{}` for v1 signing", apk_path.display())
-        })?;
-        let mut archive = zip::ZipArchive::new(src_file)
-            .with_context(|| format!("Failed parsing APK `{}` as ZIP", apk_path.display()))?;
-        let mut new_zip = BoundaryZipArchive::new(&staging_path)
-            .with_context(|| format!("Failed creating staged APK `{}`", staging_path.display()))?;
-
-        for i in 0..archive.len() {
-            let (name, is_stored, is_dir, data_start) = {
-                let entry = archive.by_index_raw(i)?;
-                (
-                    entry.name()?.into_owned(),
-                    entry.compression() == zip::CompressionMethod::Stored,
-                    entry.is_dir(),
-                    entry.data_start(),
-                )
-            };
-            if is_dir || is_jar_signature_file(&name) {
-                continue;
-            }
-            if is_stored {
-                let align = if (name.starts_with("lib/") && name.ends_with(".so"))
-                    || data_start.is_some_and(|off| off % 16384 == 0)
-                {
-                    16384
-                } else if data_start.is_some_and(|off| off % 4096 == 0) {
-                    4096
-                } else {
-                    4
-                };
-                let mut entry = archive.by_index(i)?;
-                new_zip.start_file(Path::new(&name), ArchiveEntryOptions::Aligned(align))?;
-                std::io::copy(&mut entry, &mut new_zip)?;
-            } else {
-                let entry = archive.by_index_raw(i)?;
-                new_zip.add_zip_file(entry)?;
-            }
-        }
-
-        for (name, data) in jar_entries {
-            new_zip.create_file(Path::new(&name), ArchiveEntryOptions::Compressed, &data)?;
-        }
-        new_zip.finalize_archive()?;
-        Ok(())
-    })();
-
-    write_res?;
+    rewrite_apk_entries_without_v1(apk_path, &staging_path, &jar_entries, "v1 signing")?;
 
     atomic_replace_file(&staging_path, apk_path)
         .context("Failed replacing APK after v1 JAR signing")?;
@@ -398,12 +436,13 @@ pub fn inject_v1_jar_signature_with_options(
 /// Returns `Ok(true)` if the archive was rewritten, or `Ok(false)` if no stale entries existed.
 pub(crate) fn strip_v1_jar_signature_files(apk_path: &Path) -> Result<bool> {
     let has_v1 = {
-        let src_file = std::fs::File::open(apk_path).with_context(|| {
+        let mut src_file = std::fs::File::open(apk_path).with_context(|| {
             format!(
                 "Failed opening APK `{}` to check for stale v1 signatures",
                 apk_path.display()
             )
         })?;
+        reject_duplicate_zip_cd_entries(&mut src_file)?;
         let archive = zip::ZipArchive::new(src_file)
             .with_context(|| format!("Failed parsing APK `{}` as ZIP", apk_path.display()))?;
         let found = archive
@@ -415,60 +454,16 @@ pub(crate) fn strip_v1_jar_signature_files(apk_path: &Path) -> Result<bool> {
         return Ok(false);
     }
 
-    let parent_dir = apk_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent_dir = apk_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let mut staging_guard = crorust_common::TempPathGuard::new(crorust_common::unique_temp_path(
         parent_dir,
         ".apk-v1strip",
     ));
     let staging_path = staging_guard.path().to_path_buf();
-    let write_res = (|| -> Result<()> {
-        let src_file = std::fs::File::open(apk_path).with_context(|| {
-            format!(
-                "Failed opening APK `{}` for v1 stripping",
-                apk_path.display()
-            )
-        })?;
-        let mut archive = zip::ZipArchive::new(src_file)
-            .with_context(|| format!("Failed parsing APK `{}` as ZIP", apk_path.display()))?;
-        let mut new_zip = BoundaryZipArchive::new(&staging_path)
-            .with_context(|| format!("Failed creating staged APK `{}`", staging_path.display()))?;
-
-        for i in 0..archive.len() {
-            let (name, is_stored, is_dir, data_start) = {
-                let entry = archive.by_index_raw(i)?;
-                (
-                    entry.name()?.into_owned(),
-                    entry.compression() == zip::CompressionMethod::Stored,
-                    entry.is_dir(),
-                    entry.data_start(),
-                )
-            };
-            if is_dir || is_jar_signature_file(&name) {
-                continue;
-            }
-            if is_stored {
-                let align = if (name.starts_with("lib/") && name.ends_with(".so"))
-                    || data_start.is_some_and(|off| off % 16384 == 0)
-                {
-                    16384
-                } else if data_start.is_some_and(|off| off % 4096 == 0) {
-                    4096
-                } else {
-                    4
-                };
-                let mut entry = archive.by_index(i)?;
-                new_zip.start_file(Path::new(&name), ArchiveEntryOptions::Aligned(align))?;
-                std::io::copy(&mut entry, &mut new_zip)?;
-            } else {
-                let entry = archive.by_index_raw(i)?;
-                new_zip.add_zip_file(entry)?;
-            }
-        }
-        new_zip.finalize_archive()?;
-        Ok(())
-    })();
-
-    write_res?;
+    rewrite_apk_entries_without_v1(apk_path, &staging_path, &[], "v1 stripping")?;
 
     atomic_replace_file(&staging_path, apk_path)
         .context("Failed replacing APK after stripping stale v1 JAR signatures")?;
@@ -489,7 +484,6 @@ pub fn build_jar_pkcs7(signer: &IdentityKeypair, data_to_sign: &[u8]) -> Result<
             external_data: data_to_sign,
         },
         rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
-        extra_signed_attrs: Vec::new(),
         timestamp_attr_oid: None,
     }
     .build_der(None)
@@ -501,23 +495,19 @@ pub fn verify_jar_pkcs7(cert_sig_bytes: &[u8], cert_sf_bytes: &[u8]) -> Result<(
     Ok(())
 }
 
-pub fn verify_jar_pkcs7_and_cert(
-    cert_sig_bytes: &[u8],
-    cert_sf_bytes: &[u8],
-) -> Result<(Certificate, Vec<u8>)> {
-    let (certificate, certificate_der, _chain) =
-        verify_jar_pkcs7_and_chain(cert_sig_bytes, cert_sf_bytes)?;
-    Ok((certificate, certificate_der))
+pub fn verify_jar_pkcs7_and_cert(cert_sig_bytes: &[u8], cert_sf_bytes: &[u8]) -> Result<Vec<u8>> {
+    let (certificate_der, _chain) = verify_jar_pkcs7_and_chain(cert_sig_bytes, cert_sf_bytes)?;
+    Ok(certificate_der)
 }
 
 pub(crate) fn verify_jar_pkcs7_and_chain(
     cert_sig_bytes: &[u8],
     cert_sf_bytes: &[u8],
-) -> Result<(Certificate, Vec<u8>, Vec<Vec<u8>>)> {
+) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
     let detailed = verify_cms_signed_data_detailed(cert_sig_bytes, Some(cert_sf_bytes), false)
         .context("CMS SignedData verification failed for JAR signature block")?;
-    let certificate = rasn::der::decode::<Certificate>(&detailed.cert_der)
-        .map_err(|e| anyhow::anyhow!("Failed decoding matched JAR signer certificate: {e}"))?;
+    validate_x509_certificate_der(&detailed.cert_der)
+        .context("Failed decoding matched JAR signer certificate")?;
 
     // Inspect the DER SignedData envelope to confirm the signature block is genuinely detached
     // (PKCS#7 JAR signatures must omit eContent). The matched signer certificate itself is
@@ -554,7 +544,7 @@ pub(crate) fn verify_jar_pkcs7_and_chain(
         }
     }
 
-    Ok((certificate, detailed.cert_der, ordered_chain))
+    Ok((detailed.cert_der, ordered_chain))
 }
 
 /// Verifies the v1 JAR signature (`META-INF/MANIFEST.MF`, `META-INF/<ALIAS>.SF`, and
@@ -603,9 +593,33 @@ pub(crate) fn verify_jar_signature_archive_all(
 pub(crate) fn verify_jar_signature_archive_all_reader<R: Read + Seek>(
     mut reader: R,
 ) -> Result<Vec<JarVerificationResult>> {
+    // Reject truncated files with the canonical locator error first, then reject prepended
+    // bytes (Janus-style polyglot prefix) on v1-only archives/AABs even if EOCD offsets are patched.
+    let file_len = reader.seek(SeekFrom::End(0))?;
+    anyhow::ensure!(
+        file_len >= 22,
+        "ZIP archive too small ({file_len} bytes < 22 bytes)"
+    );
+    reader.seek(SeekFrom::Start(0))?;
+    let mut magic = [0u8; 4];
+    reader
+        .read_exact(&mut magic)
+        .context("Archive too short to contain ZIP magic header")?;
+    anyhow::ensure!(
+        magic == *b"PK\x03\x04" || magic == *b"PK\x05\x06",
+        "Archive does not start with a valid ZIP header (rejected possible Janus prefix)"
+    );
+    reader.seek(SeekFrom::Start(0))?;
     reject_duplicate_zip_cd_entries(&mut reader)?;
     reader.seek(SeekFrom::Start(0))?;
     let mut archive = zip::ZipArchive::new(reader)?;
+
+    let max_entries = crorust_common::ArchiveExtractionLimits::DEFAULT.max_entries;
+    anyhow::ensure!(
+        archive.len() <= max_entries,
+        "Archive entry count ({}) exceeds limit ({max_entries})",
+        archive.len()
+    );
 
     // Single-pass central directory scan before skipping signature files so duplicate
     // entries (including shadowed META-INF/MANIFEST.MF or *.SF/*.RSA) are always rejected.
@@ -640,6 +654,9 @@ pub(crate) fn verify_jar_signature_archive_all_reader<R: Read + Seek>(
         let rest = &name[9..];
         if rest.contains('/') {
             continue;
+        }
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("SIG-") {
+            bail!("Unsupported/unverified JAR signature entry `{name}` rejected");
         }
         if rest.len() > 3 && rest[rest.len() - 3..].eq_ignore_ascii_case(".SF") {
             let alias = &rest[..rest.len() - 3];
@@ -767,7 +784,7 @@ pub(crate) fn verify_jar_signature_archive_all_reader<R: Read + Seek>(
             &sig_label,
         )?;
 
-        let (certificate, certificate_der, certificate_chain_der) =
+        let (certificate_der, certificate_chain_der) =
             verify_jar_pkcs7_and_chain(&cert_sig_bytes, &cert_sf_bytes)?;
 
         let cert_sf_str = std::str::from_utf8(&cert_sf_bytes)
@@ -829,7 +846,6 @@ pub(crate) fn verify_jar_signature_archive_all_reader<R: Read + Seek>(
 
         results.push(JarVerificationResult {
             x_android_apk_signed,
-            certificate,
             certificate_der,
             certificate_chain_der,
         });
@@ -1079,7 +1095,7 @@ mod tests {
                 &JarSignOptions::aab_v1_only(),
             )?;
             assert_eq!(files[2].0, expected_name);
-            let (_, cert_der) = verify_jar_pkcs7_and_cert(&files[2].1, &files[1].1)?;
+            let cert_der = verify_jar_pkcs7_and_cert(&files[2].1, &files[1].1)?;
             assert_eq!(cert_der, signer.leaf_certificate_der());
         }
         Ok(())
@@ -1102,7 +1118,6 @@ mod tests {
                 external_data: cert_sf,
             },
             rsa_oid_mode: RsaCmsSigOidMode::Sha256WithRsa,
-            extra_signed_attrs: Vec::new(),
             timestamp_attr_oid: None,
         }
         .build_der_with_extras(None, &[], &[decoy_der.as_slice()])?;
@@ -1117,13 +1132,13 @@ mod tests {
             "test setup must place the decoy cert before the real signer cert"
         );
 
-        let (matched_cert, matched_der) = verify_jar_pkcs7_and_cert(&decoy_first, cert_sf)?;
+        let matched_der = verify_jar_pkcs7_and_cert(&decoy_first, cert_sf)?;
         assert_eq!(
             matched_der, real_der,
             "verification must return the cert matched by SignerInfo.sid, not the first certificate"
         );
         assert_ne!(matched_der, decoy_der);
-        assert_eq!(&matched_cert, real_id.x509_certificate());
+        assert_eq!(matched_der.as_slice(), real_id.leaf_certificate_der());
         Ok(())
     }
 
@@ -1568,6 +1583,40 @@ mod tests {
         assert!(
             err.to_string().contains("missing digest entry"),
             "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_strip_v1_jar_signature_files_rejects_duplicate_zip_cd_entries() -> Result<()> {
+        use std::io::Write;
+        let tmp = tempfile::tempdir()?;
+        let mut raw = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut raw);
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("META-INF/MANIFEST.MF", opts)?;
+            w.write_all(b"Manifest-Version: 1.0\r\n\r\n")?;
+            w.start_file("classes.dex", opts)?;
+            w.write_all(b"real")?;
+            w.start_file("classes.dax", opts)?;
+            w.write_all(b"dup")?;
+            w.finish()?;
+        }
+        let mut patched = raw.into_inner();
+        for i in 0..patched.len().saturating_sub(11) {
+            if &patched[i..i + 11] == b"classes.dax" {
+                patched[i..i + 11].copy_from_slice(b"classes.dex");
+            }
+        }
+        let apk_path = tmp.path().join("dup_strip_v1.apk");
+        std::fs::write(&apk_path, patched)?;
+
+        let err = strip_v1_jar_signature_files(&apk_path)
+            .expect_err("duplicate ZIP CD entry must be rejected by strip_v1_jar_signature_files");
+        assert!(
+            err.to_string().to_lowercase().contains("duplicate"),
+            "unexpected error: {err:#}"
         );
         Ok(())
     }

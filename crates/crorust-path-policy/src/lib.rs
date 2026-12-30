@@ -1,5 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+#![warn(missing_docs)]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/crorust.png",
+    html_favicon_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/templates/crorust.ruxt/assets/icon_192.png"
+)]
 
 //! Dependency-free path containment, normalization, and archive entry sanitization policy.
 //!
@@ -19,43 +24,69 @@ pub const MAX_SYMLINK_HOPS: usize = 40;
 pub mod elf_squashfs;
 
 /// Typed error returned by path policy validation and containment checks.
-#[allow(missing_docs)]
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum PathPolicyError {
+    /// A candidate path or resolved symlink escapes the containment root.
     EscapesRoot {
+        /// Offending path.
         path: PathBuf,
+        /// Containment root when known.
         root: Option<PathBuf>,
     },
+    /// An archive entry path is empty or normalizes to empty.
     EmptyPath {
+        /// Original entry path.
         path: PathBuf,
     },
+    /// A path segment contains an unsafe character, trailing dot/space, or reserved DOS device name.
     UnsafeComponent {
+        /// Original entry path.
         path: PathBuf,
     },
+    /// An archive entry includes a forbidden filesystem prefix (drive letter or UNC path).
     PrefixNotAllowed {
+        /// Original entry path.
         path: PathBuf,
+        /// Rejected prefix text.
         prefix: String,
     },
+    /// An archive entry attempts parent-directory traversal (`..`).
     ParentTraversal {
+        /// Original entry path.
         path: PathBuf,
     },
+    /// An archive entry contains a non-UTF-8 segment where UTF-8 is required.
     NonUtf8Segment {
+        /// Original entry path.
         path: PathBuf,
+        /// Diagnostic detail describing the invalid bytes.
         detail: String,
     },
+    /// A symbolic link target is absolute or otherwise not strictly relative.
     NonRelativeLinkTarget {
+        /// Rejected link target.
         target: PathBuf,
     },
+    /// Symlink resolution exceeded the maximum hop count.
     SymlinkLoop {
+        /// Path being resolved when the hop cap tripped.
         path: PathBuf,
+        /// Maximum allowed hops.
         max_hops: usize,
     },
+    /// A chained symlink resolves to an absolute path.
     AbsoluteChainedSymlink {
+        /// Symlink location.
         link: PathBuf,
+        /// Absolute target path.
         target: PathBuf,
     },
+    /// Filesystem I/O failed while inspecting a path or symlink.
     Io {
+        /// Path being inspected.
         path: PathBuf,
+        /// Underlying OS I/O error.
         source: std::io::Error,
     },
 }
@@ -83,17 +114,17 @@ impl fmt::Display for PathPolicyError {
             }
             Self::PrefixNotAllowed { path, prefix } => write!(
                 f,
-                "Invalid ZIP entry path `{}`: filesystem prefix `{prefix}` is not allowed in archive entries",
+                "Invalid archive entry path `{}`: filesystem prefix `{prefix}` is not allowed in archive entries",
                 path.display()
             ),
             Self::ParentTraversal { path } => write!(
                 f,
-                "ZIP entry path `{}`: parent directory traversal ('..') is strictly prohibited",
+                "Archive entry path `{}`: parent directory traversal ('..') is strictly prohibited",
                 path.display()
             ),
             Self::NonUtf8Segment { path, detail } => write!(
                 f,
-                "Invalid non-UTF-8 path segment in ZIP entry `{}`: {detail}. All entry paths in APK, MSIX, and IPA packages must be valid UTF-8.",
+                "Invalid non-UTF-8 path segment in archive entry `{}`: {detail}. All entry paths in APK, MSIX, and IPA packages must be valid UTF-8.",
                 path.display()
             ),
             Self::NonRelativeLinkTarget { target } => write!(
@@ -144,6 +175,34 @@ pub fn normalize_for_containment(path: &Path) -> Cow<'_, Path> {
             return Cow::Borrowed(Path::new(rest));
         }
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        const VERBATIM_UNC: [u16; 8] = [
+            b'\\' as u16,
+            b'\\' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            b'\\' as u16,
+        ];
+        const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        if units.starts_with(&VERBATIM_UNC) {
+            let mut out = Vec::with_capacity(2 + units.len() - VERBATIM_UNC.len());
+            out.push(b'\\' as u16);
+            out.push(b'\\' as u16);
+            out.extend_from_slice(&units[VERBATIM_UNC.len()..]);
+            return Cow::Owned(PathBuf::from(std::ffi::OsString::from_wide(&out)));
+        }
+        if units.starts_with(&VERBATIM) {
+            return Cow::Owned(PathBuf::from(std::ffi::OsString::from_wide(
+                &units[VERBATIM.len()..],
+            )));
+        }
+    }
     Cow::Borrowed(path)
 }
 
@@ -151,7 +210,35 @@ pub fn normalize_for_containment(path: &Path) -> Cow<'_, Path> {
 /// tolerating Windows `\\?\` / `\\?\UNC\` verbatim-prefix asymmetry between
 /// short (`< 260` chars) and long (`>= 260` chars) canonical paths.
 pub fn is_path_contained(candidate: &Path, root: &Path) -> bool {
-    normalize_for_containment(candidate).starts_with(normalize_for_containment(root))
+    let norm_cand = normalize_for_containment(candidate);
+    let norm_root = normalize_for_containment(root);
+    #[cfg(windows)]
+    {
+        let mut c_iter = norm_cand.components();
+        let mut r_iter = norm_root.components();
+        loop {
+            match (r_iter.next(), c_iter.next()) {
+                (None, _) => return true,
+                (Some(_), None) => return false,
+                (Some(Component::Prefix(rp)), Some(Component::Prefix(cp))) => {
+                    let rs = rp.as_os_str().to_string_lossy().to_ascii_lowercase();
+                    let cs = cp.as_os_str().to_string_lossy().to_ascii_lowercase();
+                    if rs != cs {
+                        return false;
+                    }
+                }
+                (Some(r), Some(c)) => {
+                    if r != c {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        norm_cand.starts_with(norm_root)
+    }
 }
 
 /// A canonicalized root directory that enforces type-safe path containment.
@@ -169,6 +256,7 @@ impl ContainedRoot {
         Self { canonical }
     }
 
+    /// Returns the canonicalized root directory path.
     pub fn as_path(&self) -> &Path {
         &self.canonical
     }
@@ -245,6 +333,16 @@ fn validate_non_utf8_normal_segment(
                 prefix: String::from_utf8_lossy(&bytes[..2]).into_owned(),
             });
         }
+        // Mirror UTF-8 Windows safety checks on raw bytes: reject NTFS ADS (`:`),
+        // trailing dot/space, and reserved DOS device stems even when later bytes are non-UTF-8.
+        if bytes.contains(&b':')
+            || matches!(bytes.last(), Some(b'.' | b' '))
+            || is_windows_reserved_device_name_bytes(bytes)
+        {
+            return Err(PathPolicyError::UnsafeComponent {
+                path: orig_path.to_path_buf(),
+            });
+        }
     }
     #[cfg(windows)]
     {
@@ -265,8 +363,99 @@ fn validate_non_utf8_normal_segment(
                 prefix: format!("{}:", units[0] as u8 as char),
             });
         }
+        if units.contains(&(b':' as u16))
+            || matches!(units.last(), Some(&u) if u == b'.' as u16 || u == b' ' as u16)
+            || is_windows_reserved_device_name_u16(&units)
+        {
+            return Err(PathPolicyError::UnsafeComponent {
+                path: orig_path.to_path_buf(),
+            });
+        }
     }
     Ok(vec![seg.to_os_string()])
+}
+
+#[cfg(unix)]
+fn is_windows_reserved_device_name_bytes(seg: &[u8]) -> bool {
+    let stem = seg.split(|&b| b == b'.').next().unwrap_or(seg);
+    let Some(stem_str) = std::str::from_utf8(stem).ok() else {
+        return false;
+    };
+    is_windows_reserved_device_name(stem_str)
+}
+
+#[cfg(windows)]
+fn is_windows_reserved_device_name_u16(seg: &[u16]) -> bool {
+    let stem = seg.split(|&u| u == b'.' as u16).next().unwrap_or(seg);
+    if stem.len() > 4 || stem.iter().any(|&u| u > 0x7F) {
+        return false;
+    }
+    let bytes: Vec<u8> = stem.iter().map(|&u| u as u8).collect();
+    std::str::from_utf8(&bytes)
+        .map(is_windows_reserved_device_name)
+        .unwrap_or(false)
+}
+
+fn is_windows_unc_or_device_prefix(raw: &str) -> bool {
+    raw.starts_with(r"\\") || raw.starts_with("//")
+}
+
+fn is_windows_reserved_device_name(seg: &str) -> bool {
+    // Strip optional extension (`CON.txt` is still reserved on Windows).
+    let stem = seg.split('.').next().unwrap_or(seg);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn validate_segment_windows_safety(seg: &str, orig_path: &Path) -> Result<(), PathPolicyError> {
+    if has_windows_drive_prefix(seg) {
+        return Err(PathPolicyError::PrefixNotAllowed {
+            path: orig_path.to_path_buf(),
+            prefix: seg[..2].to_string(),
+        });
+    }
+    // Reject NTFS Alternate Data Streams (`foo:bar`, `foo::$DATA`).
+    if seg.contains(':') {
+        return Err(PathPolicyError::UnsafeComponent {
+            path: orig_path.to_path_buf(),
+        });
+    }
+    // Reject trailing dots or spaces (Win32 silently strips them, causing alias collisions).
+    if seg.ends_with('.') || seg.ends_with(' ') {
+        return Err(PathPolicyError::UnsafeComponent {
+            path: orig_path.to_path_buf(),
+        });
+    }
+    if is_windows_reserved_device_name(seg) {
+        return Err(PathPolicyError::UnsafeComponent {
+            path: orig_path.to_path_buf(),
+        });
+    }
+    Ok(())
 }
 
 /// Validates a single UTF-8 segment against cross-host traversal hazards (`\`, `C:`, `\0`).
@@ -278,6 +467,12 @@ fn split_cross_host_segments<'a>(
     if raw.contains('\0') {
         return Err(PathPolicyError::UnsafeComponent {
             path: orig_path.to_path_buf(),
+        });
+    }
+    if is_windows_unc_or_device_prefix(raw) {
+        return Err(PathPolicyError::PrefixNotAllowed {
+            path: orig_path.to_path_buf(),
+            prefix: raw[..2].to_string(),
         });
     }
     if !allow_leading_sep && (raw.starts_with('/') || raw.starts_with('\\')) {
@@ -296,12 +491,7 @@ fn split_cross_host_segments<'a>(
                 path: orig_path.to_path_buf(),
             });
         }
-        if has_windows_drive_prefix(seg) {
-            return Err(PathPolicyError::PrefixNotAllowed {
-                path: orig_path.to_path_buf(),
-                prefix: seg[..2].to_string(),
-            });
-        }
+        validate_segment_windows_safety(seg, orig_path)?;
         out.push(seg);
     }
     Ok(out)
@@ -618,19 +808,25 @@ pub fn resolve_contained_path_with_virtual_links(
                     .or_else(|| virtual_links.get(normalize_for_containment(&current).as_ref()))
                 {
                     Some(target.clone())
-                } else if let Ok(meta) = std::fs::symlink_metadata(&current) {
-                    if meta.file_type().is_symlink() {
-                        Some(std::fs::read_link(&current).map_err(|source| {
-                            PathPolicyError::Io {
-                                path: current.clone(),
-                                source,
-                            }
-                        })?)
-                    } else {
-                        None
-                    }
                 } else {
-                    None
+                    match std::fs::symlink_metadata(&current) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            Some(std::fs::read_link(&current).map_err(|source| {
+                                PathPolicyError::Io {
+                                    path: current.clone(),
+                                    source,
+                                }
+                            })?)
+                        }
+                        Ok(_) => None,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(source) => {
+                            return Err(PathPolicyError::Io {
+                                path: current,
+                                source,
+                            });
+                        }
+                    }
                 };
 
                 if let Some(link_dest) = link_dest {
@@ -861,4 +1057,126 @@ mod tests {
         assert!(sanitize_relative_path(mixed_backslash).is_err());
         assert!(normalize_zip_entry_path(mixed_backslash).is_err());
     }
+
+    #[test]
+    fn test_rejects_unc_ads_trailing_dots_spaces_and_reserved_devices() {
+        for unc in [
+            r"\\server\share\evil",
+            r"\\?\UNC\server\share",
+            "//server/share/evil",
+        ] {
+            assert!(
+                sanitize_relative_path(Path::new(unc)).is_err(),
+                "expected sanitize_relative_path to reject UNC `{unc}`"
+            );
+            assert!(
+                normalize_zip_entry_path(Path::new(unc)).is_err(),
+                "expected normalize_zip_entry_path to reject UNC `{unc}`"
+            );
+        }
+        for bad in [
+            "file.txt:stream",
+            "foo::$DATA",
+            "foo.",
+            "foo ",
+            "NUL",
+            "CON.txt",
+            "COM1",
+            "LPT9",
+        ] {
+            assert!(
+                sanitize_relative_path(Path::new(bad)).is_err(),
+                "expected sanitize_relative_path to reject `{bad}`"
+            );
+            assert!(
+                normalize_zip_entry_path(Path::new(bad)).is_err(),
+                "expected normalize_zip_entry_path to reject `{bad}`"
+            );
+            assert!(
+                validate_safe_relative_tar_path(Path::new(bad)).is_err(),
+                "expected validate_safe_relative_tar_path to reject `{bad}`"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_contained_path_propagates_non_not_found_error() {
+        use std::os::unix::fs::PermissionsExt;
+        // Skip if running as root (chmod 0o000 won't block root).
+        let uid = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        if uid == Some(0) {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("crorust-path-policy-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let child = locked.join("inner");
+        std::fs::write(&child, b"secret").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut hops = 0;
+        let res = resolve_contained_path_with_virtual_links(
+            &dir,
+            &dir,
+            Path::new("locked/inner"),
+            &mut hops,
+            &std::collections::HashMap::new(),
+        );
+        // Restore permissions before cleanup.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(res, Err(PathPolicyError::Io { .. })),
+            "expected PathPolicyError::Io on EACCES, got {res:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_non_utf8_windows_safety_checks() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        for bad in [
+            &b"foo:stream\xff"[..],
+            &b"bar\xff."[..],
+            &b"bar\xff "[..],
+            &b"CON.\xff"[..],
+            &b"nul.\xff"[..],
+        ] {
+            let p = Path::new(OsStr::from_bytes(bad));
+            assert!(
+                matches!(
+                    validate_safe_relative_tar_path(p),
+                    Err(PathPolicyError::UnsafeComponent { .. })
+                ),
+                "expected UnsafeComponent for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_read_elf64_section_trimmed_absent_returns_none() {
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        let len = elf.len() as u64;
+        let res = elf_squashfs::read_elf64_section_trimmed(
+            &mut std::io::Cursor::new(elf),
+            len,
+            ".sha256_sig",
+        );
+        assert_eq!(res, Ok(None));
+    }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}

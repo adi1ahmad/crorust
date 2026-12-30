@@ -3,42 +3,62 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+pub(crate) const MAX_PLIST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Structured representation of an Apple `Info.plist` dictionary.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DarwinPropertyList {
+    /// Reverse-DNS bundle identifier (`CFBundleIdentifier`).
     pub bundle_identifier: Option<String>,
 
+    /// Short bundle name (`CFBundleName`).
     pub bundle_name: Option<String>,
 
+    /// User-visible display name (`CFBundleDisplayName`).
     pub display_name: Option<String>,
 
+    /// Name of the main executable binary (`CFBundleExecutable`).
     pub executable_name: Option<String>,
 
+    /// Four-character bundle package type code, typically `"APPL"` (`CFBundlePackageType`).
     pub package_type: Option<String>,
 
+    /// Marketing version string (`CFBundleShortVersionString`).
     pub short_version_string: Option<String>,
 
+    /// Build version string (`CFBundleVersion`).
     pub bundle_version: Option<String>,
 
+    /// macOS icon file stem (`CFBundleIconFile`).
     pub icon_file: Option<String>,
 
+    /// iOS icon filenames (`CFBundleIconFiles`).
     pub icon_files: Vec<String>,
 
+    /// Supported platform names (`CFBundleSupportedPlatforms`).
     pub supported_platforms: Vec<String>,
 
+    /// Default localization region (`CFBundleDevelopmentRegion`).
     pub development_region: Option<String>,
 
+    /// Minimum supported macOS version (`LSMinimumSystemVersion`).
     pub min_macos_version: Option<String>,
 
+    /// Minimum supported iOS version (`MinimumOSVersion`).
     pub min_ios_version: Option<String>,
 
+    /// Whether the bundle targets iOS (`LSRequiresIPhoneOS`).
     pub requires_ios: Option<bool>,
 
+    /// Whether Retina/HiDPI rendering is enabled (`NSHighResolutionCapable`).
     pub high_resolution_capable: Option<bool>,
 
+    /// Additional arbitrary keys preserved verbatim when serializing to `Info.plist`.
     pub custom_keys: BTreeMap<String, plist::Value>,
 }
 
 impl DarwinPropertyList {
+    /// Constructs default metadata for a macOS application bundle.
     pub fn new_macos_app(
         bundle_id: impl Into<String>,
         name: impl Into<String>,
@@ -66,6 +86,7 @@ impl DarwinPropertyList {
         }
     }
 
+    /// Constructs default metadata for an iOS application bundle.
     pub fn new_ios_app(
         bundle_id: impl Into<String>,
         name: impl Into<String>,
@@ -110,6 +131,7 @@ impl DarwinPropertyList {
         }
     }
 
+    /// Serializes known fields and `custom_keys` into a `plist::Dictionary`.
     pub fn to_dictionary(&self) -> plist::Dictionary {
         let mut dict = plist::Dictionary::new();
 
@@ -200,6 +222,7 @@ impl DarwinPropertyList {
         dict
     }
 
+    /// Populates a `DarwinPropertyList` from an existing `plist::Dictionary`.
     pub fn from_dictionary(dict: &plist::Dictionary) -> Self {
         let mut props = Self::default();
         for (k, v) in dict {
@@ -251,6 +274,7 @@ impl DarwinPropertyList {
         props
     }
 
+    /// Returns `true` if this metadata targets iOS or the iOS Simulator.
     pub fn is_ios(&self) -> bool {
         self.requires_ios.unwrap_or(false)
             || self.supported_platforms.iter().any(|p| {
@@ -258,15 +282,18 @@ impl DarwinPropertyList {
             })
     }
 
+    /// Inserts `key` into `custom_keys` only if it is not already set.
     pub fn set_default(&mut self, key: impl Into<String>, value: impl Into<plist::Value>) {
         let k = key.into();
         self.custom_keys.entry(k).or_insert_with(|| value.into());
     }
 
+    /// Sets or overwrites an arbitrary entry in `custom_keys`.
     pub fn set_custom_property(&mut self, key: impl Into<String>, value: impl Into<plist::Value>) {
         self.custom_keys.insert(key.into(), value.into());
     }
 
+    /// Serializes the property list to UTF-8 XML plist bytes.
     pub fn to_xml_bytes(&self) -> Result<Vec<u8>> {
         let dict = self.to_dictionary();
         let mut out = Vec::new();
@@ -275,8 +302,9 @@ impl DarwinPropertyList {
         Ok(out)
     }
 
+    /// Serializes the property list as XML and writes it to `path`, creating parent directories when present.
     pub fn write_to_file(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("Failed to create parent directory for {}", path.display())
             })?;
@@ -287,22 +315,36 @@ impl DarwinPropertyList {
         Ok(())
     }
 
-    pub fn read_from_file(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("Failed to open Info.plist at {}", path.display()))?;
-        let dict: plist::Dictionary = plist::from_reader(file)
-            .with_context(|| format!("Failed to parse Info.plist at {}", path.display()))?;
+    /// Parses an XML or binary `Info.plist` from bytes within `MAX_PLIST_BYTES`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        anyhow::ensure!(
+            (bytes.len() as u64) <= MAX_PLIST_BYTES,
+            "Info.plist exceeds maximum allowed size ({MAX_PLIST_BYTES} bytes)"
+        );
+        let dict: plist::Dictionary =
+            plist::from_bytes(bytes).context("Failed to parse Info.plist")?;
         Ok(Self::from_dictionary(&dict))
     }
 
+    /// Reads and parses an XML or binary `Info.plist` from disk within `MAX_PLIST_BYTES`.
+    pub fn read_from_file(path: &Path) -> Result<Self> {
+        let bytes = crate::codesign::bundle::read_file_bounded(path, MAX_PLIST_BYTES)
+            .with_context(|| format!("Failed to read Info.plist at {}", path.display()))?;
+        Self::from_bytes(&bytes)
+            .with_context(|| format!("Failed to parse Info.plist at {}", path.display()))
+    }
+
+    /// Returns `CFBundleIdentifier` if set.
     pub fn cf_bundle_identifier(&self) -> Option<&str> {
         self.bundle_identifier.as_deref()
     }
 
+    /// Returns `CFBundleName` if set.
     pub fn cf_bundle_name(&self) -> Option<&str> {
         self.bundle_name.as_deref()
     }
 
+    /// Returns `CFBundleExecutable` if set.
     pub fn cf_bundle_executable(&self) -> Option<&str> {
         self.executable_name.as_deref()
     }

@@ -488,7 +488,10 @@ impl<'a> AndroidMvnResolver<'a> {
     }
 
     fn is_jar_signature_entry(name: &str) -> bool {
-        if name.len() <= 9 || !name[..9].eq_ignore_ascii_case("META-INF/") {
+        let Some(prefix) = name.as_bytes().get(..9) else {
+            return false;
+        };
+        if name.len() <= 9 || !prefix.eq_ignore_ascii_case(b"META-INF/") {
             return false;
         }
         let rest = &name[9..];
@@ -1256,5 +1259,18 @@ mod tests {
         assert_eq!(artifacts.native_libs.len(), 1);
         assert!(artifacts.native_libs[0].1.ends_with("libnew.so"));
         Ok(())
+    }
+
+    #[test]
+    fn test_is_jar_signature_entry_handles_non_ascii_utf8_safely() {
+        assert!(!AndroidMvnResolver::is_jar_signature_entry("ééééé"));
+        assert!(!AndroidMvnResolver::is_jar_signature_entry("META-INF/"));
+        assert!(AndroidMvnResolver::is_jar_signature_entry("META-INF/CERT.SF"));
+        assert!(AndroidMvnResolver::is_jar_signature_entry(
+            "meta-inf/debug.rsa"
+        ));
+        assert!(!AndroidMvnResolver::is_jar_signature_entry(
+            "META-INF/sub/CERT.SF"
+        ));
     }
 }

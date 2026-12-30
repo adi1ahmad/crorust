@@ -24,23 +24,13 @@ pub fn crunch_nine_patch_png(png_bytes: &[u8]) -> Result<Vec<u8>> {
         return Ok(png_bytes.to_vec());
     }
 
-    let (hdr_w, hdr_h) = image::ImageReader::new(Cursor::new(png_bytes))
-        .with_guessed_format()
-        .context("Guessing 9-patch PNG format")?
-        .into_dimensions()
-        .context("Reading 9-patch PNG header dimensions")?;
-    ensure!(
-        (3..=4096).contains(&hdr_w) && (3..=4096).contains(&hdr_h),
-        "9-patch PNG dimensions {hdr_w}x{hdr_h} outside safe bounds (3..=4096)"
-    );
-
-    let img = image::load_from_memory(png_bytes)
-        .context("Failed decoding .9.png RGBA image")?
-        .to_rgba8();
+    let decoded = crorust_common::decode_image_bounded(png_bytes, 4096, 4096)
+        .context("Failed to decode .9.png image")?;
+    let img = decoded.to_rgba8();
     let (w, h) = img.dimensions();
     ensure!(
         (3..=4096).contains(&w) && (3..=4096).contains(&h),
-        "Uncompiled .9.png dimensions ({w}x{h}) outside safe bounds (3..=4096)"
+        ".9.png image must be at least 3x3 pixels (got {w}x{h})"
     );
 
     let content_w = (w - 2) as i32;
@@ -491,8 +481,22 @@ mod tests {
         let err = crunch_nine_patch_png(&png)
             .expect_err("5000x5000 PNG must fail header dimension guard before decoding");
         assert!(
-            err.to_string().contains("outside safe bounds"),
+            format!("{err:#}").contains("exceed maximum allowed"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_crunch_nine_patch_rejects_2x2_png() -> Result<()> {
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2))
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)?;
+        let err =
+            crunch_nine_patch_png(&png).expect_err("2x2 PNG must be rejected as smaller than 3x3");
+        assert!(
+            err.to_string().contains("at least 3x3 pixels"),
             "unexpected error: {err}"
         );
+        Ok(())
     }
 }

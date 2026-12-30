@@ -8,6 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
+type ManagedTable =
+    HashMap<(String, String, String, String), crate::model::pom::ManagedDependencySpec>;
+
 pub(super) enum PomFetchOutcome {
     Found(Box<ProjectObjectModel>),
     NotFound(anyhow::Error),
@@ -17,7 +20,8 @@ impl<D: Download> RepositoryClient<D> {
     pub(super) fn fetch_pom(&self, artifact: RemoteArtifactRef) -> Result<PomFetchOutcome> {
         match self.artifact(artifact, "pom") {
             Ok(pom_path) => {
-                let content = std::fs::read_to_string(&pom_path)?;
+                let content =
+                    super::read_to_string_bounded(&pom_path, super::MAX_METADATA_XML_BYTES)?;
                 let parsed = ProjectObjectModel::from_xml(&content)
                     .with_context(|| format!("Failed parsing POM from {}", pom_path.display()))?;
                 Ok(PomFetchOutcome::Found(Box::new(parsed)))
@@ -113,7 +117,10 @@ impl<D: Download> RepositoryClient<D> {
                         parent_dependencies = parent_eff.dependencies.clone();
                     }
                     Err(err) if is_not_found_error(&err) => {
-                        tracing::debug!("Parent POM {parent_ref} not found for {artifact}: {err}");
+                        let msg =
+                            format!("Parent POM {parent_ref} not found for {artifact}: {err}");
+                        tracing::debug!("{msg}");
+                        self.push_warning("MVN_PARENT_POM_NOT_FOUND", msg, None);
                     }
                     Err(err) => return Err(err),
                 }
@@ -245,7 +252,9 @@ impl<D: Download> RepositoryClient<D> {
                         }
                     }
                     Err(err) if is_not_found_error(&err) => {
-                        tracing::debug!("BOM {bom_ref} not found for {artifact}: {err}");
+                        let msg = format!("BOM {bom_ref} not found for {artifact}: {err}");
+                        tracing::debug!("{msg}");
+                        self.push_warning("MVN_BOM_NOT_FOUND", msg, None);
                     }
                     Err(err) => return Err(err),
                 }
@@ -255,53 +264,49 @@ impl<D: Download> RepositoryClient<D> {
                 managed_versions.entry(k).or_insert(v);
             }
 
-            let apply_managed = |dep: &mut DependencyRequirement,
-                                 table: &HashMap<
-                (String, String, String, String),
-                crate::model::pom::ManagedDependencySpec,
-            >,
-                                 override_existing: bool| {
-                let t_key = norm_type(dep.artifact_type.as_deref());
-                let c_key = norm_cls(dep.classifier.as_deref());
-                let exact_key = (
-                    dep.group.to_string(),
-                    dep.name.to_string(),
-                    t_key.clone(),
-                    c_key.clone(),
-                );
-                let managed = table.get(&exact_key).or_else(|| {
-                    if c_key.is_empty() && t_key != "jar" {
-                        table.get(&(
-                            dep.group.to_string(),
-                            dep.name.to_string(),
-                            "jar".to_string(),
-                            String::new(),
-                        ))
-                    } else {
-                        None
-                    }
-                });
-                if let Some(managed) = managed {
-                    if override_existing || dep.version.is_none() {
-                        if let Some(ref managed_ver) = managed.version {
-                            dep.version = Some(managed_ver.clone());
+            let apply_managed =
+                |dep: &mut DependencyRequirement, table: &ManagedTable, override_existing: bool| {
+                    let t_key = norm_type(dep.artifact_type.as_deref());
+                    let c_key = norm_cls(dep.classifier.as_deref());
+                    let exact_key = (
+                        dep.group.to_string(),
+                        dep.name.to_string(),
+                        t_key.clone(),
+                        c_key.clone(),
+                    );
+                    let managed = table.get(&exact_key).or_else(|| {
+                        if c_key.is_empty() && t_key != "jar" {
+                            table.get(&(
+                                dep.group.to_string(),
+                                dep.name.to_string(),
+                                "jar".to_string(),
+                                String::new(),
+                            ))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(managed) = managed {
+                        if override_existing || dep.version.is_none() {
+                            if let Some(ref managed_ver) = managed.version {
+                                dep.version = Some(managed_ver.clone());
+                            }
+                        }
+                        if override_existing || dep.scope.is_none() {
+                            if let Some(ref managed_scope) = managed.scope {
+                                dep.scope = Some(managed_scope.clone());
+                            }
+                        }
+                        if override_existing || dep.classifier.is_none() {
+                            if let Some(ref managed_cls) = managed.classifier {
+                                dep.classifier = Some(managed_cls.clone());
+                            }
+                        }
+                        if dep.exclusions.exclusions.is_empty() && !managed.exclusions.is_empty() {
+                            dep.exclusions.exclusions = managed.exclusions.clone();
                         }
                     }
-                    if override_existing || dep.scope.is_none() {
-                        if let Some(ref managed_scope) = managed.scope {
-                            dep.scope = Some(managed_scope.clone());
-                        }
-                    }
-                    if override_existing || dep.classifier.is_none() {
-                        if let Some(ref managed_cls) = managed.classifier {
-                            dep.classifier = Some(managed_cls.clone());
-                        }
-                    }
-                    if dep.exclusions.exclusions.is_empty() && !managed.exclusions.is_empty() {
-                        dep.exclusions.exclusions = managed.exclusions.clone();
-                    }
-                }
-            };
+                };
 
             // Interpolate direct <dependencies> and fill missing versions/scopes from managed_versions
             let mut dependencies = Vec::new();
@@ -369,74 +374,19 @@ impl<D: Download> RepositoryClient<D> {
                 .as_ref()
                 .and_then(|dm| dm.relocation.as_ref())
             {
-                let target_group = reloc
-                    .group_id
-                    .as_deref()
-                    .map(|s| try_interpolate_properties(s, &properties))
-                    .transpose()?
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| group.clone());
-                let target_name = reloc
-                    .artifact_id
-                    .as_deref()
-                    .map(|s| try_interpolate_properties(s, &properties))
-                    .transpose()?
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| name.clone());
-                let target_ver_str = reloc
-                    .version
-                    .as_deref()
-                    .map(|s| try_interpolate_properties(s, &properties))
-                    .transpose()?
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| version.clone());
-
-                if (
-                    target_group.as_str(),
-                    target_name.as_str(),
-                    target_ver_str.as_str(),
-                ) != (group.as_str(), name.as_str(), version.as_str())
-                {
-                    let target_coord = MavenCoordinates::new(&target_group, &target_name);
-                    if let Ok(target_ver) = SemverVersion::from_str(&target_ver_str) {
-                        let target_ref = RemoteArtifactRef::new(&target_coord, &target_ver);
-                        // Validate relocation chains eagerly so cycles and excessive depth fail fast.
-                        match self.resolve_effective_pom_inner(
-                            target_ref,
-                            depth + 1,
-                            visiting,
-                            chain,
-                        ) {
-                            Ok(_) => {}
-                            Err(err) if is_not_found_error(&err) => {
-                                tracing::debug!(
-                                    "Relocated target POM {target_ref} not found for {artifact}: {err}"
-                                );
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    }
-
-                    // Relocated POMs are metadata-only redirects; the real artifact lives at the
-                    // target coordinate.
-                    effective_packaging = "pom".to_string();
-                    let already_listed = dependencies.iter().any(|d| {
-                        d.group.as_ref() == target_group && d.name.as_ref() == target_name
-                    });
-                    if !already_listed {
-                        dependencies.push(DependencyRequirement {
-                            group: Arc::from(target_group.as_str()),
-                            name: Arc::from(target_name.as_str()),
-                            version: Some(target_ver_str),
-                            scope: Some("compile".to_string()),
-                            artifact_type: None,
-                            classifier: None,
-                            optional: None,
-                            exclusions: Default::default(),
-                            rejects: Vec::new(),
-                        });
-                    }
-                }
+                self.apply_relocation(
+                    artifact,
+                    reloc,
+                    &group,
+                    &name,
+                    &version,
+                    &properties,
+                    &mut effective_packaging,
+                    &mut dependencies,
+                    depth,
+                    visiting,
+                    chain,
+                )?;
             }
 
             // Pass 4: Check Gradle Module Metadata (.module) for KMP available-at redirects,
@@ -446,13 +396,16 @@ impl<D: Download> RepositoryClient<D> {
             {
                 match self.artifact(artifact, "module") {
                     Ok(module_path) => {
-                        let json_str =
-                            std::fs::read_to_string(&module_path).with_context(|| {
-                                format!(
-                                    "Failed reading Gradle module metadata `{}`",
-                                    module_path.display()
-                                )
-                            })?;
+                        let json_str = super::read_to_string_bounded(
+                            &module_path,
+                            super::MAX_METADATA_XML_BYTES,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "Failed reading Gradle module metadata `{}`",
+                                module_path.display()
+                            )
+                        })?;
                         let module_meta =
                             GradleModuleMetadata::from_json(&json_str).with_context(|| {
                                 format!(
@@ -469,166 +422,16 @@ impl<D: Download> RepositoryClient<D> {
                                 }
                             });
                         if let Some(variant) = selected_variant {
-                            // 4a. Merge variant dependencyConstraints into managed_versions
-                            for constraint in &variant.dependency_constraints {
-                                if let Some(ver) = constraint
-                                    .version
-                                    .as_ref()
-                                    .and_then(|v| v.to_maven_version())
-                                {
-                                    let entry = managed_versions
-                                        .entry((
-                                            constraint.group.clone(),
-                                            constraint.module.clone(),
-                                            "jar".to_string(),
-                                            String::new(),
-                                        ))
-                                        .or_default();
-                                    if entry.version.is_none() {
-                                        entry.version = Some(ver);
-                                    }
-                                }
-                            }
-
-                            // When the POM carries Gradle's `published-with-gradle-metadata`
-                            // marker, its `<dependencies>` act as a legacy Maven fallback (e.g.
-                            // KMP `-jvm` redirects). Once a matching `.module` variant supplies
-                            // `available_at` or `dependencies`, replace those fallback POM
-                            // dependencies so `-jvm` and `-android` variants never collide.
-                            if raw_pom.has_gradle_metadata_marker
-                                && (variant.available_at.is_some()
-                                    || !variant.dependencies.is_empty())
-                            {
-                                dependencies.clear();
-                            }
-
-                            // 4b. Handle KMP available-at redirect
-                            if let Some(ref avail) = variant.available_at {
-                                let already_listed = dependencies.iter().any(|d| {
-                                    d.group.as_ref() == avail.group
-                                        && d.name.as_ref() == avail.module
-                                });
-                                if !already_listed {
-                                    dependencies.push(DependencyRequirement {
-                                        group: Arc::from(avail.group.as_str()),
-                                        name: Arc::from(avail.module.as_str()),
-                                        version: Some(format!("[{}]", avail.version)),
-                                        scope: Some("compile".to_string()),
-                                        artifact_type: None,
-                                        classifier: None,
-                                        optional: None,
-                                        exclusions: Default::default(),
-                                        rejects: Vec::new(),
-                                    });
-                                }
-                            }
-
-                            // 4c. Merge variant dependencies (and expand Gradle platform BOM deps)
-                            for gdep in &variant.dependencies {
-                                let ver_opt =
-                                    gdep.version.as_ref().and_then(|v| v.to_maven_version());
-
-                                if gdep.is_platform_bom() {
-                                    if let Some(bom_v_str) = ver_opt {
-                                        let trimmed = bom_v_str
-                                            .trim()
-                                            .trim_start_matches('[')
-                                            .trim_end_matches(']');
-                                        if let Ok(bom_ver) = SemverVersion::from_str(trimmed) {
-                                            let bom_coord =
-                                                MavenCoordinates::new(&gdep.group, &gdep.module);
-                                            let bom_ref =
-                                                RemoteArtifactRef::new(&bom_coord, &bom_ver);
-                                            match self.resolve_effective_pom_inner(
-                                                bom_ref,
-                                                depth + 1,
-                                                visiting,
-                                                chain,
-                                            ) {
-                                                Ok(bom_eff) => {
-                                                    for (k, v) in &bom_eff.managed_versions {
-                                                        managed_versions
-                                                            .entry(k.clone())
-                                                            .or_insert_with(|| v.clone());
-                                                    }
-                                                }
-                                                Err(err) if is_not_found_error(&err) => {
-                                                    tracing::debug!(
-                                                        "Gradle platform BOM {bom_ref} not found: {err}"
-                                                    );
-                                                }
-                                                Err(err) => return Err(err),
-                                            }
-                                        }
-                                    }
-                                    continue;
-                                }
-
-                                let cls = gdep.classifier().map(str::to_string);
-                                let mapped_exclusions: Vec<DependencyExclusion> = gdep
-                                    .excludes
-                                    .iter()
-                                    .map(|ex| DependencyExclusion {
-                                        group: ex.group.clone().unwrap_or_else(|| "*".to_string()),
-                                        name: ex.module.clone().unwrap_or_else(|| "*".to_string()),
-                                    })
-                                    .collect();
-
-                                if let Some(existing) = dependencies.iter_mut().find(|d| {
-                                    d.group.as_ref() == gdep.group
-                                        && d.name.as_ref() == gdep.module
-                                        && d.classifier == cls
-                                }) {
-                                    let is_strict = gdep
-                                        .version
-                                        .as_ref()
-                                        .and_then(|v| v.strictly.as_ref())
-                                        .is_some();
-                                    if (is_strict || existing.version.is_none())
-                                        && ver_opt.is_some()
-                                    {
-                                        existing.version = ver_opt;
-                                    }
-                                    if let Some(ref gv) = gdep.version {
-                                        for rej in &gv.rejects {
-                                            if !existing.rejects.contains(rej) {
-                                                existing.rejects.push(rej.clone());
-                                            }
-                                        }
-                                    }
-                                    for ex in mapped_exclusions {
-                                        if !existing.exclusions.exclusions.contains(&ex) {
-                                            existing.exclusions.exclusions.push(ex);
-                                        }
-                                    }
-                                } else {
-                                    let mut req = DependencyRequirement {
-                                        group: Arc::from(gdep.group.as_str()),
-                                        name: Arc::from(gdep.module.as_str()),
-                                        version: ver_opt,
-                                        scope: Some("compile".to_string()),
-                                        artifact_type: None,
-                                        classifier: cls,
-                                        optional: None,
-                                        exclusions: crate::model::dependency::ExclusionContainer {
-                                            exclusions: mapped_exclusions,
-                                        },
-                                        rejects: gdep
-                                            .version
-                                            .as_ref()
-                                            .map(|v| v.rejects.clone())
-                                            .unwrap_or_default(),
-                                    };
-                                    apply_managed(&mut req, &managed_versions, false);
-                                    dependencies.push(req);
-                                }
-                            }
-
-                            // Re-apply newly merged dependencyConstraints to any dependencies that
-                            // were declared without a version in the POM.
-                            for dep in &mut dependencies {
-                                apply_managed(dep, &managed_versions, false);
-                            }
+                            self.merge_gradle_module_variant(
+                                variant,
+                                raw_pom.has_gradle_metadata_marker,
+                                &mut managed_versions,
+                                &mut dependencies,
+                                &apply_managed,
+                                depth,
+                                visiting,
+                                chain,
+                            )?;
                         }
                     }
                     Err(err) if is_not_found_error(&err) => {
@@ -673,5 +476,271 @@ impl<D: Download> RepositoryClient<D> {
         visiting.remove(&key);
         chain.pop();
         result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_relocation(
+        &self,
+        artifact: RemoteArtifactRef,
+        reloc: &crate::model::pom::RelocationSpec,
+        group: &str,
+        name: &str,
+        version: &str,
+        properties: &HashMap<String, String>,
+        effective_packaging: &mut String,
+        dependencies: &mut Vec<DependencyRequirement>,
+        depth: usize,
+        visiting: &mut HashSet<(MavenCoordinates, SemverVersion)>,
+        chain: &mut Vec<String>,
+    ) -> Result<()> {
+        let target_group = reloc
+            .group_id
+            .as_deref()
+            .map(|s| try_interpolate_properties(s, properties))
+            .transpose()?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| group.to_string());
+        let target_name = reloc
+            .artifact_id
+            .as_deref()
+            .map(|s| try_interpolate_properties(s, properties))
+            .transpose()?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| name.to_string());
+        let target_ver_str = reloc
+            .version
+            .as_deref()
+            .map(|s| try_interpolate_properties(s, properties))
+            .transpose()?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| version.to_string());
+
+        if (
+            target_group.as_str(),
+            target_name.as_str(),
+            target_ver_str.as_str(),
+        ) != (group, name, version)
+        {
+            let target_coord = MavenCoordinates::new(&target_group, &target_name);
+            if let Ok(target_ver) = SemverVersion::from_str(&target_ver_str) {
+                let target_ref = RemoteArtifactRef::new(&target_coord, &target_ver);
+                // Validate relocation chains eagerly so cycles and excessive depth fail fast.
+                match self.resolve_effective_pom_inner(target_ref, depth + 1, visiting, chain) {
+                    Ok(_) => {}
+                    Err(err) if is_not_found_error(&err) => {
+                        tracing::debug!(
+                            "Relocated target POM {target_ref} not found for {artifact}: {err}"
+                        );
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            // Relocated POMs are metadata-only redirects; the real artifact lives at the
+            // target coordinate.
+            *effective_packaging = "pom".to_string();
+            let already_listed = dependencies
+                .iter()
+                .any(|d| d.group.as_ref() == target_group && d.name.as_ref() == target_name);
+            if !already_listed {
+                dependencies.push(DependencyRequirement {
+                    group: Arc::from(target_group.as_str()),
+                    name: Arc::from(target_name.as_str()),
+                    version: Some(target_ver_str),
+                    scope: Some("compile".to_string()),
+                    artifact_type: None,
+                    classifier: None,
+                    optional: None,
+                    exclusions: Default::default(),
+                    rejects: Vec::new(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn merge_gradle_module_variant(
+        &self,
+        variant: &crate::model::gradle_module::GradleVariant,
+        has_gradle_metadata_marker: bool,
+        managed_versions: &mut ManagedTable,
+        dependencies: &mut Vec<DependencyRequirement>,
+        apply_managed: &impl Fn(&mut DependencyRequirement, &ManagedTable, bool),
+        depth: usize,
+        visiting: &mut HashSet<(MavenCoordinates, SemverVersion)>,
+        chain: &mut Vec<String>,
+    ) -> Result<()> {
+        for constraint in &variant.dependency_constraints {
+            if let Some(ver) = constraint
+                .version
+                .as_ref()
+                .and_then(|v| v.to_maven_version())
+            {
+                let entry = managed_versions
+                    .entry((
+                        constraint.group.clone(),
+                        constraint.module.clone(),
+                        "jar".to_string(),
+                        String::new(),
+                    ))
+                    .or_default();
+                if entry.version.is_none() {
+                    entry.version = Some(ver);
+                }
+            }
+        }
+
+        if has_gradle_metadata_marker
+            && (variant.available_at.is_some() || !variant.dependencies.is_empty())
+        {
+            dependencies.clear();
+        }
+
+        if let Some(ref avail) = variant.available_at {
+            let already_listed = dependencies
+                .iter()
+                .any(|d| d.group.as_ref() == avail.group && d.name.as_ref() == avail.module);
+            if !already_listed {
+                dependencies.push(DependencyRequirement {
+                    group: Arc::from(avail.group.as_str()),
+                    name: Arc::from(avail.module.as_str()),
+                    version: Some(format!("[{}]", avail.version)),
+                    scope: Some("compile".to_string()),
+                    artifact_type: None,
+                    classifier: None,
+                    optional: None,
+                    exclusions: Default::default(),
+                    rejects: Vec::new(),
+                });
+            }
+        }
+
+        for gdep in &variant.dependencies {
+            let ver_opt = gdep.version.as_ref().and_then(|v| v.to_maven_version());
+
+            if gdep.is_platform_bom() {
+                if let Some(bom_v_str) = ver_opt {
+                    let bom_coord = MavenCoordinates::new(&gdep.group, &gdep.module);
+                    let raw_bom = bom_v_str.trim();
+                    if raw_bom.contains(',') || raw_bom.starts_with('(') || raw_bom.ends_with(')') {
+                        let msg = format!(
+                            "Ignoring Gradle platform BOM {bom_coord} with non-exact version range `{raw_bom}`"
+                        );
+                        tracing::warn!(
+                            code = "MVN_BOM_VERSION_IGNORED",
+                            bom = %bom_coord,
+                            version = %raw_bom,
+                            "Ignoring Gradle platform BOM with non-exact version range"
+                        );
+                        self.push_warning("MVN_BOM_VERSION_IGNORED", msg, None);
+                        continue;
+                    }
+                    let trimmed = raw_bom.trim_start_matches('[').trim_end_matches(']');
+                    match SemverVersion::from_str(trimmed) {
+                        Ok(bom_ver) => {
+                            let bom_ref = RemoteArtifactRef::new(&bom_coord, &bom_ver);
+                            match self.resolve_effective_pom_inner(
+                                bom_ref,
+                                depth + 1,
+                                visiting,
+                                chain,
+                            ) {
+                                Ok(bom_eff) => {
+                                    for (k, v) in &bom_eff.managed_versions {
+                                        managed_versions
+                                            .entry(k.clone())
+                                            .or_insert_with(|| v.clone());
+                                    }
+                                }
+                                Err(err) if is_not_found_error(&err) => {
+                                    let msg =
+                                        format!("Gradle platform BOM {bom_ref} not found: {err}");
+                                    tracing::debug!("{msg}");
+                                    self.push_warning("MVN_BOM_NOT_FOUND", msg, None);
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format!(
+                                "Ignoring Gradle platform BOM {bom_coord} with unparseable version `{raw_bom}`: {err}"
+                            );
+                            tracing::warn!(
+                                code = "MVN_BOM_VERSION_IGNORED",
+                                bom = %bom_coord,
+                                version = %raw_bom,
+                                error = %err,
+                                "Ignoring Gradle platform BOM with unparseable version"
+                            );
+                            self.push_warning("MVN_BOM_VERSION_IGNORED", msg, None);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let cls = gdep.classifier().map(str::to_string);
+            let mapped_exclusions: Vec<DependencyExclusion> = gdep
+                .excludes
+                .iter()
+                .map(|ex| DependencyExclusion {
+                    group: ex.group.clone().unwrap_or_else(|| "*".to_string()),
+                    name: ex.module.clone().unwrap_or_else(|| "*".to_string()),
+                })
+                .collect();
+
+            if let Some(existing) = dependencies.iter_mut().find(|d| {
+                d.group.as_ref() == gdep.group
+                    && d.name.as_ref() == gdep.module
+                    && d.classifier == cls
+            }) {
+                let is_strict = gdep
+                    .version
+                    .as_ref()
+                    .and_then(|v| v.strictly.as_ref())
+                    .is_some();
+                if (is_strict || existing.version.is_none()) && ver_opt.is_some() {
+                    existing.version = ver_opt;
+                }
+                if let Some(ref gv) = gdep.version {
+                    for rej in &gv.rejects {
+                        if !existing.rejects.contains(rej) {
+                            existing.rejects.push(rej.clone());
+                        }
+                    }
+                }
+                for ex in mapped_exclusions {
+                    if !existing.exclusions.exclusions.contains(&ex) {
+                        existing.exclusions.exclusions.push(ex);
+                    }
+                }
+            } else {
+                let mut req = DependencyRequirement {
+                    group: Arc::from(gdep.group.as_str()),
+                    name: Arc::from(gdep.module.as_str()),
+                    version: ver_opt,
+                    scope: Some("compile".to_string()),
+                    artifact_type: None,
+                    classifier: cls,
+                    optional: None,
+                    exclusions: crate::model::dependency::ExclusionContainer {
+                        exclusions: mapped_exclusions,
+                    },
+                    rejects: gdep
+                        .version
+                        .as_ref()
+                        .map(|v| v.rejects.clone())
+                        .unwrap_or_default(),
+                };
+                apply_managed(&mut req, managed_versions, false);
+                dependencies.push(req);
+            }
+        }
+
+        for dep in dependencies.iter_mut() {
+            apply_managed(dep, managed_versions, false);
+        }
+        Ok(())
     }
 }

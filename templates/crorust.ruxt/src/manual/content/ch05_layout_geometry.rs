@@ -1,5 +1,11 @@
 use crate::manual::widgets::ManualPlaygroundState;
-use egui::{Align2, Color32, FontId, Response, RichText, Sense, Stroke, Ui, Widget, pos2, vec2};
+use crate::site::views::content_pages::SitePalette;
+use crate::ui::ScreenTier;
+use crate::ui::icons::UiIcon;
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Margin, Response, RichText, Sense,
+    Stroke, Ui, Widget, pos2, vec2,
+};
 
 pub fn render_chapter(
     ui: &mut Ui,
@@ -7,23 +13,15 @@ pub fn render_chapter(
     _target_to_launch: &mut Option<&'static str>,
 ) {
     // 1. Chapter Header Banner
-    ui.heading(
-        RichText::new("📐 UI Geometry, Layout Engine & Custom Widgets")
-            .size(24.0)
-            .strong(),
+    super::render_chapter_header(
+        ui,
+        5,
+        16,
+        UiIcon::Ruler,
+        "UI Geometry, Layout Engine & Custom Widgets",
+        "Master 2D spatial coordinate algebra, layout cursor progression, two-frame convergence, \
+         layer depth sorting, and custom widget authoring.",
     );
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new(
-            "Master 2D spatial coordinate algebra, layout cursor progression, two-frame convergence, \
-             layer depth sorting, and custom widget authoring.",
-        )
-        .size(13.5)
-        .color(ui.visuals().weak_text_color()),
-    );
-    ui.add_space(12.0);
-    ui.separator();
-    ui.add_space(12.0);
 
     // 2. High-Level Architectural SVG Diagram
     let viewer = crate::manual::widgets::diagram_viewer::InteractiveDiagramViewer::new(
@@ -40,7 +38,7 @@ pub fn render_chapter(
     ui.add_space(20.0);
 
     // 4. Subsection 5.2: Layout Cursor Progression & Convergence
-    render_sub_5_2(ui);
+    render_sub_5_2(ui, state);
     ui.add_space(20.0);
 
     // 5. Subsection 5.3: Layers, Z-Ordering & Clip Rectangles
@@ -60,23 +58,41 @@ pub fn render_chapter(
 // ----------------------------------------------------------------------------
 
 fn render_sub_5_1(ui: &mut Ui) {
-    ui.heading(RichText::new("5.1 The Geometry Toolkit: Pos2, Vec2, Rect, and Sense").size(18.0));
-    ui.add_space(6.0);
+    let p = SitePalette::from_ui(ui);
+    super::render_subsection_header(
+        ui,
+        "5.1",
+        "The Geometry Toolkit: Pos2, Vec2, Rect, and Sense",
+    );
 
-    ui.label(
-        "Immediate-mode GUI layouts rely on explicit 2D spatial coordinate algebra. All coordinates \
-         in egui are represented in logical points (DPI-normalized), with the origin (0.0, 0.0) anchored \
-         at the top-left corner of the viewport. +X extends rightward, and +Y extends downward.",
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Immediate-mode GUI layouts rely on explicit 2D spatial coordinate algebra. All coordinates \
+                 in egui are represented in logical points (DPI-normalized), with the origin (0.0, 0.0) anchored \
+                 at the top-left corner of the viewport. +X extends rightward, and +Y extends downward.",
+            )
+            .size(13.5)
+            .color(p.text),
+        )
+        .wrap(),
     );
     ui.add_space(6.0);
 
-    ui.label(
-        "egui differentiates strictly between absolute points and relative displacement vectors:\n\
-         • Pos2: A concrete spatial location [x, y].\n\
-         • Vec2: A directional displacement vector [Δx, Δy].\n\
-         • Rect: An axis-aligned bounding box defined by min: Pos2 (top-left) and max: Pos2 (bottom-right).\n\
-         • Sense: An interaction consumption bitmask that instructs the event router whether a widget \
-           responds to hover, clicks, or dragging.",
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "egui differentiates strictly between absolute points and relative displacement vectors:\n\
+                 • Pos2: A concrete spatial location [x, y].\n\
+                 • Vec2: A directional displacement vector [Δx, Δy].\n\
+                 • Rect: An axis-aligned bounding box defined by min: Pos2 (top-left) and max: Pos2 (bottom-right).\n\
+                 • Sense: An interaction consumption bitmask that instructs the event router whether a widget \
+                   responds to hover, clicks, or dragging.",
+            )
+            .size(13.5)
+            .color(p.text),
+        )
+        .wrap(),
     );
     ui.add_space(8.0);
 
@@ -108,33 +124,49 @@ let interactive = Sense::click_and_drag(); // Union of click and drag"#,
 // Subsection 5.2: Layout Cursor Progression & Convergence
 // ----------------------------------------------------------------------------
 
-fn render_sub_5_2(ui: &mut Ui) {
-    ui.heading(RichText::new("5.2 Layout Cursor Progression & Two-Frame Convergence").size(18.0));
-    ui.add_space(6.0);
+fn render_sub_5_2(ui: &mut Ui, state: &mut ManualPlaygroundState) {
+    let p = SitePalette::from_ui(ui);
+    super::render_subsection_header(
+        ui,
+        "5.2",
+        "Layout Cursor Progression & Two-Frame Convergence",
+    );
 
-    ui.label(
-        "Inside every container (Panel, Window, or Child UI), egui tracks layout placement using an internal \
-         cursor (ui.cursor()). The cursor stores the bounding rectangle available for the very next widget.",
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Inside every container (Panel, Window, or Child UI), egui tracks layout placement using an internal \
+                 cursor (ui.cursor()). The cursor stores the bounding rectangle available for the very next widget.",
+            )
+            .size(13.5)
+            .color(p.text),
+        )
+        .wrap(),
     );
     ui.add_space(6.0);
 
-    ui.label(
-        "When a widget calls ui.allocate_exact_size(size, sense):\n\
-         1. The widget is placed at the current cursor position (cursor.min).\n\
-         2. The cursor advances along the layout direction (downward in vertical layouts, rightward in \
-            horizontal layouts) by the widget size plus ui.spacing().item_spacing.\n\
-         3. ui.min_rect() expands to encompass the newly placed widget, tracking the cumulative bounding \
-            envelope of all allocated children.\n\
-         4. ui.max_rect() remains the immutable boundary constraint of the container.",
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "When a widget calls ui.allocate_exact_size(size, sense):\n\
+                 1. The widget is placed at the current cursor position (cursor.min).\n\
+                 2. The cursor advances along the layout direction (downward in vertical layouts, rightward in \
+                    horizontal layouts) by the widget size plus ui.spacing().item_spacing.\n\
+                 3. ui.min_rect() expands to encompass the newly placed widget, tracking the cumulative bounding \
+                    envelope of all allocated children.\n\
+                 4. ui.max_rect() remains the immutable boundary constraint of the container.",
+            )
+            .size(13.5)
+            .color(p.text),
+        )
+        .wrap(),
     );
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 
-    ui.label(
-        RichText::new("The Two-Frame Layout Convergence Mechanism:")
-            .strong()
-            .color(ui.visuals().strong_text_color()),
-    );
-    ui.label(
+    super::render_callout_box(
+        ui,
+        UiIcon::ArrowClockwise,
+        "The Two-Frame Layout Convergence Mechanism",
         "Because immediate-mode UI executes top-to-bottom in a single pass per frame, dynamic containers \
          (such as auto-sizing floating windows, word-wrapped labels, or collapsing headers) cannot know \
          their exact dimensions before their children execute. egui resolves this via two-frame convergence:\n\
@@ -143,8 +175,9 @@ fn render_sub_5_2(ui: &mut Ui) {
            total envelope into egui::Memory.\n\
          • Frame 2 (Stabilization): The container reads the cached bounding envelope from Memory at the start \
            of the frame, sizing its background and borders to snugly fit its contents with zero jitter.",
+        super::CalloutTone::Info,
     );
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 
     crate::rust_view_ui(
         ui,
@@ -157,6 +190,14 @@ let cursor_before = ui.cursor(); // Next widget's insertion point
 let content_envelope = ui.min_rect(); // Bounding box of all widgets so far
 let max_available = ui.max_rect(); // Outer container limits"#,
     );
+    ui.add_space(12.0);
+    let sub_viewer = crate::manual::widgets::diagram_viewer::InteractiveDiagramViewer::new(
+        "ch05_sub_cursor_progression",
+        egui::include_image!("../../../assets/manual/svg/ch05_sub_cursor_progression.svg"),
+        include_str!("../../../assets/manual/diagrams/ch05_sub_cursor_progression.mmd"),
+        egui::vec2(361.86, 1146.80),
+    );
+    sub_viewer.show(ui, state.diagram_state_mut("ch05_sub_cursor_progression"));
 }
 
 // ----------------------------------------------------------------------------
@@ -164,46 +205,61 @@ let max_available = ui.max_rect(); // Outer container limits"#,
 // ----------------------------------------------------------------------------
 
 fn render_sub_5_3(ui: &mut Ui) {
-    ui.heading(
-        RichText::new("5.3 Layers, Z-Ordering & Clip Rectangles (LayerId, Order)").size(18.0),
+    let p = SitePalette::from_ui(ui);
+    super::render_subsection_header(
+        ui,
+        "5.3",
+        "Layers, Z-Ordering & Clip Rectangles (LayerId, Order)",
+    );
+
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Immediate-mode draw commands are not emitted directly to hardware. Instead, painter commands \
+                 are grouped into discrete Layers identified by a LayerId (a combination of an Order tier and \
+                 a 64-bit Id).",
+            )
+            .size(13.5)
+            .color(p.text),
+        )
+        .wrap(),
     );
     ui.add_space(6.0);
 
-    ui.label(
-        "Immediate-mode draw commands are not emitted directly to hardware. Instead, painter commands \
-         are grouped into discrete Layers identified by a LayerId (a combination of an Order tier and \
-         a 64-bit Id).",
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "egui divides visual depth into 8 deterministic stacking tiers (Order):\n\
+                 1. Order::Background — Canvas backdrops, grid paper, desktop wallpaper.\n\
+                 2. Order::Middle — Standard panel contents and inline widgets.\n\
+                 3. Order::Foreground — Drag-and-drop ghost representations and selection lassos.\n\
+                 4. Order::PanelResize — Splitters and panel resizing grab handles.\n\
+                 5. Order::Windows — Movable, floating virtual windows.\n\
+                 6. Order::Popups — Context menus, combo-box dropdowns.\n\
+                 7. Order::Tooltip — Floating hover tooltips.\n\
+                 8. Order::Debug — Diagnostic wireframe overlays.\n\n\
+                 Within the Order::Windows tier, clicking on a window promotes its LayerId to the front of the tier, \
+                 providing seamless OS-like window focus without rebuilding widget trees.",
+            )
+            .size(13.5)
+            .color(p.text),
+        )
+        .wrap(),
     );
-    ui.add_space(6.0);
+    ui.add_space(10.0);
 
-    ui.label(
-        "egui divides visual depth into 8 deterministic stacking tiers (Order):\n\
-         1. Order::Background — Canvas backdrops, grid paper, desktop wallpaper.\n\
-         2. Order::Middle — Standard panel contents and inline widgets.\n\
-         3. Order::Foreground — Drag-and-drop ghost representations and selection lassos.\n\
-         4. Order::PanelResize — Splitters and panel resizing grab handles.\n\
-         5. Order::Windows — Movable, floating virtual windows.\n\
-         6. Order::Popups — Context menus, combo-box dropdowns.\n\
-         7. Order::Tooltip — Floating hover tooltips.\n\
-         8. Order::Debug — Diagnostic wireframe overlays.\n\n\
-         Within the Order::Windows tier, clicking on a window promotes its LayerId to the front of the tier, \
-         providing seamless OS-like window focus without rebuilding widget trees.",
-    );
-    ui.add_space(8.0);
-
-    ui.label(
-        RichText::new("Scissor Clip Rectangles:")
-            .strong()
-            .color(ui.visuals().strong_text_color()),
-    );
-    ui.label(
+    super::render_callout_box(
+        ui,
+        UiIcon::Layout,
+        "Scissor Clip Rectangles",
         "To prevent widgets inside scroll areas or child panels from drawing outside their designated bounds, \
          egui enforces scissor clip rectangles. Nested clip rects intersect mathematically:\n\
          R_effective = R_parent ∩ R_child\n\
          If R_effective has zero area (min.x >= max.x or min.y >= max.y), the widget is culled and \
          emits zero draw commands.",
+        super::CalloutTone::Purple,
     );
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 
     crate::rust_view_ui(
         ui,
@@ -228,21 +284,35 @@ let scoped_painter = ui.painter().with_clip_rect(effective_clip);"#,
 // ----------------------------------------------------------------------------
 
 fn render_sub_5_4(ui: &mut Ui) {
-    ui.heading(RichText::new("5.4 Custom Widget Authoring & The Widget Trait").size(18.0));
-    ui.add_space(6.0);
+    let p = SitePalette::from_ui(ui);
+    super::render_subsection_header(ui, "5.4", "Custom Widget Authoring & The Widget Trait");
 
-    ui.label(
-        "Every built-in control in egui (Button, Slider, Checkbox, TextEdit) implements the Widget trait:\n\
-         pub trait Widget { fn ui(self, ui: &mut Ui) -> Response; }\n\
-         Writing custom widgets follows an invariant 4-step sequence:",
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Every built-in control in egui (Button, Slider, Checkbox, TextEdit) implements the Widget trait:\n\
+                 pub trait Widget { fn ui(self, ui: &mut Ui) -> Response; }\n\
+                 Writing custom widgets follows an invariant 4-step sequence:",
+            )
+            .size(13.5)
+            .color(p.text),
+        )
+        .wrap(),
     );
     ui.add_space(6.0);
 
-    ui.label(
-        "1. Space Allocation: Call ui.allocate_exact_size(desired_size, sense) to reserve screen real estate.\n\
-         2. Interaction Interrogation: Check response.hovered(), response.clicked(), response.dragged(), or read response.drag_delta().\n\
-         3. Styling & Themes: Query ui.style().interact(&response) to extract theme-aware colors, strokes, and corner radiuses.\n\
-         4. Vector Painting: Emit vector shapes into ui.painter().with_clip_rect(rect) to render custom geometry.",
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "1. Space Allocation: Call ui.allocate_exact_size(desired_size, sense) to reserve screen real estate.\n\
+                 2. Interaction Interrogation: Check response.hovered(), response.clicked(), response.dragged(), or read response.drag_delta().\n\
+                 3. Styling & Themes: Query ui.style().interact(&response) to extract theme-aware colors, strokes, and corner radiuses.\n\
+                 4. Vector Painting: Emit vector shapes into ui.painter().with_clip_rect(rect) to render custom geometry.",
+            )
+            .size(13.5)
+            .color(p.text),
+        )
+        .wrap(),
     );
     ui.add_space(8.0);
 
@@ -450,62 +520,147 @@ impl<'a> Widget for RotaryKnob<'a> {
 // ----------------------------------------------------------------------------
 
 fn render_rotary_knob_lab(ui: &mut Ui, state: &mut ManualPlaygroundState) {
-    egui::Frame::group(ui.style())
-        .fill(ui.visuals().faint_bg_color)
-        .stroke(Stroke::new(1.0, Color32::from_rgb(31, 111, 235)))
-        .inner_margin(16.0)
-        .corner_radius(8.0)
+    let p = SitePalette::from_ui(ui);
+    let is_compact = ScreenTier::from_ui(ui).is_compact();
+
+    Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.blue_border))
+        .inner_margin(Margin::same(if is_compact { 12 } else { 16 }))
+        .corner_radius(CornerRadius::same(10))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new("🧪 Interactive Lab: Custom Widget Workshop (RotaryKnob)")
-                    .strong()
-                    .size(15.0)
-                    .color(Color32::from_rgb(31, 111, 235)),
-            );
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.set_max_width(w);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                ui.label(UiIcon::Flask.rich(16.0, p.link));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Interactive Lab: Custom Widget Workshop (RotaryKnob)")
+                            .strong()
+                            .size(15.0)
+                            .color(p.heading),
+                    )
+                    .wrap(),
+                );
+            });
             ui.add_space(4.0);
-            ui.label(
-                "Drag the rotary knob vertically or horizontally to adjust parameters in real time. \
-                 Notice detent snapping, active value arc progression, and radial glow feedback:",
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Drag the rotary knob vertically or horizontally to adjust parameters in real time. \
+                         Notice detent snapping, active value arc progression, and radial glow feedback:",
+                    )
+                    .size(13.0)
+                    .color(p.text),
+                )
+                .wrap(),
             );
             ui.add_space(14.0);
 
             let is_narrow = ui.available_width() < 420.0;
             let render_knob_and_diag = |ui: &mut Ui| {
                 // Live Custom Widget Instance
-                let knob_resp = ui.add(
-                    RotaryKnob::new(&mut state.knob_value, 0.0..=100.0)
-                        .diameter(80.0)
-                        .detents(10)
-                        .title("Output Gain"),
-                );
+                let knob_resp = ui
+                    .add(
+                        RotaryKnob::new(&mut state.knob_value, 0.0..=100.0)
+                            .diameter(80.0)
+                            .detents(10)
+                            .title("Output Gain"),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
 
                 if !is_narrow {
-                    ui.add_space(24.0);
+                    ui.add_space(20.0);
                 } else {
                     ui.add_space(10.0);
                 }
 
                 // Diagnostics and Parameter Controls
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Widget Diagnostics:").strong().small());
-                    ui.label(format!("• Live Value: {:.2} dB", state.knob_value));
-                    ui.label(format!("• Dragging Active: {}", knob_resp.dragged()));
-                    ui.label(format!("• Hovered: {}", knob_resp.hovered()));
-                    ui.label(format!("• Response Changed: {}", knob_resp.changed()));
+                Frame::new()
+                    .fill(p.surface_alt)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        let dw = ui.available_width();
+                        ui.set_max_width(dw);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("Widget Diagnostics")
+                                    .strong()
+                                    .size(12.0)
+                                    .color(p.heading),
+                            );
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "• Live Value: {:.2} dB",
+                                        state.knob_value
+                                    ))
+                                    .size(12.5)
+                                    .color(p.text),
+                                )
+                                .wrap(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "• Dragging Active: {}",
+                                        knob_resp.dragged()
+                                    ))
+                                    .size(12.5)
+                                    .color(p.text),
+                                )
+                                .wrap(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("• Hovered: {}", knob_resp.hovered()))
+                                        .size(12.5)
+                                        .color(p.text),
+                                )
+                                .wrap(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "• Response Changed: {}",
+                                        knob_resp.changed()
+                                    ))
+                                    .size(12.5)
+                                    .color(p.text),
+                                )
+                                .wrap(),
+                            );
 
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Preset: 0.0").clicked() {
-                            state.knob_value = 0.0;
-                        }
-                        if ui.button("Preset: 50.0").clicked() {
-                            state.knob_value = 50.0;
-                        }
-                        if ui.button("Preset: 100.0").clicked() {
-                            state.knob_value = 100.0;
-                        }
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                for (label, val) in [
+                                    ("Preset: 0.0", 0.0_f32),
+                                    ("Preset: 50.0", 50.0_f32),
+                                    ("Preset: 100.0", 100.0_f32),
+                                ] {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(label).size(12.5),
+                                            )
+                                            .min_size(vec2(0.0, 32.0)),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        state.knob_value = val;
+                                    }
+                                }
+                            });
+                        });
                     });
-                });
             };
 
             if is_narrow {
@@ -515,12 +670,16 @@ fn render_rotary_knob_lab(ui: &mut Ui, state: &mut ManualPlaygroundState) {
             }
 
             ui.add_space(10.0);
-            ui.label(
-                RichText::new(
-                    "Usage in your application: ui.add(RotaryKnob::new(&mut self.gain, 0.0..=100.0));",
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Usage in your application: ui.add(RotaryKnob::new(&mut self.gain, 0.0..=100.0));",
+                    )
+                    .size(12.0)
+                    .monospace()
+                    .color(p.muted),
                 )
-                .small()
-                .color(ui.visuals().weak_text_color()),
+                .wrap(),
             );
         });
 }

@@ -28,7 +28,7 @@
 | **ADR-0006** | `unstable-internals` Cargo feature gate keeping `crorust`'s default public API narrow. |
 | **ADR-0007** | Child-process-only Cargo `[env]` synthesis — never mutate host `std::env`. |
 | **ADR-0008** | Canonical `docs/` source of truth, self-checking crate mirrors via `sync-docs.py`, and executable link/doc checks. |
-| **ADR-0009** | Type-safe path containment (`ContainedRoot`), `ContainedTreeWalker`, and unified deferred symlink materialization. |
+| **ADR-0009** | Type-safe path containment (`ContainedRoot`), `walk_contained_files`, and unified deferred symlink materialization. |
 | **ADR-0010** | Compile-time purity guardrails (`#![forbid(unsafe_code)]`, Tier-2 print/env checks, Invariant 44) and phase-ordered packaging pipelines (Invariant 45). |
 | **ADR-0011** | Resilient shared-VM CI timeouts, fail-closed telemetry, and complete 7-template / 9-lockfile coverage (Invariant 46). |
 
@@ -36,7 +36,7 @@
 
 ## 3. Testing, Style & Hygiene Conventions
 
-- **Rust Edition & MSRV:** Rust 2021 edition, MSRV `1.90`.
+- **Rust Edition & MSRV:** Rust 2021 edition, MSRV `1.92`.
 - **Standard workspace checks:**
   ```bash
   cargo fmt --all -- --check
@@ -45,5 +45,5 @@
   cargo doc --no-default-features --no-deps
   ```
 - **Environment-sensitive tests:** Guard any test reading process env vars with `TEST_ENV_LOCK` so parallel test threads never race.
-- **Fuzz targets:** 11 in-memory `cargo-fuzz` targets live in `fuzz/fuzz_targets/*.rs` with their own `fuzz/Cargo.lock`; whenever parser/archive code or dependencies change, run `cargo check --manifest-path fuzz/Cargo.toml --locked`.
+- **Fuzz targets:** 12 in-memory `cargo-fuzz` targets live in `fuzz/fuzz_targets/*.rs` with their own `fuzz/Cargo.lock`; whenever parser/archive code or dependencies change, run `cargo check --manifest-path fuzz/Cargo.toml --locked`.
 - **Backhand / SquashFS constraint (Invariant 18):** Keep `backhand >= 0.25` Gzip-only and avoid `links = "lzma"` dependencies that conflict with static musl linking.

@@ -2,19 +2,23 @@
 
 > Cross-platform build, cross-compilation, packaging, and signing CLI for Rust apps targeting Android, iOS, macOS, Windows, Linux, and Web from any host OS — without Xcode, Android Studio, Gradle, or Visual Studio.
 
+**crorust vs. ruxt:** `crorust` is the framework-agnostic cross-compilation, packaging, and signing CLI toolchain (works with any Rust crate or GUI framework). `ruxt` (`--template showcase`) is an optional open-source `winit` + `egui` + `wgpu` starter template and live showcase at [crorust.com/#/workspace](https://crorust.com/#/workspace).
+
 Install with `cargo install crorust`. Pure-Rust packagers, SHA-256-verified hermetic caches, `#![forbid(unsafe_code)]` on the CLI and path-policy crates, and machine-readable JSON inspection (`--dry-run --json`, `devices --json`, `verify --json`).
 
 ## Pick Your Path (3 User Journeys)
 
-- **New app (undecided framework):** `crorust template init my_app` (defaults to stable `egui`/`wgpu` `minimal` starter; switch frameworks later using the same `manifest.toml`). See [Templates Hub](https://crorust.com/templates/).
-- **New app (chosen framework):** `crorust template init my_app --template <bevy|slint|gpui|iced|dioxus|showcase>` — then `crorust i --fix --platform <target>` and `crorust run`.
-- **Existing Rust project (zero lock-in):** Add a `manifest.toml` (or `[package.metadata.crorust]` in `Cargo.toml`), preview safely with `crorust build -p android --dry-run --json`, run/debug via `crorust run` / `crorust debug`, and verify release packages with `crorust verify <artifact> --json`. See [Existing Project Guide](https://crorust.com/existing-project.html).
+- **New app (undecided framework):** `crorust template init my_app` (defaults to stable `egui`/`wgpu` `minimal` starter; switch frameworks later using the same `manifest.toml`), then `crorust i --fix` (all 6 platforms) or `crorust i --fix --platform <target>`. See [Templates Hub](https://crorust.com/templates/).
+- **New app (chosen framework):** `crorust template init my_app --template <bevy|slint|gpui|iced|dioxus|showcase>` — then `crorust i --fix` (or `crorust i --fix --platform <target>`) and `crorust run` / `crorust build -p <target> --release`.
+- **Existing Rust project (zero lock-in):** Add a `manifest.toml` (or `[package.metadata.crorust]` in `Cargo.toml`), stage toolchains with `crorust i --fix` (or `--platform <target>`), preview safely with `crorust build -p <target> --dry-run --json`, run/debug via `crorust run` / `crorust debug`, and build/verify release packages across all 6 targets with `crorust verify <artifact> --json`. See [Existing Project Guide](https://crorust.com/existing-project.html).
 
 ## Official Links
 
-- [Website](https://crorust.com/): Interactive egui + wgpu showcase and 7-layer engineering manual
+- [Website](https://crorust.com/): Official crorust home and interactive overview
+- [Live ruxt Showcase](https://crorust.com/#/workspace): Interactive `winit` + `egui` + `wgpu` showcase app and 7-chapter manual
 - [Existing Project Guide](https://crorust.com/existing-project.html): Add crorust to an existing Cargo crate/workspace without rewriting app code
 - [Platform & Signing Matrix](https://crorust.com/platforms.html): Host-to-target compatibility and pure-Rust packaging specs
+- [Engineering Articles](https://crorust.com/articles/): Guides for existing Rust projects, all 6 Rust UI/graphics frameworks (egui, Bevy, Dioxus, Slint, Iced, GPUI), and pure-Rust signing internals
 - [Full LLM Reference](https://crorust.com/llms-full.txt): Complete CLI commands, template matrix, architecture, and verification details
 - [crates.io](https://crates.io/crates/crorust): Official published crate (`cargo install crorust`)
 - [docs.rs](https://docs.rs/crorust/latest/crorust/): Rustdoc API reference and embedded architectural guides

@@ -1,3 +1,1 @@
-pub mod report;
-
-pub use report::format_resolution_conflict;
+pub(crate) mod report;

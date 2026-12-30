@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub static RUNTIME_X86_64: &[u8] = include_bytes!("../../assets/runtime-x86_64");
 pub static RUNTIME_AARCH64: &[u8] = include_bytes!("../../assets/runtime-aarch64");
@@ -88,6 +88,7 @@ pub fn verify_appimage_structure(path: &Path) -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum SquashfsBackend {
     #[default]
@@ -125,6 +126,7 @@ impl std::fmt::Display for SquashfsBackend {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum SquashfsCompression {
     #[default]
@@ -155,11 +157,33 @@ impl std::fmt::Display for SquashfsCompression {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct AppImageOptions {
     pub backend: SquashfsBackend,
     pub compression: SquashfsCompression,
     pub preserve_squashfs: bool,
     pub signing_timestamp: Option<u32>,
+}
+
+impl AppImageOptions {
+    pub const fn new(backend: SquashfsBackend, compression: SquashfsCompression) -> Self {
+        Self {
+            backend,
+            compression,
+            preserve_squashfs: false,
+            signing_timestamp: None,
+        }
+    }
+
+    pub const fn with_preserve_squashfs(mut self, preserve_squashfs: bool) -> Self {
+        self.preserve_squashfs = preserve_squashfs;
+        self
+    }
+
+    pub const fn with_signing_timestamp(mut self, signing_timestamp: Option<u32>) -> Self {
+        self.signing_timestamp = signing_timestamp;
+        self
+    }
 }
 
 /// Escapes a Freedesktop Desktop Entry `string` value (backslashes, newlines, tabs, CR).
@@ -237,7 +261,7 @@ impl DesktopEntrySpec {
     pub fn for_app(name: &str) -> Self {
         Self {
             application_name: name.to_string(),
-            binary_entrypoint: format!("{} %u", escape_desktop_exec_token(name)),
+            binary_entrypoint: name.to_string(),
             icon_name: name.to_string(),
             spec_version: "1.0".to_string(),
             categories: "Utility;".to_string(),
@@ -252,13 +276,13 @@ impl DesktopEntrySpec {
              Type=Application\n\
              Terminal={term}\n\
              Name={name}\n\
-             Exec={exec}\n\
+             Exec={exec} %u\n\
              Icon={icon}\n\
              Categories={cat}\n",
             ver = escape_desktop_string(&self.spec_version),
             term = self.terminal,
             name = escape_desktop_string(&self.application_name),
-            exec = escape_desktop_string(&self.binary_entrypoint),
+            exec = escape_desktop_exec_token(&self.binary_entrypoint),
             icon = escape_desktop_string(&self.icon_name),
             cat = escape_desktop_string(&self.categories),
         )
@@ -266,7 +290,6 @@ impl DesktopEntrySpec {
 }
 
 pub struct AppImageContainerBuilder {
-    build_root: PathBuf,
     bundle_directory: PathBuf,
     final_appdir: PathBuf,
     is_staged: bool,
@@ -282,6 +305,35 @@ impl Drop for AppImageContainerBuilder {
     }
 }
 
+/// Ensures no symlink in `bundle_dir` escapes the AppDir root before SquashFS packing.
+fn validate_bundle_symlinks(bundle_dir: &Path) -> Result<()> {
+    let canonical_root = dunce::canonicalize(bundle_dir)
+        .with_context(|| format!("Failed to canonicalize {}", bundle_dir.display()))?;
+    let root = crorust_path_policy::ContainedRoot::from_canonical_path(canonical_root.clone());
+    for entry in walkdir::WalkDir::new(&canonical_root).follow_links(false) {
+        let entry = entry?;
+        if entry.file_type().is_symlink() {
+            let target = std::fs::read_link(entry.path())?;
+            let parent = entry.path().parent().unwrap_or(&canonical_root);
+            let start_dir = if parent.exists() {
+                dunce::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())
+            } else {
+                parent.to_path_buf()
+            };
+            let mut hops = 0usize;
+            root.resolve_contained_path(&start_dir, &target, &mut hops)
+                .with_context(|| {
+                    format!(
+                        "Refusing to pack escaping symlink {} -> {}",
+                        entry.path().display(),
+                        target.display()
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_single_identifier(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
@@ -289,6 +341,9 @@ fn validate_single_identifier(name: &str) -> Result<()> {
             && name != ".."
             && !name.contains('/')
             && !name.contains('\\')
+            && !name.contains(':')
+            && !name.contains('\r')
+            && !name.contains('\n')
             && !name.contains('\0'),
         "Invalid AppImage binary identifier: `{name}`"
     );
@@ -296,27 +351,16 @@ fn validate_single_identifier(name: &str) -> Result<()> {
 }
 
 fn validate_relative_dest(relative_dest: &Path, require_non_empty: bool) -> Result<()> {
-    let mut normal_components = 0usize;
-    for comp in relative_dest.components() {
-        match comp {
-            Component::Normal(_) => normal_components += 1,
-            Component::CurDir => {}
-            Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
-                bail!(
-                    "Invalid AppImage destination path `{}`: must be a relative path without parent traversal",
-                    relative_dest.display()
-                );
-            }
-        }
+    match crorust_path_policy::validate_safe_relative_tar_path(relative_dest) {
+        Ok(_) => Ok(()),
+        Err(crorust_path_policy::PathPolicyError::EmptyPath { .. }) if !require_non_empty => Ok(()),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "Invalid AppImage destination path `{}`: must be a safe relative path inside the AppDir",
+                relative_dest.display()
+            )
+        }),
     }
-    if require_non_empty {
-        ensure!(
-            normal_components > 0,
-            "Invalid AppImage destination path `{}`: must name a file inside the AppDir",
-            relative_dest.display()
-        );
-    }
-    Ok(())
 }
 
 /// Deferred file reader that opens its underlying `File` on the first `read()` call
@@ -373,7 +417,6 @@ impl AppImageContainerBuilder {
             )
         })?;
         Ok(Self {
-            build_root: build_root.to_path_buf(),
             bundle_directory: staging_dir,
             final_appdir,
             is_staged: true,
@@ -389,7 +432,6 @@ impl AppImageContainerBuilder {
             format!("Failed creating or opening AppDir at {}", appdir.display())
         })?;
         Ok(Self {
-            build_root: build_root.to_path_buf(),
             bundle_directory: appdir.clone(),
             final_appdir: appdir,
             is_staged: false,
@@ -402,72 +444,82 @@ impl AppImageContainerBuilder {
     /// per-path mutex so concurrent builders never observe or overwrite a half-populated AppDir.
     /// Cross-process callers should also wrap this in `crorust_common::with_file_lock`.
     pub fn commit_staged(&mut self) -> Result<()> {
+        let dest = self.final_appdir.clone();
+        self.commit_staged_to(&dest)
+    }
+
+    pub(crate) fn commit_staged_to(&mut self, destination: &Path) -> Result<()> {
         if !self.is_staged {
             return Ok(());
         }
-        use std::collections::HashMap;
-        use std::sync::{Arc, Mutex, OnceLock, Weak};
-
-        static APPDIR_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
-        let canon_parent = self
-            .final_appdir
+        let parent = destination
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .and_then(|p| dunce::canonicalize(p).ok())
-            .unwrap_or_else(|| self.build_root.clone());
-        let lock_key = match self.final_appdir.file_name() {
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Failed creating parent directory for AppDir `{}`",
+                destination.display()
+            )
+        })?;
+        let canon_parent = dunce::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        let lock_key = match destination.file_name() {
             Some(name) => canon_parent.join(name),
-            None => self.final_appdir.clone(),
+            None => destination.to_path_buf(),
         };
-        let lock_map = APPDIR_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-        let per_path_lock = {
-            let mut map = lock_map.lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, weak| weak.strong_count() > 0);
-            if let Some(existing) = map.get(&lock_key).and_then(Weak::upgrade) {
-                existing
-            } else {
-                let fresh = Arc::new(Mutex::new(()));
-                map.insert(lock_key, Arc::downgrade(&fresh));
-                fresh
-            }
-        };
+        let per_path_lock = crorust_common::lock::in_process_lock_for(&lock_key);
         let _guard = per_path_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let staged_dir = &self.bundle_directory;
-        let final_appdir = &self.final_appdir;
-        let build_root = &self.build_root;
 
-        if std::fs::symlink_metadata(final_appdir).is_ok() {
-            let backup = crorust_common::unique_temp_path(build_root, ".appdir-old");
-            std::fs::rename(final_appdir, &backup).with_context(|| {
+        if let Ok(meta) = std::fs::symlink_metadata(destination) {
+            let backup = crorust_common::unique_temp_path(parent, ".appdir-old");
+            std::fs::rename(destination, &backup).with_context(|| {
                 format!(
                     "Failed moving existing AppDir `{}` to backup `{}`",
-                    final_appdir.display(),
+                    destination.display(),
                     backup.display()
                 )
             })?;
-            if let Err(err) = std::fs::rename(staged_dir, final_appdir) {
-                let _ = std::fs::rename(&backup, final_appdir);
+            if let Err(err) = std::fs::rename(staged_dir, destination) {
+                let _ = std::fs::rename(&backup, destination);
                 return Err(err).with_context(|| {
                     format!(
                         "Failed renaming staged AppDir `{}` into `{}`",
                         staged_dir.display(),
-                        final_appdir.display()
+                        destination.display()
                     )
                 });
             }
-            let _ = std::fs::remove_dir_all(&backup);
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                if let Err(err) = std::fs::remove_dir_all(&backup) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(
+                            "Failed removing previous AppDir backup `{}`: {err}",
+                            backup.display()
+                        );
+                    }
+                }
+            } else if let Err(err) = std::fs::remove_file(&backup) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(
+                        "Failed removing previous AppDir backup `{}`: {err}",
+                        backup.display()
+                    );
+                }
+            }
         } else {
-            std::fs::rename(staged_dir, final_appdir).with_context(|| {
+            std::fs::rename(staged_dir, destination).with_context(|| {
                 format!(
                     "Failed renaming staged AppDir `{}` into `{}`",
                     staged_dir.display(),
-                    final_appdir.display()
+                    destination.display()
                 )
             })?;
         }
 
-        self.bundle_directory = self.final_appdir.clone();
+        self.bundle_directory = destination.to_path_buf();
+        self.final_appdir = destination.to_path_buf();
         self.is_staged = false;
         Ok(())
     }
@@ -497,7 +549,18 @@ impl AppImageContainerBuilder {
             }
         }
         if link_target.exists() || link_target.is_symlink() {
-            let _ = std::fs::remove_file(&link_target);
+            match std::fs::remove_file(&link_target) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed removing existing AppRun entry at `{}`",
+                            link_target.display()
+                        )
+                    });
+                }
+            }
         }
 
         #[cfg(unix)]
@@ -519,7 +582,18 @@ impl AppImageContainerBuilder {
         validate_single_identifier(&self.app_identifier)?;
         let apprun_path = self.bundle_directory.join("AppRun");
         if apprun_path.exists() || apprun_path.is_symlink() {
-            let _ = std::fs::remove_file(&apprun_path);
+            match std::fs::remove_file(&apprun_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed removing existing AppRun wrapper at `{}`",
+                            apprun_path.display()
+                        )
+                    });
+                }
+            }
         }
         let escaped_bin = format!("'{}'", self.app_identifier.replace('\'', "'\\''"));
         let script = format!(
@@ -595,9 +669,92 @@ impl AppImageContainerBuilder {
 
     pub fn install_directory(&self, source_dir: &Path, relative_dest: &Path) -> Result<()> {
         validate_relative_dest(relative_dest, false)?;
+        let entries = crorust_common::walk_contained_files(source_dir).with_context(|| {
+            format!(
+                "Failed scanning source directory `{}` for AppImage installation",
+                source_dir.display()
+            )
+        })?;
         let destination = self.bundle_directory.join(relative_dest);
         std::fs::create_dir_all(&destination)?;
-        crorust_common::copy_dir_all(source_dir, &destination)?;
+        let bundle_root = crorust_path_policy::ContainedRoot::from_canonical_path(
+            dunce::canonicalize(&self.bundle_directory).with_context(|| {
+                format!(
+                    "Failed canonicalizing AppDir `{}`",
+                    self.bundle_directory.display()
+                )
+            })?,
+        );
+        let canon_dest = dunce::canonicalize(&destination).with_context(|| {
+            format!(
+                "Failed canonicalizing destination directory `{}`",
+                destination.display()
+            )
+        })?;
+        ensure!(
+            bundle_root.contains(&canon_dest),
+            "AppImage destination directory `{}` escapes AppDir `{}`",
+            destination.display(),
+            self.bundle_directory.display()
+        );
+        let dest_root = crorust_path_policy::ContainedRoot::from_canonical_path(canon_dest.clone());
+
+        for entry in entries {
+            validate_relative_dest(&entry.relative_path, true)?;
+            let dest_file = canon_dest.join(&entry.relative_path);
+            if let Some(parent_dir) = dest_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent_dir).with_context(|| {
+                    format!(
+                        "Failed creating destination parent directory `{}`",
+                        parent_dir.display()
+                    )
+                })?;
+                let canon_parent = dunce::canonicalize(parent_dir).with_context(|| {
+                    format!(
+                        "Failed canonicalizing destination parent directory `{}`",
+                        parent_dir.display()
+                    )
+                })?;
+                ensure!(
+                    dest_root.contains(&canon_parent),
+                    "Destination path `{}` escapes `{}`",
+                    dest_file.display(),
+                    canon_dest.display()
+                );
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&dest_file) {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "Refusing to overwrite existing symlink `{}` during directory install",
+                        dest_file.display()
+                    );
+                }
+            }
+            std::fs::copy(&entry.canonical_source, &dest_file).with_context(|| {
+                format!(
+                    "Failed copying `{}` -> `{}`",
+                    entry.canonical_source.display(),
+                    dest_file.display()
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                let src_mode = std::fs::metadata(&entry.canonical_source)
+                    .with_context(|| {
+                        format!(
+                            "Failed reading metadata of `{}`",
+                            entry.canonical_source.display()
+                        )
+                    })?
+                    .permissions()
+                    .mode()
+                    & 0o0777;
+                std::fs::set_permissions(&dest_file, std::fs::Permissions::from_mode(src_mode))
+                    .with_context(|| {
+                        format!("Failed setting permissions on `{}`", dest_file.display())
+                    })?;
+            }
+        }
         Ok(())
     }
 
@@ -635,6 +792,8 @@ impl AppImageContainerBuilder {
             SquashfsBackend::PureRust => false,
             SquashfsBackend::Auto => which::which("mksquashfs").is_ok(),
         };
+
+        validate_bundle_symlinks(&self.bundle_directory)?;
 
         let parent = output_appimage
             .parent()
@@ -701,14 +860,25 @@ impl AppImageContainerBuilder {
         compression: SquashfsCompression,
         preserve_squashfs: bool,
     ) -> Result<()> {
-        let staging_parent = self
-            .bundle_directory
+        let canon_bundle_dir = dunce::canonicalize(&self.bundle_directory).with_context(|| {
+            format!(
+                "Failed canonicalizing AppDir `{}` for mksquashfs",
+                self.bundle_directory.display()
+            )
+        })?;
+        let raw_staging_parent = canon_bundle_dir
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .context("AppDir has no valid parent folder")?;
+        let staging_parent = dunce::canonicalize(raw_staging_parent).with_context(|| {
+            format!(
+                "Failed canonicalizing mksquashfs staging parent `{}`",
+                raw_staging_parent.display()
+            )
+        })?;
 
         let intermediate_squashfs =
-            crorust_common::unique_temp_path(staging_parent, ".appimage-squashfs");
+            crorust_common::unique_temp_path(&staging_parent, ".appimage-squashfs");
         let mut cleanup_guard = crorust_common::TempPathGuard::new(intermediate_squashfs);
 
         if preserve_squashfs {
@@ -734,7 +904,7 @@ impl AppImageContainerBuilder {
         // `SquashfsBackend::PureRust`'s `mtime: 0`.
         let execution = crorust_common::create_platform_command(&mksquashfs_exe)
             .env_remove("SOURCE_DATE_EPOCH")
-            .arg(&self.bundle_directory)
+            .arg(&canon_bundle_dir)
             .arg(cleanup_guard.path())
             .arg("-comp")
             .arg(comp_flag)
@@ -743,6 +913,7 @@ impl AppImageContainerBuilder {
             .arg("0")
             .arg("-all-time")
             .arg("0")
+            .arg("-no-xattrs")
             .arg("-noappend")
             .arg("-quiet")
             .status()
@@ -755,7 +926,14 @@ impl AppImageContainerBuilder {
         );
 
         self.concatenate_runtime_and_payload(cleanup_guard.path(), output_appimage)?;
-        let _ = cleanup_guard.remove_now();
+        if let Err(err) = cleanup_guard.remove_now() {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    "Failed removing intermediate SquashFS `{}`: {err}",
+                    cleanup_guard.path().display()
+                );
+            }
+        }
         Ok(())
     }
 
@@ -769,6 +947,7 @@ impl AppImageContainerBuilder {
         use walkdir::WalkDir;
 
         let mut squash_writer = FilesystemWriter::default();
+        squash_writer.set_root_mode(0o755);
 
         match compression {
             SquashfsCompression::Gzip => {
@@ -817,11 +996,11 @@ impl AppImageContainerBuilder {
             if kind.is_dir() {
                 squash_writer.push_dir(internal_relpath, header)?;
             } else if kind.is_symlink() {
-                let symlink_dest = PathBuf::from(
-                    std::fs::read_link(disk_node.path())?
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                );
+                let raw_target = std::fs::read_link(disk_node.path())?;
+                let target_str = raw_target.to_str().with_context(|| {
+                    format!("Non-UTF-8 symlink target at {}", disk_node.path().display())
+                })?;
+                let symlink_dest = PathBuf::from(target_str.replace('\\', "/"));
                 squash_writer.push_symlink(symlink_dest, internal_relpath, header)?;
             } else if kind.is_file() {
                 let lazy_reader = LazyFile::new(disk_node.path().to_path_buf());
@@ -1095,8 +1274,14 @@ mod tests {
             "Name newline must be escaped as a literal \\n: {rendered}"
         );
         assert!(
-            rendered.contains("Exec=\"My App\\\\nExec=evil\" %u"),
-            "Exec newline must be escaped and the token quoted: {rendered}"
+            rendered.contains("Exec=\"My App\\nExec=evil\" %u"),
+            "Exec newline must be escaped once and the token quoted: {rendered}"
+        );
+
+        let quoted = DesktopEntrySpec::for_app("foo\"bar").serialize_to_string();
+        assert!(
+            quoted.contains("Exec=\"foo\\\"bar\" %u"),
+            "Exec double-quote must be escaped once without double-escaping: {quoted}"
         );
     }
 

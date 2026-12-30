@@ -47,7 +47,7 @@ pub fn cloudkit_record_name(cdhash_20_hex: &str) -> String {
 /// Fetches and base64-decodes the CMS notarization ticket from Apple CloudKit for
 /// `cdhash_20_hex`, retrying with exponential backoff on transient HTTP/network errors
 /// and `NOT_FOUND` propagation lag.
-#[cfg(any(test, feature = "unstable-internals"))]
+#[cfg(feature = "unstable-internals")]
 pub fn fetch_cloudkit_ticket(client: &Client, cdhash_20_hex: &str) -> Result<Vec<u8>> {
     fetch_cloudkit_ticket_at_until(
         client,

@@ -6,13 +6,14 @@ pub mod tsa;
 
 pub use cms::{
     encode_asn1_oid_der, encode_cms_attribute, encode_der_tlv,
-    extract_cms_ber_encapsulated_content, extract_signed_attr_values, split_der_tlv,
-    strip_der_tlv_header, verify_cms_signed_data, verify_cms_signed_data_detailed,
+    extract_cms_ber_encapsulated_content, extract_signed_attr_values, parse_der_tlv_header,
+    split_der_tlv, strip_der_tlv_header, verify_cms_signed_data, verify_cms_signed_data_detailed,
     verify_cms_signed_data_returning_signer, CmsContentMode, CmsSignedDataBuilder,
     RsaCmsSigOidMode, TsaTransportCallback, VerifiedCmsSigner, OID_ID_DATA, OID_SIGNING_TIME_ATTR,
 };
 pub use identity_keypair::{
-    extract_x509_name_rdns, parse_rfc4514_dn_to_rdns, rdns_match_windows_publisher,
+    decode_x509_directory_string, extract_x509_name_rdns_from_cert_der, extract_x509_spki_der,
+    parse_rfc4514_dn_to_rdns, rdns_match_windows_publisher, validate_x509_certificate_der,
     verify_cert_rsa_pkcs1_signature, verify_rsa_pkcs1_sha256, IdentityKeypair,
     RawPublicKeyComponents, RsaPkcs1HashAlg, SigningKeyAlgorithm, DEFAULT_DEBUG_PEM,
 };
@@ -21,9 +22,9 @@ pub use pki::{
     sha256_bytes, sha384_bytes, sign_es256_fixed, validate_p256_pkcs8_pem, CertificateSummary,
 };
 pub use trust::{
-    evaluate_x509_trust_policy, is_default_debug_cert_der, verify_x509_chain,
-    verify_x509_chain_with_ekus, TrustPolicy, TrustStatus, VerificationReport, VerifiedSigner,
-    VerifiedTimestamp, OID_EKU_APPLE_INSTALLER, OID_EKU_APPLE_SOFTWARE_UPDATE,
+    evaluate_x509_trust_policy, is_default_debug_cert_der, normalize_hex_fingerprint,
+    verify_x509_chain, verify_x509_chain_with_ekus, TrustPolicy, TrustStatus, VerificationReport,
+    VerifiedSigner, VerifiedTimestamp, OID_EKU_APPLE_INSTALLER, OID_EKU_APPLE_SOFTWARE_UPDATE,
     OID_EKU_CODE_SIGNING, OID_EKU_TIME_STAMPING,
 };
 pub use tsa::{
@@ -32,10 +33,12 @@ pub use tsa::{
     OID_ESS_SIGNING_CERT, OID_ESS_SIGNING_CERT_V2, OID_ID_CT_TST_INFO,
 };
 
-/// Decodes a single PEM block into `(label, der_bytes)`.
-pub(crate) fn decode_pem_block(input: &str) -> anyhow::Result<(String, Vec<u8>)> {
+/// Decodes a single PEM block into `(label, der_bytes)` with zeroization on drop.
+pub(crate) fn decode_pem_block(
+    input: &str,
+) -> anyhow::Result<(String, zeroize::Zeroizing<Vec<u8>>)> {
     if let Ok((label, der)) = pem_rfc7468::decode_vec(input.as_bytes()) {
-        return Ok((label.to_string(), der));
+        return Ok((label.to_string(), zeroize::Zeroizing::new(der)));
     }
     // `pem-rfc7468` requires 64-char wrapped lines; normalize unwrapped or differently wrapped
     // PEM bodies while preserving strict header/footer and Base64 validation.
@@ -48,11 +51,13 @@ pub(crate) fn decode_pem_block(input: &str) -> anyhow::Result<(String, Vec<u8>)>
     let body_end = after_begin
         .find(&end_marker)
         .ok_or_else(|| anyhow::anyhow!("Invalid PEM block: missing matching END footer"))?;
-    let compact_b64: String = after_begin[..body_end]
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    let mut normalized = String::with_capacity(trimmed.len() + 16);
+    let compact_b64 = zeroize::Zeroizing::new(
+        after_begin[..body_end]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect::<String>(),
+    );
+    let mut normalized = zeroize::Zeroizing::new(String::with_capacity(trimmed.len() + 16));
     normalized.push_str("-----BEGIN ");
     normalized.push_str(label);
     normalized.push_str("-----\n");
@@ -64,12 +69,14 @@ pub(crate) fn decode_pem_block(input: &str) -> anyhow::Result<(String, Vec<u8>)>
     normalized.push('\n');
     let (decoded_label, der) = pem_rfc7468::decode_vec(normalized.as_bytes())
         .map_err(|e| anyhow::anyhow!("Invalid PEM block: {e}"))?;
-    Ok((decoded_label.to_string(), der))
+    Ok((decoded_label.to_string(), zeroize::Zeroizing::new(der)))
 }
 
 /// Decodes all consecutive PEM blocks (e.g., PRIVATE KEY + leaf CERTIFICATE + intermediate CAs)
 /// from `input`, matching the multi-block behavior of `pem::parse_many`.
-pub(crate) fn decode_pem_blocks(input: &str) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+pub(crate) fn decode_pem_blocks(
+    input: &str,
+) -> anyhow::Result<Vec<(String, zeroize::Zeroizing<Vec<u8>>)>> {
     let mut blocks = Vec::new();
     let mut remaining = input;
     while let Some(start) = remaining.find("-----BEGIN ") {
@@ -88,6 +95,9 @@ pub(crate) fn decode_pem_blocks(input: &str) -> anyhow::Result<Vec<(String, Vec<
     }
     Ok(blocks)
 }
+
+#[cfg(feature = "test-fixtures")]
+pub mod test_fixtures;
 
 #[cfg(test)]
 pub(crate) fn encode_pem_block(label: &str, der: &[u8]) -> String {

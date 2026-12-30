@@ -1,3 +1,8 @@
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/crorust.png",
+    html_favicon_url = "https://raw.githubusercontent.com/adi1ahmad/crorust/main/templates/crorust.ruxt/assets/icon_192.png"
+)]
+
 //! # crorust-android: Pure-Rust Android Packaging & Signing Engine
 //!
 //! Part of [crorust](https://crorust.com) · [crates.io](https://crates.io/crates/crorust-android) · [GitHub](https://github.com/adi1ahmad/crorust)
@@ -40,17 +45,24 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
+/// Android App Bundle (`.aab`) protobuf encoders, builder, and JAR v1 signer.
 pub mod aab;
+/// Android manifest DOM types, XML/AXML compiler, and AAR manifest merger.
 pub mod manifest;
+/// In-depth architectural manual for pure-Rust Android packaging.
 pub mod manual {
     #![doc = include_str!("../docs/android.md")]
 }
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 mod readme_doctests {}
+/// APK container assembly, alignment verification, and v1/v2/v3/v3.1 signing.
 pub mod package;
+/// Low-level Android binary chunk stream and string pool builders.
 pub mod protocol;
+/// Resource table (`resources.arsc`) compiler, IR, qualifiers, and framework catalogs.
 pub mod resources;
+/// Shared Android ABI and version-code helpers.
 pub mod utils;
 
 pub use aab::Aab;
@@ -65,15 +77,16 @@ pub use manifest::{
 pub use package::{
     assemble_android_package, assemble_android_package_full, build_axml_tree,
     compute_apk_digest_parallel, compute_apk_digests_parallel, find_entry_point,
-    inspect_signing_block_envelope, repackage_android_libraries, sign_apk_file,
-    sign_apk_with_options, verify_apk_authenticity, verify_apk_authenticity_reader,
-    verify_apk_boundary_alignments, verify_apk_signature, verify_apk_signature_reader,
-    verify_jar_authenticity, verify_jar_authenticity_reader, AndroidFullPackageSpec,
-    AndroidOutputFormat, AndroidPackageContainer, AndroidPackageSpec, AndroidPayloadSource,
-    AndroidRepackageSpec, AndroidResourceInput, AndroidSigningScheme, ApkContentDigests,
-    ApkSigningOptions, AppEntryPoint, AxmlAttribute, AxmlElement, NativeLibraryArtifact,
-    PackageOutputDescriptor, SigningCertificateLineage, SigningCertificateNode,
-    ANDROID_ARSC_ALIGNMENT, ANDROID_DEX_ALIGNMENT, ANDROID_SO_ALIGNMENT,
+    inspect_signing_block_envelope, read_signed_data_payload, read_v2_signature_block,
+    read_v3_signature_block, repackage_android_libraries, sign_apk_file, sign_apk_with_options,
+    verify_apk_authenticity, verify_apk_authenticity_reader, verify_apk_boundary_alignments,
+    verify_apk_signature, verify_apk_signature_reader, verify_jar_authenticity,
+    verify_jar_authenticity_reader, AndroidFullPackageSpec, AndroidOutputFormat,
+    AndroidPackageContainer, AndroidPackageSpec, AndroidPayloadSource, AndroidRepackageSpec,
+    AndroidResourceInput, AndroidSigningScheme, ApkContentDigests, ApkSigningOptions,
+    AppEntryPoint, AxmlAttribute, AxmlElement, NativeLibraryArtifact, PackageOutputDescriptor,
+    SigningCertificateLineage, SigningCertificateNode, ANDROID_ARSC_ALIGNMENT,
+    ANDROID_DEX_ALIGNMENT, ANDROID_SO_ALIGNMENT,
 };
 pub use protocol::{
     AndroidChunk, ChunkHeader, ChunkTag, ResourceIdentifier, ResourceValueType, StringPoolBuilder,
@@ -91,5 +104,4 @@ pub use resources::{
 };
 pub use utils::{AndroidAbi, AndroidVersionCode};
 
-pub use crorust_common::{ArchiveEntryOptions, Certificate, IdentityKeypair};
-pub use zip;
+pub use crorust_common::{ArchiveEntryOptions, IdentityKeypair};

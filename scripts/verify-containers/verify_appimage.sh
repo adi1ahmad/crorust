@@ -1,22 +1,42 @@
 #!/usr/bin/env bash
 # Verifies a Linux .AppImage container using real ELF/SquashFS/AppImage runtime checks.
 # Pass --expect-signed to additionally verify the embedded OpenPGP v4 signature with gpg.
+# Pass --expect-static for statically linked musl AppImages (verifies zero PT_INTERP/NEEDED
+# and runs deterministic `--smoke` execution instead of Xvfb/X11 dlopen launch).
 set -euo pipefail
 
-if [ "$#" -lt 1 ]; then
-  echo "Usage: $0 [--expect-signed] <path-to-AppImage>" >&2
+usage() {
+  echo "Usage: $0 [--expect-signed] [--expect-static] <path-to-AppImage>" >&2
   exit 2
-fi
+}
 
 EXPECT_SIGNED=0
-if [ "$1" = "--expect-signed" ]; then
-  EXPECT_SIGNED=1
-  shift
-fi
+EXPECT_STATIC=0
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --expect-signed)
+      EXPECT_SIGNED=1
+      shift
+      ;;
+    --expect-static)
+      EXPECT_STATIC=1
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      usage
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 
 if [ "$#" -lt 1 ]; then
-  echo "Usage: $0 [--expect-signed] <path-to-AppImage>" >&2
-  exit 2
+  usage
 fi
 
 APPIMAGE="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
@@ -24,7 +44,17 @@ test -f "$APPIMAGE"
 chmod +x "$APPIMAGE"
 
 WORK_DIR="$(mktemp -d)"
-trap 'rm -rf "$WORK_DIR"' EXIT
+CLEANUP_DONE=0
+cleanup() {
+  if [ "$CLEANUP_DONE" -eq 1 ]; then
+    return
+  fi
+  CLEANUP_DONE=1
+  rm -rf "$WORK_DIR"
+}
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap cleanup EXIT
 
 # 1. Verify Type 2 AppImage magic ("AI\x02") at ELF e_ident[8..11]
 MAGIC=$(od -An -tx1 -j8 -N3 "$APPIMAGE" | tr -d ' \n')
@@ -148,19 +178,49 @@ mkdir -p "$EXTRACT_DIR"
 (cd "$EXTRACT_DIR" && "$APPIMAGE" --appimage-extract >/dev/null)
 test -e "$EXTRACT_DIR/squashfs-root/AppRun"
 
-# 5. Headless runtime smoke execution (timeout exit 124 = launched and stayed alive)
-if ! command -v xvfb-run >/dev/null 2>&1; then
-  echo "FAIL: required tool 'xvfb-run' not found in PATH (install xvfb)" >&2
-  exit 1
-fi
-set +e
-LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe \
-  timeout 3s xvfb-run -a -s "-screen 0 1024x768x24 +extension GLX" "$APPIMAGE"
-RC=$?
-set -e
-if [ "$RC" -ne 124 ] && [ "$RC" -ne 0 ]; then
-  echo "FAIL: AppImage exited abnormally during smoke launch with code $RC" >&2
-  exit 1
+# 5. Runtime smoke execution
+if [ "$EXPECT_STATIC" -eq 1 ]; then
+  # Verify the extracted AppRun payload is a genuinely static ELF binary (no PT_INTERP,
+  # zero DT_NEEDED). Static musl binaries (+crt-static) cannot dlopen host X11/Wayland
+  # shared libraries (libX11.so.6 / libwayland-client.so.0), so exercise the full Type-2
+  # FUSE-free launcher + SquashFS extraction + AppRun forwarding via `--smoke`.
+  APP_BIN="$(readlink -f "$EXTRACT_DIR/squashfs-root/AppRun")"
+  test -f "$APP_BIN"
+  ELF_MAGIC="$(od -An -tx1 -N4 "$APP_BIN" | tr -d ' \n')"
+  if [ "$ELF_MAGIC" != "7f454c46" ]; then
+    echo "FAIL: --expect-static requires AppRun target to be an ELF binary (got magic '$ELF_MAGIC' at $APP_BIN)" >&2
+    exit 1
+  fi
+  if "$READELF" -lW "$APP_BIN" | awk '$1 == "INTERP" { found=1 } END { exit !found }'; then
+    echo "FAIL: --expect-static binary unexpectedly contains a PT_INTERP dynamic linker segment ($APP_BIN)" >&2
+    exit 1
+  fi
+  if "$READELF" -dW "$APP_BIN" 2>/dev/null | grep -q '(NEEDED)'; then
+    echo "FAIL: --expect-static binary unexpectedly declares DT_NEEDED shared libraries ($APP_BIN)" >&2
+    exit 1
+  fi
+  SMOKE_OUT="$(timeout --kill-after=10s 10s "$APPIMAGE" --smoke)"
+  if [ -z "$SMOKE_OUT" ]; then
+    echo "FAIL: static AppImage --smoke produced empty output" >&2
+    exit 1
+  fi
+  echo "==> Static musl AppImage --smoke verified: $SMOKE_OUT"
+else
+  # Dynamically linked glibc AppImages can dlopen X11/GLX; verify headless GUI launch
+  # under Xvfb (timeout exit 124 = launched and stayed alive).
+  if ! command -v xvfb-run >/dev/null 2>&1; then
+    echo "FAIL: required tool 'xvfb-run' not found in PATH (install xvfb)" >&2
+    exit 1
+  fi
+  set +e
+  LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=llvmpipe \
+    timeout --kill-after=10s 3s xvfb-run -a -s "-screen 0 1024x768x24 +extension GLX" "$APPIMAGE"
+  RC=$?
+  set -e
+  if [ "$RC" -ne 124 ] && [ "$RC" -ne 0 ]; then
+    echo "FAIL: AppImage exited abnormally during smoke launch with code $RC" >&2
+    exit 1
+  fi
 fi
 
 echo "PASS: AppImage verified ($APPIMAGE, offset=$OFFSET)"

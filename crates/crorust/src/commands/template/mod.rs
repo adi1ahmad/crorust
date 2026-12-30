@@ -325,6 +325,12 @@ pub fn check(
                 manifest.template.entry_points.ios,
             ),
             TargetPlatform::Linux | TargetPlatform::Macos | TargetPlatform::Windows => {
+                let host = TargetPlatform::detect_host()?;
+                if platform != host {
+                    bail!(
+                        "Cross-OS template check for `{platform}` on `{host}` host is not wired without cross-sysroot provisioning. Run `crorust template check` for `{platform}` on a `{platform}` host or check `web`/`android`/`ios`."
+                    );
+                }
                 (None, manifest.template.entry_points.desktop)
             }
         };

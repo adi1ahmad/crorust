@@ -11,7 +11,7 @@ license: AGPL-3.0-only
 compatibility: Requires crorust CLI; works on Linux, macOS, and Windows hosts.
 metadata:
   author: crorust
-  version: "0.0.4"
+  version: "0.0.5"
   homepage: "https://crorust.com"
   repository: "https://github.com/adi1ahmad/crorust"
 ---

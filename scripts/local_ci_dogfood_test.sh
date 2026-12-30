@@ -68,8 +68,13 @@ OVERALL_SUCCESS=true
 START_TIME_TOTAL=$(date +%s)
 CLEANUP_DIRS=()
 
+CLEANUP_DONE=false
 cleanup() {
     local exit_code=$?
+    if [ "$CLEANUP_DONE" = "true" ]; then
+        return 0
+    fi
+    CLEANUP_DONE=true
     for dir in "${CLEANUP_DIRS[@]:-}"; do
         if [ -n "$dir" ] && [ -d "$dir" ]; then
             rm -rf "$dir" 2>/dev/null || true
@@ -78,9 +83,11 @@ cleanup() {
     if [ "$DOCTOR_MODE" = "false" ] && [ ${#SCORECARD_ENTRIES[@]} -gt 0 ]; then
         render_tier5_scorecard
     fi
-    exit $exit_code
+    return $exit_code
 }
-trap cleanup EXIT INT TERM
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap cleanup EXIT
 
 log_info() {
     echo -e "${C_BLUE}${C_BOLD}[INFO]${C_RESET} $*"
@@ -541,12 +548,11 @@ run_tier1() {
     run_step "T1" "Verify workspace invariants" \
         python3 "${WORKSPACE_ROOT}/scripts/verify-workspace-invariants.py"
 
-    run_step "T1" "Unit-test CI helper scripts (all 4 suites)" \
-        python3 -m unittest \
-            "${WORKSPACE_ROOT}/scripts/tests/test_analyze_ci_log.py" \
-            "${WORKSPACE_ROOT}/scripts/tests/test_ci_summary_gate.py" \
-            "${WORKSPACE_ROOT}/scripts/tests/test_ci_workflow_hygiene.py" \
-            "${WORKSPACE_ROOT}/scripts/tests/test_verify_agent_skills.py"
+    run_step "T1" "Unit-test CI helper scripts (unittest discover)" \
+        python3 -m unittest discover -s "${WORKSPACE_ROOT}/scripts/tests" -v
+
+    run_step "T1" "Verify SEO & llms.txt consistency" \
+        python3 "${WORKSPACE_ROOT}/scripts/verify-seo.py"
 
     run_step "T1" "Validate GitHub Actions workflow YAML & action inputs" \
         python3 - <<'PY'
@@ -578,18 +584,20 @@ PY
         log_warn "actionlint not installed; skipping deep GitHub Actions expression lint."
     fi
 
-    run_step "T1" "Verify RUST_NIGHTLY parity with templates/crorust.ruxt/rust-toolchain.toml" \
+    run_step "T1" "Verify RUST_NIGHTLY parity with templates/{crorust.ruxt,gpui}/rust-toolchain.toml" \
         bash -c '
             set -euo pipefail
-            PINNED="$(grep -E "^channel[[:space:]]*=" templates/crorust.ruxt/rust-toolchain.toml | sed -E "s/.*\"([^\"]+)\".*/\1/")"
-            for wf in .github/workflows/ci.yml .github/workflows/nightly-matrix.yml; do
-                WF_NIGHTLY="$(grep -E "^  RUST_NIGHTLY:" "$wf" | sed -E "s/.*RUST_NIGHTLY:[[:space:]]*([^[:space:]#]+).*/\1/")"
-                if [[ "$PINNED" != "$WF_NIGHTLY" ]]; then
-                    echo "FAIL: $wf RUST_NIGHTLY ($WF_NIGHTLY) != templates/crorust.ruxt/rust-toolchain.toml ($PINNED)" >&2
-                    exit 1
-                fi
+            for tc in templates/crorust.ruxt/rust-toolchain.toml templates/gpui/rust-toolchain.toml; do
+                PINNED="$(grep -E "^channel[[:space:]]*=" "$tc" | sed -E "s/.*\"([^\"]+)\".*/\1/")"
+                for wf in .github/workflows/ci.yml .github/workflows/nightly-matrix.yml; do
+                    WF_NIGHTLY="$(grep -E "^  RUST_NIGHTLY:" "$wf" | sed -E "s/.*RUST_NIGHTLY:[[:space:]]*([^[:space:]#]+).*/\1/")"
+                    if [[ "$PINNED" != "$WF_NIGHTLY" ]]; then
+                        echo "FAIL: $wf RUST_NIGHTLY ($WF_NIGHTLY) != $tc ($PINNED)" >&2
+                        exit 1
+                    fi
+                done
             done
-            echo "OK: RUST_NIGHTLY parity verified across ci.yml and nightly-matrix.yml ($PINNED)"
+            echo "OK: RUST_NIGHTLY parity verified across ci.yml, nightly-matrix.yml, crorust.ruxt, and gpui ($PINNED)"
         '
 
     run_step "T1" "Verify crates.io package includes template.tar.zst and all 7 template manifests" \
@@ -641,6 +649,12 @@ PY
     run_step "T1" "Verify workspace publish metadata (cargo publish --dry-run)" \
         bash -c "set -euo pipefail; rm -rf '${WORKSPACE_ROOT}/.cache/target/publish-verify'; CARGO_TARGET_DIR='${WORKSPACE_ROOT}/.cache/target/publish-verify' cargo publish --workspace --dry-run --locked --allow-dirty"
 
+    run_step "T1" "Clippy --workspace --all-targets (default features)" \
+        cargo clippy --workspace --all-targets --locked -- -D warnings
+
+    run_step "T1" "crorust-common feature-subset tests" \
+        bash -c 'set -euo pipefail; cargo test -p crorust-common --no-default-features --features tar,lock --locked; cargo test -p crorust-common --no-default-features --features archive,crypto,elf --locked; cargo test -p crorust-common --no-default-features --features serde --locked'
+
     run_step "T1" "Clippy --no-default-features (crorust, crorust-common, crorust-windows)" \
         cargo clippy -p crorust -p crorust-common -p crorust-windows --no-default-features --locked -- -D warnings
 
@@ -686,11 +700,11 @@ PY
         return 1
     fi
 
-    if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q "^1\.90"; then
-        run_step "T1" "MSRV 1.90 workspace check" \
-            cargo +1.90 check --workspace --all-targets --all-features --locked
+    if command -v rustup >/dev/null 2>&1 && rustup toolchain list | grep -q "^1\.92"; then
+        run_step "T1" "MSRV 1.92 workspace check" \
+            cargo +1.92 check --workspace --all-targets --all-features --locked
     else
-        log_warn "Rust 1.90 toolchain not installed; skipping MSRV 1.90 check (run 'rustup toolchain install 1.90')."
+        log_warn "Rust 1.92 toolchain not installed; skipping MSRV 1.92 check (run 'rustup toolchain install 1.92')."
     fi
 
     if command -v nix >/dev/null 2>&1; then
@@ -805,22 +819,33 @@ run_tier3() {
 
         local tmpl_app="${sandbox}/${tmpl_id}_smoke_app"
         run_step "T3" "Scaffold & verify template (${tmpl_id})" \
-            bash -c "
+            bash -c '
                 set -euo pipefail
-                rm -rf '${tmpl_app}'
-                '${staged_bin}' template init '${tmpl_app}' --template '${tmpl_id}'
-                test ! -f '${tmpl_app}/template.toml'
-                grep -q 'name = \"${tmpl_id}-smoke-app\"' '${tmpl_app}/Cargo.toml'
-                grep -q 'package = \"${tmpl_id}-smoke-app\"' '${tmpl_app}/manifest.toml'
-            "
+                rm -rf "$1"
+                "$2" template init "$1" --template "$3"
+                test ! -f "$1/template.toml"
+                grep -q "name = \"${3}-smoke-app\"" "$1/Cargo.toml"
+                grep -q "package = \"${3}-smoke-app\"" "$1/manifest.toml"
+            ' _ "$tmpl_app" "$staged_bin" "$tmpl_id"
 
         if [ "$tmpl_tc" = "stable" ]; then
             run_step "T3" "Compile & self-check template (${tmpl_id})" \
-                bash -c "
+                bash -c '
                     set -euo pipefail
-                    (cd '${tmpl_app}' && cargo check --locked)
-                    '${staged_bin}' template check --template '${tmpl_id}'
-                "
+                    (cd "$1" && cargo check --locked)
+                    "$2" template check --template "$3"
+                ' _ "$tmpl_app" "$staged_bin" "$tmpl_id"
+        elif [ "$tmpl_tc" = "nightly" ]; then
+            if [ -f "${tmpl_app}/rust-toolchain.toml" ] && rustup toolchain list | grep -q "nightly"; then
+                run_step "T3" "Compile & self-check nightly template (${tmpl_id})" \
+                    bash -c '
+                        set -euo pipefail
+                        (cd "$1" && cargo check --locked)
+                        "$2" template check --template "$3"
+                    ' _ "$tmpl_app" "$staged_bin" "$tmpl_id"
+            else
+                log_warn "Skipping nightly cargo check for ${tmpl_id} (nightly toolchain not installed)."
+            fi
         fi
         rm -rf "$tmpl_app"
     done
@@ -922,8 +947,41 @@ verify_artifact() {
             local wasm_file
             wasm_file=$(find "$dist_dir" -maxdepth 2 -type f -name "*.wasm" -print -quit 2>/dev/null)
             test -n "$wasm_file" && test -f "$wasm_file" || { echo "WASM binary missing in $dist_dir"; return 1; }
+            if [ -x "${WORKSPACE_ROOT}/scripts/verify-containers/verify_web.sh" ]; then
+                bash "${WORKSPACE_ROOT}/scripts/verify-containers/verify_web.sh" "$dist_dir"
+            fi
             ;;
     esac
+    # Run matching container verification scripts when host tools are available.
+    if [ "$platform" = "linux" ] && [ -x "${WORKSPACE_ROOT}/scripts/verify-containers/verify_appimage.sh" ]; then
+        local appimage_file
+        appimage_file=$(find "$template_dir" -type f -name "*.AppImage" -print -quit 2>/dev/null || true)
+        if [ -n "$appimage_file" ] && command -v xvfb-run >/dev/null 2>&1; then
+            bash "${WORKSPACE_ROOT}/scripts/verify-containers/verify_appimage.sh" "$appimage_file"
+        elif [ -z "$appimage_file" ]; then
+            log_warn "Skipping verify_appimage.sh: no .AppImage artifact found"
+        else
+            log_warn "Skipping verify_appimage.sh: xvfb-run not installed on host"
+        fi
+    elif [ "$platform" = "android" ] && [ -x "${WORKSPACE_ROOT}/scripts/verify-containers/verify_android.sh" ]; then
+        if command -v apksigner >/dev/null 2>&1 || command -v aapt2 >/dev/null 2>&1; then
+            bash "${WORKSPACE_ROOT}/scripts/verify-containers/verify_android.sh" "$template_dir"
+        else
+            log_warn "Skipping verify_android.sh: apksigner/aapt2 not installed on host"
+        fi
+    elif { [ "$platform" = "macos" ] || [ "$platform" = "ios" ]; } && [ -x "${WORKSPACE_ROOT}/scripts/verify-containers/verify_apple.sh" ]; then
+        if [ "$HOST_OS" = "macos" ] && command -v codesign >/dev/null 2>&1; then
+            bash "${WORKSPACE_ROOT}/scripts/verify-containers/verify_apple.sh" "$template_dir"
+        else
+            log_warn "Skipping verify_apple.sh: requires macOS host with codesign"
+        fi
+    elif [ "$platform" = "windows" ] && [ -f "${WORKSPACE_ROOT}/scripts/verify-containers/verify_msix.ps1" ]; then
+        if [ "$HOST_OS" = "windows" ] && command -v pwsh >/dev/null 2>&1; then
+            pwsh -File "${WORKSPACE_ROOT}/scripts/verify-containers/verify_msix.ps1" "$template_dir"
+        else
+            log_warn "Skipping verify_msix.ps1: requires Windows host with pwsh"
+        fi
+    fi
 }
 
 stage_dogfood_artifact() {

@@ -10,27 +10,34 @@ use clap::Parser;
 use crorust_common::IdentityKeypair;
 use std::path::{Path, PathBuf};
 
+/// Top-level CLI arguments shared across `build`, `run`, `deploy`, and `debug` commands.
 #[derive(Parser, Debug, Clone)]
 pub struct ProjectBuildArguments {
+    /// Cargo workspace, package, cache, and offline options.
     #[clap(flatten)]
     pub cargo: CargoPipelineArguments,
+    /// Target platform, architecture, packaging format, and signing options.
     #[clap(flatten)]
     pub build_target: PlatformTargetArguments,
 
+    /// Emit verbose diagnostic output and tool command lines.
     #[clap(long, short)]
     pub verbose: bool,
 }
 
 impl ProjectBuildArguments {
+    /// Returns the target platform and signing arguments.
     pub fn build_target_args(&self) -> &PlatformTargetArguments {
         &self.build_target
     }
 
+    /// Returns the Cargo workspace and cache arguments.
     pub fn cargo_args(&self) -> &CargoPipelineArguments {
         &self.cargo
     }
 }
 
+/// Cargo workspace selection, feature flags, cache scope, and offline options.
 #[derive(Parser, Debug, Clone, Default)]
 pub struct CargoPipelineArguments {
     /// Target specific package in a workspace
@@ -95,26 +102,32 @@ pub struct CargoPipelineArguments {
 }
 
 impl CargoPipelineArguments {
+    /// Returns whether `--project-cache` was explicitly passed.
     pub fn project_cache(&self) -> bool {
         self.project_cache
     }
 
+    /// Returns whether `--global-cache` was explicitly passed.
     pub fn global_cache(&self) -> bool {
         self.global_cache
     }
 
+    /// Returns the explicit `--cache-dir` override, if any.
     pub fn cache_dir(&self) -> Option<&Path> {
         self.cache_dir.as_deref()
     }
 
+    /// Returns whether SDK archive hash verification is skipped.
     pub fn skip_artifact_verification(&self) -> bool {
         self.skip_artifact_verification
     }
 
+    /// Sets the target project path or `Cargo.toml`.
     pub fn set_project(&mut self, path: PathBuf) {
         self.project = Some(path);
     }
 
+    /// Resolves these CLI arguments into a `CargoWorkspaceSession`.
     pub fn cargo(self) -> Result<CargoWorkspaceSession> {
         let effective_manifest_path = if let Some(proj) = self.project {
             if !proj.exists() {
@@ -156,6 +169,7 @@ impl CargoPipelineArguments {
     }
 }
 
+/// Target platform, architecture, format, optimization, device, and signing CLI options.
 #[derive(Parser, Debug, Clone, Default)]
 pub struct PlatformTargetArguments {
     /// Build with debug profile (default)
@@ -295,11 +309,16 @@ pub struct PlatformTargetArguments {
     pub allow_debug_signing: bool,
 }
 
+/// High-level CLI execution mode used to derive default profile and device behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildMode {
+    /// Compile and package artifacts only (`crorust build`).
     Build,
+    /// Build and launch on a target device or host (`crorust run`).
     Run,
+    /// Build in release mode and install onto a target device (`crorust deploy`).
     Deploy,
+    /// Build with debug symbols and attach a debugger (`crorust debug`).
     Debug,
 }
 
@@ -336,10 +355,12 @@ fn infer_platform_from_device_spec(spec: &str) -> Result<Option<TargetPlatform>>
 }
 
 impl PlatformTargetArguments {
+    /// Returns the effective optimization profile for [`BuildMode::Build`].
     pub fn opt(&self) -> TargetOpt {
         self.opt_for_mode(BuildMode::Build)
     }
 
+    /// Returns the effective optimization profile for `mode` and `--store`.
     pub fn opt_for_mode(&self, mode: BuildMode) -> TargetOpt {
         if self.debug {
             TargetOpt::Debug
@@ -350,6 +371,7 @@ impl PlatformTargetArguments {
         }
     }
 
+    /// Returns the effective optimization profile for deploy vs. run context.
     pub fn opt_for_context(&self, is_deploy: bool) -> TargetOpt {
         let mode = if is_deploy {
             BuildMode::Deploy
@@ -359,10 +381,12 @@ impl PlatformTargetArguments {
         self.opt_for_mode(mode)
     }
 
+    /// Resolves these flags against `config` using [`BuildMode::Build`].
     pub fn compile_build_target(self, config: &ManifestConfig) -> Result<SessionBuildTarget> {
         self.build_target_with_mode(config, BuildMode::Build)
     }
 
+    /// Resolves these flags against `config` for deploy or run context.
     pub fn build_target_with_context(
         self,
         config: &ManifestConfig,
@@ -545,19 +569,21 @@ impl PlatformTargetArguments {
         if let Some(target_store) = store {
             return match target_store {
                 AppStore::Apple => match platform {
-                    TargetPlatform::Ios => Ok(vec![TargetArch::Arm64]),
-                    TargetPlatform::Macos => Ok(vec![TargetArch::X64, TargetArch::Arm64]),
+                    TargetPlatform::Ios | TargetPlatform::Macos => Ok(vec![TargetArch::Arm64]),
                     _ => Ok(vec![TargetArch::Arm64]),
                 },
                 AppStore::Microsoft => Ok(vec![TargetArch::X64]),
                 AppStore::Play => Ok(vec![TargetArch::Arm64]),
                 AppStore::Sideload => anyhow::bail!(
-                    "Sideload packaging requires explicit target architecture (-a/--arc)"
+                    "Sideload packaging requires explicit target architecture (-a/--arch)"
                 ),
             };
         }
         if let Some(connected_dev) = device {
             return Ok(vec![connected_dev.arch()?]);
+        }
+        if platform == TargetPlatform::Ios && !self.simulator {
+            return Ok(vec![TargetArch::Arm64]);
         }
         Ok(vec![TargetArch::detect_host()?])
     }
@@ -611,6 +637,7 @@ impl PlatformTargetArguments {
         platform: TargetPlatform,
         device: Option<&TargetDevice>,
         config: &ManifestConfig,
+        resolved_archs: &[TargetArch],
     ) -> Option<AppleTargetEnv> {
         let is_sim_device = matches!(
             device,
@@ -620,10 +647,11 @@ impl PlatformTargetArguments {
             trimmed.starts_with("sim:") || trimmed.starts_with("simulator:")
         });
         let manifest_sim = config.ios_platform_config().simulator.unwrap_or(false);
+        let explicit_x64 = !self.arch.is_empty() && resolved_archs.contains(&TargetArch::X64);
         if self.simulator
             || (platform == TargetPlatform::Ios && manifest_sim)
             || is_sim_device
-            || (platform == TargetPlatform::Ios && self.arch.contains(&TargetArch::X64))
+            || (platform == TargetPlatform::Ios && explicit_x64)
         {
             Some(AppleTargetEnv::Simulator)
         } else if platform == TargetPlatform::Ios {
@@ -652,6 +680,7 @@ impl PlatformTargetArguments {
         }
     }
 
+    /// Resolves these flags against `config` and `mode` using live device discovery.
     pub fn build_target_with_mode(
         self,
         config: &ManifestConfig,
@@ -660,6 +689,7 @@ impl PlatformTargetArguments {
         self.build_target_with_mode_and_cache(config, mode, None, false)
     }
 
+    /// Resolves these flags with an explicit cache directory and offline flag.
     pub fn build_target_with_mode_and_cache(
         self,
         config: &ManifestConfig,
@@ -670,6 +700,7 @@ impl PlatformTargetArguments {
         self.build_target_with_options(config, mode, cache_dir, None, offline, ResolveMode::Live)
     }
 
+    /// Resolves these flags with full control over cache path, project root, offline mode, and side effects.
     pub fn build_target_with_options(
         self,
         config: &ManifestConfig,
@@ -700,7 +731,8 @@ impl PlatformTargetArguments {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        let apple_env = self.resolve_apple_environment(platform, device.as_ref(), config);
+        let apple_env =
+            self.resolve_apple_environment(platform, device.as_ref(), config, &archs);
         let format = self.resolve_packaging_container(config, platform, opt, store, apple_env);
         validate_target_plan(platform, format, store, apple_env, &archs)?;
         if platform == TargetPlatform::Linux
@@ -811,10 +843,10 @@ fn validate_target_plan(
         }
     );
 
-    // 3. Reject multi-arch Apple builds until universal fat Mach-O assembly lands in v0.0.4 (CR-34).
-    if matches!(platform, TargetPlatform::Macos | TargetPlatform::Ios) && archs.len() > 1 {
+    // 3. Reject multi-arch iOS builds (macOS supports pure-Rust Universal Mach-O assembly via lipo).
+    if platform == TargetPlatform::Ios && archs.len() > 1 {
         anyhow::bail!(
-            "Multiple {platform} architectures ({archs:?}) were requested, but universal fat Mach-O assembly is not yet implemented. \
+            "Multiple {platform} architectures ({archs:?}) were requested, but universal iOS builds are not supported. \
              Pass `-a arm64` or `-a x64` to select a single architecture explicitly."
         );
     }
@@ -880,7 +912,7 @@ mod tests {
         let platform = args.resolve_deployment_platform(None, Some(&sim_device))?;
         assert_eq!(platform, TargetPlatform::Ios);
         assert_eq!(
-            args.resolve_apple_environment(platform, Some(&sim_device), &config),
+            args.resolve_apple_environment(platform, Some(&sim_device), &config, &[]),
             Some(AppleTargetEnv::Simulator)
         );
         Ok(())
@@ -907,24 +939,18 @@ mod tests {
         assert_eq!(ios_target.target_architectures(), &[TargetArch::Arm64]);
         assert_eq!(ios_target.package_format(), PackageFormat::Ipa);
 
-        let macos_multiach_store_args = PlatformTargetArguments {
+        let macos_multiarch_store_args = PlatformTargetArguments {
             platform: Some(TargetPlatform::Macos),
             store: Some(AppStore::Apple),
+            arch: vec![TargetArch::X64, TargetArch::Arm64],
             ..Default::default()
         };
-        let macos_multiach_err = macos_multiach_store_args
+        let macos_multiarch_target = macos_multiarch_store_args
             .build_target_with_mode(&config, BuildMode::Build)
-            .expect_err(
-                "macOS Apple store builds must reject multi-arch requests until fat Mach-O support lands",
-            );
-        let msg = macos_multiach_err.to_string();
-        assert!(
-            msg.contains("universal fat Mach-O assembly is not yet implemented"),
-            "unexpected error message: {msg}"
-        );
-        assert!(
-            msg.contains("Pass `-a arm64` or `-a x64`"),
-            "error must tell the user how to select a single arch: {msg}"
+            .expect("macOS multi-arch Apple store builds now support universal fat Mach-O");
+        assert_eq!(
+            macos_multiarch_target.target_architectures(),
+            &[TargetArch::X64, TargetArch::Arm64]
         );
 
         let macos_store_args = PlatformTargetArguments {
@@ -1070,12 +1096,12 @@ mod tests {
                 "is not compatible with target platform",
             ),
             (
-                TargetPlatform::Macos,
-                PackageFormat::Dmg,
+                TargetPlatform::Ios,
+                PackageFormat::Appbundle,
                 None,
                 None,
                 vec![TargetArch::Arm64, TargetArch::X64],
-                "universal fat Mach-O assembly is not yet implemented",
+                "universal iOS builds are not supported",
             ),
         ];
 
@@ -1088,6 +1114,16 @@ mod tests {
                 "error for {platform}/{format}/store={store:?} should mention `{expected_fragment}`: {msg}"
             );
         }
+
+        // macOS multi-arch is supported via pure-Rust Universal Mach-O (`lipo`).
+        validate_target_plan(
+            TargetPlatform::Macos,
+            PackageFormat::Dmg,
+            None,
+            None,
+            &[TargetArch::Arm64, TargetArch::X64],
+        )
+        .expect("macOS multi-arch DMG should be allowed");
     }
 
     #[test]
@@ -1113,5 +1149,52 @@ mod tests {
             .build_target_with_mode_and_cache(&cfg, BuildMode::Build, None, true)
             .expect_err("SquashfsCompression::Xz must be rejected pre-build");
         assert!(err.to_string().contains("XZ compression"));
+    }
+
+    #[test]
+    fn test_arch05_apple_macos_store_defaults_to_arm64() {
+        let args = PlatformTargetArguments {
+            platform: Some(TargetPlatform::Macos),
+            store: Some(AppStore::Apple),
+            ..Default::default()
+        };
+        let arches = args
+            .resolve_target_architectures(TargetPlatform::Macos, Some(AppStore::Apple), None)
+            .expect("resolve target architectures");
+        assert_eq!(arches, vec![TargetArch::Arm64]);
+    }
+
+    #[test]
+    fn test_arch02_ios_omitted_arch_defaults_to_arm64_device() {
+        let args = PlatformTargetArguments {
+            platform: Some(TargetPlatform::Ios),
+            ..Default::default()
+        };
+        let cfg = ManifestConfig::default();
+        let target = args
+            .clone()
+            .build_target_with_mode(&cfg, BuildMode::Build)
+            .expect("ios build target should resolve");
+        assert_eq!(target.target_architectures(), &[TargetArch::Arm64]);
+        assert_eq!(target.target_apple_env(), Some(AppleTargetEnv::Device));
+        let sim_target = args
+            .build_target_with_mode(
+                &ManifestConfig {
+                    ios: crate::config::IosPlatformConfig {
+                        simulator: Some(true),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                BuildMode::Build,
+            )
+            .unwrap();
+        let sim_plan = crate::core::plan::BuildPlan::from_parts(
+            "demo".into(),
+            &sim_target,
+            PathBuf::from("/tmp/cache"),
+            false,
+        );
+        assert_eq!(sim_plan.required_sdks, vec!["ios-simulator-sdk".to_string()]);
     }
 }

@@ -58,7 +58,7 @@ Add `crorust-apple` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crorust-apple = "0.0.4"
+crorust-apple = "0.0.5"
 ```
 
 ### Programmatic App Bundle Creation Example
@@ -71,16 +71,13 @@ fn create_macos_app() -> anyhow::Result<()> {
     let metadata =
         DarwinPropertyList::new_macos_app("com.example.myapp", "MyApp", "myapp", "1.0.0");
 
-    let spec = DarwinPackageSpec {
-        bundle_name: "MyApp",
-        executable_binary: Path::new("target/x86_64-apple-darwin/release/myapp"),
+    let spec = DarwinPackageSpec::new(
+        "MyApp",
+        Path::new("target/x86_64-apple-darwin/release/myapp"),
         metadata,
-        icon_path: Some(Path::new("assets/icon.png")),
-        frameworks: &[],
-        provisioning_profile: None,
-        output_dir: Path::new("target/dist"),
-        signing_identity: None,
-    };
+        Path::new("target/dist"),
+    )
+    .with_icon_path(Some(Path::new("assets/icon.png")));
 
     let descriptor = assemble_darwin_package(&spec)?;
     println!("Wrote {}", descriptor.path.display());

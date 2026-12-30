@@ -640,17 +640,32 @@ pub(crate) fn prune_cache_dir_with_max_age(base: &Path, max_age: std::time::Dura
         return;
     }
 
+    let log_rm_err = |path: &Path, err: std::io::Error| {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::debug!(path = %path.display(), error = %err, "Failed pruning stale cache entry");
+        }
+    };
+
     let staging_root = base.join("staging");
     if staging_root.exists() {
         if let Ok(entries) = std::fs::read_dir(&staging_root) {
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(err) => {
+                        tracing::debug!(dir = %staging_root.display(), error = %err, "Failed reading staging entry");
+                        continue;
+                    }
+                };
                 let path = entry.path();
                 if path.is_dir() {
                     let name = entry.file_name();
                     if name.to_string_lossy().starts_with(".staging-")
                         && is_older_than(&path, max_age)
                     {
-                        let _ = std::fs::remove_dir_all(&path);
+                        if let Err(err) = std::fs::remove_dir_all(&path) {
+                            log_rm_err(&path, err);
+                        }
                     }
                 }
             }
@@ -661,14 +676,23 @@ pub(crate) fn prune_cache_dir_with_max_age(base: &Path, max_age: std::time::Dura
         let download_root = base.join(dir_name);
         if download_root.exists() {
             if let Ok(entries) = std::fs::read_dir(&download_root) {
-                for entry in entries.flatten() {
+                for entry in entries {
+                    let entry = match entry {
+                        Ok(e) => e,
+                        Err(err) => {
+                            tracing::debug!(dir = %download_root.display(), error = %err, "Failed reading download entry");
+                            continue;
+                        }
+                    };
                     let path = entry.path();
                     if path.is_file() {
                         let name = entry.file_name();
                         if name.to_string_lossy().contains(".part-")
                             && is_older_than(&path, max_age)
                         {
-                            let _ = std::fs::remove_file(&path);
+                            if let Err(err) = std::fs::remove_file(&path) {
+                                log_rm_err(&path, err);
+                            }
                         }
                     }
                 }
@@ -679,7 +703,14 @@ pub(crate) fn prune_cache_dir_with_max_age(base: &Path, max_age: std::time::Dura
     let win_sdk_dir = base.join("sysroots").join("Windows.sdk");
     if win_sdk_dir.is_dir() {
         if let Ok(entries) = std::fs::read_dir(&win_sdk_dir) {
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(err) => {
+                        tracing::debug!(dir = %win_sdk_dir.display(), error = %err, "Failed reading Windows SDK staging entry");
+                        continue;
+                    }
+                };
                 let path = entry.path();
                 if path.is_dir()
                     && path
@@ -688,7 +719,9 @@ pub(crate) fn prune_cache_dir_with_max_age(base: &Path, max_age: std::time::Dura
                         .is_some_and(|s| s.starts_with(".xwin-staging-"))
                     && is_older_than(&path, max_age)
                 {
-                    let _ = std::fs::remove_dir_all(&path);
+                    if let Err(err) = std::fs::remove_dir_all(&path) {
+                        log_rm_err(&path, err);
+                    }
                 }
             }
         }
@@ -696,7 +729,14 @@ pub(crate) fn prune_cache_dir_with_max_age(base: &Path, max_age: std::time::Dura
 
     let maven_dir = base.join("maven");
     if maven_dir.is_dir() {
-        for entry in walkdir::WalkDir::new(&maven_dir).into_iter().flatten() {
+        for entry in walkdir::WalkDir::new(&maven_dir) {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(err) => {
+                    tracing::debug!(dir = %maven_dir.display(), error = %err, "Failed walking Maven cache directory");
+                    continue;
+                }
+            };
             let path = entry.path();
             if entry.file_type().is_file()
                 && path
@@ -705,7 +745,9 @@ pub(crate) fn prune_cache_dir_with_max_age(base: &Path, max_age: std::time::Dura
                     .is_some_and(|s| s.contains(".mvn-part"))
                 && is_older_than(path, max_age)
             {
-                let _ = std::fs::remove_file(path);
+                if let Err(err) = std::fs::remove_file(path) {
+                    log_rm_err(path, err);
+                }
             }
         }
     }
@@ -713,7 +755,14 @@ pub(crate) fn prune_cache_dir_with_max_age(base: &Path, max_age: std::time::Dura
     let tasks_dir = base.join("tasks");
     if tasks_dir.is_dir() {
         if let Ok(entries) = std::fs::read_dir(&tasks_dir) {
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(err) => {
+                        tracing::debug!(dir = %tasks_dir.display(), error = %err, "Failed reading tasks entry");
+                        continue;
+                    }
+                };
                 let path = entry.path();
                 if path.is_dir()
                     && path
@@ -723,7 +772,9 @@ pub(crate) fn prune_cache_dir_with_max_age(base: &Path, max_age: std::time::Dura
                         .unwrap_or(false)
                     && is_older_than(&path, max_age)
                 {
-                    let _ = std::fs::remove_dir_all(&path);
+                    if let Err(err) = std::fs::remove_dir_all(&path) {
+                        log_rm_err(&path, err);
+                    }
                 }
             }
         }
