@@ -46,6 +46,58 @@ pub fn escape_html_attr(raw: &str) -> String {
     escape_html_code(raw)
 }
 
+fn spans_plain_text(spans: &[InlineSpan]) -> String {
+    let mut out = String::new();
+    for span in spans {
+        match *span {
+            InlineSpan::Text(t)
+            | InlineSpan::Code(t)
+            | InlineSpan::Strong(t)
+            | InlineSpan::StrongCode(t)
+            | InlineSpan::Emphasis(t) => out.push_str(t),
+            InlineSpan::Colored { text, .. } | InlineSpan::Pill { text, .. } => out.push_str(text),
+            InlineSpan::StrongSpan(inner) | InlineSpan::EmphasisSpan(inner) => {
+                out.push_str(&spans_plain_text(inner));
+            }
+            InlineSpan::Link { label, .. } | InlineSpan::StrongLink { label, .. } => {
+                out.push_str(label);
+            }
+        }
+    }
+    out
+}
+
+fn slugify_heading(raw: &str) -> String {
+    let mut slug = String::with_capacity(raw.len());
+    let mut last_dash = true;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "section".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn unique_heading_id(raw: &str, used: &mut std::collections::HashMap<String, usize>) -> String {
+    let base = slugify_heading(raw);
+    let count = used.entry(base.clone()).or_insert(0);
+    *count += 1;
+    if *count == 1 {
+        base
+    } else {
+        format!("{base}-{}", *count)
+    }
+}
+
 pub fn render_spans_html(spans: &[InlineSpan], escape_quotes_in_code: bool) -> String {
     let mut out = String::new();
     for span in spans {
@@ -166,6 +218,14 @@ fn render_common_head_meta(out: &mut String, seo: &SeoMeta, include_author: bool
     );
     let _ = writeln!(
         out,
+        "  <link rel=\"alternate\" type=\"text/plain\" href=\"https://crorust.com/llms.txt\" title=\"LLM Summary\" />"
+    );
+    let _ = writeln!(
+        out,
+        "  <link rel=\"alternate\" type=\"application/atom+xml\" href=\"https://crorust.com/articles/atom.xml\" title=\"crorust Engineering Articles\" />"
+    );
+    let _ = writeln!(
+        out,
         "  <meta name=\"description\" content=\"{}\" />",
         escape_html_text(seo.description)
     );
@@ -173,6 +233,10 @@ fn render_common_head_meta(out: &mut String, seo: &SeoMeta, include_author: bool
         let _ = writeln!(out, "  <meta name=\"author\" content=\"Adil Ahmad\" />");
     }
     let _ = writeln!(out, "  <meta name=\"robots\" content=\"index, follow\" />");
+    let _ = writeln!(
+        out,
+        "  <meta property=\"og:site_name\" content=\"crorust\" />"
+    );
     let _ = writeln!(
         out,
         "  <meta property=\"og:type\" content=\"{}\" />",
@@ -301,8 +365,22 @@ pub fn render_articles_index_html() -> String {
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n");
     render_common_head_meta(&mut out, &ARTICLES_HUB_SEO, false);
     out.push_str(
+        r#"  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    { "@type": "ListItem", "position": 1, "name": "crorust", "item": "https://crorust.com/" },
+    { "@type": "ListItem", "position": 2, "name": "Articles", "item": "https://crorust.com/articles/" }
+  ]
+}
+  </script>
+"#,
+    );
+    out.push_str(
         r#"  <style>
     :root {
+      color-scheme: dark;
       --bg: #0b0d11;
       --surface: #12151a;
       --surface-alt: #171f2e;
@@ -441,9 +519,35 @@ pub fn render_article_html(doc: &ArticleDoc) -> String {
     let mut out = String::with_capacity(16384);
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n");
     render_common_head_meta(&mut out, &doc.seo, true);
+    let _ = writeln!(
+        out,
+        "  <meta property=\"article:published_time\" content=\"{}\" />",
+        doc.published_date
+    );
+    let _ = writeln!(
+        out,
+        "  <meta property=\"article:modified_time\" content=\"{}\" />",
+        doc.modified_date
+    );
+    let _ = writeln!(
+        out,
+        "  <meta property=\"article:author\" content=\"Adil Ahmad\" />"
+    );
+    let _ = writeln!(
+        out,
+        "  <script type=\"application/ld+json\">\n{{\n  \"@context\": \"https://schema.org\",\n  \"@type\": \"BreadcrumbList\",\n  \"itemListElement\": [\n    {{ \"@type\": \"ListItem\", \"position\": 1, \"name\": \"crorust\", \"item\": \"https://crorust.com/\" }},\n    {{ \"@type\": \"ListItem\", \"position\": 2, \"name\": \"Articles\", \"item\": \"https://crorust.com/articles/\" }},\n    {{ \"@type\": \"ListItem\", \"position\": 3, \"name\": \"{}\", \"item\": \"{}\" }}\n  ]\n}}\n  </script>",
+        doc.title.replace('\\', "\\\\").replace('"', "\\\""),
+        doc.seo.canonical_url
+    );
+    if let Some(extra) = doc.extra_json_ld {
+        let _ = writeln!(out, "  <script type=\"application/ld+json\">");
+        let _ = writeln!(out, "{extra}");
+        let _ = writeln!(out, "  </script>");
+    }
     out.push_str(
         r#"  <style>
     :root {
+      color-scheme: dark;
       --bg: #0b0d11;
       --surface: #12151a;
       --surface-alt: #171f2e;
@@ -490,22 +594,32 @@ pub fn render_article_html(doc: &ArticleDoc) -> String {
     .meta { font-size: 0.9rem; color: #cbd5e1; margin: 0; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85); }
     code, pre { background: var(--surface-alt); border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; }
     code { padding: 2px 6px; color: var(--text-strong); overflow-wrap: anywhere; }
-    pre { padding: 14px 16px; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); line-height: 1.55; max-width: 100%; }
-    pre code { padding: 0; background: transparent; overflow-wrap: normal; }
+    pre { padding: 12px 14px; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); line-height: 1.5; max-width: 100%; }
+    pre code { padding: 0; background: transparent; overflow-wrap: normal; font-size: inherit; }
+    pre, .crorust-diagram-svg-wrap, .table-wrap { scrollbar-width: thin; scrollbar-color: #334155 #0e1116; }
+    pre::-webkit-scrollbar, .crorust-diagram-svg-wrap::-webkit-scrollbar, .table-wrap::-webkit-scrollbar { height: 6px; width: 6px; }
+    pre::-webkit-scrollbar-track, .crorust-diagram-svg-wrap::-webkit-scrollbar-track, .table-wrap::-webkit-scrollbar-track { background: #0e1116; border-radius: 999px; }
+    pre::-webkit-scrollbar-thumb, .crorust-diagram-svg-wrap::-webkit-scrollbar-thumb, .table-wrap::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
+    pre::-webkit-scrollbar-thumb:hover, .crorust-diagram-svg-wrap::-webkit-scrollbar-thumb:hover, .table-wrap::-webkit-scrollbar-thumb:hover { background: #475569; }
     figure { margin: 24px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px; }
     figure img { width: 100%; max-width: 100%; height: auto; border-radius: 8px; display: block; }
     figcaption { font-size: 0.88rem; color: var(--subtle); margin-top: 10px; text-align: center; padding: 0 6px; }
     .crorust-diagram-figure { margin: 24px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
     .crorust-diagram-svg-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 8px; background: var(--bg); padding: 8px; }
-    .crorust-diagram-svg-wrap svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
+    .crorust-diagram-svg-wrap svg { height: auto; display: block; margin: 0 auto; }
     .crorust-diagram-caption { font-size: 0.88rem; color: var(--muted); margin-top: 10px; text-align: center; padding: 0 6px; }
     .crorust-diagram-caption strong { color: var(--text-strong); }
     .diagram-interactive-link { display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-alt); color: var(--link); font-size: 0.8rem; font-weight: 600; white-space: nowrap; }
     .diagram-interactive-link:hover { border-color: var(--accent); text-decoration: none; }
     .diagram-a11y-fallback { margin-top: 10px; border-top: 1px solid var(--border-soft); padding-top: 8px; font-size: 0.86rem; color: var(--muted); }
     .diagram-a11y-fallback summary { cursor: pointer; color: var(--text); font-weight: 600; padding: 4px 0; }
-    .diagram-ref-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin-top: 8px; }
-    .diagram-node-ref { background: var(--surface-alt); border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px 10px; color: var(--text); font-size: 0.82rem; line-height: 1.45; }
+    .diagram-ref-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 10px; }
+    .diagram-node-ref { background: var(--surface-alt); border: 1px solid var(--border-soft); border-radius: 10px; padding: 10px 12px; color: var(--text); font-size: 0.82rem; line-height: 1.45; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+    .diagram-node-ref h4 { margin: 0; font-size: 0.86rem; color: var(--text-strong); line-height: 1.35; }
+    .diagram-node-ref p { margin: 0; color: var(--muted); font-size: 0.8rem; }
+    .diagram-node-ref ul { margin: 0; padding-left: 16px; font-size: 0.79rem; }
+    .diagram-node-ref li { margin-bottom: 3px; }
+    .diagram-node-ref pre { margin: 2px 0 0; padding: 8px 10px; font-size: 11px; line-height: 1.42; border-radius: 7px; }
     .diagram-node-ref strong { color: var(--text-strong); }
     .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 20px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
     table { width: 100%; border-collapse: collapse; font-size: 0.9rem; line-height: 1.45; }
@@ -563,6 +677,32 @@ pub fn render_article_html(doc: &ArticleDoc) -> String {
     .article-step-card h2 { margin: 8px 0 10px; padding-top: 0; border-top: 0; font-size: 1.28rem; }
     .article-step-card ul { margin: 8px 0 12px; padding-left: 20px; }
     .article-step-card pre { margin: 10px 0 0; }
+    .code-compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 18px 0 26px; }
+    .code-compare-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .code-compare-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+    .code-compare-header h3 { margin: 0; font-size: 1.08rem; color: var(--text-strong); }
+    .code-compare-header .meta-ver { font-weight: 500; color: var(--muted); font-size: 0.92rem; }
+    .code-compare-card p { margin: 0; font-size: 0.94rem; }
+    .code-compare-card pre { margin: 0; padding: 10px 12px; font-size: 11.5px; line-height: 1.45; }
+    .code-sub-label { font-size: 0.84rem; color: var(--muted); margin-top: 2px; }
+    .code-compare-watch { margin-top: auto; padding: 10px 12px; border-radius: 10px; background: rgba(78, 197, 180, 0.08); border-left: 3px solid var(--accent); font-size: 0.89rem; color: var(--text); }
+    .breadcrumb { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13.5px; color: var(--muted); margin: 0 0 14px; }
+    .breadcrumb a { color: var(--link); }
+    .breadcrumb .sep { color: var(--subtle); user-select: none; }
+    .article-toc { margin: 0 0 24px; padding: 14px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+    .article-toc-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 8px; }
+    .article-toc ol { margin: 0; padding-left: 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 4px 20px; font-size: 14px; }
+    .article-toc li { margin: 0; }
+    .related-strip { margin: 36px 0 8px; padding-top: 24px; border-top: 1px solid var(--border); }
+    .related-strip h2 { margin: 0 0 14px; padding-top: 0; border-top: 0; font-size: 1.2rem; }
+    .related-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+    .related-card { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; text-decoration: none; transition: border-color 0.15s ease, transform 0.15s ease; }
+    .related-card:hover { border-color: var(--accent); transform: translateY(-1px); text-decoration: none; }
+    .related-card .rel-title { color: var(--text-strong); font-weight: 600; font-size: 0.98rem; line-height: 1.35; }
+    .related-card .rel-summary { color: var(--muted); font-size: 0.86rem; line-height: 1.45; }
+    @media (max-width: 860px) {
+      .code-compare-grid { grid-template-columns: 1fr; }
+    }
     @media (max-width: 768px) {
       body { font-size: 15.5px; }
       .site-nav { display: none; }
@@ -583,7 +723,8 @@ pub fn render_article_html(doc: &ArticleDoc) -> String {
     );
     let _ = writeln!(
         out,
-        "  <main>\n    <article>\n      <header class=\"article-hero\" style=\"--hero-cover: url('{}');\" role=\"img\" aria-label=\"{}\">",
+        "  <main>\n    <nav class=\"breadcrumb\" aria-label=\"Breadcrumb\">\n      <a href=\"/\">crorust</a><span class=\"sep\" aria-hidden=\"true\">/</span><a href=\"/articles/\">Articles</a><span class=\"sep\" aria-hidden=\"true\">/</span><span aria-current=\"page\">{}</span>\n    </nav>\n    <article>\n      <header class=\"article-hero\" style=\"--hero-cover: url('{}');\" role=\"img\" aria-label=\"{}\">",
+        escape_html_text(doc.title),
         doc.cover_image.html_src,
         escape_html_attr(doc.cover_image.alt)
     );
@@ -617,16 +758,71 @@ pub fn render_article_html(doc: &ArticleDoc) -> String {
     }
     out.push_str("      </header>\n");
 
+    let mut toc_used_ids = std::collections::HashMap::new();
+    let mut toc_entries: Vec<(String, String)> = Vec::new();
+    let mut block_ids: Vec<Option<String>> = Vec::with_capacity(doc.blocks.len());
     for block in doc.blocks {
         match block {
             ContentBlock::Heading2(h2) => {
-                let _ = writeln!(out, "    <h2>{}</h2>", escape_html_text(h2));
+                let id = unique_heading_id(h2, &mut toc_used_ids);
+                toc_entries.push((id.clone(), (*h2).to_string()));
+                block_ids.push(Some(id));
             }
             ContentBlock::Heading2Spans(spans) => {
-                let _ = writeln!(out, "    <h2>{}</h2>", render_spans_html(spans, true));
+                let plain = spans_plain_text(spans);
+                let id = unique_heading_id(&plain, &mut toc_used_ids);
+                toc_entries.push((id.clone(), plain));
+                block_ids.push(Some(id));
+            }
+            ContentBlock::StepCard(step) => {
+                let id = unique_heading_id(step.title, &mut toc_used_ids);
+                toc_entries.push((id.clone(), step.title.to_string()));
+                block_ids.push(Some(id));
             }
             ContentBlock::Heading3(spans) => {
-                let _ = writeln!(out, "    <h3>{}</h3>", render_spans_html(spans, true));
+                let plain = spans_plain_text(spans);
+                let id = unique_heading_id(&plain, &mut toc_used_ids);
+                block_ids.push(Some(id));
+            }
+            _ => block_ids.push(None),
+        }
+    }
+
+    if toc_entries.len() >= 3 {
+        out.push_str("      <nav class=\"article-toc\" aria-label=\"On this page\">\n");
+        out.push_str("        <div class=\"article-toc-title\">On this page</div>\n");
+        out.push_str("        <ol>\n");
+        for (id, label) in &toc_entries {
+            let _ = writeln!(
+                out,
+                "          <li><a href=\"#{id}\">{}</a></li>",
+                escape_html_text(label)
+            );
+        }
+        out.push_str("        </ol>\n      </nav>\n");
+    }
+
+    for (block, heading_id) in doc.blocks.iter().zip(block_ids.iter()) {
+        match block {
+            ContentBlock::Heading2(h2) => {
+                let id = heading_id.as_deref().unwrap_or("section");
+                let _ = writeln!(out, "    <h2 id=\"{id}\">{}</h2>", escape_html_text(h2));
+            }
+            ContentBlock::Heading2Spans(spans) => {
+                let id = heading_id.as_deref().unwrap_or("section");
+                let _ = writeln!(
+                    out,
+                    "    <h2 id=\"{id}\">{}</h2>",
+                    render_spans_html(spans, true)
+                );
+            }
+            ContentBlock::Heading3(spans) => {
+                let id = heading_id.as_deref().unwrap_or("subsection");
+                let _ = writeln!(
+                    out,
+                    "    <h3 id=\"{id}\">{}</h3>",
+                    render_spans_html(spans, true)
+                );
             }
             ContentBlock::Paragraph(spans) => {
                 let _ = writeln!(out, "    <p>{}</p>", render_spans_html(spans, true));
@@ -719,7 +915,12 @@ pub fn render_article_html(doc: &ArticleDoc) -> String {
                     "      <span class=\"inline-pill pill-{cls}\">{}</span>",
                     escape_html_text(step.step_pill)
                 );
-                let _ = writeln!(out, "      <h2>{}</h2>", escape_html_text(step.title));
+                let id = heading_id.as_deref().unwrap_or("step");
+                let _ = writeln!(
+                    out,
+                    "      <h2 id=\"{id}\">{}</h2>",
+                    escape_html_text(step.title)
+                );
                 if !step.bullets.is_empty() {
                     out.push_str("      <ul>\n");
                     for item in step.bullets {
@@ -761,6 +962,55 @@ pub fn render_article_html(doc: &ArticleDoc) -> String {
                         escape_html_code(code)
                     );
                 }
+            }
+            ContentBlock::CodeCompare(cmp) => {
+                out.push_str("    <div class=\"code-compare-grid\">\n");
+                for entry in cmp.entries {
+                    let tone = entry.tone.css_suffix();
+                    let _ = writeln!(
+                        out,
+                        "      <section class=\"code-compare-card\" id=\"code-{}\">",
+                        escape_html_attr(entry.id)
+                    );
+                    let _ = writeln!(
+                        out,
+                        "        <div class=\"code-compare-header\"><h3>{} <span class=\"meta-ver\">{}</span></h3><span class=\"inline-pill pill-{tone}\">{}</span></div>",
+                        escape_html_text(entry.name),
+                        escape_html_text(entry.version),
+                        escape_html_text(entry.paradigm_tag),
+                    );
+                    let _ = writeln!(out, "        <p>{}</p>", escape_html_text(entry.summary));
+                    let _ = writeln!(
+                        out,
+                        "        <pre><code class=\"language-{}\">{}</code></pre>",
+                        escape_html_attr(entry.lang),
+                        escape_html_code(entry.code),
+                    );
+                    if let (Some(sec_lang), Some(sec_code)) =
+                        (entry.secondary_lang, entry.secondary_code)
+                    {
+                        if let Some(lbl) = entry.secondary_label {
+                            let _ = writeln!(
+                                out,
+                                "        <p class=\"code-sub-label\"><strong>{}</strong></p>",
+                                escape_html_text(lbl)
+                            );
+                        }
+                        let _ = writeln!(
+                            out,
+                            "        <pre><code class=\"language-{}\">{}</code></pre>",
+                            escape_html_attr(sec_lang),
+                            escape_html_code(sec_code),
+                        );
+                    }
+                    let _ = writeln!(
+                        out,
+                        "        <div class=\"code-compare-watch\"><strong>Watch for:</strong> {}</div>",
+                        escape_html_text(entry.watch_for),
+                    );
+                    out.push_str("      </section>\n");
+                }
+                out.push_str("    </div>\n");
             }
             ContentBlock::Figure(fig) => {
                 let _ = writeln!(
@@ -829,11 +1079,28 @@ pub fn render_article_html(doc: &ArticleDoc) -> String {
         }
     }
 
+    if !doc.related_links.is_empty() {
+        out.push_str("    <nav class=\"related-strip\" aria-label=\"Continue reading\">\n");
+        out.push_str("      <h2>Continue Reading &amp; Next Steps</h2>\n");
+        out.push_str("      <div class=\"related-grid\">\n");
+        for item in doc.related_links {
+            let _ = writeln!(
+                out,
+                "        <a class=\"related-card\" href=\"{}\">\n          <div><span class=\"inline-pill pill-slate\">{}</span></div>\n          <span class=\"rel-title\">{}</span>\n          <span class=\"rel-summary\">{}</span>\n        </a>",
+                item.dest.href(),
+                escape_html_text(item.badge),
+                escape_html_text(item.title),
+                escape_html_text(item.summary),
+            );
+        }
+        out.push_str("      </div>\n    </nav>\n");
+    }
+
     out.push_str(
         r#"    </article>
   </main>
   <footer>
-    <a href="/articles/">All crorust Engineering Articles</a> · <a href="/templates/">7 Starter Templates</a> · <a href="/existing-project.html">Existing Project Guide</a> · <a href="https://crates.io/crates/crorust">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust">GitHub</a>
+    <a href="/articles/">All crorust Engineering Articles</a> · <a href="/#/workspace">Live ruxt Showcase</a> · <a href="/templates/">7 Starter Templates</a> · <a href="/existing-project.html">Existing Project Guide</a> · <a href="/platforms.html">Platform Matrix</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust" rel="noopener">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
   </footer>
 </body>
 </html>
@@ -849,6 +1116,7 @@ pub fn render_existing_project_html() -> String {
     out.push_str(
         r#"  <style>
     :root {
+      color-scheme: dark;
       --bg: #0b0d11;
       --surface: #12151a;
       --surface-alt: #171f2e;
@@ -997,6 +1265,7 @@ pub fn render_platforms_html() -> String {
     out.push_str(
         r#"  <style>
     :root {
+      color-scheme: dark;
       --bg: #0b0d11;
       --surface: #12151a;
       --surface-alt: #171f2e;
@@ -1216,6 +1485,7 @@ pub fn render_templates_index_html() -> String {
     out.push_str(
         r#"  <style>
     :root {
+      color-scheme: dark;
       --bg: #0b0d11;
       --bg-subtle: #0d1014;
       --surface: #12151a;
@@ -2059,9 +2329,60 @@ fn render_slint_iced_style(slug: TemplateSlug) -> String {
     include_str!("styles_slint_iced.inc").replace("__GRADIENT_END__", gradient_end)
 }
 
+pub fn render_articles_atom_xml() -> String {
+    let mut out = String::with_capacity(4096);
+    let latest_updated = ALL_ARTICLES
+        .iter()
+        .map(|a| a.modified_date)
+        .max()
+        .unwrap_or("2026-12-31");
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str("<feed xmlns=\"http://www.w3.org/2005/Atom\">\n");
+    out.push_str(
+        "  <title>crorust Engineering Articles &amp; Cross-Platform Rust Guides</title>\n",
+    );
+    out.push_str("  <subtitle>Practical cross-platform Rust guides for Android, iOS, macOS, Windows, Linux, and Web.</subtitle>\n");
+    out.push_str("  <link href=\"https://crorust.com/articles/atom.xml\" rel=\"self\" type=\"application/atom+xml\" />\n");
+    out.push_str(
+        "  <link href=\"https://crorust.com/articles/\" rel=\"alternate\" type=\"text/html\" />\n",
+    );
+    out.push_str("  <id>https://crorust.com/articles/</id>\n");
+    let _ = writeln!(out, "  <updated>{latest_updated}T00:00:00Z</updated>");
+    out.push_str("  <author>\n    <name>Adil Ahmad</name>\n    <uri>https://github.com/adi1ahmad</uri>\n  </author>\n");
+    for art in ALL_ARTICLES {
+        out.push_str("  <entry>\n");
+        let _ = writeln!(out, "    <title>{}</title>", escape_html_text(art.title));
+        let _ = writeln!(
+            out,
+            "    <link href=\"{}\" rel=\"alternate\" type=\"text/html\" />",
+            art.seo.canonical_url
+        );
+        let _ = writeln!(out, "    <id>{}</id>", art.seo.canonical_url);
+        let _ = writeln!(
+            out,
+            "    <published>{}T00:00:00Z</published>",
+            art.published_date
+        );
+        let _ = writeln!(
+            out,
+            "    <updated>{}T00:00:00Z</updated>",
+            art.modified_date
+        );
+        let _ = writeln!(
+            out,
+            "    <summary>{}</summary>",
+            escape_html_text(art.index_summary)
+        );
+        out.push_str("  </entry>\n");
+    }
+    out.push_str("</feed>\n");
+    out
+}
+
 pub fn generate_all_static_pages() -> Vec<(&'static str, String)> {
     let mut pages = vec![
         ("assets/articles/index.html", render_articles_index_html()),
+        ("assets/articles/atom.xml", render_articles_atom_xml()),
         (
             "assets/existing-project.html",
             render_existing_project_html(),
@@ -2071,6 +2392,9 @@ pub fn generate_all_static_pages() -> Vec<(&'static str, String)> {
     ];
     for art in ALL_ARTICLES {
         let rel = match art.slug {
+            super::ArticleSlug::CrossPlatformRustGuide => {
+                "assets/articles/cross-platform-rust-made-easy.html"
+            }
             super::ArticleSlug::ShipExistingRustApp => {
                 "assets/articles/ship-existing-rust-app-six-platforms.html"
             }
@@ -2114,18 +2438,36 @@ mod tests {
         let refresh = std::env::var_os("CRORUST_REFRESH_SITE_HTML").is_some();
         let mut diffs = Vec::new();
         for (rel_path, expected_html) in &generated {
-            assert!(
-                expected_html.contains("<link rel=\"canonical\" href=\"https://crorust.com/"),
-                "Missing canonical tag in {rel_path}"
-            );
-            assert!(
-                expected_html.contains("<script type=\"application/ld+json\">"),
-                "Missing JSON-LD structured data in {rel_path}"
-            );
-            assert!(
-                expected_html.contains("<main") && expected_html.contains("</main>"),
-                "Missing semantic <main> landmark in {rel_path}"
-            );
+            if rel_path.ends_with(".html") {
+                assert!(
+                    expected_html.contains("<link rel=\"canonical\" href=\"https://crorust.com/"),
+                    "Missing canonical tag in {rel_path}"
+                );
+                assert!(
+                    expected_html.contains("<script type=\"application/ld+json\">"),
+                    "Missing JSON-LD structured data in {rel_path}"
+                );
+                assert!(
+                    expected_html.contains("<main") && expected_html.contains("</main>"),
+                    "Missing semantic <main> landmark in {rel_path}"
+                );
+                assert!(
+                    expected_html.contains("href=\"https://crorust.com/llms.txt\""),
+                    "Missing llms.txt alternate link in {rel_path}"
+                );
+            } else if rel_path.ends_with("atom.xml") {
+                assert!(
+                    expected_html.contains("<feed xmlns=\"http://www.w3.org/2005/Atom\">"),
+                    "Invalid Atom feed root in {rel_path}"
+                );
+                for art in ALL_ARTICLES {
+                    assert!(
+                        expected_html.contains(art.seo.canonical_url),
+                        "Atom feed missing article {}",
+                        art.seo.canonical_url
+                    );
+                }
+            }
 
             let disk_path = manifest_dir.join(rel_path);
             if refresh {
@@ -2176,31 +2518,87 @@ mod tests {
                 art.slug
             );
             assert!(
-                matches!(art.blocks.first(), Some(ContentBlock::Callout(_))),
-                "Article {:?} must open immediately with a TL;DR ContentBlock::Callout",
+                matches!(
+                    art.blocks.first(),
+                    Some(ContentBlock::Callout(_) | ContentBlock::Paragraph(_))
+                ),
+                "Article {:?} must open with a lead Paragraph or Callout",
                 art.slug
             );
-            let has_rich_containers = art
-                .blocks
-                .iter()
-                .any(|b| matches!(b, ContentBlock::CardGrid { .. } | ContentBlock::StepCard(_)));
+            let has_rich_containers = art.blocks.iter().any(|b| {
+                matches!(
+                    b,
+                    ContentBlock::CardGrid { .. }
+                        | ContentBlock::StepCard(_)
+                        | ContentBlock::CodeCompare(_)
+                        | ContentBlock::InteractiveDiagram(_)
+                )
+            });
             assert!(
                 has_rich_containers,
-                "Article {:?} must include CardGrid or StepCard visual containers",
+                "Article {:?} must include rich visual containers",
                 art.slug
             );
 
             let html = render_article_html(art);
             assert!(
-                html.contains("<aside class=\"article-callout"),
-                "Rendered HTML for {:?} must include semantic <aside class=\"article-callout\">",
-                art.slug
-            );
-            assert!(
                 html.contains("class=\"inline-pill"),
                 "Rendered HTML for {:?} must include colored inline pills",
                 art.slug
             );
+            assert!(
+                html.contains("class=\"breadcrumb\""),
+                "Rendered HTML for {:?} must include visible breadcrumb nav",
+                art.slug
+            );
+            assert!(
+                html.contains("\"@type\": \"BreadcrumbList\""),
+                "Rendered HTML for {:?} must include BreadcrumbList JSON-LD",
+                art.slug
+            );
+            assert!(
+                html.contains("class=\"related-strip\""),
+                "Rendered HTML for {:?} must include Continue Reading related links",
+                art.slug
+            );
+            assert!(
+                html.contains("class=\"article-toc\""),
+                "Rendered HTML for {:?} must include jump-to-section TOC",
+                art.slug
+            );
+            assert!(
+                html.contains("property=\"article:published_time\""),
+                "Rendered HTML for {:?} must include OpenGraph article:published_time",
+                art.slug
+            );
         }
+    }
+
+    #[test]
+    fn verify_article4_code_compare_and_brand_hygiene() {
+        let art = &crate::content::articles::ARTICLE_RUST_GUI_FRAMEWORKS;
+        assert!(
+            matches!(art.blocks.first(), Some(ContentBlock::Paragraph(_))),
+            "Article 4 should open with clean editorial prose rather than a product callout"
+        );
+        let html = render_article_html(art);
+        for fw in ["egui", "bevy", "dioxus", "slint", "iced", "gpui"] {
+            assert!(
+                html.contains(&format!("id=\"code-{fw}\"")),
+                "Missing CodeCompare card for {fw}"
+            );
+        }
+        assert!(
+            html.contains("Rust callback wiring"),
+            "Slint CodeCompare card should include its Rust callback wiring snippet"
+        );
+        assert!(
+            !html.contains("iced_renderer_type!"),
+            "Article 4 counter snippets should use plain upstream crate APIs"
+        );
+        assert!(
+            !html.contains("Comparison scope"),
+            "Article 4 should not open with the old crorust Comparison scope callout"
+        );
     }
 }

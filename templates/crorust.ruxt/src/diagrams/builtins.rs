@@ -35,12 +35,11 @@ pub enum CatalogDiagramId {
     Article2PureRustWireFormatsMap,
     Article2VerifyTrustPolicyPipeline,
     Article3SharedTemplateEntrypoints,
-    Article4GuiFrameworkChooserDag,
     Article4GuiFrameworkDecisionMatrix,
 }
 
 impl CatalogDiagramId {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 20] = [
         Self::CrorustCrateDag,
         Self::Ch01EventLoop,
         Self::Ch01SubThreadWakeup,
@@ -60,7 +59,6 @@ impl CatalogDiagramId {
         Self::Article2PureRustWireFormatsMap,
         Self::Article2VerifyTrustPolicyPipeline,
         Self::Article3SharedTemplateEntrypoints,
-        Self::Article4GuiFrameworkChooserDag,
         Self::Article4GuiFrameworkDecisionMatrix,
     ];
 
@@ -91,7 +89,6 @@ impl CatalogDiagramId {
                 Some(Self::Article2VerifyTrustPolicyPipeline)
             }
             "article3_shared_template_entrypoints" => Some(Self::Article3SharedTemplateEntrypoints),
-            "article4_gui_framework_chooser_dag" => Some(Self::Article4GuiFrameworkChooserDag),
             "article4_gui_framework_decision_matrix" => {
                 Some(Self::Article4GuiFrameworkDecisionMatrix)
             }
@@ -131,9 +128,6 @@ pub fn get_catalog_diagram(id: CatalogDiagramId) -> DiagramSpec {
         }
         CatalogDiagramId::Article3SharedTemplateEntrypoints => {
             build_article3_shared_template_entrypoints()
-        }
-        CatalogDiagramId::Article4GuiFrameworkChooserDag => {
-            build_article4_gui_framework_chooser_dag()
         }
         CatalogDiagramId::Article4GuiFrameworkDecisionMatrix => {
             build_article4_gui_framework_matrix()
@@ -1566,135 +1560,6 @@ fn build_article3_shared_template_entrypoints() -> DiagramSpec {
     .build()
 }
 
-fn build_article4_gui_framework_chooser_dag() -> DiagramSpec {
-    DiagramBuilder::dag(
-        "article4_gui_framework_chooser_dag",
-        "Which Rust UI Framework Fits Your App? (Decision Map)",
-    )
-    .subtitle("Follow your preferred UI paradigm from app goals to a 6-platform crorust starter template")
-    .direction(FlowDirection::TopDown)
-    .node("start", "What Rust App Are You Building?", SemanticTone::SlateNeutral, |n| {
-        n.rank(0)
-            .badge("Start")
-            .subtitle("Pick your UI mental model & rendering needs")
-            .lines(["Desktop, Android, iOS, and Web", "All share one manifest.toml"]);
-    })
-    .cluster("paradigms", "1. Pick Your UI & Rendering Paradigm", SemanticTone::PrimaryBlue, |c| {
-        c.node("p_imgui", "Immediate-Mode GPU", SemanticTone::OrangeRust, |n| {
-            n.rank(1).subtitle("f(&mut State, &mut Ui) -> Pixels").lines(["Fastest to prototype", "Zero widget lifetimes"]);
-        })
-        .node("p_ecs", "2D/3D ECS Engine", SemanticTone::TealFoundation, |n| {
-            n.rank(1).subtitle("World + Query + Systems").lines(["Sprites, 3D PBR & shaders", "bevy_ui (taffy Flexbox)"]);
-        })
-        .node("p_web", "Reactive RSX + CSS", SemanticTone::PrimaryBlue, |n| {
-            n.rank(1).subtitle("use_signal + HTML/CSS").lines(["WebView (wry) & WASM DOM", "Familiar React-like hooks"]);
-        })
-        .node("p_dsl", "Declarative .slint DSL", SemanticTone::EmeraldSuccess, |n| {
-            n.rank(1).subtitle(".slint markup + Rust").lines(["FemtoVG / Skia / Software", "Clean UI/logic boundary"]);
-        })
-        .node("p_mvu", "Pure-Rust Elm (MVU)", SemanticTone::IndigoBridge, |n| {
-            n.rank(1).subtitle("State -> Message -> Update").lines(["Deterministic unit tests", "iced_wgpu + tiny-skia"]);
-        })
-        .node("p_gpui", "Code-First Hybrid GPU", SemanticTone::PurpleEngine, |n| {
-            n.rank(1).subtitle("Entity<T> + Tailwind Rust").lines(["Built for dense dev tools", "gpui_renderer_wgpu"]);
-        });
-    })
-    .cluster("frameworks", "2. Choose Your Framework & crorust Starter", SemanticTone::OrangeRust, |c| {
-        c.node("fw_egui", "egui 0.36.2", SemanticTone::OrangeRust, |n| {
-            n.rank(2).badge("minimal / showcase").subtitle("wgpu • stable (minimal)").lines(["Tools, editors, dashboards", "crorust template init my_app"])
-                .popup("Immediate-mode GUI on wgpu. Use minimal (stable, MIT-0) or showcase (nightly, MIT/Apache-2.0).", |p| {
-                    p.badge("egui 0.36.2")
-                        .kv("Templates", "minimal (default) | showcase")
-                        .kv("Toolchain", "stable (minimal) / nightly (showcase)")
-                        .sh_code("crorust template init my_app\n# or full demo:\ncrorust template init my_app --template showcase")
-                        .navigate("Open Minimal (egui) Template", LinkDest::Template(TemplateSlug::Minimal))
-                        .navigate("Launch Live ruxt Showcase", LinkDest::Workspace);
-                });
-        })
-        .node("fw_bevy", "Bevy 0.20", SemanticTone::TealFoundation, |n| {
-            n.rank(2).badge("bevy").subtitle("wgpu • GameActivity • stable").lines(["2D/3D games & simulations", "crorust template init --template bevy"])
-                .popup("Data-driven 2D/3D ECS engine with wgpu rendering and Android GameActivity pre-wired.", |p| {
-                    p.badge("Bevy 0.20")
-                        .kv("Toolchain", "stable (Edition 2021)")
-                        .kv("Android", "GameActivity (#[bevy_main])")
-                        .sh_code("crorust template init my_game --template bevy")
-                        .navigate("Open Bevy Template", LinkDest::Template(TemplateSlug::Bevy));
-                });
-        })
-        .node("fw_dioxus", "Dioxus 0.7.10", SemanticTone::PrimaryBlue, |n| {
-            n.rank(2).badge("dioxus").subtitle("wry WebView / DOM • stable").lines(["Web-style apps & forms", "crorust template init --template dioxus"])
-                .popup("Reactive RSX components with CSS styling via wry WebView on native and DOM on Web.", |p| {
-                    p.badge("Dioxus 0.7.10")
-                        .kv("Toolchain", "stable")
-                        .kv("Linux Prereq", "GTK3 + WebKitGTK + xdotool")
-                        .sh_code("crorust template init my_app --template dioxus")
-                        .navigate("Open Dioxus Template", LinkDest::Template(TemplateSlug::Dioxus));
-                });
-        })
-        .node("fw_slint", "Slint 1.19", SemanticTone::EmeraldSuccess, |n| {
-            n.rank(2).badge("slint").subtitle("FemtoVG • live-reload • stable").lines(["Consumer & embedded UIs", "crorust template init --template slint"])
-                .popup("Declarative .slint markup compiled in build.rs and rendered with FemtoVG (zero WebView).", |p| {
-                    p.badge("Slint 1.19")
-                        .kv("Toolchain", "stable")
-                        .kv("Renderer", "FemtoVG (Skia/Software optional)")
-                        .sh_code("crorust template init my_ui --template slint")
-                        .navigate("Open Slint Template", LinkDest::Template(TemplateSlug::Slint));
-                });
-        })
-        .node("fw_iced", "Iced 0.14", SemanticTone::IndigoBridge, |n| {
-            n.rank(2).badge("iced").subtitle("iced_wgpu + tiny-skia • stable").lines(["Structured state-driven GUIs", "crorust template init --template iced"])
-                .popup("Pure-Rust Elm architecture (State -> Message -> Update -> View) with wgpu and tiny-skia fallback.", |p| {
-                    p.badge("Iced 0.14")
-                        .kv("Toolchain", "stable")
-                        .kv("Mobile Bridge", "iced_wgpu + winit NativeActivity")
-                        .sh_code("crorust template init my_iced --template iced")
-                        .navigate("Open Iced Template", LinkDest::Template(TemplateSlug::Iced));
-                });
-        })
-        .node("fw_gpui", "GPUI 0.3.0", SemanticTone::PurpleEngine, |n| {
-            n.rank(2).badge("gpui").subtitle("gpui_renderer_wgpu • nightly").lines(["Editors & high-FPS dev tools", "crorust template init --template gpui"])
-                .popup("Zed's code-first GPU UI framework with Entity<T> contexts and Tailwind-style builders.", |p| {
-                    p.badge("GPUI 0.3.0")
-                        .kv("Toolchain", "Pinned nightly (rust-toolchain.toml)")
-                        .kv("Renderer", "gpui_renderer_wgpu")
-                        .sh_code("crorust template init my_gpui --template gpui")
-                        .navigate("Open GPUI Template", LinkDest::Template(TemplateSlug::Gpui));
-                });
-        });
-    })
-    .node("crorust_pipe", "Shared crorust 6-Platform Pipeline", SemanticTone::OrangeRust, |n| {
-        n.rank(3)
-            .badge("One CLI")
-            .subtitle("manifest.toml -> build / run / debug / verify")
-            .lines(["Android (.apk/.aab) • iOS (.ipa) • macOS (.dmg)", "Windows (.msix) • Linux (.AppImage) • Web (dist/)"])
-            .popup("Switch UI frameworks without changing your manifest.toml schema, ~/.cache/crorust/ SDKs, or CI release verification.", |p| {
-                p.sh_code("crorust i --fix                              # stage all 6 platforms (or --platform <target>)\ncrorust build -p android --release\ncrorust build -p macos --format dmg --release\ncrorust build -p windows --format msix --release\ncrorust build -p linux --release\ncrorust build -p web\ncrorust verify target/crorust/release/android/app.apk --json")
-                    .navigate("Browse All 7 Templates", LinkDest::TemplatesHub);
-            });
-    })
-    .edges([
-        ("start", "p_imgui", ""),
-        ("start", "p_ecs", ""),
-        ("start", "p_web", ""),
-        ("start", "p_dsl", ""),
-        ("start", "p_mvu", ""),
-        ("start", "p_gpui", ""),
-        ("p_imgui", "fw_egui", ""),
-        ("p_ecs", "fw_bevy", ""),
-        ("p_web", "fw_dioxus", ""),
-        ("p_dsl", "fw_slint", ""),
-        ("p_mvu", "fw_iced", ""),
-        ("p_gpui", "fw_gpui", ""),
-        ("fw_egui", "crorust_pipe", ""),
-        ("fw_bevy", "crorust_pipe", ""),
-        ("fw_dioxus", "crorust_pipe", ""),
-        ("fw_slint", "crorust_pipe", ""),
-        ("fw_iced", "crorust_pipe", ""),
-        ("fw_gpui", "crorust_pipe", ""),
-    ])
-    .build()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn fw_matrix_cell(
     id: &str,
@@ -1716,9 +1581,6 @@ fn fw_matrix_cell(
         .bullets(body)
         .code(code_lang, code)
         .navigate(template_label, LinkDest::Template(template));
-    if template == TemplateSlug::Minimal {
-        pop.navigate("Launch Live ruxt Showcase", LinkDest::Workspace);
-    }
     MatrixCell {
         id: id.to_owned(),
         dimension: dimension.to_owned(),
@@ -1731,90 +1593,100 @@ fn fw_matrix_cell(
 }
 
 fn build_article4_gui_framework_matrix() -> DiagramSpec {
-    const D1: &str = "1. Mental Model & State";
-    const D2: &str = "2. Rendering Pipeline";
-    const D3: &str = "3. Layout & Responsive";
-    const D4: &str = "4. Updates & Reactivity";
-    const D5: &str = "5. Async & Network I/O";
-    const D6: &str = "6. Inputs, Touch & A11y";
-    const D7: &str = "7. Pros, Cons & Starter";
+    const D1: &str = "1. UI Paradigm & Mode";
+    const D2: &str = "2. Renderer";
+    const D3: &str = "3. State & Component Passing";
+    const D4: &str = "4. Layout & Responsive";
+    const D5: &str = "5. Updates & Idle CPU";
+    const D6: &str = "6. Async & Network I/O";
+    const D7: &str = "7. Inputs, Mobile & A11y";
+    const D8: &str = "8. Best For & Caveats";
 
     DiagramBuilder::matrix(
         "article4_gui_framework_decision_matrix",
-        "6-Framework Rust UI & Graphics Architecture Matrix",
+        "Six Rust UI Frameworks Compared: Mode, Rendering, State & Tradeoffs",
     )
     .subtitle(
-        "Click any cell to inspect code & compare across egui, Bevy, Dioxus, Slint, Iced, and GPUI",
+        "Scan across any row to compare all six stacks—click any cell for code and deeper tradeoffs",
     )
     .matrix_column(MatrixColumn {
         id: "egui".to_owned(),
-        title: "egui 0.36".to_owned(),
-        subtitle: Some("minimal (stable) & showcase".to_owned()),
-        badge: Some("egui".to_owned()),
+        title: "egui 0.36.2".to_owned(),
+        subtitle: Some("Immediate-mode · Direct GPU".to_owned()),
+        badge: Some("IMMEDIATE".to_owned()),
         tone: SemanticTone::OrangeRust,
         cells: vec![
             fw_matrix_cell(
-                "eg_model", D1, "Immediate-Mode (&mut State)",
-                ["Direct &mut self in ui()", "Context Arc<RwLock> temp store"],
-                SemanticTone::OrangeRust, "egui 0.36",
-                "Zero retained widget tree; your Rust struct is borrowed directly each frame while egui::Context stores transient scroll/popup state by Id.",
-                [("Ownership", "&mut State"), ("Shared State", "ctx.data_mut()")],
-                "rs", "fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {\n    if ui.button(\"+\").clicked() { self.counter += 1; }\n}",
-                TemplateSlug::Minimal, "Open Minimal (egui) Template",
+                "eg_mode", D1, "Immediate-Mode UI",
+                ["Re-runs ui() each frame", "Zero retained widget tree"],
+                SemanticTone::OrangeRust, "Immediate Mode",
+                "Widgets are plain function calls that draw and return a Response immediately—no widget objects to keep alive between frames.",
+                [("Mode", "Immediate-Mode"), ("Rust Channel", "Stable")],
+                "rs", "if ui.button(\"+\").clicked() {\n    self.count += 1;\n}",
+                TemplateSlug::Minimal, "Inspect egui Starter",
             ),
             fw_matrix_cell(
-                "eg_render", D2, "epaint Tessellator -> wgpu",
-                ["20-byte Vertex meshes", "Analytic 1px feathering AA"],
-                SemanticTone::OrangeRust, "wgpu / glow",
-                "Converts shapes into indexed triangles on the CPU and renders clipped primitives via wgpu (or glow fallback) with zero WebView dependency.",
-                [("Backend", "wgpu / glow"), ("Custom GPU", "egui_wgpu::Callback")],
+                "eg_render", D2, "Direct GPU (epaint -> wgpu)",
+                ["No embedded browser", "wgpu / glow + 1px AA"],
+                SemanticTone::OrangeRust, "Direct GPU",
+                "Tessellates shapes into triangle meshes on the CPU and renders straight through wgpu (or OpenGL glow) with zero WebView dependency.",
+                [("Browser/WebView", "None"), ("Custom GPU", "egui_wgpu::Callback")],
                 "rs", "let mut opts = epaint::TessellationOptions::default();\nopts.feathering = true;",
-                TemplateSlug::Minimal, "Open Minimal (egui) Template",
+                TemplateSlug::Minimal, "Inspect egui Starter",
             ),
             fw_matrix_cell(
-                "eg_layout", D3, "Single-Pass Cursor + ScreenTier",
-                ["ui.cursor() & available_width()", "Dynamic multi-column grids"],
+                "eg_state", D3, "Direct &mut self + Context",
+                ["Borrow app struct inline", "Zero callback lifetimes"],
+                SemanticTone::OrangeRust, "State Passing",
+                "Pass &mut self straight into ui() and helper functions. Transient UI state (scroll offsets, open popups) lives in egui::Context keyed by Id.",
+                [("Ownership", "&mut State"), ("Shared Temp", "ctx.data_mut()")],
+                "rs", "fn counter_row(ui: &mut egui::Ui, count: &mut i32) {\n    if ui.button(\"-\").clicked() { *count -= 1; }\n    ui.label(format!(\"Count: {count}\"));\n    if ui.button(\"+\").clicked() { *count += 1; }\n}",
+                TemplateSlug::Minimal, "Inspect egui Starter",
+            ),
+            fw_matrix_cell(
+                "eg_layout", D4, "Single-Pass Cursor",
+                ["ui.cursor() & available_width()", "Branch inline for breakpoints"],
                 SemanticTone::OrangeRust, "Single-Pass",
                 "Allocates rectangles sequentially from ui.cursor(); inspect available_width() inline to reflow between 1-column mobile and multi-column desktop.",
                 [("Algorithm", "Cursor progression"), ("Breakpoints", "available_width()")],
                 "rs", "let cols = if ui.available_width() < 560.0 { 1 } else { 3 };",
-                TemplateSlug::Minimal, "Open Minimal (egui) Template",
+                TemplateSlug::Minimal, "Inspect egui Starter",
             ),
             fw_matrix_cell(
-                "eg_update", D4, "Event-Driven ControlFlow::Wait",
-                ["0% CPU when idle", "request_repaint() wakes loop"],
+                "eg_update", D5, "Event-Driven (~0% Idle CPU)",
+                ["ControlFlow::Wait parks thread", "request_repaint() wakes loop"],
                 SemanticTone::OrangeRust, "0% Idle CPU",
-                "Parks Thread 0 between OS events via winit ControlFlow::Wait; only runs ui() when input arrives or request_repaint() is called.",
+                "Parks the UI thread between OS events via winit ControlFlow::Wait; only runs ui() when input arrives or request_repaint() is called.",
                 [("Idle Loop", "ControlFlow::Wait"), ("Animation", "request_repaint_after()")],
                 "rs", "ctx.request_repaint_after(std::time::Duration::from_millis(16));",
-                TemplateSlug::Minimal, "Open Minimal (egui) Template",
+                TemplateSlug::Minimal, "Inspect egui Starter",
             ),
             fw_matrix_cell(
-                "eg_async", D5, "ehttp / Channel + request_repaint",
+                "eg_async", D6, "ehttp / Channel + Wakeup",
                 ["poll_promise::Promise<T>", "Works on native & WASM"],
                 SemanticTone::OrangeRust, "Async I/O",
-                "Background fetches send results over a channel or Promise and call ctx.request_repaint() to wake the sleeping UI thread immediately.",
+                "Background fetches send results over a channel or Promise and call ctx.request_repaint() to wake the sleeping UI thread.",
                 [("HTTP Client", "ehttp / reqwest"), ("Wakeup", "ctx.request_repaint()")],
-                "rs", "let ctx = ui.ctx().clone();\nehttp::fetch(req, move |res| {\n    ctx.request_repaint();\n    sender.send(res);\n});",
-                TemplateSlug::Minimal, "Open Minimal (egui) Template",
+                "rs", "let ctx = ui.ctx().clone();\nehttp::fetch(req, move |res| {\n    ctx.request_repaint();\n    let _ = sender.send(res);\n});",
+                TemplateSlug::Minimal, "Inspect egui Starter",
             ),
             fw_matrix_cell(
-                "eg_input", D6, "winit + GameActivity + AccessKit",
-                ["Sense::click_and_drag()", "JNI soft-keyboard & SAF files"],
+                "eg_input", D7, "winit + GameActivity + AccessKit",
+                ["Sense::click_and_drag()", "Android GameActivity & IME"],
                 SemanticTone::OrangeRust, "Inputs & A11y",
-                "Translates winit mouse, multi-touch, and IME events into RawInput; supports AccessKit and Android GameActivity JNI file/IME bridges.",
+                "Translates winit mouse, multi-touch, and IME events into RawInput; supports AccessKit and Android GameActivity bridges.",
                 [("Android", "GameActivity"), ("Accessibility", "AccessKit")],
                 "rs", "let (_rect, resp) = ui.allocate_exact_size(size, Sense::click());\nif resp.clicked() { /* handle tap or click */ }",
-                TemplateSlug::Minimal, "Open Minimal (egui) Template",
+                TemplateSlug::Minimal, "Inspect egui Starter",
             ),
             fw_matrix_cell(
-                "eg_pros", D7, "Fastest Prototype, MIT-0 Minimal",
-                ["Pros: tiny, zero lifetimes", "Cons: custom styling takes work"],
-                SemanticTone::OrangeRust, "minimal / showcase",
-                "Ideal for tools, dashboards, and MVPs. Embedded minimal template works offline on stable Rust; showcase demonstrates full egui_kittest.",
-                [("Toolchain", "stable (minimal)"), ("License", "MIT-0 (minimal)")],
-                "sh", "crorust template init my_app\n# or full demo:\ncrorust template init my_app --template showcase",
-                TemplateSlug::Minimal, "Open Minimal (egui) Template",
+                "eg_pros", D8, "Tools & Editors (Stable)",
+                ["Best: dev tools, dashboards", "Caveat: custom consumer themes"],
+                SemanticTone::OrangeRust, "Tradeoffs",
+                "Fastest path from idea to working Rust UI with zero borrow-checker friction. Custom consumer-brand styling requires manual theme work.",
+                [("Rust Channel", "Stable"), ("Upstream License", "MIT / Apache-2.0")],
+                "toml", "eframe = \"0.36.2\"\negui = \"0.36.2\"",
+                TemplateSlug::Minimal, "Inspect egui Starter",
             ),
         ],
         popup: None,
@@ -1822,145 +1694,163 @@ fn build_article4_gui_framework_matrix() -> DiagramSpec {
     .matrix_column(MatrixColumn {
         id: "bevy".to_owned(),
         title: "Bevy 0.20".to_owned(),
-        subtitle: Some("2D/3D ECS game & sim engine".to_owned()),
-        badge: Some("bevy".to_owned()),
+        subtitle: Some("2D/3D ECS Engine · Direct GPU".to_owned()),
+        badge: Some("ECS".to_owned()),
         tone: SemanticTone::TealFoundation,
         cells: vec![
             fw_matrix_cell(
-                "bv_model", D1, "Archetypal ECS (World & Query)",
-                ["Entities + Components + Systems", "Disjoint borrows checked upfront"],
-                SemanticTone::TealFoundation, "Bevy ECS",
-                "Eliminates nested UI object trees; systems declare exact Query<...> and ResMut<...> parameters scheduled in parallel.",
-                [("State", "Component & Resource"), ("Events", "Message / Observer")],
-                "rs", "fn handle_tap(mut count: ResMut<TapCount>, q: Query<&Interaction, Changed<Interaction>>) {\n    for i in &q { if *i == Interaction::Pressed { count.0 += 1; } }\n}",
-                TemplateSlug::Bevy, "Open Bevy Template",
+                "bv_mode", D1, "Retained ECS World",
+                ["Entities + Components + Systems", "UI & 3D share one World"],
+                SemanticTone::TealFoundation, "ECS Engine",
+                "UI nodes, 2D sprites, and 3D meshes are all entities in the same archetypal World, updated by parallel systems.",
+                [("Mode", "Data-driven ECS"), ("Rust Channel", "Stable")],
+                "rs", "app.add_systems(Update, handle_clicks);",
+                TemplateSlug::Bevy, "Inspect Bevy Starter",
             ),
             fw_matrix_cell(
-                "bv_render", D2, "Pipelined RenderWorld -> wgpu",
-                ["2D sprites, 3D PBR & bevy_ui", "WGSL shaders & WebGL2/WebGPU"],
-                SemanticTone::TealFoundation, "wgpu RenderGraph",
-                "Extracts changed scene/UI state into a dedicated RenderWorld each frame for Vulkan, Metal, DX12, and WebGL2.",
-                [("Backend", "wgpu + RenderGraph"), ("3D/Shaders", "First-class WGSL")],
+                "bv_render", D2, "Direct GPU (RenderWorld -> wgpu)",
+                ["No embedded browser", "2D sprites, 3D PBR & WGSL"],
+                SemanticTone::TealFoundation, "Direct GPU",
+                "Extracts changed scene and UI state into a dedicated RenderWorld each frame for Vulkan, Metal, DX12, WebGPU, and WebGL2.",
+                [("Browser/WebView", "None"), ("3D/Shaders", "First-class WGSL")],
                 "rs", "commands.spawn((Sprite::from_image(assets.load(\"icon.png\")), Transform::default()));",
-                TemplateSlug::Bevy, "Open Bevy Template",
+                TemplateSlug::Bevy, "Inspect Bevy Starter",
             ),
             fw_matrix_cell(
-                "bv_layout", D3, "bevy_ui (taffy Flexbox & Grid)",
+                "bv_state", D3, "World, Query & ResMut",
+                ["Disjoint borrows checked upfront", "Events & Observers decouple UI"],
+                SemanticTone::TealFoundation, "State Passing",
+                "Systems declare exact Query<...> and ResMut<...> parameters so Bevy schedules them in parallel without nested callback closures.",
+                [("State", "Component & Resource"), ("Events", "Message / Observer")],
+                "rs", "fn handle_clicks(mut count: ResMut<Counter>, q: Query<&Interaction, Changed<Interaction>>) {\n    for i in &q { if *i == Interaction::Pressed { count.0 += 1; } }\n}",
+                TemplateSlug::Bevy, "Inspect Bevy Starter",
+            ),
+            fw_matrix_cell(
+                "bv_layout", D4, "bevy_ui (taffy Flexbox & Grid)",
                 ["Val::Percent / Px / Vw / Vh", "Camera2d/3d viewport scaling"],
                 SemanticTone::TealFoundation, "taffy Layout",
                 "Computes Flexbox and CSS Grid layout via taffy on UI Node components alongside world-space 2D/3D camera projections.",
                 [("Engine", "taffy Flexbox/Grid"), ("Units", "Px, Percent, Vw, Vh")],
                 "rs", "commands.spawn(Node { width: Val::Percent(100.0), flex_direction: FlexDirection::Column, ..default() });",
-                TemplateSlug::Bevy, "Open Bevy Template",
+                TemplateSlug::Bevy, "Inspect Bevy Starter",
             ),
             fw_matrix_cell(
-                "bv_update", D4, "ECS Tick + Changed<T> Filters",
-                ["60-144 Hz game loop default", "WinitSettings::desktop_app()"],
+                "bv_update", D5, "60-144 Hz Tick (Opt-in Sleep)",
+                ["Continuous game loop default", "WinitSettings::desktop_app()"],
                 SemanticTone::TealFoundation, "Frame Pacing",
-                "Runs Update systems every frame for smooth 2D/3D animation; switch WinitSettings::desktop_app() for low-power event-driven tools.",
+                "Runs Update systems every frame for smooth 2D/3D animation; switch to WinitSettings::desktop_app() for low-power event-driven tools.",
                 [("Default", "Continuous VSync"), ("Tool Mode", "WinitSettings::desktop_app()")],
                 "rs", "app.insert_resource(WinitSettings::desktop_app());",
-                TemplateSlug::Bevy, "Open Bevy Template",
+                TemplateSlug::Bevy, "Inspect Bevy Starter",
             ),
             fw_matrix_cell(
-                "bv_async", D5, "IoTaskPool + System Polling",
+                "bv_async", D6, "IoTaskPool + System Polling",
                 ["AsyncComputeTaskPool / IoTaskPool", "Poll Task<T> in Update system"],
                 SemanticTone::TealFoundation, "Async Tasks",
-                "Spawns futures onto Bevy's cross-platform IoTaskPool (works on native threads and WASM) and applies results inside an Update system.",
+                "Spawns futures onto Bevy's cross-platform IoTaskPool (native threads and WASM) and applies results inside an Update system.",
                 [("Pool", "IoTaskPool::get()"), ("Sync", "Component Task<T>")],
                 "rs", "let task = IoTaskPool::get().spawn(async move { fetch_score().await });\ncommands.spawn(PendingScore(task));",
-                TemplateSlug::Bevy, "Open Bevy Template",
+                TemplateSlug::Bevy, "Inspect Bevy Starter",
             ),
             fw_matrix_cell(
-                "bv_input", D6, "ButtonInput, Touches & Picking",
+                "bv_input", D7, "ButtonInput, Touches & Picking",
                 ["GameActivity (#[bevy_main])", "bevy_a11y AccessKit bridge"],
                 SemanticTone::TealFoundation, "Inputs & A11y",
                 "Unifies keyboard, mouse, multi-touch (Touches), and pointer picking across desktop, Android GameActivity, iOS, and WASM.",
                 [("Android", "GameActivity"), ("Accessibility", "bevy_a11y")],
                 "rs", "fn track_touch(touches: Res<Touches>) {\n    for t in touches.iter_just_pressed() { info!(\"Tap at {:?}\", t.position()); }\n}",
-                TemplateSlug::Bevy, "Open Bevy Template",
+                TemplateSlug::Bevy, "Inspect Bevy Starter",
             ),
             fw_matrix_cell(
-                "bv_pros", D7, "Best for 2D/3D Games & Sims",
-                ["Pros: full 3D/ECS + plugins", "Cons: heavy for simple forms"],
-                SemanticTone::TealFoundation, "bevy",
-                "Best choice for 2D/3D games, physics sims, and custom renderers; overkill if you only need standard forms and text tables.",
-                [("Toolchain", "stable (Edition 2021)"), ("License", "MIT-0 starter")],
-                "sh", "crorust template init my_game --template bevy",
-                TemplateSlug::Bevy, "Open Bevy Template",
+                "bv_pros", D8, "2D/3D Games & Sims (Stable)",
+                ["Best: games, shaders, 3D viz", "Caveat: heavy for form apps"],
+                SemanticTone::TealFoundation, "Tradeoffs",
+                "Top choice for 2D/3D games, simulations, and custom WGSL visualizers; heavier compile footprint if your app is mostly forms and tables.",
+                [("Rust Channel", "Stable"), ("Upstream License", "MIT / Apache-2.0")],
+                "toml", "bevy = \"0.20\"",
+                TemplateSlug::Bevy, "Inspect Bevy Starter",
             ),
         ],
         popup: None,
     })
     .matrix_column(MatrixColumn {
         id: "dioxus".to_owned(),
-        title: "Dioxus 0.7".to_owned(),
-        subtitle: Some("Reactive RSX + WebView/DOM".to_owned()),
-        badge: Some("dioxus".to_owned()),
+        title: "Dioxus 0.7.10".to_owned(),
+        subtitle: Some("Retained RSX · Embedded Browser".to_owned()),
+        badge: Some("WEBVIEW".to_owned()),
         tone: SemanticTone::PrimaryBlue,
         cells: vec![
             fw_matrix_cell(
-                "dx_model", D1, "Declarative RSX + Copy Signals",
-                ["use_signal & use_context", "Zero .clone() in event closures"],
-                SemanticTone::PrimaryBlue, "Dioxus 0.7",
-                "Stores reactive state in a generational arena; Signal<T> is Copy so closures capture state without lifetime friction.",
+                "dx_mode", D1, "Retained Reactive (RSX)",
+                ["React-style components & hooks", "Fine-grained signal reactivity"],
+                SemanticTone::PrimaryBlue, "Retained Reactive",
+                "Builds a retained virtual DOM tree with rsx! macros and re-runs only the component scopes that read a changed Signal<T>.",
+                [("Mode", "Retained Reactive"), ("Rust Channel", "Stable")],
+                "rs", "#[component]\nfn App() -> Element {\n    let mut count = use_signal(|| 0i32);\n    rsx! { button { onclick: move |_| count += 1, \"{count}\" } }\n}",
+                TemplateSlug::Dioxus, "Inspect Dioxus Starter",
+            ),
+            fw_matrix_cell(
+                "dx_render", D2, "Embedded Browser (wry / DOM)",
+                ["Uses OS WebView on native", "Native DOM on WebAssembly"],
+                SemanticTone::PrimaryBlue, "Embedded Browser",
+                "Delegates painting to the OS WebView (WKWebView, WebView2, WebKitGTK) on native targets and direct DOM updates on Web.",
+                [("Browser/WebView", "Yes (wry WebView)"), ("Web Target", "Native DOM")],
+                "toml", "dioxus = { version = \"0.7.10\", features = [\"desktop\"] }",
+                TemplateSlug::Dioxus, "Inspect Dioxus Starter",
+            ),
+            fw_matrix_cell(
+                "dx_state", D3, "Copy Signal<T> + use_context",
+                ["Generational arena handles", "Zero .clone() in closures"],
+                SemanticTone::PrimaryBlue, "State Passing",
+                "Stores reactive state in a generational arena so Signal<T> implements Copy—event closures capture state without Arc<Mutex<T>> boilerplate.",
                 [("State", "Signal<T> (Copy)"), ("Context", "use_context_provider")],
-                "rs", "#[component]\nfn app() -> Element {\n    let mut count = use_signal(|| 0i32);\n    rsx! { button { onclick: move |_| count += 1, \"{count}\" } }\n}",
-                TemplateSlug::Dioxus, "Open Dioxus Template",
+                "rs", "let mut count = use_signal(|| 0i32);\nrsx! {\n    button { onclick: move |_| count -= 1, \"-\" }\n    button { onclick: move |_| count += 1, \"+\" }\n}",
+                TemplateSlug::Dioxus, "Inspect Dioxus Starter",
             ),
             fw_matrix_cell(
-                "dx_render", D2, "wry OS WebView / WASM DOM",
-                ["Native DOM on WebAssembly", "WKWebView / WebView2 / WebKitGTK"],
-                SemanticTone::PrimaryBlue, "WebView / DOM",
-                "Delegates painting to the OS WebView on native targets and direct DOM updates on Web (experimental Blitz WGPU renderer also in development).",
-                [("Native", "wry WebView"), ("Web", "Native DOM")],
-                "rs", "dioxus = { version = \"0.7.10\", features = [\"desktop\"] }",
-                TemplateSlug::Dioxus, "Open Dioxus Template",
-            ),
-            fw_matrix_cell(
-                "dx_layout", D3, "Full Browser CSS Flexbox & Grid",
-                ["@media queries & CSS variables", "safe-area-inset support"],
+                "dx_layout", D4, "Full Browser CSS & @media",
+                ["CSS Flexbox, Grid & variables", "Tailwind & safe-area-inset"],
                 SemanticTone::PrimaryBlue, "CSS Engine",
                 "Uses full HTML/CSS Flexbox, Grid, media queries, and Tailwind CSS for responsive adaptation across mobile and desktop screens.",
                 [("Layout", "CSS Flexbox / Grid"), ("Breakpoints", "@media rules")],
                 "rs", "div { style: \"display: flex; flex-direction: column; gap: 16px; min-height: 100vh;\" }",
-                TemplateSlug::Dioxus, "Open Dioxus Template",
+                TemplateSlug::Dioxus, "Inspect Dioxus Starter",
             ),
             fw_matrix_cell(
-                "dx_update", D4, "Fine-Grained Signal Subscriptions",
-                ["Only reader scopes re-run", "Minimal VDOM / DOM diffing"],
+                "dx_update", D5, "Signal Scopes (~0% Idle CPU)",
+                ["Only reader scopes re-run", "Minimal DOM patch diffs"],
                 SemanticTone::PrimaryBlue, "Reactive Graph",
                 "Tracks which component scopes read each Signal<T>; mutating a signal re-runs only affected components and patches the DOM.",
-                [("Granularity", "Per-signal scope"), ("Idle CPU", "0% (event-driven)")],
+                [("Granularity", "Per-signal scope"), ("Idle CPU", "~0% (event-driven)")],
                 "rs", "let doubled = use_memo(move || count() * 2);",
-                TemplateSlug::Dioxus, "Open Dioxus Template",
+                TemplateSlug::Dioxus, "Inspect Dioxus Starter",
             ),
             fw_matrix_cell(
-                "dx_async", D5, "spawn() / use_resource Futures",
-                ["Mutate Signal<T> inside async", "Native Tokio or WASM futures"],
+                "dx_async", D6, "spawn() / use_resource Futures",
+                ["Mutate Copy Signal<T> in async", "Native Tokio or WASM futures"],
                 SemanticTone::PrimaryBlue, "Async Coroutines",
                 "Run async tasks directly inside component scope via spawn() or use_resource(); setting a Signal<T> schedules a UI patch automatically.",
                 [("Hook", "use_resource / spawn"), ("Wakeup", "Automatic on Signal::set")],
                 "rs", "spawn(async move {\n    let txt = fetch_status().await;\n    status.set(txt);\n});",
-                TemplateSlug::Dioxus, "Open Dioxus Template",
+                TemplateSlug::Dioxus, "Inspect Dioxus Starter",
             ),
             fw_matrix_cell(
-                "dx_input", D6, "OS WebView Events, IME & ARIA",
+                "dx_input", D7, "OS WebView Events, IME & ARIA",
                 ["Native touch scroll & pinch", "Built-in soft keyboard & ARIA"],
                 SemanticTone::PrimaryBlue, "Inputs & A11y",
                 "Inherits OS-native text selection, virtual keyboard IME, inertia scrolling, and screen-reader ARIA trees from the platform WebView.",
                 [("Mobile IME", "OS WebView native"), ("Accessibility", "HTML ARIA")],
                 "rs", "input { oninput: move |ev| query.set(ev.value()) }",
-                TemplateSlug::Dioxus, "Open Dioxus Template",
+                TemplateSlug::Dioxus, "Inspect Dioxus Starter",
             ),
             fw_matrix_cell(
-                "dx_pros", D7, "Web-Speed UI, Linux GTK Caveat",
-                ["Pros: full CSS + Copy signals", "Cons: WebKitGTK on Linux desktop"],
-                SemanticTone::PrimaryBlue, "dioxus",
-                "Best for web-experienced teams wanting CSS layout and WASM DOM; Linux desktop builds require GTK3, WebKitGTK, and xdotool headers.",
-                [("Toolchain", "stable"), ("Linux Prereq", "GTK3 + WebKitGTK")],
-                "sh", "crorust i --fix --system\ncrorust template init my_app --template dioxus",
-                TemplateSlug::Dioxus, "Open Dioxus Template",
+                "dx_pros", D8, "CSS & Web Teams (Stable)",
+                ["Best: full CSS + Copy signals", "Caveat: Linux WebKitGTK headers"],
+                SemanticTone::PrimaryBlue, "Tradeoffs",
+                "Great for web-experienced teams wanting CSS layout and WASM DOM; Linux desktop builds require GTK3 and WebKitGTK dev headers.",
+                [("Rust Channel", "Stable"), ("Upstream License", "MIT / Apache-2.0")],
+                "toml", "dioxus = \"0.7.10\"",
+                TemplateSlug::Dioxus, "Inspect Dioxus Starter",
             ),
         ],
         popup: None,
@@ -1968,72 +1858,81 @@ fn build_article4_gui_framework_matrix() -> DiagramSpec {
     .matrix_column(MatrixColumn {
         id: "slint".to_owned(),
         title: "Slint 1.19".to_owned(),
-        subtitle: Some("Compiled .slint markup + FemtoVG".to_owned()),
-        badge: Some("slint".to_owned()),
+        subtitle: Some("Compiled .slint DSL · Direct GPU".to_owned()),
+        badge: Some("DSL".to_owned()),
         tone: SemanticTone::EmeraldSuccess,
         cells: vec![
             fw_matrix_cell(
-                "sl_model", D1, "UI Markup + Weak<AppWindow>",
-                ["in-out property & callbacks", "Clean designer/Rust split"],
-                SemanticTone::EmeraldSuccess, "Slint 1.19",
-                "Compiles .slint files in build.rs into typed Rust structs; callbacks capture ui.as_weak() to mutate properties safely.",
-                [("Boundary", ".slint <-> Rust"), ("Handle", "slint::Weak<T>")],
-                "rs", "let ui_weak = ui.as_weak();\nui.on_increment(move || {\n    if let Some(ui) = ui_weak.upgrade() { ui.set_counter(ui.get_counter() + 1); }\n});",
-                TemplateSlug::Slint, "Open Slint Template",
+                "sl_mode", D1, "Retained Compiled UI DSL",
+                [".slint markup compiled at build", "Clean designer / Rust split"],
+                SemanticTone::EmeraldSuccess, "Compiled DSL",
+                "Declarative .slint markup compiles via slint-build into strongly typed Rust structs with live preview tooling.",
+                [("Mode", "Retained Compiled DSL"), ("Rust Channel", "Stable")],
+                "slint", "export component AppWindow inherits Window {\n    in-out property <int> count: 0;\n}",
+                TemplateSlug::Slint, "Inspect Slint Starter",
             ),
             fw_matrix_cell(
-                "sl_render", D2, "FemtoVG / Skia / Software",
-                ["Hardware vector canvas", "Zero system WebView dependency"],
-                SemanticTone::EmeraldSuccess, "FemtoVG",
-                "Draws crisp vector primitives via FemtoVG (OpenGL/WebGL/WGPU) by default, with Skia and CPU software tile renderers available.",
-                [("Default", "FemtoVG"), ("Embedded", "CPU software renderer")],
+                "sl_render", D2, "Direct GPU (FemtoVG / Skia)",
+                ["No embedded browser", "Includes CPU software fallback"],
+                SemanticTone::EmeraldSuccess, "Direct GPU",
+                "Draws crisp vector primitives via FemtoVG (OpenGL/WebGL/wgpu) by default, with Skia and CPU software tile renderers for embedded screens.",
+                [("Browser/WebView", "None"), ("Embedded", "CPU software renderer")],
                 "toml", "slint = { version = \"1.19\", features = [\"compat-1-2\", \"std\", \"renderer-femtovg\"] }",
-                TemplateSlug::Slint, "Open Slint Template",
+                TemplateSlug::Slint, "Inspect Slint Starter",
             ),
             fw_matrix_cell(
-                "sl_layout", D3, "Compiled Constraint Layouts",
+                "sl_state", D3, ".slint Props + Weak<T>",
+                ["in-out properties & callbacks", "ui.as_weak() avoids Rc cycles"],
+                SemanticTone::EmeraldSuccess, "State Passing",
+                "Generated Rust handles expose getters/setters and callback hooks; closures capture ui.as_weak() and upgrade safely on click.",
+                [("Boundary", ".slint <-> Rust"), ("Handle", "slint::Weak<T>")],
+                "rs", "let weak = ui.as_weak();\nui.on_step(move |delta| {\n    if let Some(ui) = weak.upgrade() { ui.set_count(ui.get_count() + delta); }\n});",
+                TemplateSlug::Slint, "Inspect Slint Starter",
+            ),
+            fw_matrix_cell(
+                "sl_layout", D4, "Compiled Constraint Layouts",
                 ["Vertical / Horizontal / Grid", "Reactive root.width checks"],
                 SemanticTone::EmeraldSuccess, "Constraint Solver",
-                "Propagates min/max/preferred sizes and stretch factors at compile time; adapt layouts declaratively using root.width thresholds.",
+                "Propagates min/max/preferred sizes and stretch factors at compile time; adapt layouts declaratively using root.width expressions.",
                 [("Layouts", "Vertical / Grid"), ("Responsive", "Declarative expressions")],
-                "slint", "VerticalLayout {\n    Text { text: \"Count: \\{root.counter}\"; }\n    Button { text: \"Increment\"; clicked => { root.increment(); } }\n}",
-                TemplateSlug::Slint, "Open Slint Template",
+                "slint", "HorizontalLayout {\n    Button { text: \"-\"; clicked => { root.step(-1); } }\n    Text { text: \"Count: \\{root.count}\"; }\n    Button { text: \"+\"; clicked => { root.step(1); } }\n}",
+                TemplateSlug::Slint, "Inspect Slint Starter",
             ),
             fw_matrix_cell(
-                "sl_update", D4, "Lazy Property Dependency Graph",
-                ["Dirty-marked property bindings", "Evaluated on next render"],
+                "sl_update", D5, "Lazy Property DAG (~0% Idle)",
+                ["Dirty-marked property bindings", "Evaluated only on next render"],
                 SemanticTone::EmeraldSuccess, "Property Graph",
                 "Tracks property bindings as a DAG; changing a Rust-bound property lazily marks only dependent visual properties dirty.",
-                [("Reactivity", "Compiled DAG"), ("Idle CPU", "0% (event-driven)")],
-                "slint", "in-out property <int> counter: 0;\nproperty <string> label: counter > 10 ? \"High\" : \"Low\";",
-                TemplateSlug::Slint, "Open Slint Template",
+                [("Reactivity", "Compiled DAG"), ("Idle CPU", "~0% (event-driven)")],
+                "slint", "in-out property <int> count: 0;\nproperty <string> label: count > 10 ? \"High\" : \"Low\";",
+                TemplateSlug::Slint, "Inspect Slint Starter",
             ),
             fw_matrix_cell(
-                "sl_async", D5, "spawn_local / invoke_from_event_loop",
+                "sl_async", D6, "spawn_local / invoke_from_event_loop",
                 ["Safe cross-thread UI wakeup", "Works with Tokio or WASM"],
                 SemanticTone::EmeraldSuccess, "Async Bridge",
                 "Local futures run via slint::spawn_local(); background OS threads marshal updates back to the UI thread with invoke_from_event_loop().",
                 [("Local Future", "slint::spawn_local"), ("Worker Thread", "invoke_from_event_loop")],
-                "rs", "let ui_weak = ui.as_weak();\nslint::invoke_from_event_loop(move || {\n    if let Some(ui) = ui_weak.upgrade() { ui.set_counter(42); }\n}).unwrap();",
-                TemplateSlug::Slint, "Open Slint Template",
+                "rs", "let weak = ui.as_weak();\nslint::invoke_from_event_loop(move || {\n    if let Some(ui) = weak.upgrade() { ui.set_count(42); }\n}).unwrap();",
+                TemplateSlug::Slint, "Inspect Slint Starter",
             ),
             fw_matrix_cell(
-                "sl_input", D6, "TouchArea, Flickable & AccessKit",
-                ["backend-android-activity-06", "Built-in TextInput IME & A11y"],
+                "sl_input", D7, "TouchArea, Flickable & AccessKit",
+                ["android-activity 0.6 backend", "Built-in TextInput IME & A11y"],
                 SemanticTone::EmeraldSuccess, "Inputs & A11y",
                 "Provides TouchArea, kinetic Flickable scrolling, FocusScope keyboard navigation, IME text input, and AccessKit support.",
                 [("Android", "android-activity 0.6"), ("Accessibility", "AccessKit")],
-                "slint", "Flickable { TouchArea { clicked => { root.increment(); } } }",
-                TemplateSlug::Slint, "Open Slint Template",
+                "slint", "Flickable { TouchArea { clicked => { root.step(1); } } }",
+                TemplateSlug::Slint, "Inspect Slint Starter",
             ),
             fw_matrix_cell(
-                "sl_pros", D7, "Native Feel, Check Commercial License",
-                ["Pros: live preview & low RAM", "Cons: DSL + commercial tiers"],
-                SemanticTone::EmeraldSuccess, "slint",
-                "Great for consumer desktop/mobile and embedded screens; review Slint's GPLv3 / Royalty-free / Commercial license options for closed-source apps.",
-                [("Toolchain", "stable"), ("Starter", "MIT-0 template")],
-                "sh", "crorust template init my_ui --template slint",
-                TemplateSlug::Slint, "Open Slint Template",
+                "sl_pros", D8, "Desktop & Embedded (Stable)",
+                ["Best: live preview & low RAM", "Caveat: check commercial tiers"],
+                SemanticTone::EmeraldSuccess, "Tradeoffs",
+                "Polished native-feel UI with low memory usage; review Slint's GPLv3, royalty-free, and commercial licensing tiers before closed-source shipping.",
+                [("Rust Channel", "Stable"), ("Upstream License", "GPLv3 / Royalty-free / Commercial")],
+                "toml", "slint = \"1.19\"\n[build-dependencies]\nslint-build = \"1.19\"",
+                TemplateSlug::Slint, "Inspect Slint Starter",
             ),
         ],
         popup: None,
@@ -2041,145 +1940,163 @@ fn build_article4_gui_framework_matrix() -> DiagramSpec {
     .matrix_column(MatrixColumn {
         id: "iced".to_owned(),
         title: "Iced 0.14".to_owned(),
-        subtitle: Some("Pure-Rust Elm MVU + iced_wgpu".to_owned()),
-        badge: Some("iced".to_owned()),
+        subtitle: Some("Pure-Rust Elm MVU · Direct GPU".to_owned()),
+        badge: Some("MVU".to_owned()),
         tone: SemanticTone::IndigoBridge,
         cells: vec![
             fw_matrix_cell(
-                "ic_model", D1, "Elm MVU (State / Message / View)",
-                ["Immutable view(&self)", "Testable update(&mut self, Msg)"],
-                SemanticTone::IndigoBridge, "Iced 0.14",
-                "Widgets never hold &mut state; interactions emit typed Message enum variants handled deterministically in update().",
-                [("Pattern", "Model-View-Update"), ("Testability", "Pure Rust unit tests")],
-                "rs", "pub fn update(&mut self, msg: Message) {\n    match msg { Message::Increment => self.count += 1 }\n}",
-                TemplateSlug::Iced, "Open Iced Template",
+                "ic_mode", D1, "Retained-Diff Elm MVU",
+                ["State -> Message -> Update", "Pure-Rust immutable view()"],
+                SemanticTone::IndigoBridge, "Elm MVU",
+                "Follows Model-View-Update: view(&self) returns lightweight Element descriptions diffed against a retained widget tree.",
+                [("Mode", "Elm MVU"), ("Rust Channel", "Stable")],
+                "rs", "enum Message { Dec, Inc }\nfn update(state: &mut i32, msg: Message) { /* ... */ }",
+                TemplateSlug::Iced, "Inspect Iced Starter",
             ),
             fw_matrix_cell(
-                "ic_render", D2, "iced_wgpu + tiny-skia Fallback",
-                ["Direct GPU quads & glyphs", "CPU fallback when no GPU"],
-                SemanticTone::IndigoBridge, "iced_wgpu",
-                "Batches text (cosmic-text) and rounded quads into wgpu render passes, falling back to tiny-skia software rendering on desktop.",
-                [("GPU", "iced_wgpu"), ("Fallback", "tiny-skia CPU")],
+                "ic_render", D2, "Direct GPU (iced_wgpu)",
+                ["No embedded browser", "tiny-skia CPU fallback"],
+                SemanticTone::IndigoBridge, "Direct GPU",
+                "Batches cosmic-text glyphs and rounded quads into wgpu render passes, falling back to tiny-skia software rendering when no GPU is available.",
+                [("Browser/WebView", "None"), ("Fallback", "tiny-skia CPU")],
                 "toml", "iced = { version = \"0.14\", features = [\"wgpu\", \"tiny-skia\"] }",
-                TemplateSlug::Iced, "Open Iced Template",
+                TemplateSlug::Iced, "Inspect Iced Starter",
             ),
             fw_matrix_cell(
-                "ic_layout", D3, "Two-Pass Length & responsive()",
+                "ic_state", D3, "Immutable view(&self) + Message",
+                ["Widgets never hold &mut state", "Unit-test update() headless"],
+                SemanticTone::IndigoBridge, "State Passing",
+                "Interactions emit typed Message enum variants handled deterministically in update(&mut self, msg), eliminating shared-mutable callbacks.",
+                [("Pattern", "Model-View-Update"), ("Testability", "Pure Rust unit tests")],
+                "rs", "fn update(state: &mut i32, msg: Message) {\n    match msg { Message::Dec => *state -= 1, Message::Inc => *state += 1 }\n}",
+                TemplateSlug::Iced, "Inspect Iced Starter",
+            ),
+            fw_matrix_cell(
+                "ic_layout", D4, "Two-Pass Length & responsive()",
                 ["Length::Fill / Shrink / Portion", "responsive(|size| ...) branching"],
                 SemanticTone::IndigoBridge, "Two-Pass Layout",
                 "Resolves intrinsic sizes and flex portions in two passes; wrap subtrees in responsive(|size| ...) for mobile vs. desktop layouts.",
                 [("Sizing", "Fill / Shrink / Fixed"), ("Breakpoints", "widget::responsive")],
                 "rs", "container(content).width(Length::Fill).height(Length::Fill).center_x(Length::Fill)",
-                TemplateSlug::Iced, "Open Iced Template",
+                TemplateSlug::Iced, "Inspect Iced Starter",
             ),
             fw_matrix_cell(
-                "ic_update", D4, "Message-Driven + Retained Cache",
-                ["Diffs against user_interface::Cache", "Zero idle polling"],
+                "ic_update", D5, "Message Diff (~0% Idle CPU)",
+                ["Diffs against widget::Tree", "Zero idle polling"],
                 SemanticTone::IndigoBridge, "Retained Diff",
-                "Rebuilds lightweight Element descriptions on OS events or Messages and diffs against retained widget::Tree state.",
-                [("Cache", "user_interface::Cache"), ("Idle CPU", "0% (event-driven)")],
-                "rs", "let ui = UserInterface::build(self.view(), logical_size, cache, &mut renderer);",
-                TemplateSlug::Iced, "Open Iced Template",
+                "Rebuilds lightweight Element descriptions only on OS events or Messages and diffs against retained widget::Tree state.",
+                [("Cache", "user_interface::Cache"), ("Idle CPU", "~0% (event-driven)")],
+                "rs", "let ui = UserInterface::build(view(&state), logical_size, cache, &mut renderer);",
+                TemplateSlug::Iced, "Inspect Iced Starter",
             ),
             fw_matrix_cell(
-                "ic_async", D5, "Task::perform & Subscription",
+                "ic_async", D6, "Task::perform & Subscription",
                 ["Return Task<Message> from update", "Native Tokio & WASM compatible"],
                 SemanticTone::IndigoBridge, "Task::perform",
                 "Async network futures return directly from update() via Task::perform(future, Message::Loaded), keeping side effects explicit.",
                 [("One-shot", "Task::perform"), ("Streams", "Subscription::run")],
-                "rs", "Message::Fetch => Task::perform(fetch_count(), Message::Loaded),\nMessage::Loaded(val) => { self.count = val; Task::none() }",
-                TemplateSlug::Iced, "Open Iced Template",
+                "rs", "Message::Fetch => Task::perform(fetch_count(), Message::Loaded),\nMessage::Loaded(val) => { state.count = val; Task::none() }",
+                TemplateSlug::Iced, "Inspect Iced Starter",
             ),
             fw_matrix_cell(
-                "ic_input", D6, "winit NativeActivity Mobile Bridge",
-                ["Event::Mouse & Event::Touch", "AccessKit on desktop"],
+                "ic_input", D7, "winit Shell + AccessKit",
+                ["Event::Mouse & Event::Touch", "NativeActivity mobile bridge"],
                 SemanticTone::IndigoBridge, "Inputs & A11y",
-                "Desktop uses Iced's winit shell + AccessKit; crorust's iced starter ships a clean winit + iced_wgpu mobile bridge for Android & iOS.",
+                "Desktop uses Iced's winit shell and AccessKit; mobile targets pair iced_wgpu with a winit NativeActivity / UIKit bridge.",
                 [("Mobile", "iced_wgpu + winit"), ("Accessibility", "AccessKit (desktop)")],
-                "rs", "WindowEvent::Touch(t) => self.events.push(Event::Touch(finger_ev));",
-                TemplateSlug::Iced, "Open Iced Template",
+                "rs", "WindowEvent::Touch(t) => events.push(Event::Touch(finger_ev));",
+                TemplateSlug::Iced, "Inspect Iced Starter",
             ),
             fw_matrix_cell(
-                "ic_pros", D7, "Pure-Rust MVU, Enum Verbosity",
-                ["Pros: clean architecture, stable", "Cons: large Message enums"],
-                SemanticTone::IndigoBridge, "iced",
-                "Ideal for structured productivity tools and teams who love Elm's predictability; large multi-screen apps require splitting Message enums.",
-                [("Toolchain", "stable"), ("License", "MIT-0 starter")],
-                "sh", "crorust template init my_iced --template iced",
-                TemplateSlug::Iced, "Open Iced Template",
+                "ic_pros", D8, "Predictable Rust GUIs (Stable)",
+                ["Best: testable Elm architecture", "Caveat: large Message enums"],
+                SemanticTone::IndigoBridge, "Tradeoffs",
+                "Ideal for structured productivity apps and teams who like Elm's predictability; large multi-screen apps require splitting Message enums.",
+                [("Rust Channel", "Stable"), ("Upstream License", "MIT")],
+                "toml", "iced = \"0.14\"",
+                TemplateSlug::Iced, "Inspect Iced Starter",
             ),
         ],
         popup: None,
     })
     .matrix_column(MatrixColumn {
         id: "gpui".to_owned(),
-        title: "GPUI 0.3".to_owned(),
-        subtitle: Some("Zed's code-first Entity GPU UI".to_owned()),
-        badge: Some("gpui".to_owned()),
+        title: "GPUI 0.3.0".to_owned(),
+        subtitle: Some("Entity Arena · Direct GPU".to_owned()),
+        badge: Some("HYBRID GPU".to_owned()),
         tone: SemanticTone::PurpleEngine,
         cells: vec![
             fw_matrix_cell(
-                "gp_model", D1, "Entity<T> Slotmap & Context<Self>",
+                "gp_mode", D1, "Hybrid Retained + Element Tree",
+                ["Zed's code-first GPU framework", "Stateful Entity<T> + stateless div"],
+                SemanticTone::PurpleEngine, "Hybrid GPU",
+                "Combines retained Entity<T> models with lightweight stateless element trees rebuilt per render pass.",
+                [("Mode", "Hybrid Entity + Elements"), ("Rust Channel", "Pinned Nightly")],
+                "rs", "impl Render for CounterView {\n    fn render(&mut self, _win: &mut Window, cx: &mut Context<Self>) -> impl IntoElement { /* ... */ }\n}",
+                TemplateSlug::Gpui, "Inspect GPUI Starter",
+            ),
+            fw_matrix_cell(
+                "gp_render", D2, "Direct GPU (gpui_renderer_wgpu)",
+                ["No embedded browser", "CosmicTextSystem GPU glyphs"],
+                SemanticTone::PurpleEngine, "Direct GPU",
+                "Two-phase layout/paint builds a flat GPU Scene of quads, shadows, paths, and glyphs rasterized at high FPS by gpui_renderer_wgpu.",
+                [("Browser/WebView", "None"), ("Text", "CosmicTextSystem")],
+                "rs", "div().px_6().py_3().rounded_lg().bg(rgb(0x246bfd))",
+                TemplateSlug::Gpui, "Inspect GPUI Starter",
+            ),
+            fw_matrix_cell(
+                "gp_state", D3, "Entity<T> Arena + Context<Self>",
                 ["cx.listener() safe re-borrows", "cx.observe / cx.subscribe"],
-                SemanticTone::PurpleEngine, "GPUI 0.3",
+                SemanticTone::PurpleEngine, "State Passing",
                 "Stores stateful views in App's entity arena; Entity<T> handles are Clone and mutate safely through cx.update() or cx.listener().",
                 [("Handles", "Entity<T> / WeakEntity<T>"), ("Callbacks", "cx.listener(...)")],
                 "rs", ".on_click(cx.listener(|this, _, _, cx| {\n    this.count += 1;\n    cx.notify();\n}))",
-                TemplateSlug::Gpui, "Open GPUI Template",
+                TemplateSlug::Gpui, "Inspect GPUI Starter",
             ),
             fw_matrix_cell(
-                "gp_render", D2, "Scene Pipeline -> gpui_renderer_wgpu",
-                ["Shadows, quads, paths & sprites", "CosmicTextSystem GPU glyphs"],
-                SemanticTone::PurpleEngine, "gpui_renderer_wgpu",
-                "Two-phase layout/paint builds a flat GPU Scene of primitives rasterized at high FPS by gpui_renderer_wgpu across platforms.",
-                [("Renderer", "gpui_renderer_wgpu"), ("Text", "CosmicTextSystem")],
-                "rs", "div().px_6().py_3().rounded_lg().bg(rgb(0x246bfd))",
-                TemplateSlug::Gpui, "Open GPUI Template",
-            ),
-            fw_matrix_cell(
-                "gp_layout", D3, "taffy Flexbox + Tailwind Builders",
+                "gp_layout", D4, "taffy Flexbox + Tailwind Builders",
                 [".flex().flex_col().gap_4()", "window.viewport_size() checks"],
                 SemanticTone::PurpleEngine, "taffy + Builders",
                 "Exposes taffy Flexbox via chainable Tailwind-style Rust methods; inspect window.viewport_size() inside Render::render for breakpoints.",
                 [("API", "Fluent Tailwind-in-Rust"), ("Engine", "taffy")],
                 "rs", "div().size_full().flex().flex_col().items_center().justify_center().gap_4()",
-                TemplateSlug::Gpui, "Open GPUI Template",
+                TemplateSlug::Gpui, "Inspect GPUI Starter",
             ),
             fw_matrix_cell(
-                "gp_update", D4, "Explicit cx.notify() Dirtying",
+                "gp_update", D5, "Explicit cx.notify() (~0% Idle)",
                 ["Zero automatic polling", "Fine-grained entity redraws"],
                 SemanticTone::PurpleEngine, "Explicit Notify",
                 "Views only re-render when cx.notify() is invoked on their Entity<T> or an observed model notifies subscribers.",
-                [("Trigger", "cx.notify()"), ("Idle CPU", "0% (event-driven)")],
-                "rs", "this.count = next_count(this.count);\ncx.notify();",
-                TemplateSlug::Gpui, "Open GPUI Template",
+                [("Trigger", "cx.notify()"), ("Idle CPU", "~0% (event-driven)")],
+                "rs", "this.count += 1;\ncx.notify();",
+                TemplateSlug::Gpui, "Inspect GPUI Starter",
             ),
             fw_matrix_cell(
-                "gp_async", D5, "cx.spawn() + WeakEntity::update",
+                "gp_async", D6, "cx.spawn() + WeakEntity::update",
                 ["AsyncWindowContext executor", "Background & foreground pools"],
                 SemanticTone::PurpleEngine, "Async Executor",
                 "Runs async tasks on GPUI's built-in foreground/background executors and safely updates the view via WeakEntity::update(cx, ...).",
                 [("Spawn", "cx.spawn(async move |this, cx| ...)"), ("Safety", "WeakEntity<T>")],
                 "rs", "cx.spawn(async move |this: WeakEntity<Self>, cx| {\n    let val = fetch_count().await;\n    let _ = this.update(cx, |v, cx| { v.count = val; cx.notify(); });\n}).detach();",
-                TemplateSlug::Gpui, "Open GPUI Template",
+                TemplateSlug::Gpui, "Inspect GPUI Starter",
             ),
             fw_matrix_cell(
-                "gp_input", D6, "Actions, KeyBindings & AndroidPlatform",
-                ["Typed actions! & focus tree", "Custom AndroidPlatform bridge"],
+                "gp_input", D7, "Actions, KeyBindings & AndroidPlatform",
+                ["Typed actions! & focus tree", "Hierarchical keyboard dispatch"],
                 SemanticTone::PurpleEngine, "Inputs & Focus",
-                "Uses a hierarchical focus tree and typed KeyBinding dispatch; crorust's gpui starter wires AndroidPlatform MotionAction and iOS crates.",
+                "Uses a hierarchical focus tree and typed KeyBinding dispatch on desktop, plus AndroidPlatform MotionAction and iOS platform crates.",
                 [("Shortcuts", "actions! + KeyBinding"), ("Android", "AndroidPlatform")],
                 "rs", "gpui_platform::application().run(|cx| open_main_window(cx));",
-                TemplateSlug::Gpui, "Open GPUI Template",
+                TemplateSlug::Gpui, "Inspect GPUI Starter",
             ),
             fw_matrix_cell(
-                "gp_pros", D7, "High-FPS Tools, Pinned Nightly Rust",
-                ["Pros: editor-grade GPU speed", "Cons: requires pinned nightly"],
-                SemanticTone::PurpleEngine, "gpui",
-                "Built for dense, keyboard-centric dev tools and editors; currently requires a pinned nightly toolchain via rust-toolchain.toml.",
-                [("Toolchain", "Pinned nightly"), ("License", "MIT-0 starter")],
-                "sh", "crorust template init my_gpui --template gpui",
-                TemplateSlug::Gpui, "Open GPUI Template",
+                "gp_pros", D8, "High-FPS Tools (Pinned Nightly)",
+                ["Best: IDEs & keyboard tools", "Caveat: requires pinned nightly"],
+                SemanticTone::PurpleEngine, "Tradeoffs",
+                "Built for dense, keyboard-centric dev tools and editors; currently requires a pinned nightly Rust toolchain via rust-toolchain.toml.",
+                [("Rust Channel", "Pinned Nightly"), ("Upstream License", "Apache-2.0")],
+                "toml", "gpui = \"0.3.0\"",
+                TemplateSlug::Gpui, "Inspect GPUI Starter",
             ),
         ],
         popup: None,

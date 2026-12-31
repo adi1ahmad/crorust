@@ -19,6 +19,7 @@ path = "src/main.rs"
 
 [features]
 default = ["wgpu", "persistence", "wayland", "x11", "markdown", "network", "media_viewer"]
+web = ["glow", "persistence", "markdown", "network", "web_media"]
 
 # Rendering backends:
 wgpu = ["eframe/wgpu", "dep:bytemuck"]
@@ -41,6 +42,7 @@ accessibility = ["dep:accesskit", "dep:accesskit_consumer", "eframe/accesskit"]
 markdown = []
 network = ["dep:ehttp", "image/jpeg", "dep:poll-promise", "egui_extras/image"]
 media_viewer = ["image/jpeg", "egui_extras/all_loaders", "dep:rfd"]
+web_media = ["image/jpeg", "egui_extras/http", "egui_extras/image"]
 puffin = ["dep:puffin", "dep:puffin_http", "profiling/profile-with-puffin"]
 serde = ["dep:serde", "egui/serde"]
 syntax_highlighting = ["egui_extras/syntect"]
@@ -50,14 +52,14 @@ syntax_highlighting = ["egui_extras/syntect"]
 eframe = { version = "0.36.2", default-features = false, features = [
     "web_screen_reader",
 ] }
-egui = { version = "0.36.2", features = ["callstack", "default_fonts", "color-hex"] }
-egui_extras = { version = "0.36.2", features = ["default", "image", "svg", "svg_text", "datepicker"] }
+egui = { version = "0.36.2", features = ["default_fonts", "color-hex"] }
+egui_extras = { version = "0.36.2", default-features = false, features = ["image", "svg", "datepicker"] }
 
 image = { version = "0.25", default-features = false, features = ["png"] }
-jiff = { version = "0.2", features = ["std", "tz-system", "js"] }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 log = "0.4"
 profiling = "1.0"
-resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
+resvg = { version = "0.45", default-features = false, features = ["text"] }
 
 # Optional dependencies:
 accesskit = { version = "0.24", optional = true }
@@ -71,6 +73,11 @@ serde = { version = "1.0", features = ["derive"], optional = true }
 
 [dev-dependencies]
 egui_kittest = { version = "0.36.2", features = ["snapshot", "wgpu"] }
+
+# Native (all non-WASM) dependencies:
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+jiff = { version = "0.2", features = ["std", "tz-system"] }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
 
 # Native desktop and iOS dependencies:
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
@@ -101,6 +108,7 @@ web-sys = { version = "0.3", features = [
     "HtmlInputElement",
     "Location",
     "Node",
+    "NodeList",
     "ProgressEvent",
     "Window",
 ] }
@@ -117,5 +125,13 @@ build_targets = ["aarch64-linux-android"]
 [package.metadata.android.sdk]
 min_sdk_version = 23
 target_sdk_version = 34
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
 
 

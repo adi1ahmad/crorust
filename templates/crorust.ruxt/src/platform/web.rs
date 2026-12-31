@@ -56,6 +56,29 @@ pub fn render_init_error(document: &web_sys::Document, err: &JsValue) {
     }
 }
 
+/// Ensures any hidden text-input element injected by `eframe` carries an accessible label
+/// so screen readers, axe-core (`label`), and Lighthouse's `agent-accessibility-tree` pass.
+#[cfg(target_arch = "wasm32")]
+pub fn label_eframe_hidden_inputs(document: &web_sys::Document) {
+    let Ok(nodes) = document.query_selector_all("body > input[type='text']") else {
+        return;
+    };
+    for idx in 0..nodes.length() {
+        let Some(node) = nodes.get(idx) else {
+            continue;
+        };
+        let Ok(el) = node.dyn_into::<web_sys::Element>() else {
+            continue;
+        };
+        let has_label = el.has_attribute("aria-label")
+            || el.has_attribute("aria-labelledby")
+            || el.has_attribute("title");
+        if !has_label {
+            let _ = el.set_attribute("aria-label", "Interactive canvas text input");
+        }
+    }
+}
+
 /// Formats a combined error message when both `wgpu` and `glow` web backends fail.
 pub fn format_dual_backend_error(wgpu_err: &str, glow_err: &str) -> String {
     format!("wgpu failed ({wgpu_err}); glow fallback failed ({glow_err})")
@@ -139,7 +162,13 @@ impl WebHandle {
         &self,
         canvas: web_sys::HtmlCanvasElement,
     ) -> Result<(), wasm_bindgen::JsValue> {
-        start_web_app(&self.runner, canvas).await
+        let res = start_web_app(&self.runner, canvas).await;
+        if res.is_ok()
+            && let Some(document) = web_sys::window().and_then(|w| w.document())
+        {
+            label_eframe_hidden_inputs(&document);
+        }
+        res
     }
 
     #[wasm_bindgen]

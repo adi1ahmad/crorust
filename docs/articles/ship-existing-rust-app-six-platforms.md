@@ -1,38 +1,42 @@
-# Package and Sign an Existing Rust App for Android, macOS, Windows, and Linux
+# Package an Existing Rust App for Desktop, Android, iOS, and Web With One `manifest.toml`
 
-![Adding crorust to an existing Rust project to build and sign packages for six platforms.](assets/existing-rust-six-targets-cover.png)
+![Adding crorust to an existing Rust project to build and test packages across desktop, mobile, and Web.](assets/existing-rust-six-targets-cover.png)
 
-Getting `cargo build --target` to emit a binary is rarely where cross-platform shipping stalls. The friction starts afterward, when every operating system refuses a raw binary and expects its own installer format, signature, and host-locked tooling: Android wants a compiled resource table, 16 KiB-aligned `.so` libraries, and an APK signature; macOS Gatekeeper blocks unsigned Mach-O bundles; Windows requires MSIX package identity plus 64 KiB streaming block hashes; and classic AppImages fail on Ubuntu 24.04 when `libfuse.so.2` is missing (`dlopen(): error loading libfuse.so.2`).
+Getting `cargo build --target` to produce a binary is the easy part. Turning that binary into something you can actually install and run on someone else's machine is where cross-platform Rust usually slows down: every operating system expects its own package format, signing rules, and SDKs, and most tools lock you to that OS just to build it.
 
-[`crorust`](https://crorust.com) (`v0.0.5`, Rust `1.92+`) is a build, packaging, and signing CLI for native Rust apps. You keep your `Cargo.toml`, your `src/`, and whatever renderer you already chose (`winit`, `wgpu`, `egui`, Bevy, Dioxus, Slint, Iced, or GPUI) without wrapping your UI in a WebView, then drop one `manifest.toml` beside `Cargo.toml`.
+[`crorust`](https://crorust.com) (`v0.0.5`, Rust `1.92+`) lets you build, package, and test your existing Rust app for **macOS, Windows, Linux, Android, iOS, and Web** from **any host** (Linux, macOS, or Windows) using **one `manifest.toml`** next to your `Cargo.toml`. You keep your own UI stack (`egui`, Bevy, Dioxus, Slint, Iced, GPUI, or raw `winit`/`wgpu`) with no WebView wrapper required.
 
 What this walkthrough covers:
 
-- Adding a `cdylib` entrypoint for Android while leaving desktop, iOS, and Web as normal binaries.
-- Auditing your host and previewing the exact build plan with `--dry-run --json` before downloading anything.
-- Building, signing, and verifying release packages for all six targets from one Linux GitHub Actions job.
+- Installing `crorust` and pulling platform toolchains with `crorust i --fix`.
+- Adding one `manifest.toml` to package and run desktop and Web builds first—with zero code changes.
+- Adding Android (the only target that needs a `cdylib` entrypoint, and when you do or don't need Kotlin files) and iOS, then testing on a real phone via `crorust devices` and `crorust run`.
+- Where to go next once your app runs locally (release signing keys, store credentials, and CI).
 
 ---
 
-## Keep your desktop binary and add a `cdylib` for Android
+## 1. Install `crorust` and stage your toolchains
 
-Desktop, iOS, and Web continue to boot a standard binary (`src/main.rs` → `fn main()`). Android works differently: the OS launches an Activity and loads your crate as a shared library (`libmy_app.so`) through `#[no_mangle] fn android_main` (or `#[bevy_main]` if you use Bevy). Moving shared initialization into `src/lib.rs` lets both entrypoints call the same app code.
+Start by installing the CLI and checking what your machine already has. `crorust i` is read-only; `crorust i --fix` downloads and SHA-256-verifies the compilers, target sysroots, and SDKs into `~/.cache/crorust/` (shared across projects on your machine).
 
-Point `icon = "assets/icon.png"` at a 512×512 or larger PNG/WebP, and `crorust` generates Android mipmaps, Apple `.icns`, Windows tiles, and Linux AppDir icons in parallel during packaging. `manifest.toml` uses `deny_unknown_fields`, so typos in bundle IDs or keys fail immediately instead of being silently ignored.
+```sh
+cargo install crorust
+crorust i                         # Read-only check of your host and cached tools
+crorust i --fix                   # Download toolchains for all 6 platforms
+crorust i --fix --platform linux  # Or pull only the platform you want right now
+```
+
+You do not need to install Xcode on Linux, Visual Studio on macOS, or Gradle for Android—`crorust` manages the required sysroots and standalone Android tools (`android-sdk`, `android-ndk`, `jdk-17`, `kotlinc`, `r8`) in one cache. For the exact list of what each platform downloads (plus offline mode and mirrors), see [Toolchains & Sysroots](https://github.com/adi1ahmad/crorust/blob/main/docs/toolchains-and-sysroots.md) and the [Platform Matrix](https://crorust.com/platforms.html).
+
+---
+
+## 2. Add one `manifest.toml` and build Desktop + Web first
+
+Drop a single `manifest.toml` beside your `Cargo.toml` (or put the same keys under `[package.metadata.crorust]` inside `Cargo.toml`):
 
 ```toml
-# 1. Cargo.toml — expose both cdylib (Android) and bin (Desktop/iOS/Web)
-[lib]
-name = "my_app"
-crate-type = ["cdylib", "rlib"]
-
-[[bin]]
-name = "my-app"
-path = "src/main.rs"
-
-# 2. manifest.toml (or [package.metadata.crorust] inside Cargo.toml)
 package = "my-app"
-name = "my_app"
+name = "My App"
 bin = "my-app"
 version = "0.1.0"
 version_code = 1
@@ -48,94 +52,108 @@ bundle_identifier = "com.example.myapp"
 bundle_identifier = "com.example.myapp"
 ```
 
-In `src/lib.rs`, export `#[cfg(target_os = "android")] #[no_mangle] fn android_main(app: AndroidApp)` (or `#[bevy_main] fn main()` for Bevy) alongside your shared `pub fn run_app()`.
+Point `icon` at one square 512×512 (or larger) PNG or WebP, and `crorust` generates Android mipmaps, Apple `.icns`, Windows tiles, and Linux AppDir icons automatically. The schema uses `deny_unknown_fields`, so typos fail immediately with a clear error instead of being silently ignored.
 
-![Shared manifest and entrypoint layout across six platforms.](assets/new-project-template-architecture.png)
-
----
-
-## Preview the build plan before anything downloads
-
-Before staging a few gigabytes of Android or cross-compilation SDKs, inspect what `crorust` plans to do. `crorust i` performs a read-only host audit, and `crorust build -p android --dry-run --json` prints the resolved plan without writing anything to disk.
+Desktop (**macOS, Windows, Linux**) and **Web** boot your existing `src/main.rs` (`fn main()`) with **no extra wrapper files and no code changes**. Try building and running them first—debug builds automatically sign with a built-in debug key so you can test packages right away without setting up certificates:
 
 ```sh
-cargo install crorust
-crorust i                                  # Read-only host & toolchain audit
-crorust build -p android --dry-run --json  # Print the plan with zero disk writes
+# Preview what a target will build without writing anything to disk
+crorust build -p linux --dry-run --json
+
+# Run on your current desktop
+crorust run
+
+# Package for desktop and Web from any host OS
+crorust build -p linux    # FUSE-free .AppImage (works on Ubuntu 24.04+ without libfuse2)
+crorust build -p macos    # .app / .dmg
+crorust build -p windows  # .exe / .msix
+crorust build -p web      # Static WebAssembly dist/ bundle
 ```
 
-The Android plan lists `android-sdk`, `android-ndk`, `jdk-17`, `kotlinc`, and `r8` with no Gradle daemon required by default. Downloads land in `~/.cache/crorust/` (shared across projects on the machine, or isolated per repo with `toolchain.cache_scope = "project"`) and are verified via streaming SHA-256. Local debug builds sign with a built-in debug identity, while `--release` refuses debug keys unless you pass `--pem`, `CRORUST_PEM`, or a store configuration.
-
-![Terminal output of crorust build --dry-run --json validating the Android build plan without writing to disk.](assets/verify-json-terminal-proof.png)
-
 ---
 
-## Run on a phone, then emit signed packages
+## 3. Add Android and iOS, then test on a real device
 
-Tools like [`cross`](https://github.com/cross-rs/cross), [`cargo-zigbuild`](https://github.com/rust-cross/cargo-zigbuild), [`cargo-xwin`](https://github.com/rust-cross/cargo-xwin), and [`xbuild`](https://github.com/rust-mobile/xbuild) already handle cross-compilation compilers and sysroots well. `crorust` builds on that layer by handling SDK staging, device deployment, LLDB attachment, pure-Rust container packaging, signing, and output verification through one CLI. Switch targets by changing `-p <platform>` and `--format <fmt>` against the same `manifest.toml`.
+Mobile takes a little more setup than desktop—mostly because you need a connected phone to test, and because Android launches native apps differently from every other OS.
+
+![How each OS connects to your Rust code and streams logs back to your terminal.](assets/existing-rust-manifest-architecture.png)
+
+**Reading the diagram (①–④):**
+
+- **① Direct launch (zero wrapper files):** Desktop, **iOS**, and Web all boot your `src/main.rs` binary directly—no Swift, Objective-C, or desktop boilerplate files required.
+- **② Android Activity bridge (Kotlin optional):** Android always starts an app through an `Activity`. For standard native apps (`NativeActivity` or `GameActivity`), `crorust` generates this bridge automatically so you do not need any Kotlin or Java files. You only add a custom Kotlin `MainActivity` if you want to hook Android-specific APIs (such as custom permission dialogs, intents, or Java/Kotlin SDK callbacks).
+- **③ What `cdylib` is—and why `src/main.rs` calls `src/lib.rs`:** A `cdylib` compiles your Rust code into a C-compatible shared library (`.so`) that Android loads at runtime. Cargo only builds `cdylib` from `[lib]` (`src/lib.rs`), and crate dependencies only go one way (`src/main.rs` can call `src/lib.rs`, not the reverse). Putting your shared app logic in `src/lib.rs` lets `src/main.rs` stay a 3-line wrapper while Android enters through `android_main(app: AndroidApp)` to receive the OS handle. *(Using Bevy? `#[bevy_main]` generates that shim for you, so you can keep `pub fn main()` in `src/lib.rs` and call `my_app::main()` from `src/main.rs`.)*
+- **④ Live logs in one terminal:** `crorust run` streams your normal `log`, `tracing`, or `println!` output back to your terminal—`stdout`/`stderr` on desktop, PID-filtered `adb logcat` on Android, `usbmuxd`/`simctl` on iOS, and Browser DevTools on Web.
+
+### Wire `Cargo.toml` and `src/lib.rs` for Android
+
+Expose both `[lib]` (`cdylib` + `rlib`) and `[[bin]]` in `Cargo.toml`, then keep `src/main.rs` as a thin wrapper calling into `src/lib.rs`:
+
+```toml
+# Cargo.toml — keep your binary and add cdylib for Android
+[lib]
+name = "my_app"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "my-app"
+path = "src/main.rs"
+```
+
+```rust
+// src/lib.rs
+pub fn run_app() {
+    // Shared startup called by src/main.rs on Desktop, iOS, and Web
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+fn android_main(app: winit::platform::android::activity::AndroidApp) {
+    // Android-only entrypoint (or use #[bevy_main] for Bevy)
+    run_app_android(app);
+}
+```
+
+### Connect a phone and run with `crorust devices`
+
+Before running on hardware, connect your phone over USB and make sure `crorust` can see it:
+
+- **Android:** Enable **Developer Options** and **USB Debugging** on the phone, plug it in, and accept the "Allow USB debugging" prompt. `crorust` uses its cached `adb` automatically and lists the phone as `adb:<id>`.
+- **iOS:** Plug in your iPhone or iPad, tap **Trust This Computer**, and enable **Developer Mode** in iOS Settings. On Linux or Windows, install `libimobiledevice` (`usbmuxd`) so `crorust devices` detects physical iOS devices as `imd:<udid>`. On macOS, Xcode's `simctl` also exposes iOS Simulators as `sim:<uuid>`.
 
 ```sh
-# 1. Stage hermetic Android SDK/NDK/JDK/R8 & run/debug on a connected phone
-crorust i --fix --platform android
+# 1. Confirm your phone (or simulator) is detected
 crorust devices
+
+# 2. Build, install, and stream logs directly on the device
 crorust run -p android
+crorust run -p ios
+
+# 3. Attach an interactive LLDB debugger on a connected Android or iOS device
 crorust debug -p android
-
-# 2. Build signed release deliverables for all 6 platforms
-crorust build -p android --release --format aab   # Google Play Android App Bundle (.aab)
-crorust build -p ios --release --format ipa       # Signed iOS .ipa archive
-crorust build -p macos --release --format dmg     # Codesigned macOS HFSX UDIF .dmg
-crorust build -p windows --release --format msix  # Authenticode-signed Windows .msix
-crorust build -p linux --release                  # FUSE-free Type-2 .AppImage + OpenPGP v4
-crorust build -p web --release                    # Optimized WebAssembly dist/ bundle
 ```
 
-If you are curious how those formats are generated without calling `aapt2`, `codesign`, `hdiutil`, `makeappx`, `signtool`, or `appimagetool`, read [What Happens After cargo build: Pure-Rust APK, DMG, MSIX, and AppImage Signing](pure-rust-packaging-signing-deep-dive.md).
+If `crorust devices` reports `unauthorized`, `offline`, or a missing `idevice_id`, see [Target Devices & Interactive Debugging](https://github.com/adi1ahmad/crorust/blob/main/docs/devices-and-debugging.md) for step-by-step troubleshooting and LLDB details.
 
 ---
 
-## One Linux GitHub Actions job that verifies its own outputs
+## Good to know before going further
 
-Because packaging and signing happen in pure-Rust crates, one `ubuntu-latest` runner can build, sign, and verify Android, Windows, and Linux release artifacts without juggling separate macOS/Windows runners or Gradle caches. `crorust verify <artifact> --json` checks archive digests, block maps, and certificate pins, exiting non-zero if anything fails.
-
-Pin `0.0.5` in CI while pre-1.0 CLI flags settle. If you automate workflows with coding agents, `npx skills add adi1ahmad/crorust` ([agent skills](../agent-skills.md)) installs structured CLI playbooks so scripts do not have to guess flags. Store certificate setup lives in the [Signing & Release Guide](../signing-and-release.md).
-
-```yaml
-name: Release Packages
-on:
-  push:
-    tags: ["v*"]
-
-jobs:
-  package:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/crorust
-          key: crorust-sdks-v0.0.5-${{ runner.os }}
-      - run: cargo install crorust --version 0.0.5 --locked
-      - name: Build and verify signed Android, Windows, and Linux releases
-        env:
-          CRORUST_PEM: ${{ secrets.RELEASE_SIGNING_PEM }}
-        run: |
-          crorust build -p android --release --format aab
-          crorust build -p windows --format msix --release
-          crorust build -p linux --release
-          crorust verify target/crorust/release/android/my_app.aab --json
-          crorust verify target/crorust/release/windows/my_app.msix --json
-          crorust verify target/crorust/release/linux/my_app.AppImage --json
-```
+- **Off-host building vs. running:** Linux, macOS, and Windows hosts can compile and package all six targets, while booting the **iOS Simulator** still requires macOS (`simctl`) and running a desktop binary still requires that OS or a VM.
+- **Debug keys vs. store releases:** Local `crorust run` and debug `crorust build` use a built-in debug key so you can test immediately. When you pass `--release`, `crorust` refuses debug keys by default and requires your own signing credentials (`--pem`, `CRORUST_PEM`, or store config).
+- **Gradle escape hatch:** Android builds skip Gradle by default (`use_gradle = false`), which avoids JVM daemon startup. If your project relies on Gradle-only plugins like Firebase Crashlytics, you can opt back in with `use_gradle = true` or `--gradle`.
+- **License boundary:** The `crorust` CLI is `AGPL-3.0-only`, and running it to build or package your app leaves your app under whatever license you choose. The Linux AppImage launcher stub (`crorust-runtime-stub` and `crorust-path-policy`) embedded in output AppImages is `MIT OR Apache-2.0`.
 
 ---
 
-## Sharp edges and licensing before you adopt it
+## Next steps: release signing, store credentials, and CI
 
-- **Off-host packaging differs from off-host execution:** Linux, macOS, and Windows hosts can compile, package, sign, and verify artifacts for all six targets, while booting the **iOS Simulator** still requires macOS (`simctl`) and running desktop binaries still needs that OS or a VM.
-- **Production credentials:** Built-in debug keys cover local device testing; Google Play, the App Store, and the Microsoft Store require your own developer certificates and provisioning profiles.
-- **Custom Gradle plugins:** The default Android path sets `use_gradle = false` to avoid Gradle daemon startup, yet projects that genuinely rely on plugins like Firebase Crashlytics can still opt into `use_gradle = true` or pass `--gradle`.
-- **Three-tier license boundary:** The `crorust` CLI and seven host crates are `AGPL-3.0-only`, and running the CLI to build or sign your app leaves your app under whatever license you choose. For Linux AppImages (where the launcher stub is prepended to the output binary), both `crorust-runtime-stub` and `crorust-path-policy` are `MIT OR Apache-2.0`. All six starter templates are `MIT-0`.
+Once your app builds and runs locally on your target devices, these guides cover shipping to stores and automating builds:
 
-To test it without modifying your repo or downloading SDKs, run `crorust build -p android --dry-run --json` inside an existing Rust project. Full adoption details live in the [Existing Project Guide](https://crorust.com/existing-project.html), source on [GitHub](https://github.com/adi1ahmad/crorust), crate metadata on [crates.io](https://crates.io/crates/crorust), and API docs on [docs.rs](https://docs.rs/crorust/latest/crorust/).
+- [Signing & Release Guide](https://github.com/adi1ahmad/crorust/blob/main/docs/signing-and-release.md) — production keys (`--pem` / `CRORUST_PEM`), Apple notarization and provisioning profiles, Play Store `.aab`, Microsoft Store `.msix`, and `crorust verify <artifact> --json`.
+- [Cache & CI Guide](https://github.com/adi1ahmad/crorust/blob/main/docs/cache-and-ci.md) — caching `~/.cache/crorust/` and building release packages in GitHub Actions.
+- [Configuration Reference (`manifest.toml`)](https://github.com/adi1ahmad/crorust/blob/main/docs/configuration-guide.md) — all per-platform options, permissions, custom Android activities, and assets.
+- [Cross-Platform Rust Made Easy: One Codebase, Six Targets](https://crorust.com/articles/cross-platform-rust-made-easy.html) — full pillar guide covering CI workflows, tool comparisons, and 7 FAQs.
+- [What Happens After `cargo build`: Pure-Rust APK, DMG, MSIX, and AppImage Signing](https://crorust.com/articles/pure-rust-packaging-signing-deep-dive.html) — how `crorust` builds and signs each container format without host-locked tools.
+- [Comparing 6 Rust UI Frameworks in 2026](https://crorust.com/articles/rust-gui-frameworks-six-platforms.html) — compare `egui`, Bevy, Dioxus, Slint, Iced, and GPUI side by side.
+- Browse the [Existing Project Guide](https://crorust.com/existing-project.html), [7 Starter Templates](https://crorust.com/templates/), [Platform Matrix](https://crorust.com/platforms.html), source on [GitHub](https://github.com/adi1ahmad/crorust), crate metadata on [crates.io](https://crates.io/crates/crorust), or API docs on [docs.rs](https://docs.rs/crorust/latest/crorust/).

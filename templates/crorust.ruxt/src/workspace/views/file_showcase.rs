@@ -118,18 +118,27 @@ impl UniversalFileShowcase {
 
             if ui.small_button("🖼 Sample Image").clicked() {
                 self.last_picked_generation += 1;
-                let bytes = include_bytes!("../../../assets/icon_512.png").to_vec();
-                let picked = Arc::new(PickedFile::new("icon_512.png", bytes));
+                #[cfg(not(target_arch = "wasm32"))]
+                let (sample_name, bytes) = (
+                    "icon_512.png",
+                    include_bytes!("../../../assets/icon_512.png").to_vec(),
+                );
+                #[cfg(target_arch = "wasm32")]
+                let (sample_name, bytes) = (
+                    "icon_192.png",
+                    include_bytes!("../../../assets/icon_192.png").to_vec(),
+                );
+                let picked = Arc::new(PickedFile::new(sample_name, bytes));
                 if let Some(ref old_uri) = self.current_image_uri {
                     ui.ctx().forget_image(old_uri);
                 }
-                let uri = format!("bytes://sample/{}/icon_512.png", self.last_picked_generation);
+                let uri = format!("bytes://sample/{}/{sample_name}", self.last_picked_generation);
                 ui.ctx().include_bytes(uri.clone(), picked.bytes.clone());
                 self.current_image_uri = Some(uri);
                 self.current_file = Some(picked);
                 self.zoom = 1.0;
                 self.status_message =
-                    Some("Loaded embedded icon_512.png (High-Resolution RGBA)".to_owned());
+                    Some(format!("Loaded embedded {sample_name} (High-Resolution RGBA)"));
             }
 
             if ui.small_button("📄 Sample Markdown").clicked() {

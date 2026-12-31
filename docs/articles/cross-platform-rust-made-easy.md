@@ -65,7 +65,7 @@ Usually, though, you still assemble the workflow yourself: one thing compiles, a
 
 ## What crorust actually does
 
-At its core, crorust is an orchestrator with a strong opinion about ownership. It owns the toolchain, the Cargo environment, and the final package. You own the Rust code and the release credentials.
+At work in a real repository, crorust is an orchestrator with a strong opinion about ownership. It owns the toolchain, the Cargo environment, and the final package. You own the Rust code and the release credentials.
 
 One build looks like this:
 
@@ -103,7 +103,7 @@ Now, the boundaries:
 - **It is not an emulator.** On hosts that cannot run a target, it gets you a signed artifact, not a way to execute it.
 - **It is not a second build system.** Cargo still compiles your code. crorust supplies the target environment, invokes Cargo, and packages what Cargo produces.
 
-The starter template handles the entrypoint glue for desktop, Android, and the browser. For iOS and for other UI stacks, you still bring or write the lifecycle entrypoint your framework expects. Packaging cannot write your `UIApplicationMain` story for you. That distinction matters: crorust makes the toolchain portable, while your application code still has to be portable.
+Desktop, iOS, and Web all boot your `src/main.rs` binary directly with zero Swift, Objective-C, or desktop wrapper files. Android is the only target that loads your crate as a `cdylib` shared library (`android_main` or `#[bevy_main]`), and `crorust` generates the standard `NativeActivity` / `GameActivity` bridge automatically so Kotlin files are optional. Packaging makes the toolchain portable, while your application code still has to be portable.
 
 ## Cross-platform Rust: the quickstart
 
@@ -268,7 +268,7 @@ version_code = 1
 icon = "assets/icon.png"
 
 [toolchain]
-cache_scope = "project"   # "project" or "global"
+cache_scope = "global"    # "global" (default) or "project"
 offline = false           # true forbids all network access
 
 [android]
@@ -477,4 +477,12 @@ crorust run
 
 Then point it at another platform.
 
-**Links:** [crorust.com](https://crorust.com) · [GitHub](https://github.com/adi1ahmad/crorust) · [crates.io](https://crates.io/crates/crorust) · [API docs](https://docs.rs/crorust/latest/crorust/)
+---
+
+## Continue Reading & Next Steps
+
+- [Package an Existing Rust App for Desktop, Android, iOS, and Web With One `manifest.toml`](https://crorust.com/articles/ship-existing-rust-app-six-platforms.html) — bring an existing Cargo project without scaffolding from scratch.
+- [Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI](https://crorust.com/articles/rust-gui-frameworks-six-platforms.html) — side-by-side counter code and honest tradeoffs before you commit.
+- [Shipping a Bevy 0.20 Game (and an egui Tool) Without Gradle](https://crorust.com/articles/bevy-and-egui-cross-platform-rust.html) — hands-on walkthrough for GPU apps and games.
+- [What Happens After `cargo build`: Pure-Rust APK, DMG, MSIX, and AppImage Signing](https://crorust.com/articles/pure-rust-packaging-signing-deep-dive.html) — wire-format and cryptographic verification internals.
+- **Interactive site & docs:** [crorust.com](https://crorust.com) · [7 Starter Templates](https://crorust.com/templates/) · [Existing Project Guide](https://crorust.com/existing-project.html) · [Platform Matrix](https://crorust.com/platforms.html) · [GitHub](https://github.com/adi1ahmad/crorust) · [crates.io](https://crates.io/crates/crorust) · [docs.rs](https://docs.rs/crorust/latest/crorust/)

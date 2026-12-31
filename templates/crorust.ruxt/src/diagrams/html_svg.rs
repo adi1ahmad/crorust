@@ -168,9 +168,15 @@ pub fn render_diagram_inline_svg(spec: &DiagramSpec) -> String {
     let slug_id = slugify_id(&spec.id);
 
     let mut svg = String::with_capacity(4096);
-    let min_w = if w > 780 { w.min(980) } else { 0 };
+    let min_w = if spec.kind == DiagramKind::MatrixTree && w > 1200 {
+        w.min(1380)
+    } else if w > 780 {
+        w.min(980)
+    } else {
+        0
+    };
     let svg_style = if min_w > 0 {
-        format!("width:100%;min-width:{min_w}px;max-width:100%;height:auto;display:block")
+        format!("width:100%;min-width:{min_w}px;height:auto;display:block")
     } else {
         "max-width:100%;height:auto;display:block".to_owned()
     };
@@ -204,11 +210,36 @@ pub fn render_diagram_inline_svg(spec: &DiagramSpec) -> String {
                 );
                 let _ = writeln!(
                     svg,
-                    "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{hex}\" font-family=\"sans-serif\" font-size=\"12.5\" font-weight=\"bold\">{}</text>",
-                    hr.min.x + 10.0,
-                    hr.min.y + 22.0,
+                    "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{hex}\" font-family=\"sans-serif\" font-size=\"13.5\" font-weight=\"bold\">{}</text>",
+                    hr.min.x + 12.0,
+                    hr.min.y + 23.0,
                     escape_xml(&col.title)
                 );
+                if let Some(badge) = &col.badge {
+                    let badge_w = (badge.len() as f32 * 6.8 + 16.0).max(52.0);
+                    let bx = hr.max.x - badge_w - 10.0;
+                    let by = hr.min.y + 9.0;
+                    let _ = writeln!(
+                        svg,
+                        "<rect x=\"{bx:.1}\" y=\"{by:.1}\" width=\"{badge_w:.1}\" height=\"18.0\" rx=\"9\" fill=\"{hex}\" fill-opacity=\"0.16\" stroke=\"{hex}\" stroke-opacity=\"0.6\" stroke-width=\"0.9\"/>"
+                    );
+                    let _ = writeln!(
+                        svg,
+                        "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{hex}\" font-family=\"monospace\" font-size=\"9.0\" font-weight=\"bold\" text-anchor=\"middle\">{}</text>",
+                        bx + badge_w * 0.5,
+                        by + 12.2,
+                        escape_xml(badge)
+                    );
+                }
+                if let Some(sub) = &col.subtitle {
+                    let _ = writeln!(
+                        svg,
+                        "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#94a3b8\" font-family=\"sans-serif\" font-size=\"10.5\">{}</text>",
+                        hr.min.x + 12.0,
+                        hr.min.y + 44.0,
+                        escape_xml(sub)
+                    );
+                }
                 for pos_cell in &pos_col.cells {
                     if let Some(cell) = col.cells.get(pos_cell.cell_index) {
                         let r = pos_cell.rect;
@@ -224,17 +255,26 @@ pub fn render_diagram_inline_svg(spec: &DiagramSpec) -> String {
                         let _ = writeln!(
                             svg,
                             "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{chex}\" font-family=\"sans-serif\" font-size=\"9.5\" font-weight=\"bold\">{}</text>",
-                            r.min.x + 8.0,
+                            r.min.x + 9.0,
                             r.min.y + 15.0,
                             escape_xml(&cell.dimension)
                         );
                         let _ = writeln!(
                             svg,
                             "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#f8fafc\" font-family=\"sans-serif\" font-size=\"11.5\" font-weight=\"bold\">{}</text>",
-                            r.min.x + 8.0,
+                            r.min.x + 9.0,
                             r.min.y + 31.0,
                             escape_xml(&cell.title)
                         );
+                        for (line_idx, line) in cell.body.iter().take(2).enumerate() {
+                            let ly = r.min.y + 48.0 + (line_idx as f32) * 14.5;
+                            let _ = writeln!(
+                                svg,
+                                "<text x=\"{:.1}\" y=\"{ly:.1}\" fill=\"#cbd5e1\" font-family=\"sans-serif\" font-size=\"10.0\">• {}</text>",
+                                r.min.x + 9.0,
+                                escape_xml(line)
+                            );
+                        }
                     }
                 }
             }
@@ -464,9 +504,51 @@ pub fn render_diagram_inline_svg(spec: &DiagramSpec) -> String {
                     svg,
                     "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#f8fafc\" font-family=\"sans-serif\" font-size=\"12.5\" font-weight=\"bold\">{}</text>",
                     r.min.x + 12.0,
-                    r.min.y + 20.0,
+                    r.min.y + 21.0,
                     escape_xml(&node.title)
                 );
+                if let Some(badge) = &node.badge {
+                    let badge_w = (badge.len() as f32 * 6.4 + 14.0).max(46.0);
+                    let bx = r.max.x - badge_w - 8.0;
+                    let by = r.min.y + 8.0;
+                    if bx > r.min.x + 40.0 {
+                        let _ = writeln!(
+                            svg,
+                            "<rect x=\"{bx:.1}\" y=\"{by:.1}\" width=\"{badge_w:.1}\" height=\"17.0\" rx=\"8.5\" fill=\"{hex}\" fill-opacity=\"0.16\" stroke=\"{hex}\" stroke-opacity=\"0.55\" stroke-width=\"0.9\"/>"
+                        );
+                        let _ = writeln!(
+                            svg,
+                            "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"{hex}\" font-family=\"monospace\" font-size=\"8.8\" font-weight=\"bold\" text-anchor=\"middle\">{}</text>",
+                            bx + badge_w * 0.5,
+                            by + 11.6,
+                            escape_xml(badge)
+                        );
+                    }
+                }
+                let mut cur_y = r.min.y + 38.0;
+                if let Some(sub) = &node.subtitle
+                    && cur_y <= r.max.y - 8.0
+                {
+                    let _ = writeln!(
+                        svg,
+                        "<text x=\"{:.1}\" y=\"{cur_y:.1}\" fill=\"{hex}\" font-family=\"sans-serif\" font-size=\"10.2\">{}</text>",
+                        r.min.x + 12.0,
+                        escape_xml(sub)
+                    );
+                    cur_y += 15.5;
+                }
+                for line in &node.lines {
+                    if cur_y > r.max.y - 8.0 {
+                        break;
+                    }
+                    let _ = writeln!(
+                        svg,
+                        "<text x=\"{:.1}\" y=\"{cur_y:.1}\" fill=\"#cbd5e1\" font-family=\"sans-serif\" font-size=\"10.0\">• {}</text>",
+                        r.min.x + 12.0,
+                        escape_xml(line)
+                    );
+                    cur_y += 14.5;
+                }
             }
         }
     }

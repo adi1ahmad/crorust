@@ -111,6 +111,7 @@ fn main() {
 
         match start_result {
             Ok(_) => {
+                ruxt::platform::web::label_eframe_hidden_inputs(&document);
                 if let Some(loading) = document.get_element_by_id("loading_indicator") {
                     loading.remove();
                 }

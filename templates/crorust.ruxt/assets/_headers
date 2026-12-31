@@ -28,3 +28,17 @@
 /*.wasm
   Content-Type: application/wasm
   Cache-Control: public, max-age=31536000, immutable
+
+/ruxt-app-*.js
+  Content-Type: text/javascript; charset=utf-8
+  Cache-Control: public, max-age=31536000, immutable
+
+/sw.js
+  Content-Type: text/javascript; charset=utf-8
+  Cache-Control: public, max-age=0, must-revalidate
+
+/assets/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+/articles/assets/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800

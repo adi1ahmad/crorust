@@ -37,7 +37,7 @@ crorust devices && crorust run -p android
 # 3. Build Web, Linux, Windows, and macOS packages from the same manifest.toml
 crorust build -p web
 crorust build -p linux --release
-crorust build -p windows --format msix --release
+crorust build -p windows --format msix
 crorust build -p macos --format dmg
 ```
 
@@ -59,6 +59,8 @@ Nothing gets hidden behind a wrapper CLI — normal `cargo run` still works on d
 
 ## Testing on a real phone and debugging with LLDB
 
+Before running `crorust devices`, connect your phone over USB: enable **Developer Options** and **USB Debugging** on Android (listed as `adb:<id>`), or tap **Trust This Computer** and enable **Developer Mode** on iOS (install `libimobiledevice` on Linux/Windows for `imd:<udid>`). See [Target Devices & Interactive Debugging](https://github.com/adi1ahmad/crorust/blob/main/docs/devices-and-debugging.md) if a device is not listed.
+
 `crorust run -p android` detects the connected device's ABI, compiles your `cdylib`, aligns `.so` files on 16 KiB boundaries, signs with the built-in debug certificate, installs over `adb`, launches `GameActivity`, and streams Rust logs back to your terminal.
 
 When something crashes on device, `crorust debug -p android` pushes `lldb-server`, forwards a local port on `127.0.0.1`, and loads Rust LLDB formatters so you can set breakpoints and inspect ECS queries or `egui` state directly. For release distribution, `--release` produces Play Store `.aab` bundles, a Steam Deck-friendly FUSE-free `.AppImage`, and an itch.io-ready WebAssembly `dist/`, all checkable in CI via `crorust verify <artifact> --json`.
@@ -73,3 +75,11 @@ When something crashes on device, `crorust debug -p android` pushes `lldb-server
 - **Licensing:** Both starters are `MIT-0` with zero attribution requirements, and building or signing with `crorust` leaves your game under whatever license you pick.
 
 Try the live WebAssembly showcase at [crorust.com](https://crorust.com), check specs on the [Bevy template page](https://crorust.com/templates/bevy.html) and [minimal egui template page](https://crorust.com/templates/minimal.html), or browse the repo on [GitHub](https://github.com/adi1ahmad/crorust), [crates.io](https://crates.io/crates/crorust), and [docs.rs](https://docs.rs/crorust/latest/crorust/).
+
+---
+
+## Continue Reading & Next Steps
+
+- [Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI](https://crorust.com/articles/rust-gui-frameworks-six-platforms.html) — compare Bevy and `egui` against Dioxus, Slint, Iced, and GPUI side by side.
+- [Package an Existing Rust App With One `manifest.toml`](https://crorust.com/articles/ship-existing-rust-app-six-platforms.html) — already have a Bevy or `egui` repo? Add cross-platform packaging without scaffolding from scratch.
+- [Cross-Platform Rust Made Easy: One Codebase, Six Targets](https://crorust.com/articles/cross-platform-rust-made-easy.html) — full walkthrough, CI workflow, tool comparisons, and 7 FAQs.

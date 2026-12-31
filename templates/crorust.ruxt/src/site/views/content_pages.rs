@@ -176,73 +176,73 @@ impl SitePalette {
             Self {
                 is_dark: true,
                 // Deep neutral slate-obsidian surfaces (let platform colors breathe)
-                bg: Color32::from_rgb(11, 13, 17),             // #0b0d11
-                bg_subtle: Color32::from_rgb(13, 16, 20),      // #0d1014 (code/terminal well)
-                surface: Color32::from_rgb(18, 21, 26),        // #12151a
-                surface_alt: Color32::from_rgb(24, 28, 35),    // #181c23
-                surface_hover: Color32::from_rgb(31, 36, 45),  // #1f242d
+                bg: Color32::from_rgb(11, 13, 17),        // #0b0d11
+                bg_subtle: Color32::from_rgb(13, 16, 20), // #0d1014 (code/terminal well)
+                surface: Color32::from_rgb(18, 21, 26),   // #12151a
+                surface_alt: Color32::from_rgb(24, 28, 35), // #181c23
+                surface_hover: Color32::from_rgb(31, 36, 45), // #1f242d
                 glass_hero_bg: Color32::from_rgba_unmultiplied_const(15, 18, 23, 220),
                 glass_section_bg: Color32::from_rgba_unmultiplied_const(17, 20, 25, 226),
                 glass_card_bg: Color32::from_rgba_unmultiplied_const(18, 21, 26, 216),
                 glass_border: Color32::from_rgba_unmultiplied_const(138, 149, 163, 44),
                 glass_border_strong: Color32::from_rgba_unmultiplied_const(138, 149, 163, 76),
-                border: Color32::from_rgb(42, 49, 59),         // #2a313b (neutral resting R)
-                border_soft: Color32::from_rgb(30, 35, 43),    // #1e232b
+                border: Color32::from_rgb(42, 49, 59), // #2a313b (neutral resting R)
+                border_soft: Color32::from_rgb(30, 35, 43), // #1e232b
                 border_strong: Color32::from_rgb(76, 86, 102), // #4c5666 (clean neutral hover rim)
-                heading: Color32::from_rgb(238, 241, 245),     // #eef1f5 (16.15:1)
-                subtitle: Color32::from_rgb(213, 220, 229),    // #d5dce5 (13.24:1)
-                text: Color32::from_rgb(181, 190, 201),        // #b5bec9 (9.73:1)
-                muted: Color32::from_rgb(138, 149, 163),       // #8a95a3 (6.02:1)
-                subtle: Color32::from_rgb(105, 115, 128),      // #697380
+                heading: Color32::from_rgb(238, 241, 245), // #eef1f5 (16.15:1)
+                subtitle: Color32::from_rgb(213, 220, 229), // #d5dce5 (13.24:1)
+                text: Color32::from_rgb(181, 190, 201), // #b5bec9 (9.73:1)
+                muted: Color32::from_rgb(138, 149, 163), // #8a95a3 (6.02:1)
+                subtle: Color32::from_rgb(105, 115, 128), // #697380
                 // Links use calm Glacier Ice instead of loud brand or Tailwind blue
-                link: Color32::from_rgb(122, 192, 224),        // #7ac0e0
-                link_hover: Color32::from_rgb(168, 220, 242),  // #a8dcf2
+                link: Color32::from_rgb(122, 192, 224), // #7ac0e0
+                link_hover: Color32::from_rgb(168, 220, 242), // #a8dcf2
                 // Brand (Verdigris Teal) — reserved strictly for brand mark, spinner, active nav & CLI root
-                accent_hi: Color32::from_rgb(56, 217, 192),    // H #38d9c0
-                accent: Color32::from_rgb(13, 122, 110),       // A #0d7a6e (5.22:1 w/ #ffffff)
+                accent_hi: Color32::from_rgb(56, 217, 192), // H #38d9c0
+                accent: Color32::from_rgb(13, 122, 110),    // A #0d7a6e (5.22:1 w/ #ffffff)
                 accent_hover: Color32::from_rgb(18, 144, 130),
                 accent_pastel: Color32::from_rgb(168, 232, 221), // M #a8e8dd
                 accent_text: Color32::from_rgb(78, 197, 180),    // N #4ec5b4 (6.75:1)
                 accent_soft: Color32::from_rgba_unmultiplied_const(78, 197, 180, 28),
-                accent_border: Color32::from_rgb(42, 87, 82),    // R #2a5752 desaturated
-                accent_shadow: Color32::from_rgb(18, 48, 45),    // S
-                accent_noir: Color32::from_rgb(20, 32, 31),      // D
+                accent_border: Color32::from_rgb(42, 87, 82), // R #2a5752 desaturated
+                accent_shadow: Color32::from_rgb(18, 48, 45), // S
+                accent_noir: Color32::from_rgb(20, 32, 31),   // D
                 article_badge_bg: Color32::from_rgb(24, 28, 35), // neutral chip, brand saved for brand
                 // 6 Distinct OKLCH-Balanced Mineral Platform Families (Dark N + desaturated R border)
-                emerald: Color32::from_rgb(114, 198, 139),       // Android Moss #72c68b (6.86:1)
+                emerald: Color32::from_rgb(114, 198, 139), // Android Moss #72c68b (6.86:1)
                 emerald_text: Color32::from_rgb(114, 198, 139),
                 emerald_soft: Color32::from_rgba_unmultiplied_const(114, 198, 139, 30),
-                emerald_border: Color32::from_rgb(45, 82, 56),   // R #2d5238
-                cyan: Color32::from_rgb(111, 194, 220),          // Apple Glacier #6fc2dc (7.02:1)
+                emerald_border: Color32::from_rgb(45, 82, 56), // R #2d5238
+                cyan: Color32::from_rgb(111, 194, 220),        // Apple Glacier #6fc2dc (7.02:1)
                 cyan_text: Color32::from_rgb(111, 194, 220),
                 cyan_soft: Color32::from_rgba_unmultiplied_const(111, 194, 220, 30),
-                cyan_border: Color32::from_rgb(43, 79, 92),      // R #2b4f5c
-                blue: Color32::from_rgb(113, 169, 230),          // Windows Cerulean #71a9e6 (5.90:1)
+                cyan_border: Color32::from_rgb(43, 79, 92), // R #2b4f5c
+                blue: Color32::from_rgb(113, 169, 230),     // Windows Cerulean #71a9e6 (5.90:1)
                 blue_text: Color32::from_rgb(113, 169, 230),
                 blue_soft: Color32::from_rgba_unmultiplied_const(113, 169, 230, 30),
-                blue_border: Color32::from_rgb(44, 70, 99),      // R #2c4663
-                indigo: Color32::from_rgb(143, 163, 227),        // Maven Periwinkle #8fa3e3 (5.89:1)
+                blue_border: Color32::from_rgb(44, 70, 99), // R #2c4663
+                indigo: Color32::from_rgb(143, 163, 227),   // Maven Periwinkle #8fa3e3 (5.89:1)
                 indigo_text: Color32::from_rgb(143, 163, 227),
                 indigo_soft: Color32::from_rgba_unmultiplied_const(143, 163, 227, 30),
-                indigo_border: Color32::from_rgb(56, 65, 94),    // R #38415e
-                purple: Color32::from_rgb(179, 146, 232),        // Wasm Orchid #b392e8 (5.74:1)
+                indigo_border: Color32::from_rgb(56, 65, 94), // R #38415e
+                purple: Color32::from_rgb(179, 146, 232),     // Wasm Orchid #b392e8 (5.74:1)
                 purple_text: Color32::from_rgb(179, 146, 232),
                 purple_soft: Color32::from_rgba_unmultiplied_const(179, 146, 232, 30),
-                purple_border: Color32::from_rgb(72, 58, 97),    // R #483a61
-                amber: Color32::from_rgb(212, 176, 100),         // Linux Aged Brass #d4b064 (6.88:1)
+                purple_border: Color32::from_rgb(72, 58, 97), // R #483a61
+                amber: Color32::from_rgb(212, 176, 100),      // Linux Aged Brass #d4b064 (6.88:1)
                 amber_text: Color32::from_rgb(212, 176, 100),
                 amber_soft: Color32::from_rgba_unmultiplied_const(212, 176, 100, 30),
-                amber_border: Color32::from_rgb(87, 72, 39),     // R #574827
+                amber_border: Color32::from_rgb(87, 72, 39), // R #574827
                 slate: Color32::from_rgb(138, 149, 163),
                 slate_soft: Color32::from_rgba_unmultiplied_const(138, 149, 163, 22),
                 slate_border: Color32::from_rgb(42, 49, 59),
                 code_inline_bg: Color32::from_rgba_unmultiplied_const(217, 178, 95, 20),
                 // Dedicated Code/Terminal Syntax Layer (orange & blue live here)
-                code_prompt: Color32::from_rgb(235, 127, 66),    // #eb7f42 warm orange
-                code_fn: Color32::from_rgb(108, 182, 238),       // #6cb6ee crisp blue
-                code_struct: Color32::from_rgb(217, 178, 95),    // #d9b25f aged gold
-                code_string: Color32::from_rgb(115, 196, 142),   // #73c48e mineral green
-                code_comment: Color32::from_rgb(139, 151, 168),  // #8b97a8 slate comment
+                code_prompt: Color32::from_rgb(235, 127, 66), // #eb7f42 warm orange
+                code_fn: Color32::from_rgb(108, 182, 238),    // #6cb6ee crisp blue
+                code_struct: Color32::from_rgb(217, 178, 95), // #d9b25f aged gold
+                code_string: Color32::from_rgb(115, 196, 142), // #73c48e mineral green
+                code_comment: Color32::from_rgb(139, 151, 168), // #8b97a8 slate comment
             }
         } else {
             Self {
@@ -268,7 +268,7 @@ impl SitePalette {
                 link: Color32::from_rgb(15, 94, 115),
                 link_hover: Color32::from_rgb(11, 74, 92),
                 accent_hi: Color32::from_rgb(13, 148, 136),
-                accent: Color32::from_rgb(13, 122, 110),       // 5.22:1 w/ #ffffff
+                accent: Color32::from_rgb(13, 122, 110), // 5.22:1 w/ #ffffff
                 accent_hover: Color32::from_rgb(10, 102, 92),
                 accent_pastel: Color32::from_rgb(204, 238, 232),
                 accent_text: Color32::from_rgb(11, 98, 89),
@@ -277,27 +277,27 @@ impl SitePalette {
                 accent_shadow: Color32::from_rgb(225, 240, 238),
                 accent_noir: Color32::from_rgb(221, 226, 230),
                 article_badge_bg: Color32::from_rgb(241, 244, 248),
-                emerald: Color32::from_rgb(30, 102, 57),       // #1e6639
+                emerald: Color32::from_rgb(30, 102, 57), // #1e6639
                 emerald_text: Color32::from_rgb(30, 102, 57),
                 emerald_soft: Color32::from_rgba_unmultiplied_const(30, 102, 57, 24),
                 emerald_border: Color32::from_rgba_unmultiplied_const(30, 102, 57, 74),
-                cyan: Color32::from_rgb(15, 94, 115),          // #0f5e73
+                cyan: Color32::from_rgb(15, 94, 115), // #0f5e73
                 cyan_text: Color32::from_rgb(15, 94, 115),
                 cyan_soft: Color32::from_rgba_unmultiplied_const(15, 94, 115, 24),
                 cyan_border: Color32::from_rgba_unmultiplied_const(15, 94, 115, 74),
-                blue: Color32::from_rgb(26, 84, 144),          // #1a5490
+                blue: Color32::from_rgb(26, 84, 144), // #1a5490
                 blue_text: Color32::from_rgb(26, 84, 144),
                 blue_soft: Color32::from_rgba_unmultiplied_const(26, 84, 144, 24),
                 blue_border: Color32::from_rgba_unmultiplied_const(26, 84, 144, 74),
-                indigo: Color32::from_rgb(57, 77, 140),        // #394d8c
+                indigo: Color32::from_rgb(57, 77, 140), // #394d8c
                 indigo_text: Color32::from_rgb(57, 77, 140),
                 indigo_soft: Color32::from_rgba_unmultiplied_const(57, 77, 140, 24),
                 indigo_border: Color32::from_rgba_unmultiplied_const(57, 77, 140, 74),
-                purple: Color32::from_rgb(90, 60, 148),        // #5a3c94
+                purple: Color32::from_rgb(90, 60, 148), // #5a3c94
                 purple_text: Color32::from_rgb(90, 60, 148),
                 purple_soft: Color32::from_rgba_unmultiplied_const(90, 60, 148, 24),
                 purple_border: Color32::from_rgba_unmultiplied_const(90, 60, 148, 74),
-                amber: Color32::from_rgb(115, 84, 0),          // #735400
+                amber: Color32::from_rgb(115, 84, 0), // #735400
                 amber_text: Color32::from_rgb(115, 84, 0),
                 amber_soft: Color32::from_rgba_unmultiplied_const(115, 84, 0, 24),
                 amber_border: Color32::from_rgba_unmultiplied_const(115, 84, 0, 74),
@@ -468,7 +468,10 @@ pub fn render_meta_pill(ui: &mut Ui, text: &str, style_cls: Option<&str>) {
 pub fn render_btn_primary(ui: &mut Ui, label: &str) -> egui::Response {
     let p = SitePalette::from_ui(ui);
     let (bg, fg) = if p.is_dark {
-        (Color32::from_rgb(232, 237, 242), Color32::from_rgb(15, 19, 24))
+        (
+            Color32::from_rgb(232, 237, 242),
+            Color32::from_rgb(15, 19, 24),
+        )
     } else {
         (Color32::from_rgb(21, 25, 33), Color32::WHITE)
     };
@@ -1401,7 +1404,7 @@ pub fn render_article_figure(
             });
             ui.add_space(6.0);
 
-            let texture_res = fig.egui_image.clone().load(
+            let texture_res = fig.image_source().load(
                 ui.ctx(),
                 TextureOptions::LINEAR,
                 SizeHint::Size {
@@ -1513,7 +1516,7 @@ pub fn render_article_figure(
                     .rect_filled(full_rect, CornerRadius::same(8), p.bg);
                 ui.scope(|ui| {
                     ui.set_clip_rect(full_rect.intersect(ui.clip_rect()));
-                    if let Ok(TexturePoll::Ready { texture }) = fig.egui_image.clone().load(
+                    if let Ok(TexturePoll::Ready { texture }) = fig.image_source().load(
                         ui.ctx(),
                         TextureOptions::LINEAR,
                         SizeHint::default(),

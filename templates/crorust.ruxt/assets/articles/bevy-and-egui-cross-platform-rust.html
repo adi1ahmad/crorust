@@ -5,9 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Shipping a Bevy 0.20 Game (and an egui Tool) to Android, iOS, and Web Without Gradle — crorust</title>
   <link rel="canonical" href="https://crorust.com/articles/bevy-and-egui-cross-platform-rust.html" />
+  <link rel="alternate" type="text/plain" href="https://crorust.com/llms.txt" title="LLM Summary" />
+  <link rel="alternate" type="application/atom+xml" href="https://crorust.com/articles/atom.xml" title="crorust Engineering Articles" />
   <meta name="description" content="Start a Bevy 0.20 game or an egui tool on stable Rust and ship signed packages for Android (no Gradle), iOS, macOS, Windows, Linux, and Web from one MIT-0 Cargo project." />
   <meta name="author" content="Adil Ahmad" />
   <meta name="robots" content="index, follow" />
+  <meta property="og:site_name" content="crorust" />
   <meta property="og:type" content="article" />
   <meta property="og:url" content="https://crorust.com/articles/bevy-and-egui-cross-platform-rust.html" />
   <meta property="og:title" content="Shipping a Bevy 0.20 Game (and an egui Tool) to Android, iOS, and Web Without Gradle" />
@@ -28,7 +31,9 @@
   "description": "Start a Bevy 0.20 game or an egui tool on stable Rust and ship signed packages for Android (no Gradle), iOS, macOS, Windows, Linux, and Web from one MIT-0 Cargo project.",
   "image": "https://crorust.com/articles/assets/bevy-egui-six-platforms-cover-og.png",
   "datePublished": "2026-12-27",
-  "dateModified": "2026-12-30",
+  "dateModified": "2026-12-31",
+  "timeRequired": "PT5M",
+  "isPartOf": { "@id": "https://crorust.com/#website" },
   "author": {
     "@type": "Person",
     "name": "Adil Ahmad",
@@ -51,8 +56,23 @@
   "keywords": "Bevy Android iOS Web starter, Bevy APK without Gradle, egui cross-platform Rust, crorust template init bevy"
 }
   </script>
+  <meta property="article:published_time" content="2026-12-27" />
+  <meta property="article:modified_time" content="2026-12-31" />
+  <meta property="article:author" content="Adil Ahmad" />
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    { "@type": "ListItem", "position": 1, "name": "crorust", "item": "https://crorust.com/" },
+    { "@type": "ListItem", "position": 2, "name": "Articles", "item": "https://crorust.com/articles/" },
+    { "@type": "ListItem", "position": 3, "name": "Shipping a Bevy 0.20 Game (and an egui Tool) to Android, iOS, and Web Without Gradle", "item": "https://crorust.com/articles/bevy-and-egui-cross-platform-rust.html" }
+  ]
+}
+  </script>
   <style>
     :root {
+      color-scheme: dark;
       --bg: #0b0d11;
       --surface: #12151a;
       --surface-alt: #171f2e;
@@ -99,22 +119,32 @@
     .meta { font-size: 0.9rem; color: #cbd5e1; margin: 0; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85); }
     code, pre { background: var(--surface-alt); border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; }
     code { padding: 2px 6px; color: var(--text-strong); overflow-wrap: anywhere; }
-    pre { padding: 14px 16px; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); line-height: 1.55; max-width: 100%; }
-    pre code { padding: 0; background: transparent; overflow-wrap: normal; }
+    pre { padding: 12px 14px; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); line-height: 1.5; max-width: 100%; }
+    pre code { padding: 0; background: transparent; overflow-wrap: normal; font-size: inherit; }
+    pre, .crorust-diagram-svg-wrap, .table-wrap { scrollbar-width: thin; scrollbar-color: #334155 #0e1116; }
+    pre::-webkit-scrollbar, .crorust-diagram-svg-wrap::-webkit-scrollbar, .table-wrap::-webkit-scrollbar { height: 6px; width: 6px; }
+    pre::-webkit-scrollbar-track, .crorust-diagram-svg-wrap::-webkit-scrollbar-track, .table-wrap::-webkit-scrollbar-track { background: #0e1116; border-radius: 999px; }
+    pre::-webkit-scrollbar-thumb, .crorust-diagram-svg-wrap::-webkit-scrollbar-thumb, .table-wrap::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
+    pre::-webkit-scrollbar-thumb:hover, .crorust-diagram-svg-wrap::-webkit-scrollbar-thumb:hover, .table-wrap::-webkit-scrollbar-thumb:hover { background: #475569; }
     figure { margin: 24px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px; }
     figure img { width: 100%; max-width: 100%; height: auto; border-radius: 8px; display: block; }
     figcaption { font-size: 0.88rem; color: var(--subtle); margin-top: 10px; text-align: center; padding: 0 6px; }
     .crorust-diagram-figure { margin: 24px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
     .crorust-diagram-svg-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 8px; background: var(--bg); padding: 8px; }
-    .crorust-diagram-svg-wrap svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
+    .crorust-diagram-svg-wrap svg { height: auto; display: block; margin: 0 auto; }
     .crorust-diagram-caption { font-size: 0.88rem; color: var(--muted); margin-top: 10px; text-align: center; padding: 0 6px; }
     .crorust-diagram-caption strong { color: var(--text-strong); }
     .diagram-interactive-link { display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-alt); color: var(--link); font-size: 0.8rem; font-weight: 600; white-space: nowrap; }
     .diagram-interactive-link:hover { border-color: var(--accent); text-decoration: none; }
     .diagram-a11y-fallback { margin-top: 10px; border-top: 1px solid var(--border-soft); padding-top: 8px; font-size: 0.86rem; color: var(--muted); }
     .diagram-a11y-fallback summary { cursor: pointer; color: var(--text); font-weight: 600; padding: 4px 0; }
-    .diagram-ref-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin-top: 8px; }
-    .diagram-node-ref { background: var(--surface-alt); border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px 10px; color: var(--text); font-size: 0.82rem; line-height: 1.45; }
+    .diagram-ref-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 10px; }
+    .diagram-node-ref { background: var(--surface-alt); border: 1px solid var(--border-soft); border-radius: 10px; padding: 10px 12px; color: var(--text); font-size: 0.82rem; line-height: 1.45; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+    .diagram-node-ref h4 { margin: 0; font-size: 0.86rem; color: var(--text-strong); line-height: 1.35; }
+    .diagram-node-ref p { margin: 0; color: var(--muted); font-size: 0.8rem; }
+    .diagram-node-ref ul { margin: 0; padding-left: 16px; font-size: 0.79rem; }
+    .diagram-node-ref li { margin-bottom: 3px; }
+    .diagram-node-ref pre { margin: 2px 0 0; padding: 8px 10px; font-size: 11px; line-height: 1.42; border-radius: 7px; }
     .diagram-node-ref strong { color: var(--text-strong); }
     .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 20px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
     table { width: 100%; border-collapse: collapse; font-size: 0.9rem; line-height: 1.45; }
@@ -172,6 +202,32 @@
     .article-step-card h2 { margin: 8px 0 10px; padding-top: 0; border-top: 0; font-size: 1.28rem; }
     .article-step-card ul { margin: 8px 0 12px; padding-left: 20px; }
     .article-step-card pre { margin: 10px 0 0; }
+    .code-compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 18px 0 26px; }
+    .code-compare-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .code-compare-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+    .code-compare-header h3 { margin: 0; font-size: 1.08rem; color: var(--text-strong); }
+    .code-compare-header .meta-ver { font-weight: 500; color: var(--muted); font-size: 0.92rem; }
+    .code-compare-card p { margin: 0; font-size: 0.94rem; }
+    .code-compare-card pre { margin: 0; padding: 10px 12px; font-size: 11.5px; line-height: 1.45; }
+    .code-sub-label { font-size: 0.84rem; color: var(--muted); margin-top: 2px; }
+    .code-compare-watch { margin-top: auto; padding: 10px 12px; border-radius: 10px; background: rgba(78, 197, 180, 0.08); border-left: 3px solid var(--accent); font-size: 0.89rem; color: var(--text); }
+    .breadcrumb { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13.5px; color: var(--muted); margin: 0 0 14px; }
+    .breadcrumb a { color: var(--link); }
+    .breadcrumb .sep { color: var(--subtle); user-select: none; }
+    .article-toc { margin: 0 0 24px; padding: 14px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+    .article-toc-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 8px; }
+    .article-toc ol { margin: 0; padding-left: 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 4px 20px; font-size: 14px; }
+    .article-toc li { margin: 0; }
+    .related-strip { margin: 36px 0 8px; padding-top: 24px; border-top: 1px solid var(--border); }
+    .related-strip h2 { margin: 0 0 14px; padding-top: 0; border-top: 0; font-size: 1.2rem; }
+    .related-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+    .related-card { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; text-decoration: none; transition: border-color 0.15s ease, transform 0.15s ease; }
+    .related-card:hover { border-color: var(--accent); transform: translateY(-1px); text-decoration: none; }
+    .related-card .rel-title { color: var(--text-strong); font-weight: 600; font-size: 0.98rem; line-height: 1.35; }
+    .related-card .rel-summary { color: var(--muted); font-size: 0.86rem; line-height: 1.45; }
+    @media (max-width: 860px) {
+      .code-compare-grid { grid-template-columns: 1fr; }
+    }
     @media (max-width: 768px) {
       body { font-size: 15.5px; }
       .site-nav { display: none; }
@@ -218,14 +274,26 @@
     </div>
   </header>
   <main>
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="/">crorust</a><span class="sep" aria-hidden="true">/</span><a href="/articles/">Articles</a><span class="sep" aria-hidden="true">/</span><span aria-current="page">Shipping a Bevy 0.20 Game (and an egui Tool) to Android, iOS, and Web Without Gradle</span>
+    </nav>
     <article>
       <header class="article-hero" style="--hero-cover: url('assets/bevy-egui-six-platforms-cover.png');" role="img" aria-label="Cross-platform Rust starters for Bevy and egui targeting Android, iOS, macOS, Windows, Linux, and the web.">
         <span class="badge">Games, Graphics &amp; Lightweight Tools</span>
         <h1>Shipping a Bevy 0.20 Game (and an egui Tool) to Android, iOS, and Web Without Gradle</h1>
         <p class="subtitle">Two MIT-0 starters built on plain upstream Bevy and egui crates, wired for Android GameActivity, iOS, desktop, and WebGL2.</p>
-        <p class="meta">By Adil Ahmad · crorust 0.0.5 · Updated 2026-12-30</p>
+        <p class="meta">By Adil Ahmad · crorust 0.0.5 · Updated 2026-12-31</p>
         <div class="hero-pills"><span class="inline-pill pill-emerald">Bevy 0.20 ECS + wgpu</span><span class="inline-pill pill-orange">egui 0.36.2</span><span class="inline-pill pill-cyan">GameActivity &amp; WebGL2</span><span class="inline-pill pill-purple">Stable Rust 1.92+ · MIT-0</span></div>
       </header>
+      <nav class="article-toc" aria-label="On this page">
+        <div class="article-toc-title">On this page</div>
+        <ol>
+          <li><a href="#1-which-gpu-starter-fits-your-project">1. Which GPU Starter Fits Your Project?</a></li>
+          <li><a href="#scaffold-stage-sdks-once-and-ship-across-all-6-targets">Scaffold, Stage SDKs Once, and Ship Across All 6 Targets</a></li>
+          <li><a href="#2-inside-the-generated-project-tree-zero-hidden-magic">2. Inside the Generated Project Tree (Zero Hidden Magic)</a></li>
+          <li><a href="#3-hardware-debugging-live-log-streaming-store-releases">3. Hardware Debugging, Live Log Streaming &amp; Store Releases</a></li>
+        </ol>
+      </nav>
     <aside class="article-callout callout-emerald">
       <span class="inline-pill pill-emerald">Two MIT-0 starters</span>
       <h3>Upstream Bevy 0.20 and egui 0.36.2 pre-wired for Android GameActivity, iOS, and WebGL2</h3>
@@ -236,7 +304,7 @@
         <li><strong>MIT-0 &amp; plain cargo:</strong> Both starters are <strong><code>MIT-0</code></strong> (zero attribution required), run with plain <code>cargo run</code> on desktop, and share one <code>~/.cache/crorust/</code> SDK cache.</li>
       </ul>
     </aside>
-    <h2>1. Which GPU Starter Fits Your Project?</h2>
+    <h2 id="1-which-gpu-starter-fits-your-project">1. Which GPU Starter Fits Your Project?</h2>
     <div class="bento-grid bento-cols-2">
       <section class="bento-card">
         <div><span class="inline-pill pill-emerald">2D/3D ECS GAME ENGINE · STABLE</span></div>
@@ -265,10 +333,11 @@
     </div>
     <section class="article-step-card">
       <span class="inline-pill pill-slate">STEP 1 · QUICKSTART</span>
-      <h2>Scaffold, Stage SDKs Once, and Ship Across All 6 Targets</h2>
+      <h2 id="scaffold-stage-sdks-once-and-ship-across-all-6-targets">Scaffold, Stage SDKs Once, and Ship Across All 6 Targets</h2>
       <ul>
         <li><strong>All platforms or per-target: </strong><code>crorust i --fix</code> stages SDKs and sysroots for all 6 platforms into <code>~/.cache/crorust</code> (or pass <code>crorust i --fix --platform android</code> to stage only the Android SDK, NDK, JDK 17, <code>kotlinc</code>, and R8 with zero Gradle).</li>
         <li><strong>One manifest:</strong> Change only <code>-p &lt;platform&gt;</code> to switch between Android, iOS, macOS, Windows, Linux, and WebGL2.</li>
+        <li><strong>Connect a phone first:</strong> Enable USB Debugging on Android (shows as <code>adb:&lt;id&gt;</code>) or Developer Mode + Trust This Computer on iOS (with <code>libimobiledevice</code> on Linux/Windows). See <a href="https://github.com/adi1ahmad/crorust/blob/main/docs/devices-and-debugging.md">Devices &amp; Debugging</a> if a phone is not listed.</li>
       </ul>
       <pre><code class="language-sh"># 1. Install CLI, scaffold Bevy (or omit --template bevy for minimal egui)
 cargo install crorust
@@ -288,7 +357,7 @@ crorust build -p windows --format msix --release
 crorust build -p linux --release
 crorust build -p web</code></pre>
     </section>
-    <h2>2. Inside the Generated Project Tree (Zero Hidden Magic)</h2>
+    <h2 id="2-inside-the-generated-project-tree-zero-hidden-magic">2. Inside the Generated Project Tree (Zero Hidden Magic)</h2>
     <div class="table-wrap">
       <table>
         <caption>Every file generated by crorust template init my_game --template bevy is standard upstream Cargo and Rust.</caption>
@@ -330,7 +399,7 @@ crorust build -p web</code></pre>
     </div>
 <figure class="crorust-diagram-figure" role="group" aria-labelledby="diag-title-article3_shared_template_entrypoints">
 <div class="crorust-diagram-svg-wrap">
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2039 534" width="2039" height="534" style="width:100%;min-width:980px;max-width:100%;height:auto;display:block" role="img" aria-label="One Rust Crate + manifest.toml Across 6 Target Platforms">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2039 534" width="2039" height="534" style="width:100%;min-width:980px;height:auto;display:block" role="img" aria-label="One Rust Crate + manifest.toml Across 6 Target Platforms">
 <defs><marker id="arrow-article3_shared_template_entrypoints" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#697380"/></marker><style>.diag-bg{fill:var(--bg,#0d1014);stroke:var(--border,#2a313b)}.diag-surface{fill:var(--surface,#12151a)}.diag-text-strong{fill:var(--text-strong,#eef1f5)}.diag-text{fill:var(--text,#d5dce5)}@media (prefers-color-scheme:light){.diag-bg{fill:var(--bg,#eef1f5);stroke:var(--border,#d0d7e0)}.diag-surface{fill:var(--surface,#ffffff)}.diag-text-strong{fill:var(--text-strong,#151921)}.diag-text{fill:var(--text,#424b59)}}</style></defs>
 <rect class="diag-bg" width="2039" height="534" rx="10" fill="#0d1014" stroke="#2a313b"/>
 <path d="M 805.3 162.0 L 805.3 195.0 L 811.0 195.0 L 811.0 228.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article3_shared_template_entrypoints)"/>
@@ -347,25 +416,75 @@ crorust build -p web</code></pre>
 <path d="M 919.8 330.0 L 919.8 363.0 L 1193.6 363.0 L 1193.6 396.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article3_shared_template_entrypoints)"/>
 <path d="M 956.1 330.0 L 956.1 363.0 L 1517.8 363.0 L 1517.8 396.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article3_shared_template_entrypoints)"/>
 <rect x="755.5" y="60.0" width="249.0" height="102.0" rx="7" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.4"/>
-<text x="767.5" y="80.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">manifest.toml</text>
+<text x="767.5" y="81.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">manifest.toml</text>
+<rect x="944.1" y="68.0" width="52.4" height="17.0" rx="8.5" fill="#4ec5b4" fill-opacity="0.16" stroke="#4ec5b4" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="970.3" y="79.6" fill="#4ec5b4" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">Config</text>
+<text x="767.5" y="98.0" fill="#4ec5b4" font-family="sans-serif" font-size="10.2">deny_unknown_fields</text>
+<text x="767.5" y="113.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• App identity &amp; 512px icon</text>
+<text x="767.5" y="128.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Per-OS bundle &amp; signing config</text>
 <rect x="1026.5" y="60.0" width="256.1" height="102.0" rx="7" fill="#151e2e" stroke="#71a9e6" stroke-width="1.4"/>
-<text x="1038.5" y="80.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Cargo.toml</text>
+<text x="1038.5" y="81.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Cargo.toml</text>
+<rect x="1228.6" y="68.0" width="46.0" height="17.0" rx="8.5" fill="#71a9e6" fill-opacity="0.16" stroke="#71a9e6" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="1251.6" y="79.6" fill="#71a9e6" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">Cargo</text>
+<text x="1038.5" y="98.0" fill="#71a9e6" font-family="sans-serif" font-size="10.2">bin + cdylib + rlib</text>
+<text x="1038.5" y="113.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• crate-type = [&quot;cdylib&quot;, &quot;rlib&quot;]</text>
+<text x="1038.5" y="128.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Target-gated platform deps</text>
 <rect x="762.6" y="228.0" width="241.9" height="102.0" rx="7" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.4"/>
-<text x="774.6" y="248.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">src/main.rs</text>
+<text x="774.6" y="249.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">src/main.rs</text>
+<rect x="950.5" y="236.0" width="46.0" height="17.0" rx="8.5" fill="#8fa3e3" fill-opacity="0.16" stroke="#8fa3e3" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="973.5" y="247.6" fill="#8fa3e3" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">bin</text>
+<text x="774.6" y="266.0" fill="#8fa3e3" font-family="sans-serif" font-size="10.2">Desktop, iOS &amp; Web entrypoint</text>
+<text x="774.6" y="281.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Linux / macOS / Windows</text>
+<text x="774.6" y="296.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• iOS Mach-O &amp; WASM Trunk</text>
 <rect x="1026.5" y="228.0" width="249.0" height="102.0" rx="7" fill="#151e2e" stroke="#b392e8" stroke-width="1.4"/>
-<text x="1038.5" y="248.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">src/lib.rs</text>
+<text x="1038.5" y="249.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">src/lib.rs</text>
+<rect x="1170.3" y="236.0" width="97.2" height="17.0" rx="8.5" fill="#b392e8" fill-opacity="0.16" stroke="#b392e8" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="1218.9" y="247.6" fill="#b392e8" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">cdylib + rlib</text>
+<text x="1038.5" y="266.0" fill="#b392e8" font-family="sans-serif" font-size="10.2">Shared core + Android hook</text>
+<text x="1038.5" y="281.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Shared UI &amp; app state</text>
+<text x="1038.5" y="296.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• android_main / #[bevy_main]</text>
 <rect x="1682.1" y="396.0" width="320.0" height="102.0" rx="7" fill="#151e2e" stroke="#72c68b" stroke-width="1.4"/>
-<text x="1694.1" y="416.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Android (.apk / .aab)</text>
+<text x="1694.1" y="417.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Android (.apk / .aab)</text>
+<rect x="1884.1" y="404.0" width="110.0" height="17.0" rx="8.5" fill="#72c68b" fill-opacity="0.16" stroke="#72c68b" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="1939.1" y="415.6" fill="#72c68b" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">crorust-android</text>
+<text x="1694.1" y="434.0" fill="#72c68b" font-family="sans-serif" font-size="10.2">16 KiB .so + APK Sig v3.1</text>
+<text x="1694.1" y="449.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• AXML/ARSC without Gradle</text>
+<text x="1694.1" y="464.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• ADB run &amp; LLDB debug</text>
 <rect x="36.0" y="396.0" width="298.7" height="102.0" rx="7" fill="#151e2e" stroke="#71a9e6" stroke-width="1.4"/>
-<text x="48.0" y="416.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">iOS (.app / .ipa)</text>
+<text x="48.0" y="417.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">iOS (.app / .ipa)</text>
+<rect x="229.5" y="404.0" width="97.2" height="17.0" rx="8.5" fill="#71a9e6" fill-opacity="0.16" stroke="#71a9e6" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="278.1" y="415.6" fill="#71a9e6" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">crorust-apple</text>
+<text x="48.0" y="434.0" fill="#71a9e6" font-family="sans-serif" font-size="10.2">Mach-O + CS_SuperBlob</text>
+<text x="48.0" y="449.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• DER entitlements</text>
+<text x="48.0" y="464.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• libimobiledevice / simctl</text>
 <rect x="356.7" y="396.0" width="312.9" height="102.0" rx="7" fill="#151e2e" stroke="#71a9e6" stroke-width="1.4"/>
-<text x="368.7" y="416.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">macOS (.app / .dmg)</text>
+<text x="368.7" y="417.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">macOS (.app / .dmg)</text>
+<rect x="564.4" y="404.0" width="97.2" height="17.0" rx="8.5" fill="#71a9e6" fill-opacity="0.16" stroke="#71a9e6" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="613.0" y="415.6" fill="#71a9e6" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">crorust-apple</text>
+<text x="368.7" y="434.0" fill="#71a9e6" font-family="sans-serif" font-size="10.2">HFSX UDZO + Notary v2</text>
+<text x="368.7" y="449.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Hardened runtime v0x20500</text>
+<text x="368.7" y="464.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Offline CloudKit stapling</text>
 <rect x="691.6" y="396.0" width="320.0" height="102.0" rx="7" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.4"/>
-<text x="703.6" y="416.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Windows (.exe / .msix)</text>
+<text x="703.6" y="417.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Windows (.exe / .msix)</text>
+<rect x="893.6" y="404.0" width="110.0" height="17.0" rx="8.5" fill="#8fa3e3" fill-opacity="0.16" stroke="#8fa3e3" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="948.6" y="415.6" fill="#8fa3e3" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">crorust-windows</text>
+<text x="703.6" y="434.0" fill="#8fa3e3" font-family="sans-serif" font-size="10.2">64 KiB Z_FULL_FLUSH + PKCS#7</text>
+<text x="703.6" y="449.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• AppxBlockMap.xml digests</text>
+<text x="703.6" y="464.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Authenticode + RFC 3161 TSA</text>
 <rect x="1033.6" y="396.0" width="320.0" height="102.0" rx="7" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.4"/>
-<text x="1045.6" y="416.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Linux (AppDir / .AppImage)</text>
+<text x="1045.6" y="417.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Linux (AppDir / .AppImage)</text>
+<rect x="1248.4" y="404.0" width="97.2" height="17.0" rx="8.5" fill="#4ec5b4" fill-opacity="0.16" stroke="#4ec5b4" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="1297.0" y="415.6" fill="#4ec5b4" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">crorust-linux</text>
+<text x="1045.6" y="434.0" fill="#4ec5b4" font-family="sans-serif" font-size="10.2">FUSE-free static-PIE + PGP v4</text>
+<text x="1045.6" y="449.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Gzip SquashFS v4</text>
+<text x="1045.6" y="464.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• .sha256_sig ELF section</text>
 <rect x="1375.6" y="396.0" width="284.5" height="102.0" rx="7" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.4"/>
-<text x="1387.6" y="416.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Web (WASM dist/)</text>
+<text x="1387.6" y="417.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Web (WASM dist/)</text>
+<rect x="1561.3" y="404.0" width="90.8" height="17.0" rx="8.5" fill="#6fc2dc" fill-opacity="0.16" stroke="#6fc2dc" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="1606.7" y="415.6" fill="#6fc2dc" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">Trunk / WASM</text>
+<text x="1387.6" y="434.0" fill="#6fc2dc" font-family="sans-serif" font-size="10.2">wasm32-unknown-unknown</text>
+<text x="1387.6" y="449.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Optimized .wasm + JS glue</text>
+<text x="1387.6" y="464.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Static dist/ asset bundle</text>
 </svg>
 </div>
 <figcaption class="crorust-diagram-caption">
@@ -440,7 +559,7 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
 </div></details>
 </figure>
 
-    <h2>3. Hardware Debugging, Live Log Streaming &amp; Store Releases</h2>
+    <h2 id="3-hardware-debugging-live-log-streaming-store-releases">3. Hardware Debugging, Live Log Streaming &amp; Store Releases</h2>
     <div class="bento-grid bento-cols-3">
       <section class="bento-card">
         <div><span class="inline-pill pill-cyan">LIVE HARDWARE LOOP</span></div>
@@ -484,10 +603,35 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
       </ul>
     </aside>
     <p>Try the live WebAssembly showcase at <a href="https://crorust.com">crorust.com</a>, explore the <a href="https://crorust.com/templates/bevy.html">Bevy template page</a> and <a href="https://crorust.com/templates/minimal.html">minimal egui template page</a>, or inspect the source and docs on <a href="https://github.com/adi1ahmad/crorust">GitHub</a>, <a href="https://crates.io/crates/crorust">crates.io</a>, and <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a>.</p>
+    <nav class="related-strip" aria-label="Continue reading">
+      <h2>Continue Reading &amp; Next Steps</h2>
+      <div class="related-grid">
+        <a class="related-card" href="/articles/rust-gui-frameworks-six-platforms.html">
+          <div><span class="inline-pill pill-slate">Article</span></div>
+          <span class="rel-title">Comparing 6 Rust UI Frameworks in 2026</span>
+          <span class="rel-summary">Deciding between Bevy, egui, Dioxus, Slint, Iced, and GPUI? Compare all six side by side.</span>
+        </a>
+        <a class="related-card" href="/articles/ship-existing-rust-app-six-platforms.html">
+          <div><span class="inline-pill pill-slate">Article</span></div>
+          <span class="rel-title">Package an Existing Rust App With One manifest.toml</span>
+          <span class="rel-summary">Already have a Bevy or egui repo? Add one manifest.toml without scaffolding from scratch.</span>
+        </a>
+        <a class="related-card" href="/templates/bevy.html">
+          <div><span class="inline-pill pill-slate">Template</span></div>
+          <span class="rel-title">Bevy 0.20 Six-Platform Starter</span>
+          <span class="rel-summary">Inspect Cargo.toml, GameActivity wiring, WebGL2 config, and quickstart commands.</span>
+        </a>
+        <a class="related-card" href="/templates/minimal.html">
+          <div><span class="inline-pill pill-slate">Template</span></div>
+          <span class="rel-title">Minimal egui 0.36.2 Starter</span>
+          <span class="rel-summary">Offline-bundled stable Rust starter with canonical manifest.toml and ~0% idle CPU.</span>
+        </a>
+      </div>
+    </nav>
     </article>
   </main>
   <footer>
-    <a href="/articles/">All crorust Engineering Articles</a> · <a href="/templates/">7 Starter Templates</a> · <a href="/existing-project.html">Existing Project Guide</a> · <a href="https://crates.io/crates/crorust">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust">GitHub</a>
+    <a href="/articles/">All crorust Engineering Articles</a> · <a href="/#/workspace">Live ruxt Showcase</a> · <a href="/templates/">7 Starter Templates</a> · <a href="/existing-project.html">Existing Project Guide</a> · <a href="/platforms.html">Platform Matrix</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust" rel="noopener">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
   </footer>
 </body>
 </html>

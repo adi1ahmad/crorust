@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum ArticleSlug {
     #[default]
+    CrossPlatformRustGuide,
     ShipExistingRustApp,
     PureRustPackagingDeepDive,
     BevyAndEguiSixPlatforms,
@@ -17,6 +18,7 @@ pub enum ArticleSlug {
 
 impl ArticleSlug {
     pub const ALL: &'static [Self] = &[
+        Self::CrossPlatformRustGuide,
         Self::ShipExistingRustApp,
         Self::PureRustPackagingDeepDive,
         Self::BevyAndEguiSixPlatforms,
@@ -25,6 +27,7 @@ impl ArticleSlug {
 
     pub const fn slug(self) -> &'static str {
         match self {
+            Self::CrossPlatformRustGuide => "cross-platform-rust-made-easy",
             Self::ShipExistingRustApp => "ship-existing-rust-app-six-platforms",
             Self::PureRustPackagingDeepDive => "pure-rust-packaging-signing-deep-dive",
             Self::BevyAndEguiSixPlatforms => "bevy-and-egui-cross-platform-rust",
@@ -34,6 +37,7 @@ impl ArticleSlug {
 
     pub const fn html_filename(self) -> &'static str {
         match self {
+            Self::CrossPlatformRustGuide => "cross-platform-rust-made-easy.html",
             Self::ShipExistingRustApp => "ship-existing-rust-app-six-platforms.html",
             Self::PureRustPackagingDeepDive => "pure-rust-packaging-signing-deep-dive.html",
             Self::BevyAndEguiSixPlatforms => "bevy-and-egui-cross-platform-rust.html",
@@ -43,6 +47,7 @@ impl ArticleSlug {
 
     pub const fn canonical_path(self) -> &'static str {
         match self {
+            Self::CrossPlatformRustGuide => "/articles/cross-platform-rust-made-easy.html",
             Self::ShipExistingRustApp => "/articles/ship-existing-rust-app-six-platforms.html",
             Self::PureRustPackagingDeepDive => {
                 "/articles/pure-rust-packaging-signing-deep-dive.html"
@@ -245,9 +250,33 @@ pub struct ArticleInteractiveDiagram {
 #[derive(Clone)]
 pub struct ArticleFigure {
     pub html_src: &'static str,
+    #[cfg(not(target_arch = "wasm32"))]
     pub egui_image: egui::ImageSource<'static>,
     pub alt: &'static str,
     pub caption: &'static str,
+}
+
+impl ArticleFigure {
+    /// Returns an `egui::ImageSource` for this figure.
+    ///
+    /// Native targets keep statically embedded images for offline use.
+    /// On WebAssembly, images are fetched lazily from the same-origin `/articles/`
+    /// path so megabytes of PNGs are never baked into the `.wasm` binary.
+    pub fn image_source(&self) -> egui::ImageSource<'static> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.egui_image.clone()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let origin = web_sys::window()
+                .and_then(|w| w.location().origin().ok())
+                .filter(|o| o.starts_with("http://") || o.starts_with("https://"))
+                .unwrap_or_else(|| "https://crorust.com".to_owned());
+            let rel = self.html_src.trim_start_matches('/');
+            egui::ImageSource::Uri(format!("{origin}/articles/{rel}").into())
+        }
+    }
 }
 
 impl std::fmt::Debug for ArticleFigure {
@@ -298,6 +327,29 @@ pub struct ArticleStepCard {
     pub footer_note: Option<&'static [InlineSpan]>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct CodeCompareEntry {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub version: &'static str,
+    pub tone: AccentTone,
+    pub paradigm_tag: &'static str,
+    pub summary: &'static str,
+    pub lang: &'static str,
+    pub code: &'static str,
+    pub secondary_lang: Option<&'static str>,
+    pub secondary_label: Option<&'static str>,
+    pub secondary_code: Option<&'static str>,
+    pub watch_for: &'static str,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ArticleCodeCompare {
+    pub default_left: usize,
+    pub default_right: usize,
+    pub entries: &'static [CodeCompareEntry],
+}
+
 #[derive(Clone, Debug)]
 pub enum ContentBlock {
     Heading2(&'static str),
@@ -314,6 +366,7 @@ pub enum ContentBlock {
         lang: Option<&'static str>,
         code: &'static str,
     },
+    CodeCompare(ArticleCodeCompare),
     Figure(ArticleFigure),
     InteractiveDiagram(ArticleInteractiveDiagram),
     ComparisonTable(ArticleComparisonTable),
@@ -322,12 +375,22 @@ pub enum ContentBlock {
     Divider,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct RelatedLink {
+    pub badge: &'static str,
+    pub title: &'static str,
+    pub summary: &'static str,
+    pub dest: LinkDest,
+}
+
 #[derive(Clone, Debug)]
 pub struct ArticleDoc {
     pub slug: ArticleSlug,
     pub seo: SeoMeta,
     pub badge: &'static str,
     pub read_time: &'static str,
+    pub published_date: &'static str,
+    pub modified_date: &'static str,
     pub topic_pills: &'static [(&'static str, AccentTone)],
     pub key_takeaways: &'static [&'static str],
     pub title: &'static str,
@@ -336,6 +399,8 @@ pub struct ArticleDoc {
     pub meta_line: &'static str,
     pub cover_image: ArticleFigure,
     pub blocks: &'static [ContentBlock],
+    pub related_links: &'static [RelatedLink],
+    pub extra_json_ld: Option<&'static str>,
 }
 
 #[cfg(test)]

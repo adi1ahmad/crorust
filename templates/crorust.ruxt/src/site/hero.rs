@@ -772,7 +772,7 @@ fn render_vercel_terminal_card(
                             ui.label(build_terminal_lines_job(
                                 active_tab.display_lines_for_target(active_target),
                                 !is_compact,
-                                &p,
+                                p,
                             ));
                         });
                 });
@@ -832,12 +832,12 @@ fn build_terminal_lines_job(
     let mut job = LayoutJob::default();
     let mono = FontId::monospace(12.5);
     // Dedicated Code/Terminal Layer: orange & blue belong here!
-    let prompt_color = p.code_prompt;  // #eb7f42 burnt orange `$`
-    let bin_color = p.code_fn;         // #6cb6ee crisp blue binary name
-    let cmd_color = p.heading;         // crisp warm off-white arguments
-    let flag_color = p.code_struct;    // #d9b25f aged gold flags (`--fix`, `--locked`)
-    let op_color = p.purple;           // #b888f0 orchid operator (`&&`)
-    let comment_color = p.code_comment;// #b87086 muted wine comment
+    let prompt_color = p.code_prompt; // #eb7f42 burnt orange `$`
+    let bin_color = p.code_fn; // #6cb6ee crisp blue binary name
+    let cmd_color = p.heading; // crisp warm off-white arguments
+    let flag_color = p.code_struct; // #d9b25f aged gold flags (`--fix`, `--locked`)
+    let op_color = p.purple; // #b888f0 orchid operator (`&&`)
+    let comment_color = p.code_comment; // #b87086 muted wine comment
 
     let max_cmd_len = lines.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
 

@@ -50,7 +50,7 @@ Classic AppImage Type-2 runtimes dynamically link `libfuse.so.2`. On Ubuntu 24.0
 
 ## Workspace boundaries and keeping the parsers honest
 
-The workspace follows a strict bottom-up DAG of **9 crates** (8 published on [crates.io](https://crates.io/crates/crorust)), documented under [ADR-0004](../adr/0004-canonical-packagers.md), [ADR-0005](../adr/0005-shared-security-primitives.md), and [ADR-0010](../adr/0010-compile-time-purity-and-pipeline-ordering.md). Format crates never depend on each other, never read `std::env`, and never write to stdout or stderr; `crorust` and `crorust-path-policy` enforce `#![forbid(unsafe_code)]`.
+The workspace follows a strict bottom-up DAG of **9 crates** (8 published on [crates.io](https://crates.io/crates/crorust)), documented under [ADR-0004](https://github.com/adi1ahmad/crorust/blob/main/docs/adr/0004-canonical-packagers.md), [ADR-0005](https://github.com/adi1ahmad/crorust/blob/main/docs/adr/0005-shared-security-primitives.md), and [ADR-0010](https://github.com/adi1ahmad/crorust/blob/main/docs/adr/0010-compile-time-purity-and-pipeline-ordering.md). Format crates never depend on each other, never read `std::env`, and never write to stdout or stderr; `crorust` and `crorust-path-policy` enforce `#![forbid(unsafe_code)]`.
 
 - **Path policy (`MIT OR Apache-2.0`):** [`crorust-path-policy`](https://docs.rs/crorust-path-policy) — zero external dependencies, Zip Slip and symlink-hop containment, shared with the AppImage launcher stub.
 - **Shared primitives:** [`crorust-common`](https://docs.rs/crorust-common) — page-aligned ZIP writer, 128 KiB streaming SHA-256, CMS / X.509 / RFC 3161 verification, `TrustPolicy`, and Rayon parallel image resizing.
@@ -61,7 +61,7 @@ The workspace follows a strict bottom-up DAG of **9 crates** (8 published on [cr
 
 ![Diagram of binary container and cryptographic signing formats implemented in pure Rust across Android, Apple, Windows, and Linux.](assets/pure-rust-wire-formats-map.png)
 
-Every packager ships with a matching streaming verifier exposed via `crorust verify`, evaluating artifacts under `IntegrityOnly`, `PinnedFingerprints`, `X509TrustStore`, or `PinnedOpenPgpKeys` and returning a `#[must_use] VerificationReport` ([ADR-0003](../adr/0003-trust-policy.md)). Eleven in-memory `cargo-fuzz` targets under `fuzz/fuzz_targets/` exercise AXML, ARSC, Mach-O, DMG, MSIX, ELF/SquashFS, CMS/ASN.1, and path containment with bounded amplification caps.
+Every packager ships with a matching streaming verifier exposed via `crorust verify`, evaluating artifacts under `IntegrityOnly`, `PinnedFingerprints`, `X509TrustStore`, or `PinnedOpenPgpKeys` and returning a `#[must_use] VerificationReport` ([ADR-0003](https://github.com/adi1ahmad/crorust/blob/main/docs/adr/0003-trust-policy.md)). Twelve in-memory `cargo-fuzz` targets under `fuzz/fuzz_targets/` exercise AXML, ARSC, Mach-O, DMG, MSIX, ELF/SquashFS, CMS/ASN.1, and path containment with bounded amplification caps.
 
 ```sh
 cargo install crorust
@@ -72,4 +72,12 @@ crorust verify App.AppImage --pgp-key signing-key.asc --json
 
 **Limits and licensing:** `crorust` is `v0.0.5` pre-1.0, so CLI flags and `manifest.toml` keys are still settling; running the iOS Simulator still requires macOS; and we have not published speed benchmarks against Gradle or `xbuild` yet (we plan to only after building a reproducible harness). Host crates are `AGPL-3.0-only`, while the embedded Linux launcher (`crorust-runtime-stub` + `crorust-path-policy`) is `MIT OR Apache-2.0` so shipped binaries contain zero AGPL code.
 
-Browse the 9-crate workspace, fuzz targets, and ADRs on [GitHub](https://github.com/adi1ahmad/crorust), published crates on [crates.io](https://crates.io/crates/crorust) and [docs.rs](https://docs.rs/crorust/latest/crorust/), or the platform compatibility matrix at [crorust.com](https://crorust.com/platforms.html).
+Browse the 9-crate workspace, fuzz targets, and ADRs on [GitHub](https://github.com/adi1ahmad/crorust), published crates on [crates.io](https://crates.io/crates/crorust) and [docs.rs](https://docs.rs/crorust/latest/crorust/), or the platform compatibility matrix at [crorust.com/platforms.html](https://crorust.com/platforms.html).
+
+---
+
+## Continue Reading & Next Steps
+
+- [Cross-Platform Rust Made Easy: One Codebase, Six Targets](https://crorust.com/articles/cross-platform-rust-made-easy.html) — end-to-end walkthrough from `cargo install crorust` to CI workflows and FAQs.
+- [Package an Existing Rust App for Desktop, Android, iOS, and Web](https://crorust.com/articles/ship-existing-rust-app-six-platforms.html) — apply these pure-Rust packagers to your existing Cargo workspace.
+- [7 Six-Platform Starter Templates](https://crorust.com/templates/) — try the packagers on a working `egui`, Bevy, Slint, GPUI, Iced, or Dioxus project.

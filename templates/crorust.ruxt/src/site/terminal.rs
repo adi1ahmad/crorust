@@ -677,9 +677,7 @@ impl TerminalWorkbench {
                                     ui.label(build_log_layout_job(spec.content));
                                 } else {
                                     ui.monospace(
-                                        RichText::new(spec.content)
-                                            .size(11.5)
-                                            .color(p.text),
+                                        RichText::new(spec.content).size(11.5).color(p.text),
                                     );
                                 }
                             });

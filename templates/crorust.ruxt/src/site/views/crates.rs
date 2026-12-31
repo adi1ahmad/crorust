@@ -721,12 +721,7 @@ fn render_crate_detail_body(ui: &mut Ui, info: &CrateInfo, is_dark: bool) -> Opt
                         .corner_radius(4.0)
                         .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(*dep)
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(p.muted),
-                            );
+                            ui.label(RichText::new(*dep).monospace().size(12.0).color(p.muted));
                         });
                 }
             }

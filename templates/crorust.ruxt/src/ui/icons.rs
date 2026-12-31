@@ -295,3 +295,26 @@ impl UiIcon {
         job
     }
 }
+
+#[cfg(test)]
+mod phosphor_subset_tests {
+    use super::UiIcon;
+
+    #[test]
+    fn phosphor_font_is_subsetted_and_covers_all_ui_icons() {
+        let bytes = include_bytes!("../../assets/fonts/Phosphor.ttf");
+        assert!(
+            bytes.len() < 100_000,
+            "Phosphor.ttf should remain subsetted (<100 KB), got {} bytes",
+            bytes.len()
+        );
+        for &icon in UiIcon::ALL {
+            let ch = icon.glyph();
+            assert!(
+                ('\u{E000}'..='\u{F8FF}').contains(&ch),
+                "UiIcon::{icon:?} codepoint U+{:04X} outside PUA range",
+                ch as u32
+            );
+        }
+    }
+}

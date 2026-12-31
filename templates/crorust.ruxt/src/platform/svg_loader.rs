@@ -29,10 +29,34 @@ struct CacheEntry {
 struct LoaderState {
     pass_index: u64,
     cache: HashMap<String, HashMap<SizeHint, CacheEntry>>,
-    options: resvg::usvg::Options<'static>,
+    options: Option<resvg::usvg::Options<'static>>,
 }
 
-/// Universal SVG image loader with built-in font database configuration.
+fn build_usvg_options() -> resvg::usvg::Options<'static> {
+    let mut options = resvg::usvg::Options::default();
+
+    // Ingest embedded fonts from epaint so SVGs render deterministically offline
+    // across Web (WASM), Android, iOS, Windows, macOS, and Linux.
+    let default_fonts = egui::FontDefinitions::default();
+
+    if let Some(font_data) = default_fonts.font_data.get("Ubuntu-Light") {
+        options.fontdb_mut().load_font_data(font_data.font.to_vec());
+        options.fontdb_mut().set_sans_serif_family("Ubuntu");
+        options.fontdb_mut().set_serif_family("Ubuntu");
+    }
+
+    if let Some(mono_data) = default_fonts.font_data.get("Hack") {
+        options.fontdb_mut().load_font_data(mono_data.font.to_vec());
+        options.fontdb_mut().set_monospace_family("Hack");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    options.fontdb_mut().load_system_fonts();
+
+    options
+}
+
+/// Universal SVG image loader with lazily populated font database configuration.
 pub struct UniversalSvgLoader {
     state: Mutex<LoaderState>,
 }
@@ -40,36 +64,17 @@ pub struct UniversalSvgLoader {
 impl UniversalSvgLoader {
     pub const ID: &'static str = egui::generate_loader_id!(UniversalSvgLoader);
 
-    /// Creates a new `UniversalSvgLoader` with hermetically populated fonts.
+    /// Creates a new `UniversalSvgLoader`.
+    ///
+    /// Font database initialization is deferred until the first SVG is actually decoded
+    /// so app startup does not pay font-cloning overhead on initial render.
     #[must_use]
     pub fn new() -> Self {
-        let mut options = resvg::usvg::Options::default();
-
-        // 1. Ingest embedded fonts from epaint to guarantee 100% offline, cross-platform
-        // font availability across Web (WASM), Android, iOS, Windows, macOS, and Linux
-        // without increasing application binary size:
-        let default_fonts = egui::FontDefinitions::default();
-
-        if let Some(font_data) = default_fonts.font_data.get("Ubuntu-Light") {
-            options.fontdb_mut().load_font_data(font_data.font.to_vec());
-            options.fontdb_mut().set_sans_serif_family("Ubuntu");
-            options.fontdb_mut().set_serif_family("Ubuntu");
-        }
-
-        if let Some(mono_data) = default_fonts.font_data.get("Hack") {
-            options.fontdb_mut().load_font_data(mono_data.font.to_vec());
-            options.fontdb_mut().set_monospace_family("Hack");
-        }
-
-        // 2. Supplement with host OS system fonts on native desktop & mobile targets:
-        #[cfg(not(target_arch = "wasm32"))]
-        options.fontdb_mut().load_system_fonts();
-
         Self {
             state: Mutex::new(LoaderState {
                 pass_index: 0,
                 cache: HashMap::default(),
-                options,
+                options: None,
             }),
         }
     }
@@ -111,10 +116,11 @@ impl ImageLoader for UniversalSvgLoader {
         match ctx.try_load_bytes(uri) {
             Ok(BytesPoll::Ready { bytes, .. }) => {
                 let sanitized_bytes = sanitize_svg_bytes(&bytes);
+                let usvg_options = options.get_or_insert_with(build_usvg_options);
                 let result = egui_extras::image::load_svg_bytes_with_size(
                     &sanitized_bytes,
                     size_hint,
-                    options,
+                    usvg_options,
                 )
                 .map(Arc::new);
 
@@ -256,5 +262,32 @@ pub fn sanitize_svg_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             }
         }
         _ => std::borrow::Cow::Borrowed(bytes),
+    }
+}
+
+#[cfg(test)]
+mod lazy_init_tests {
+    use super::*;
+
+    #[test]
+    fn universal_svg_loader_defers_fontdb_until_first_svg_decode() {
+        let loader = UniversalSvgLoader::new();
+        assert!(
+            loader.state.lock().options.is_none(),
+            "UniversalSvgLoader::new() should not eagerly allocate fontdb at startup"
+        );
+
+        let ctx = egui::Context::default();
+        let uri = "bytes://test-lazy.svg";
+        ctx.include_bytes(
+            uri,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect width=\"16\" height=\"16\"/></svg>".as_slice(),
+        );
+        let res = loader.load(&ctx, uri, SizeHint::default());
+        assert!(res.is_ok(), "Expected lazy SVG load to succeed");
+        assert!(
+            loader.state.lock().options.is_some(),
+            "fontdb options should be initialized after first SVG decode"
+        );
     }
 }

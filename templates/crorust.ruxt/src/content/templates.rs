@@ -360,7 +360,9 @@ pub const TEMPLATE_BEVY: TemplateDoc = TemplateDoc {
             InlineSpan::Code("bevy_gilrs"),
             InlineSpan::Text(" start commented out in "),
             InlineSpan::Code("Cargo.toml"),
-            InlineSpan::Text(" so clean 6-target builds do not choke on missing ALSA/libudev headers. "),
+            InlineSpan::Text(
+                " so clean 6-target builds do not choke on missing ALSA/libudev headers. ",
+            ),
             InlineSpan::Code("AssetMetaCheck::Never"),
             InlineSpan::Text(" is pre-configured to prevent WebGL2 404 requests for missing "),
             InlineSpan::Code(".meta"),
@@ -625,7 +627,9 @@ pub const TEMPLATE_GPUI: TemplateDoc = TemplateDoc {
     hub_desc: &[
         InlineSpan::Text("Zed's code-first GPU UI with "),
         InlineSpan::Code("gpui_renderer_wgpu"),
-        InlineSpan::Text(" and Tailwind-style Rust builders. Caveat: tracks a pinned nightly channel in "),
+        InlineSpan::Text(
+            " and Tailwind-style Rust builders. Caveat: tracks a pinned nightly channel in ",
+        ),
         InlineSpan::Code("rust-toolchain.toml"),
         InlineSpan::Text("."),
     ],

@@ -1,0 +1,656 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cross-Platform Rust Made Easy: One Codebase, Six Targets — crorust</title>
+  <link rel="canonical" href="https://crorust.com/articles/cross-platform-rust-made-easy.html" />
+  <link rel="alternate" type="text/plain" href="https://crorust.com/llms.txt" title="LLM Summary" />
+  <link rel="alternate" type="application/atom+xml" href="https://crorust.com/articles/atom.xml" title="crorust Engineering Articles" />
+  <meta name="description" content="A practical guide to cross-platform Rust: build, package, sign, and test one Rust codebase across Android, iOS, macOS, Windows, Linux, and Web from any host OS without Xcode, Gradle, or Visual Studio." />
+  <meta name="author" content="Adil Ahmad" />
+  <meta name="robots" content="index, follow" />
+  <meta property="og:site_name" content="crorust" />
+  <meta property="og:type" content="article" />
+  <meta property="og:url" content="https://crorust.com/articles/cross-platform-rust-made-easy.html" />
+  <meta property="og:title" content="Cross-Platform Rust Made Easy: One Codebase, Six Targets" />
+  <meta property="og:description" content="Build, package, sign, and test one Rust codebase across Android, iOS, macOS, Windows, Linux, and Web from any host OS using one manifest.toml." />
+  <meta property="og:image" content="https://crorust.com/articles/assets/cross-platform-rust-cover-og.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="Cross-platform Rust with crorust: one codebase targeting Android, iOS, macOS, Windows, Linux, and Web." />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Cross-Platform Rust Made Easy: One Codebase, Six Targets" />
+  <meta name="twitter:description" content="Build, package, sign, and test one Rust codebase across Android, iOS, macOS, Windows, Linux, and Web from any host OS." />
+  <meta name="twitter:image" content="https://crorust.com/articles/assets/cross-platform-rust-cover-og.png" />
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "Cross-Platform Rust Made Easy: One Codebase, Six Targets",
+  "description": "A practical guide to cross-platform Rust: build, package, sign, and test one Rust codebase across Android, iOS, macOS, Windows, Linux, and Web from any host OS without Xcode, Gradle, or Visual Studio.",
+  "image": "https://crorust.com/articles/assets/cross-platform-rust-cover-og.png",
+  "datePublished": "2026-12-30",
+  "dateModified": "2026-12-31",
+  "timeRequired": "PT8M",
+  "isPartOf": { "@id": "https://crorust.com/#website" },
+  "author": {
+    "@type": "Person",
+    "name": "Adil Ahmad",
+    "url": "https://github.com/adi1ahmad"
+  },
+  "publisher": {
+    "@type": "Organization",
+    "name": "crorust",
+    "url": "https://crorust.com/"
+  },
+  "mainEntityOfPage": {
+    "@type": "WebPage",
+    "@id": "https://crorust.com/articles/cross-platform-rust-made-easy.html"
+  },
+  "about": {
+    "@type": "SoftwareApplication",
+    "@id": "https://crorust.com/#software-crorust",
+    "name": "crorust"
+  },
+  "keywords": "cross-platform Rust, cross-compile Rust, Rust Android iOS macOS Windows Linux Web, Cargo cross-platform packaging, crorust guide"
+}
+  </script>
+  <meta property="article:published_time" content="2026-12-30" />
+  <meta property="article:modified_time" content="2026-12-31" />
+  <meta property="article:author" content="Adil Ahmad" />
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    { "@type": "ListItem", "position": 1, "name": "crorust", "item": "https://crorust.com/" },
+    { "@type": "ListItem", "position": 2, "name": "Articles", "item": "https://crorust.com/articles/" },
+    { "@type": "ListItem", "position": 3, "name": "Cross-Platform Rust Made Easy: One Codebase, Six Targets", "item": "https://crorust.com/articles/cross-platform-rust-made-easy.html" }
+  ]
+}
+  </script>
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {
+      "@type": "Question",
+      "name": "Does crorust replace Cargo?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "No. Cargo remains the compiler driver and dependency manager. crorust stages target SDKs, synthesizes child-process environment variables, invokes Cargo, and packages and signs the output."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Can I build iOS artifacts without a Mac?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Yes. crorust builds and signs iOS bundles from Linux, macOS, and Windows hosts and can install onto physical iPhones via libimobiledevice. Production signing requires an Apple certificate and provisioning profile, and running the iOS Simulator still requires macOS."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Do I need Android Studio or Gradle?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "No, not for the default pipeline (use_gradle = false). crorust stages the Android NDK, JDK 17, kotlinc, D8/R8, and platform tools, and resolves Maven dependencies via PubGrub. Gradle remains available via --gradle."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "What is the easiest way to cross-compile Rust for multiple platforms?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Install crorust (cargo install crorust), scaffold a starter or add manifest.toml to an existing Cargo project, stage toolchains once with crorust i --fix, and build or run across Android, iOS, macOS, Windows, Linux, and Web with crorust build -p <platform>."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Which Rust UI framework should I use with crorust?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "crorust is framework-agnostic and includes six-platform starters for egui (minimal), Bevy, Slint, GPUI, Iced, Dioxus, and the ruxt showcase, or you can keep any existing winit/wgpu or custom Rust project."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Is crorust ready for production?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "crorust 0.0.5 is pre-1.0 on CLI and manifest ergonomics, so pin the CLI version in CI. Every package format is backed by closed-loop cryptographic verification via crorust verify --json, 12 cargo-fuzz targets, 11 ADRs, and a 3-host CI matrix."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Is crorust free and open source, and does AGPL affect my app?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Yes. The CLI and core packaging crates are AGPL-3.0-only, and running crorust to build or sign your app does not affect your app's license. The embedded Linux AppImage launcher stub is MIT OR Apache-2.0, and the 6 starter templates are MIT-0."
+      }
+    }
+  ]
+}
+  </script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0d11;
+      --surface: #12151a;
+      --surface-alt: #171f2e;
+      --border: #2a313b;
+      --border-soft: #1e2634;
+      --text: #b5bec9;
+      --text-strong: #f8fafc;
+      --muted: #8a95a3;
+      --subtle: #64748b;
+      --accent: #0d7a6e;
+      --link: #7ac0e0;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 16.5px/1.68 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    a { color: var(--link); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .site-header { position: sticky; top: 0; z-index: 40; background: rgba(18, 18, 20, 0.92); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border-soft); }
+    .site-header-inner { max-width: 1040px; margin: 0 auto; padding: 12px 20px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .brand { font-size: 1.15rem; font-weight: 700; letter-spacing: -0.02em; color: var(--text-strong); white-space: nowrap; }
+    .brand:hover { text-decoration: none; color: var(--accent); }
+    .site-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 14px; }
+    .site-nav a { color: var(--muted); padding: 4px 2px; white-space: nowrap; }
+    .site-nav a:hover { color: var(--text-strong); text-decoration: none; }
+    .site-nav a[aria-current="page"] { color: var(--text-strong); font-weight: 600; box-shadow: inset 0 -2px 0 var(--accent); }
+    .site-nav .nav-sep { color: var(--border); user-select: none; }
+    .site-nav a.ext { color: var(--subtle); }
+    .nav-menu { display: none; position: relative; }
+    .nav-menu summary { list-style: none; cursor: pointer; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text-strong); font-size: 14px; font-weight: 600; user-select: none; }
+    .nav-menu summary::-webkit-details-marker { display: none; }
+    .nav-menu[open] summary { border-color: var(--accent); }
+    .mobile-nav { position: absolute; right: 0; top: calc(100% + 8px); width: min(260px, calc(100vw - 32px)); background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5); display: flex; flex-direction: column; gap: 2px; }
+    .mobile-nav a { display: block; padding: 8px 10px; border-radius: 8px; color: var(--text); font-size: 14px; }
+    .mobile-nav a:hover { background: var(--surface-alt); text-decoration: none; }
+    .mobile-nav a[aria-current="page"] { background: rgba(78, 197, 180, 0.14); color: var(--text-strong); font-weight: 600; }
+    .mobile-nav hr { width: 100%; border: 0; border-top: 1px solid var(--border-soft); margin: 6px 0; }
+    main { max-width: 900px; margin: 0 auto; padding: 36px 20px 64px; }
+    h1 { font-size: clamp(1.65rem, 4.2vw, 2.15rem); line-height: 1.22; margin: 0 0 12px; color: var(--text-strong); }
+    h2 { font-size: clamp(1.25rem, 3vw, 1.45rem); margin: 36px 0 14px; padding-top: 14px; border-top: 1px solid var(--border-soft); color: var(--text-strong); }
+    h3 { font-size: 1.15rem; margin: 24px 0 10px; color: var(--text-strong); }
+    .article-hero { position: relative; overflow: hidden; border-radius: 16px; border: 1px solid #3d444d; min-height: 310px; display: flex; flex-direction: column; justify-content: flex-end; padding: 110px 32px 30px; margin: 0 0 28px; background-color: var(--surface); background-image: linear-gradient(180deg, rgba(14, 17, 23, 0.14) 0%, rgba(14, 17, 23, 0.46) 44%, rgba(14, 17, 23, 0.86) 100%), radial-gradient(circle at 78% 32%, rgba(14, 17, 23, 0.08) 0%, rgba(14, 17, 23, 0.55) 75%), var(--hero-cover); background-size: cover; background-position: center 35%; box-shadow: 0 18px 44px rgba(0, 0, 0, 0.45); }
+    .article-hero::before { content: ""; position: absolute; inset: 0 0 auto 0; height: 2.5px; background: linear-gradient(90deg, rgba(78, 197, 180, 0.28), var(--accent), rgba(78, 197, 180, 0.28)); }
+    .article-hero h1 { text-shadow: 0 2px 16px rgba(0, 0, 0, 0.9), 0 1px 4px rgba(0, 0, 0, 0.85); }
+    .subtitle { font-size: 1.1rem; color: #f0f6fc; margin: 0 0 16px; text-shadow: 0 2px 10px rgba(0, 0, 0, 0.88); }
+    .meta { font-size: 0.9rem; color: #cbd5e1; margin: 0; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85); }
+    code, pre { background: var(--surface-alt); border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; }
+    code { padding: 2px 6px; color: var(--text-strong); overflow-wrap: anywhere; }
+    pre { padding: 12px 14px; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); line-height: 1.5; max-width: 100%; }
+    pre code { padding: 0; background: transparent; overflow-wrap: normal; font-size: inherit; }
+    pre, .crorust-diagram-svg-wrap, .table-wrap { scrollbar-width: thin; scrollbar-color: #334155 #0e1116; }
+    pre::-webkit-scrollbar, .crorust-diagram-svg-wrap::-webkit-scrollbar, .table-wrap::-webkit-scrollbar { height: 6px; width: 6px; }
+    pre::-webkit-scrollbar-track, .crorust-diagram-svg-wrap::-webkit-scrollbar-track, .table-wrap::-webkit-scrollbar-track { background: #0e1116; border-radius: 999px; }
+    pre::-webkit-scrollbar-thumb, .crorust-diagram-svg-wrap::-webkit-scrollbar-thumb, .table-wrap::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
+    pre::-webkit-scrollbar-thumb:hover, .crorust-diagram-svg-wrap::-webkit-scrollbar-thumb:hover, .table-wrap::-webkit-scrollbar-thumb:hover { background: #475569; }
+    figure { margin: 24px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px; }
+    figure img { width: 100%; max-width: 100%; height: auto; border-radius: 8px; display: block; }
+    figcaption { font-size: 0.88rem; color: var(--subtle); margin-top: 10px; text-align: center; padding: 0 6px; }
+    .crorust-diagram-figure { margin: 24px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+    .crorust-diagram-svg-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 8px; background: var(--bg); padding: 8px; }
+    .crorust-diagram-svg-wrap svg { height: auto; display: block; margin: 0 auto; }
+    .crorust-diagram-caption { font-size: 0.88rem; color: var(--muted); margin-top: 10px; text-align: center; padding: 0 6px; }
+    .crorust-diagram-caption strong { color: var(--text-strong); }
+    .diagram-interactive-link { display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-alt); color: var(--link); font-size: 0.8rem; font-weight: 600; white-space: nowrap; }
+    .diagram-interactive-link:hover { border-color: var(--accent); text-decoration: none; }
+    .diagram-a11y-fallback { margin-top: 10px; border-top: 1px solid var(--border-soft); padding-top: 8px; font-size: 0.86rem; color: var(--muted); }
+    .diagram-a11y-fallback summary { cursor: pointer; color: var(--text); font-weight: 600; padding: 4px 0; }
+    .diagram-ref-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 10px; }
+    .diagram-node-ref { background: var(--surface-alt); border: 1px solid var(--border-soft); border-radius: 10px; padding: 10px 12px; color: var(--text); font-size: 0.82rem; line-height: 1.45; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+    .diagram-node-ref h4 { margin: 0; font-size: 0.86rem; color: var(--text-strong); line-height: 1.35; }
+    .diagram-node-ref p { margin: 0; color: var(--muted); font-size: 0.8rem; }
+    .diagram-node-ref ul { margin: 0; padding-left: 16px; font-size: 0.79rem; }
+    .diagram-node-ref li { margin-bottom: 3px; }
+    .diagram-node-ref pre { margin: 2px 0 0; padding: 8px 10px; font-size: 11px; line-height: 1.42; border-radius: 7px; }
+    .diagram-node-ref strong { color: var(--text-strong); }
+    .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 20px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; line-height: 1.45; }
+    thead th { background: var(--surface-alt); color: var(--muted); font-size: 0.74rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; padding: 12px 14px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    tbody tr:nth-child(even) { background: rgba(255, 255, 255, 0.025); }
+    tbody tr:hover { background: rgba(78, 197, 180, 0.05); }
+    th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--border-soft); vertical-align: top; }
+    tbody tr:last-child td { border-bottom: 0; }
+    caption { caption-side: bottom; font-size: 0.86rem; color: var(--subtle); padding: 10px 14px 12px; text-align: left; font-style: italic; }
+    ul, ol { padding-left: 24px; }
+    li { margin-bottom: 8px; }
+    hr { border: 0; border-top: 1px solid var(--border); margin: 28px 0; }
+    footer { max-width: 900px; margin: 0 auto; padding: 18px 20px 44px; border-top: 1px solid var(--border); font-size: 14px; color: var(--subtle); }
+    .badge { display: inline-block; font-size: 12px; font-weight: 600; color: #4ec5b4; background: rgba(24, 28, 35, 0.92); border: 1px solid var(--accent); border-radius: 999px; padding: 2px 10px; margin-bottom: 12px; backdrop-filter: blur(4px); }
+    .hl-orange { color: #4ec5b4; }
+    .hl-emerald { color: #6ee7b7; }
+    .hl-cyan { color: #7dd3fc; }
+    .hl-blue { color: #93c5fd; }
+    .hl-indigo { color: #c7d2fe; }
+    .hl-purple { color: #d8b4fe; }
+    .hl-amber { color: #fde68a; }
+    .hl-slate { color: #94a3b8; }
+    .inline-pill { display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; font-weight: 600; border-radius: 999px; padding: 1px 8px; vertical-align: baseline; }
+    .pill-orange { color: #4ec5b4; background: rgba(78, 197, 180, 0.08); border: 1px solid rgba(42, 87, 82, 0.85); }
+    .pill-emerald { color: #6ee7b7; background: rgba(52, 211, 153, 0.10); border: 1px solid rgba(52, 211, 153, 0.32); }
+    .pill-cyan { color: #7dd3fc; background: rgba(56, 189, 248, 0.10); border: 1px solid rgba(56, 189, 248, 0.32); }
+    .pill-blue { color: #93c5fd; background: rgba(96, 165, 250, 0.10); border: 1px solid rgba(96, 165, 250, 0.32); }
+    .pill-indigo { color: #c7d2fe; background: rgba(129, 140, 248, 0.10); border: 1px solid rgba(129, 140, 248, 0.32); }
+    .pill-purple { color: #d8b4fe; background: rgba(168, 85, 247, 0.10); border: 1px solid rgba(168, 85, 247, 0.32); }
+    .pill-amber { color: #fde68a; background: rgba(251, 191, 36, 0.10); border: 1px solid rgba(251, 191, 36, 0.32); }
+    .pill-slate { color: #94a3b8; background: rgba(148, 163, 184, 0.10); border: 1px solid rgba(148, 163, 184, 0.28); }
+    .hero-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+    .article-callout { margin: 20px 0; padding: 16px 20px; border-radius: 12px; border: 1px solid var(--border); border-left-width: 4px; background: var(--surface); }
+    .callout-orange { background: linear-gradient(90deg, rgba(78, 197, 180, 0.07), transparent 60%), var(--surface); border-left-color: #4ec5b4; }
+    .callout-emerald { background: linear-gradient(90deg, rgba(52, 211, 153, 0.06), transparent 60%), var(--surface); border-left-color: #34d399; }
+    .callout-cyan { background: linear-gradient(90deg, rgba(56, 189, 248, 0.06), transparent 60%), var(--surface); border-left-color: #38bdf8; }
+    .callout-blue { background: linear-gradient(90deg, rgba(96, 165, 250, 0.06), transparent 60%), var(--surface); border-left-color: #60a5fa; }
+    .callout-indigo { background: linear-gradient(90deg, rgba(129, 140, 248, 0.06), transparent 60%), var(--surface); border-left-color: #818cf8; }
+    .callout-purple { background: linear-gradient(90deg, rgba(168, 85, 247, 0.06), transparent 60%), var(--surface); border-left-color: #a855f7; }
+    .callout-amber { background: linear-gradient(90deg, rgba(251, 191, 36, 0.06), transparent 60%), var(--surface); border-left-color: #fbbf24; }
+    .callout-slate { background: linear-gradient(90deg, rgba(148, 163, 184, 0.05), transparent 60%), var(--surface); border-left-color: #94a3b8; }
+    .article-callout h3 { margin: 8px 0 8px; font-size: 1.12rem; color: var(--text-strong); }
+    .article-callout p { margin: 6px 0; }
+    .article-callout ul { margin: 8px 0 0; padding-left: 20px; }
+    .bento-grid { display: grid; gap: 14px; margin: 20px 0; }
+    .bento-cols-2 { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+    .bento-cols-3 { grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+    .bento-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; display: flex; flex-direction: column; gap: 8px; }
+    .bento-card h3 { margin: 2px 0 0; font-size: 1.05rem; color: var(--text-strong); }
+    .bento-card .bento-sub { margin: 0; font-size: 0.88rem; color: var(--muted); }
+    .bento-card ul { margin: 4px 0 0; padding-left: 18px; font-size: 0.94rem; }
+    .bento-card li { margin-bottom: 6px; }
+    .bento-card pre { margin: 4px 0 0; padding: 8px 10px; font-size: 12.5px; }
+    .article-step-card { margin: 22px 0; padding: 20px 22px; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
+    .article-step-card h2 { margin: 8px 0 10px; padding-top: 0; border-top: 0; font-size: 1.28rem; }
+    .article-step-card ul { margin: 8px 0 12px; padding-left: 20px; }
+    .article-step-card pre { margin: 10px 0 0; }
+    .code-compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 18px 0 26px; }
+    .code-compare-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .code-compare-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+    .code-compare-header h3 { margin: 0; font-size: 1.08rem; color: var(--text-strong); }
+    .code-compare-header .meta-ver { font-weight: 500; color: var(--muted); font-size: 0.92rem; }
+    .code-compare-card p { margin: 0; font-size: 0.94rem; }
+    .code-compare-card pre { margin: 0; padding: 10px 12px; font-size: 11.5px; line-height: 1.45; }
+    .code-sub-label { font-size: 0.84rem; color: var(--muted); margin-top: 2px; }
+    .code-compare-watch { margin-top: auto; padding: 10px 12px; border-radius: 10px; background: rgba(78, 197, 180, 0.08); border-left: 3px solid var(--accent); font-size: 0.89rem; color: var(--text); }
+    .breadcrumb { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13.5px; color: var(--muted); margin: 0 0 14px; }
+    .breadcrumb a { color: var(--link); }
+    .breadcrumb .sep { color: var(--subtle); user-select: none; }
+    .article-toc { margin: 0 0 24px; padding: 14px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+    .article-toc-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 8px; }
+    .article-toc ol { margin: 0; padding-left: 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 4px 20px; font-size: 14px; }
+    .article-toc li { margin: 0; }
+    .related-strip { margin: 36px 0 8px; padding-top: 24px; border-top: 1px solid var(--border); }
+    .related-strip h2 { margin: 0 0 14px; padding-top: 0; border-top: 0; font-size: 1.2rem; }
+    .related-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+    .related-card { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; text-decoration: none; transition: border-color 0.15s ease, transform 0.15s ease; }
+    .related-card:hover { border-color: var(--accent); transform: translateY(-1px); text-decoration: none; }
+    .related-card .rel-title { color: var(--text-strong); font-weight: 600; font-size: 0.98rem; line-height: 1.35; }
+    .related-card .rel-summary { color: var(--muted); font-size: 0.86rem; line-height: 1.45; }
+    @media (max-width: 860px) {
+      .code-compare-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 768px) {
+      body { font-size: 15.5px; }
+      .site-nav { display: none; }
+      .nav-menu { display: block; }
+      main { padding: 24px 16px 44px; }
+      .article-hero { min-height: 240px; padding: 68px 18px 20px; margin-bottom: 22px; }
+      figure { padding: 8px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="site-header-inner">
+      <a class="brand" href="/">crorust</a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="/">crorust</a>
+        <a href="/#/workspace">ruxt</a>
+        <a href="/templates/">Templates</a>
+        <a href="/articles/" aria-current="page">Articles</a>
+        <a href="/existing-project.html">Existing Projects</a>
+        <a href="/platforms.html">Platforms</a>
+        <span class="nav-sep" aria-hidden="true">|</span>
+        <a class="ext" href="https://crates.io/crates/crorust" rel="noopener">crates.io</a>
+        <a class="ext" href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a>
+        <a class="ext" href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
+        <a href="/#/articles/cross-platform-rust-made-easy" style="color: var(--accent); font-weight: 600;">⚡ Interactive View</a>
+      </nav>
+      <details class="nav-menu">
+        <summary>☰ Menu</summary>
+        <nav class="mobile-nav" aria-label="Mobile navigation">
+          <a href="/">crorust</a>
+          <a href="/#/workspace">ruxt</a>
+          <a href="/templates/">Templates</a>
+          <a href="/articles/" aria-current="page">Articles</a>
+          <a href="/existing-project.html">Existing Projects</a>
+          <a href="/platforms.html">Platforms</a>
+          <a href="/#/articles/cross-platform-rust-made-easy" style="color: var(--accent); font-weight: 600;">⚡ Open in Interactive App</a>
+          <hr />
+          <a href="https://crates.io/crates/crorust" rel="noopener">crates.io</a>
+          <a href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a>
+          <a href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
+        </nav>
+      </details>
+    </div>
+  </header>
+  <main>
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="/">crorust</a><span class="sep" aria-hidden="true">/</span><a href="/articles/">Articles</a><span class="sep" aria-hidden="true">/</span><span aria-current="page">Cross-Platform Rust Made Easy: One Codebase, Six Targets</span>
+    </nav>
+    <article>
+      <header class="article-hero" style="--hero-cover: url('assets/cross-platform-rust-cover.png');" role="img" aria-label="Cross-platform Rust with crorust: one codebase targeting Android, iOS, macOS, Windows, Linux, and Web.">
+        <span class="badge">Complete Cross-Platform Guide</span>
+        <h1>Cross-Platform Rust Made Easy: One Codebase, Six Targets</h1>
+        <p class="subtitle">A practical guide to cross-platform Rust: one Cargo codebase, signed packages for Android, iOS, macOS, Windows, Linux, and the web — plus honest boundaries, CI, and FAQs.</p>
+        <p class="meta">By Adil Ahmad · crorust 0.0.5 · Updated 2026-12-31</p>
+        <div class="hero-pills"><span class="inline-pill pill-orange">One Codebase · 6 Targets</span><span class="inline-pill pill-emerald">Linux · macOS · Windows Hosts</span><span class="inline-pill pill-cyan">Zero Gradle / Xcode</span><span class="inline-pill pill-purple">CI &amp; FAQ Included</span></div>
+      </header>
+      <nav class="article-toc" aria-label="On this page">
+        <div class="article-toc-title">On this page</div>
+        <ol>
+          <li><a href="#1-why-cross-platform-rust-gets-hard-the-three-walls">1. Why Cross-Platform Rust Gets Hard (The Three Walls)</a></li>
+          <li><a href="#scaffold-stage-toolchains-once-and-run-locally">Scaffold, Stage Toolchains Once, and Run Locally</a></li>
+          <li><a href="#from-debug-smoke-builds-to-signed-store-releases">From Debug Smoke Builds to Signed Store Releases</a></li>
+          <li><a href="#2-how-crorust-compares-with-other-rust-cross-compilation-tools">2. How crorust Compares With Other Rust Cross-Compilation Tools</a></li>
+          <li><a href="#3-troubleshooting-common-cross-platform-failures">3. Troubleshooting Common Cross-Platform Failures</a></li>
+          <li><a href="#4-faq-cross-platform-rust-with-crorust">4. FAQ: Cross-Platform Rust With crorust</a></li>
+        </ol>
+      </nav>
+    <aside class="article-callout callout-orange">
+      <span class="inline-pill pill-orange">Start Here</span>
+      <h3>Your Rust app compiles in 4 seconds. Turning it into an installable app across 6 OSes is the hard half.</h3>
+      <p>Somewhere between <code>cargo run</code> and handing someone an installer sits a stack of platform chores: target sysroots, C linkers, SDK versions, binary manifests, and code-signing rules. <a href="https://crorust.com"><code>crorust</code></a> (<code>v0.0.5</code>, Rust <code>1.92+</code>) puts compiling, packaging, and signing behind one command that works identically on Linux, macOS, and Windows.</p>
+      <ul>
+        <li><strong>Multi-host development:</strong> Linux, macOS, and Windows engineers run the exact same commands and share one <code>manifest.toml</code>.</li>
+        <li><strong>Cross-target delivery:</strong> Any host can compile, package, and sign Android, iOS, macOS, Windows, Linux, and Web artifacts.</li>
+        <li><strong>Honest boundaries:</strong> crorust is not a UI framework, not an emulator, and not a Cargo replacement — it owns the toolchain and packaging tail while Cargo compiles your code.</li>
+      </ul>
+    </aside>
+    <h2 id="1-why-cross-platform-rust-gets-hard-the-three-walls">1. Why Cross-Platform Rust Gets Hard (The Three Walls)</h2>
+    <p>Rust's cross-platform story is strong right up to the edge of the operating system. <code>std</code>, Cargo target triples, and crates like <code>winit</code> and <code>wgpu</code> handle portable code—yet three walls still block shipping:</p>
+    <div class="bento-grid bento-cols-3">
+      <section class="bento-card">
+        <div><span class="inline-pill pill-orange">WALL 1</span></div>
+        <h3>The Linker Wall</h3>
+        <p class="bento-sub">rustup target add is only half the toolchain</p>
+        <ul>
+          <li><code>cargo build --target</code> fails with `linking with cc failed` for Android unless you wire an NDK sysroot, Clang, and C headers.</li>
+          <li>C/C++ crates and build scripts multiply per-target env variables across every clean machine.</li>
+        </ul>
+      </section>
+      <section class="bento-card">
+        <div><span class="inline-pill pill-cyan">WALL 2</span></div>
+        <h3>The Packaging Wall</h3>
+        <p class="bento-sub">A compiled binary is not an installable app</p>
+        <ul>
+          <li>Android requires AXML, resources.arsc, DEX, 16 KiB .so alignment, and APK Sig Block 42.</li>
+          <li>Apple needs Mach-O code signatures and HFSX DMGs; Windows needs 64 KiB MSIX block maps; Linux needs FUSE-free AppImages.</li>
+        </ul>
+        <div><a href="/articles/pure-rust-packaging-signing-deep-dive.html"><strong>Packaging Deep Dive →</strong></a></div>
+      </section>
+      <section class="bento-card">
+        <div><span class="inline-pill pill-purple">WALL 3</span></div>
+        <h3>The Host Wall</h3>
+        <p class="bento-sub">OS-locked tools fracture teams and CI</p>
+        <ul>
+          <li>Traditional tools tie iOS/macOS to Xcode on a Mac, Android to Gradle/Studio, and Windows to Visual Studio.</li>
+          <li>crorust replaces host-locked packagers with pure-Rust format crates while keeping Cargo as the compiler.</li>
+        </ul>
+        <div><a href="/platforms.html"><strong>View Platform Matrix →</strong></a></div>
+      </section>
+    </div>
+    <figure><img src="assets/cross-platform-rust-pipeline.png" alt="Linux, macOS, and Windows workstations feeding one crorust pipeline that produces Android, iOS, macOS, Windows, Linux, and web packages." loading="lazy" /><figcaption>Any workstation (Linux, macOS, or Windows) feeds one crorust pipeline to emit signed packages for all six targets.</figcaption></figure>
+<figure class="crorust-diagram-figure" role="group" aria-labelledby="diag-title-article1_dry_run_build_plan_flow">
+<div class="crorust-diagram-svg-wrap">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 904" width="820" height="904" style="width:100%;min-width:820px;height:auto;display:block" role="img" aria-label="Dry-Run BuildPlan, Env Synthesis &amp; Verify Sequence">
+<defs><marker id="arrow-article1_dry_run_build_plan_flow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#697380"/></marker><style>.diag-bg{fill:var(--bg,#0d1014);stroke:var(--border,#2a313b)}.diag-surface{fill:var(--surface,#12151a)}.diag-text-strong{fill:var(--text-strong,#eef1f5)}.diag-text{fill:var(--text,#d5dce5)}@media (prefers-color-scheme:light){.diag-bg{fill:var(--bg,#eef1f5);stroke:var(--border,#d0d7e0)}.diag-surface{fill:var(--surface,#ffffff)}.diag-text-strong{fill:var(--text-strong,#151921)}.diag-text{fill:var(--text,#424b59)}}</style></defs>
+<rect class="diag-bg" width="820" height="904" rx="10" fill="#0d1014" stroke="#2a313b"/>
+<line x1="108.0" y1="74.0" x2="108.0" y2="872.0" stroke="#475569" stroke-dasharray="5,4"/>
+<rect x="32.0" y="20.0" width="152.0" height="54.0" rx="7" fill="#151e2e" stroke="#71a9e6" stroke-width="1.5"/>
+<text x="108.0" y="47.0" fill="#f8fafc" font-family="sans-serif" font-size="12" font-weight="bold" text-anchor="middle" dominant-baseline="middle">Developer / CI</text>
+<line x1="288.0" y1="74.0" x2="288.0" y2="872.0" stroke="#475569" stroke-dasharray="5,4"/>
+<rect x="212.0" y="20.0" width="152.0" height="54.0" rx="7" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.5"/>
+<text x="288.0" y="47.0" fill="#f8fafc" font-family="sans-serif" font-size="12" font-weight="bold" text-anchor="middle" dominant-baseline="middle">crorust CLI</text>
+<line x1="468.0" y1="74.0" x2="468.0" y2="872.0" stroke="#475569" stroke-dasharray="5,4"/>
+<rect x="392.0" y="20.0" width="152.0" height="54.0" rx="7" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.5"/>
+<text x="468.0" y="47.0" fill="#f8fafc" font-family="sans-serif" font-size="12" font-weight="bold" text-anchor="middle" dominant-baseline="middle">ToolchainManager</text>
+<line x1="648.0" y1="74.0" x2="648.0" y2="872.0" stroke="#475569" stroke-dasharray="5,4"/>
+<rect x="572.0" y="20.0" width="152.0" height="54.0" rx="7" fill="#151e2e" stroke="#72c68b" stroke-width="1.5"/>
+<text x="648.0" y="47.0" fill="#f8fafc" font-family="sans-serif" font-size="12" font-weight="bold" text-anchor="middle" dominant-baseline="middle">Child Cargo Process</text>
+<rect x="202.0" y="360.0" width="532.0" height="246.0" rx="6" fill="#6fc2dc" fill-opacity="0.06" stroke="#6fc2dc" stroke-opacity="0.5"/>
+<text x="210.0" y="373.0" fill="#6fc2dc" font-family="sans-serif" font-size="10" font-weight="bold">OPT Zero host env mutation (ADR-0007)</text>
+<rect x="284.0" y="150.0" width="8.0" height="632.0" rx="3" fill="#4ec5b4" fill-opacity="0.18" stroke="#4ec5b4" stroke-width="1.2"/>
+<rect x="464.0" y="378.0" width="8.0" height="112.0" rx="3" fill="#6fc2dc" fill-opacity="0.18" stroke="#6fc2dc" stroke-width="1.2"/>
+<rect x="644.0" y="510.0" width="8.0" height="84.0" rx="3" fill="#72c68b" fill-opacity="0.18" stroke="#72c68b" stroke-width="1.2"/>
+<rect x="24.0" y="100.0" width="348.0" height="30.0" rx="6" fill="#8fa3e3" fill-opacity="0.16" stroke="#8fa3e3" stroke-opacity="0.5"/>
+<text x="198.0" y="115.0" fill="#8fa3e3" font-family="sans-serif" font-size="11" font-weight="bold" text-anchor="middle" dominant-baseline="middle">1. Inspect &amp; Plan (Pure)</text>
+<line x1="108.0" y1="168.0" x2="288.0" y2="168.0" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
+<text x="198.0" y="162.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#1 crorust i</text>
+<line x1="108.0" y1="234.0" x2="288.0" y2="234.0" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
+<text x="198.0" y="228.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#2 crorust build -p android --dry-run --json</text>
+<line x1="288.0" y1="300.0" x2="108.0" y2="300.0" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="7,4" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
+<text x="198.0" y="294.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#3 BuildPlan JSON (no writes)</text>
+<rect x="204.0" y="328.0" width="528.0" height="30.0" rx="6" fill="#d4b064" fill-opacity="0.16" stroke="#d4b064" stroke-opacity="0.5"/>
+<text x="468.0" y="343.0" fill="#d4b064" font-family="sans-serif" font-size="11" font-weight="bold" text-anchor="middle" dominant-baseline="middle">2. Hermetic Staging &amp; Child Spawn</text>
+<line x1="288.0" y1="410.0" x2="468.0" y2="410.0" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
+<text x="378.0" y="404.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#4 Resolve SDK/NDK + streaming SHA-256</text>
+<line x1="468.0" y1="476.0" x2="288.0" y2="476.0" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="7,4" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
+<text x="378.0" y="470.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#5 Verified sysroot &amp; LLVM paths</text>
+<line x1="288.0" y1="528.0" x2="648.0" y2="528.0" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
+<text x="468.0" y="522.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#6 Spawn Cargo with child-only [env] (ADR-0007)</text>
+<line x1="648.0" y1="580.0" x2="288.0" y2="580.0" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="7,4" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
+<text x="468.0" y="574.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#7 Compiled cdylib / binary artifact</text>
+<rect x="24.0" y="608.0" width="348.0" height="30.0" rx="6" fill="#72c68b" fill-opacity="0.16" stroke="#72c68b" stroke-opacity="0.5"/>
+<text x="198.0" y="623.0" fill="#72c68b" font-family="sans-serif" font-size="11" font-weight="bold" text-anchor="middle" dominant-baseline="middle">3. Pure-Rust Packaging &amp; Verify</text>
+<path d="M 288.0 690.0 L 324.0 690.0 L 324.0 710.0 L 288.0 710.0" fill="none" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
+<text x="332.0" y="684.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="start">#8 Assemble &amp; sign package in pure Rust</text>
+<line x1="108.0" y1="768.0" x2="288.0" y2="768.0" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
+<text x="198.0" y="762.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#9 crorust verify &lt;artifact&gt; --json</text>
+<line x1="288.0" y1="820.0" x2="108.0" y2="820.0" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="7,4" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
+<text x="198.0" y="814.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#10 VerificationReport JSON</text>
+</svg>
+</div>
+<figcaption class="crorust-diagram-caption">
+<strong id="diag-title-article1_dry_run_build_plan_flow">Dry-Run BuildPlan, Env Synthesis &amp; Verify Sequence</strong>
+ — <span>Interactive pipeline explorer: click any stage to inspect how crorust resolves manifest.toml, synthesizes child-process Cargo env, and packages artifacts without mutating host state.</span>
+ <a class="diagram-interactive-link" href="/#/articles/cross-platform-rust-made-easy">⚡ Open Interactive 2D Diagram</a>
+</figcaption>
+<details class="diagram-a11y-fallback"><summary>🔍 Sequence Steps &amp; Actor Reference (4 actors, 10 steps)</summary><div class="diagram-ref-grid">
+<div class="diagram-node-ref"><h4>#1: dev ➔ cli</h4><p>crorust i</p>
+</div>
+<div class="diagram-node-ref"><h4>#2: dev ➔ cli</h4><p>crorust build -p android --dry-run --json</p>
+<pre><code>crorust build -p android --dry-run --json</code></pre>
+</div>
+<div class="diagram-node-ref"><h4>#3: cli ➔ dev</h4><p>BuildPlan JSON (no writes)</p>
+</div>
+<div class="diagram-node-ref"><h4>#4: cli ➔ tc</h4><p>Resolve SDK/NDK + streaming SHA-256</p>
+</div>
+<div class="diagram-node-ref"><h4>#5: tc ➔ cli</h4><p>Verified sysroot &amp; LLVM paths</p>
+</div>
+<div class="diagram-node-ref"><h4>#6: cli ➔ cargo</h4><p>Spawn Cargo with child-only [env] (ADR-0007)</p>
+<pre><code>cmd.env(&quot;CARGO_ENCODED_RUSTFLAGS&quot;, encoded_flags);
+// Host std::env is never mutated.</code></pre>
+</div>
+<div class="diagram-node-ref"><h4>#7: cargo ➔ cli</h4><p>Compiled cdylib / binary artifact</p>
+</div>
+<div class="diagram-node-ref"><h4>#8: cli ➔ cli</h4><p>Assemble &amp; sign package in pure Rust</p>
+</div>
+<div class="diagram-node-ref"><h4>#9: dev ➔ cli</h4><p>crorust verify &lt;artifact&gt; --json</p>
+<pre><code>crorust verify target/crorust/release/android/app.apk --json</code></pre>
+</div>
+<div class="diagram-node-ref"><h4>#10: cli ➔ dev</h4><p>VerificationReport JSON</p>
+</div>
+</div></details>
+</figure>
+
+    <section class="article-step-card">
+      <span class="inline-pill pill-slate">STEP 1 · QUICKSTART</span>
+      <h2 id="scaffold-stage-toolchains-once-and-run-locally">Scaffold, Stage Toolchains Once, and Run Locally</h2>
+      <ul>
+        <li><strong>Pick any of 7 starters (or keep your existing repo): </strong><code>crorust template init my_app</code> scaffolds the offline <code>minimal</code> egui starter, or pass --template bevy | slint | gpui | iced | dioxus | showcase.</li>
+        <li><strong>SHA-256-verified cache: </strong><code>crorust i --fix</code> stages missing rustup targets and SDKs into <code>~/.cache/crorust/</code> (shared across projects; opt into per-project isolation with <code>--project-cache</code>).</li>
+        <li><strong>Smart device selection: </strong><code>crorust run</code> automatically targets a connected Android/iOS device if plugged in, or falls back to your host desktop.</li>
+      </ul>
+      <pre><code class="language-sh">cargo install crorust
+crorust template init pulse           # or --template bevy | slint | iced | dioxus | gpui
+cd pulse
+crorust i --fix                       # stage all 6 platforms (or --platform android)
+crorust devices &amp;&amp; crorust run        # launch on phone or host desktop</code></pre>
+      <p>Already have a compiling Rust app? Skip <code>template init</code> and follow the <a href="https://crorust.com/articles/ship-existing-rust-app-six-platforms.html">Existing Rust App Walkthrough</a>.</p>
+    </section>
+    <section class="article-step-card">
+      <span class="inline-pill pill-slate">STEP 2 · BUILD &amp; SIGN</span>
+      <h2 id="from-debug-smoke-builds-to-signed-store-releases">From Debug Smoke Builds to Signed Store Releases</h2>
+      <ul>
+        <li><strong>Debug builds work immediately:</strong> Built-in debug keys sign local APKs, IPAs, DMGs, and MSIX packages with zero credential setup.</li>
+        <li><strong>Release builds fail closed:</strong> Passing <code>--release</code> refuses debug certificates until you provide <code>--pem</code> / <code>CRORUST_PEM</code> (or <code>--allow-debug-signing</code> for local smoke tests only).</li>
+      </ul>
+      <pre><code class="language-sh"># Debug builds (built-in debug key)
+crorust build -p android                  # .apk
+crorust build -p web                      # static WebAssembly dist/
+crorust build -p linux                    # AppDir
+
+# Production signed releases from any host OS
+crorust build -p android --release --pem release.pem          # .apk (or --store play for .aab)
+crorust build -p ios --release --format ipa --pem apple.pem --provisioning-profile App.mobileprovision
+crorust build -p macos --release --format dmg --pem dev-id.pem
+crorust build -p windows --release --format msix --pem win.pem
+crorust build -p linux --release                              # FUSE-free Type-2 .AppImage
+crorust verify target/crorust/release/android/pulse.apk --json</code></pre>
+    </section>
+    <h2 id="2-how-crorust-compares-with-other-rust-cross-compilation-tools">2. How crorust Compares With Other Rust Cross-Compilation Tools</h2>
+    <div class="table-wrap">
+      <table>
+        <caption>Different Rust cross-compilation tools optimize for different steps. Many teams pair Cargo/Zig/cross for inner-loop compilation with crorust for packaging and signing.</caption>
+        <thead>
+          <tr>
+            <th>Tool</th>
+            <th>Primary Focus</th>
+            <th>Packaging &amp; Signing</th>
+            <th>Best Used When</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong><code>rustup + Cargo</code></strong></td>
+            <td>Rust stdlib target triples</td>
+            <td>None (emits raw binary)</td>
+            <td>You already manage linkers, sysroots, and OS packagers yourself</td>
+          </tr>
+          <tr>
+            <td><strong><code>cross</code></strong></td>
+            <td>Docker/Podman Linux cross-compile</td>
+            <td>None</td>
+            <td>Reproducible containerized Linux builds and test suites</td>
+          </tr>
+          <tr>
+            <td><strong><code>cargo-zigbuild</code></strong></td>
+            <td>Zig as C linker &amp; glibc targeting</td>
+            <td>None</td>
+            <td>Fast Linux/glibc version-pinned C/Rust cross-compilation</td>
+          </tr>
+          <tr>
+            <td><strong><code>cargo-xwin</code></strong></td>
+            <td>MSVC headers/libs on non-Windows</td>
+            <td>None</td>
+            <td>Compiling Windows MSVC binaries from Linux or macOS</td>
+          </tr>
+          <tr>
+            <td><strong><code>crorust</code></strong></td>
+            <td>Unified 6-target SDKs, Cargo env, packaging &amp; signing</td>
+            <td><strong>Pure-Rust APK/AAB, IPA/DMG, MSIX, AppImage + verify</strong></td>
+            <td>You want one host-agnostic command from Cargo to signed store packages</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <h2 id="3-troubleshooting-common-cross-platform-failures">3. Troubleshooting Common Cross-Platform Failures</h2>
+    <ul>
+    <li><strong><code>linking with cc failed</code></strong>: Missing target linker or sysroot. Run <code>crorust i --fix</code>, then <code>crorust i --fix --system</code> if host Clang/LLD packages are missing.</li>
+    <li><strong>Release build refuses to sign:</strong> Pass <code>--pem</code> (plus <code>--provisioning-profile</code> on iOS), or use <code>--allow-debug-signing</code> strictly for local smoke tests.</li>
+    <li><strong>Phone not listed in </strong><code>crorust devices</code>: Unlock the phone, enable USB Debugging (Android) or Developer Mode + Trust This Computer (iOS, with <code>libimobiledevice</code> on Linux/Windows).</li>
+    <li><strong>iOS Simulator fails on Linux/Windows:</strong> Building and signing <code>.ipa</code> works on any host, while booting the iOS Simulator (<code>simctl</code>) still requires macOS.</li>
+    <li><strong>Manifest rejects a key:</strong> Strict <code>deny_unknown_fields</code> validation caught a typo—check <code>templates/minimal/manifest.toml</code> for the canonical schema.</li>
+    </ul>
+    <h2 id="4-faq-cross-platform-rust-with-crorust">4. FAQ: Cross-Platform Rust With crorust</h2>
+    <div class="bento-grid bento-cols-2">
+      <section class="bento-card">
+        <div><span class="inline-pill pill-slate">FAQ 1</span></div>
+        <h3>Does crorust replace Cargo?</h3>
+        <ul>
+          <li>No. Cargo remains the compiler driver and dependency manager. crorust stages target SDKs, synthesizes child-process env vars, invokes Cargo, and packages the output.</li>
+        </ul>
+      </section>
+      <section class="bento-card">
+        <div><span class="inline-pill pill-cyan">FAQ 2</span></div>
+        <h3>Can I build iOS artifacts without a Mac?</h3>
+        <ul>
+          <li>Yes—Linux, macOS, and Windows can compile and sign .ipa bundles and deploy to physical iPhones via libimobiledevice. Booting the iOS Simulator still requires macOS.</li>
+        </ul>
+      </section>
+      <section class="bento-card">
+        <div><span class="inline-pill pill-emerald">FAQ 3</span></div>
+        <h3>Do I need Android Studio or Gradle?</h3>
+        <ul>
+          <li>Not by default (use_gradle = false). crorust stages NDK, JDK 17, kotlinc, and D8/R8 and resolves Maven via PubGrub. Gradle remains available via --gradle when needed.</li>
+        </ul>
+      </section>
+      <section class="bento-card">
+        <div><span class="inline-pill pill-purple">FAQ 4</span></div>
+        <h3>Which Rust UI framework should I use?</h3>
+        <ul>
+          <li>crorust is framework-agnostic and ships 6-platform starters for egui, Bevy, Slint, GPUI, Iced, Dioxus, and the ruxt showcase—or keep your own winit/wgpu stack.</li>
+        </ul>
+        <div><a href="/articles/rust-gui-frameworks-six-platforms.html"><strong>Compare All 6 Frameworks →</strong></a></div>
+      </section>
+      <section class="bento-card">
+        <div><span class="inline-pill pill-orange">FAQ 5</span></div>
+        <h3>Is crorust ready for production?</h3>
+        <ul>
+          <li>v0.0.5 is pre-1.0 on CLI ergonomics (pin your version in CI), while every container format is backed by crorust verify --json, 12 cargo-fuzz targets, 11 ADRs, and 3-host CI.</li>
+        </ul>
+      </section>
+      <section class="bento-card">
+        <div><span class="inline-pill pill-emerald">FAQ 6</span></div>
+        <h3>Does AGPL affect my own application?</h3>
+        <ul>
+          <li>No. Running the AGPL-3.0-only CLI never affects your app's license. The embedded AppImage runtime stub is MIT OR Apache-2.0, and the 6 starter templates are MIT-0.</li>
+        </ul>
+      </section>
+    </div>
+    <nav class="related-strip" aria-label="Continue reading">
+      <h2>Continue Reading &amp; Next Steps</h2>
+      <div class="related-grid">
+        <a class="related-card" href="/articles/ship-existing-rust-app-six-platforms.html">
+          <div><span class="inline-pill pill-slate">Article</span></div>
+          <span class="rel-title">Package an Existing Rust App With One manifest.toml</span>
+          <span class="rel-summary">Already have a Cargo project? Add one manifest.toml for Desktop, Web, Android, and iOS.</span>
+        </a>
+        <a class="related-card" href="/articles/rust-gui-frameworks-six-platforms.html">
+          <div><span class="inline-pill pill-slate">Article</span></div>
+          <span class="rel-title">Comparing 6 Rust UI Frameworks in 2026</span>
+          <span class="rel-summary">Side-by-side counter code and honest tradeoffs across egui, Bevy, Dioxus, Slint, Iced, and GPUI.</span>
+        </a>
+        <a class="related-card" href="/templates/">
+          <div><span class="inline-pill pill-slate">Templates</span></div>
+          <span class="rel-title">Browse All 7 Six-Platform Starter Templates</span>
+          <span class="rel-summary">Compare MIT-0 starters for egui, Bevy, Slint, GPUI, Iced, Dioxus, and the live ruxt showcase.</span>
+        </a>
+        <a class="related-card" href="/platforms.html">
+          <div><span class="inline-pill pill-slate">Reference</span></div>
+          <span class="rel-title">Cross-Platform Packaging &amp; Signing Matrix</span>
+          <span class="rel-summary">Host-to-target build/run compatibility and pure-Rust format engine crate docs.</span>
+        </a>
+      </div>
+    </nav>
+    </article>
+  </main>
+  <footer>
+    <a href="/articles/">All crorust Engineering Articles</a> · <a href="/#/workspace">Live ruxt Showcase</a> · <a href="/templates/">7 Starter Templates</a> · <a href="/existing-project.html">Existing Project Guide</a> · <a href="/platforms.html">Platform Matrix</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust" rel="noopener">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
+  </footer>
+</body>
+</html>

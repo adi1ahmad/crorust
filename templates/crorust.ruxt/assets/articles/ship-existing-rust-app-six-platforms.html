@@ -3,32 +3,37 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Package and Sign an Existing Rust App for Android, macOS, Windows, and Linux — crorust</title>
+  <title>Package an Existing Rust App for Desktop, Android, iOS, and Web With One manifest.toml — crorust</title>
   <link rel="canonical" href="https://crorust.com/articles/ship-existing-rust-app-six-platforms.html" />
-  <meta name="description" content="Add one manifest.toml beside Cargo.toml to cross-compile, sign, and verify Android APKs without Gradle, macOS DMGs, Windows MSIX, and FUSE-free AppImages from one CI job." />
+  <link rel="alternate" type="text/plain" href="https://crorust.com/llms.txt" title="LLM Summary" />
+  <link rel="alternate" type="application/atom+xml" href="https://crorust.com/articles/atom.xml" title="crorust Engineering Articles" />
+  <meta name="description" content="Install crorust, stage toolchains with crorust i --fix, add one manifest.toml beside Cargo.toml, and package or test your existing Rust app on macOS, Windows, Linux, Android, iOS, and Web from any host." />
   <meta name="author" content="Adil Ahmad" />
   <meta name="robots" content="index, follow" />
+  <meta property="og:site_name" content="crorust" />
   <meta property="og:type" content="article" />
   <meta property="og:url" content="https://crorust.com/articles/ship-existing-rust-app-six-platforms.html" />
-  <meta property="og:title" content="Package and Sign an Existing Rust App for Android, macOS, Windows, and Linux" />
-  <meta property="og:description" content="Add one manifest.toml beside Cargo.toml to cross-compile, sign, and verify Android APKs without Gradle, macOS DMGs, Windows MSIX, and FUSE-free AppImages from one CI job." />
+  <meta property="og:title" content="Package an Existing Rust App for Desktop, Android, iOS, and Web With One manifest.toml" />
+  <meta property="og:description" content="Install crorust, stage toolchains with crorust i --fix, add one manifest.toml beside Cargo.toml, and package or test your existing Rust app on macOS, Windows, Linux, Android, iOS, and Web from any host." />
   <meta property="og:image" content="https://crorust.com/articles/assets/existing-rust-six-targets-cover-og.png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
-  <meta property="og:image:alt" content="Adding crorust to an existing Rust project to build and sign packages for six platforms." />
+  <meta property="og:image:alt" content="Adding crorust to an existing Rust project to build and test packages across desktop, mobile, and Web." />
   <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Package and Sign an Existing Rust App for Android, macOS, Windows, and Linux" />
-  <meta name="twitter:description" content="Add one manifest.toml beside Cargo.toml to cross-compile, sign, and verify Android APKs without Gradle, macOS DMGs, Windows MSIX, and FUSE-free AppImages from one CI job." />
+  <meta name="twitter:title" content="Package an Existing Rust App for Desktop, Android, iOS, and Web With One manifest.toml" />
+  <meta name="twitter:description" content="Install crorust, stage toolchains with crorust i --fix, add one manifest.toml beside Cargo.toml, and package or test your existing Rust app on macOS, Windows, Linux, Android, iOS, and Web from any host." />
   <meta name="twitter:image" content="https://crorust.com/articles/assets/existing-rust-six-targets-cover-og.png" />
   <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "TechArticle",
-  "headline": "Package and Sign an Existing Rust App for Android, macOS, Windows, and Linux",
-  "description": "Add one manifest.toml beside Cargo.toml to cross-compile, sign, and verify Android APKs without Gradle, macOS DMGs, Windows MSIX, and FUSE-free AppImages from one CI job.",
+  "headline": "Package an Existing Rust App for Desktop, Android, iOS, and Web With One manifest.toml",
+  "description": "Install crorust, stage toolchains with crorust i --fix, add one manifest.toml beside Cargo.toml, and package or test your existing Rust app on macOS, Windows, Linux, Android, iOS, and Web from any host.",
   "image": "https://crorust.com/articles/assets/existing-rust-six-targets-cover-og.png",
   "datePublished": "2026-12-27",
-  "dateModified": "2026-12-30",
+  "dateModified": "2026-12-31",
+  "timeRequired": "PT5M",
+  "isPartOf": { "@id": "https://crorust.com/#website" },
   "author": {
     "@type": "Person",
     "name": "Adil Ahmad",
@@ -48,11 +53,26 @@
     "@id": "https://crorust.com/#software-crorust",
     "name": "crorust"
   },
-  "keywords": "cross-compile Rust, Rust Android APK without Gradle, codesign macOS DMG from Linux, Rust Windows MSIX, crorust CI pipeline"
+  "keywords": "cross-compile Rust, package Rust app, Rust Android iOS macOS Windows Linux, single manifest.toml, crorust devices"
+}
+  </script>
+  <meta property="article:published_time" content="2026-12-27" />
+  <meta property="article:modified_time" content="2026-12-31" />
+  <meta property="article:author" content="Adil Ahmad" />
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    { "@type": "ListItem", "position": 1, "name": "crorust", "item": "https://crorust.com/" },
+    { "@type": "ListItem", "position": 2, "name": "Articles", "item": "https://crorust.com/articles/" },
+    { "@type": "ListItem", "position": 3, "name": "Package an Existing Rust App for Desktop, Android, iOS, and Web With One manifest.toml", "item": "https://crorust.com/articles/ship-existing-rust-app-six-platforms.html" }
+  ]
 }
   </script>
   <style>
     :root {
+      color-scheme: dark;
       --bg: #0b0d11;
       --surface: #12151a;
       --surface-alt: #171f2e;
@@ -99,22 +119,32 @@
     .meta { font-size: 0.9rem; color: #cbd5e1; margin: 0; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85); }
     code, pre { background: var(--surface-alt); border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; }
     code { padding: 2px 6px; color: var(--text-strong); overflow-wrap: anywhere; }
-    pre { padding: 14px 16px; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); line-height: 1.55; max-width: 100%; }
-    pre code { padding: 0; background: transparent; overflow-wrap: normal; }
+    pre { padding: 12px 14px; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); line-height: 1.5; max-width: 100%; }
+    pre code { padding: 0; background: transparent; overflow-wrap: normal; font-size: inherit; }
+    pre, .crorust-diagram-svg-wrap, .table-wrap { scrollbar-width: thin; scrollbar-color: #334155 #0e1116; }
+    pre::-webkit-scrollbar, .crorust-diagram-svg-wrap::-webkit-scrollbar, .table-wrap::-webkit-scrollbar { height: 6px; width: 6px; }
+    pre::-webkit-scrollbar-track, .crorust-diagram-svg-wrap::-webkit-scrollbar-track, .table-wrap::-webkit-scrollbar-track { background: #0e1116; border-radius: 999px; }
+    pre::-webkit-scrollbar-thumb, .crorust-diagram-svg-wrap::-webkit-scrollbar-thumb, .table-wrap::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
+    pre::-webkit-scrollbar-thumb:hover, .crorust-diagram-svg-wrap::-webkit-scrollbar-thumb:hover, .table-wrap::-webkit-scrollbar-thumb:hover { background: #475569; }
     figure { margin: 24px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px; }
     figure img { width: 100%; max-width: 100%; height: auto; border-radius: 8px; display: block; }
     figcaption { font-size: 0.88rem; color: var(--subtle); margin-top: 10px; text-align: center; padding: 0 6px; }
     .crorust-diagram-figure { margin: 24px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
     .crorust-diagram-svg-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 8px; background: var(--bg); padding: 8px; }
-    .crorust-diagram-svg-wrap svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
+    .crorust-diagram-svg-wrap svg { height: auto; display: block; margin: 0 auto; }
     .crorust-diagram-caption { font-size: 0.88rem; color: var(--muted); margin-top: 10px; text-align: center; padding: 0 6px; }
     .crorust-diagram-caption strong { color: var(--text-strong); }
     .diagram-interactive-link { display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-alt); color: var(--link); font-size: 0.8rem; font-weight: 600; white-space: nowrap; }
     .diagram-interactive-link:hover { border-color: var(--accent); text-decoration: none; }
     .diagram-a11y-fallback { margin-top: 10px; border-top: 1px solid var(--border-soft); padding-top: 8px; font-size: 0.86rem; color: var(--muted); }
     .diagram-a11y-fallback summary { cursor: pointer; color: var(--text); font-weight: 600; padding: 4px 0; }
-    .diagram-ref-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin-top: 8px; }
-    .diagram-node-ref { background: var(--surface-alt); border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px 10px; color: var(--text); font-size: 0.82rem; line-height: 1.45; }
+    .diagram-ref-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 10px; }
+    .diagram-node-ref { background: var(--surface-alt); border: 1px solid var(--border-soft); border-radius: 10px; padding: 10px 12px; color: var(--text); font-size: 0.82rem; line-height: 1.45; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+    .diagram-node-ref h4 { margin: 0; font-size: 0.86rem; color: var(--text-strong); line-height: 1.35; }
+    .diagram-node-ref p { margin: 0; color: var(--muted); font-size: 0.8rem; }
+    .diagram-node-ref ul { margin: 0; padding-left: 16px; font-size: 0.79rem; }
+    .diagram-node-ref li { margin-bottom: 3px; }
+    .diagram-node-ref pre { margin: 2px 0 0; padding: 8px 10px; font-size: 11px; line-height: 1.42; border-radius: 7px; }
     .diagram-node-ref strong { color: var(--text-strong); }
     .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 20px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
     table { width: 100%; border-collapse: collapse; font-size: 0.9rem; line-height: 1.45; }
@@ -172,6 +202,32 @@
     .article-step-card h2 { margin: 8px 0 10px; padding-top: 0; border-top: 0; font-size: 1.28rem; }
     .article-step-card ul { margin: 8px 0 12px; padding-left: 20px; }
     .article-step-card pre { margin: 10px 0 0; }
+    .code-compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 18px 0 26px; }
+    .code-compare-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .code-compare-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+    .code-compare-header h3 { margin: 0; font-size: 1.08rem; color: var(--text-strong); }
+    .code-compare-header .meta-ver { font-weight: 500; color: var(--muted); font-size: 0.92rem; }
+    .code-compare-card p { margin: 0; font-size: 0.94rem; }
+    .code-compare-card pre { margin: 0; padding: 10px 12px; font-size: 11.5px; line-height: 1.45; }
+    .code-sub-label { font-size: 0.84rem; color: var(--muted); margin-top: 2px; }
+    .code-compare-watch { margin-top: auto; padding: 10px 12px; border-radius: 10px; background: rgba(78, 197, 180, 0.08); border-left: 3px solid var(--accent); font-size: 0.89rem; color: var(--text); }
+    .breadcrumb { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13.5px; color: var(--muted); margin: 0 0 14px; }
+    .breadcrumb a { color: var(--link); }
+    .breadcrumb .sep { color: var(--subtle); user-select: none; }
+    .article-toc { margin: 0 0 24px; padding: 14px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+    .article-toc-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 8px; }
+    .article-toc ol { margin: 0; padding-left: 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 4px 20px; font-size: 14px; }
+    .article-toc li { margin: 0; }
+    .related-strip { margin: 36px 0 8px; padding-top: 24px; border-top: 1px solid var(--border); }
+    .related-strip h2 { margin: 0 0 14px; padding-top: 0; border-top: 0; font-size: 1.2rem; }
+    .related-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+    .related-card { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; text-decoration: none; transition: border-color 0.15s ease, transform 0.15s ease; }
+    .related-card:hover { border-color: var(--accent); transform: translateY(-1px); text-decoration: none; }
+    .related-card .rel-title { color: var(--text-strong); font-weight: 600; font-size: 0.98rem; line-height: 1.35; }
+    .related-card .rel-summary { color: var(--muted); font-size: 0.86rem; line-height: 1.45; }
+    @media (max-width: 860px) {
+      .code-compare-grid { grid-template-columns: 1fr; }
+    }
     @media (max-width: 768px) {
       body { font-size: 15.5px; }
       .site-nav { display: none; }
@@ -218,83 +274,58 @@
     </div>
   </header>
   <main>
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="/">crorust</a><span class="sep" aria-hidden="true">/</span><a href="/articles/">Articles</a><span class="sep" aria-hidden="true">/</span><span aria-current="page">Package an Existing Rust App for Desktop, Android, iOS, and Web With One manifest.toml</span>
+    </nav>
     <article>
-      <header class="article-hero" style="--hero-cover: url('assets/existing-rust-six-targets-cover.png');" role="img" aria-label="Adding crorust to an existing Rust project to build and sign packages for six platforms.">
-        <span class="badge">Existing Rust Projects &amp; CI</span>
-        <h1>Package and Sign an Existing Rust App for Android, macOS, Windows, and Linux</h1>
-        <p class="subtitle">Add one manifest.toml beside Cargo.toml to build, sign, and verify Android, iOS, macOS, Windows, Linux, and Web packages from any host OS.</p>
-        <p class="meta">By Adil Ahmad · crorust 0.0.5 · Updated 2026-12-30</p>
-        <div class="hero-pills"><span class="inline-pill pill-emerald">manifest.toml</span><span class="inline-pill pill-orange">No Gradle Default</span><span class="inline-pill pill-cyan">Linux CI Signing</span><span class="inline-pill pill-purple">crorust verify --json</span></div>
+      <header class="article-hero" style="--hero-cover: url('assets/existing-rust-six-targets-cover.png');" role="img" aria-label="Adding crorust to an existing Rust project to build and test packages across desktop, mobile, and Web.">
+        <span class="badge">Existing Rust Projects</span>
+        <h1>Package an Existing Rust App for Desktop, Android, iOS, and Web With One manifest.toml</h1>
+        <p class="subtitle">Build, package, and test your existing Cargo project across macOS, Windows, Linux, Android, iOS, and Web from any host OS using a single manifest.toml.</p>
+        <p class="meta">By Adil Ahmad · crorust 0.0.5 · Updated 2026-12-31</p>
+        <div class="hero-pills"><span class="inline-pill pill-emerald">One manifest.toml</span><span class="inline-pill pill-orange">Any Host OS</span><span class="inline-pill pill-cyan">Desktop, Mobile &amp; Web</span><span class="inline-pill pill-purple">crorust devices / run</span></div>
       </header>
+      <nav class="article-toc" aria-label="On this page">
+        <div class="article-toc-title">On this page</div>
+        <ol>
+          <li><a href="#install-crorust-and-stage-your-toolchains">Install crorust and Stage Your Toolchains</a></li>
+          <li><a href="#add-one-manifest-toml-and-build-desktop-web-first">Add One manifest.toml and Build Desktop + Web First</a></li>
+          <li><a href="#add-android-and-ios-then-run-on-a-connected-phone">Add Android and iOS, Then Run on a Connected Phone</a></li>
+          <li><a href="#good-to-know-next-steps">Good to Know &amp; Next Steps</a></li>
+        </ol>
+      </nav>
     <aside class="article-callout callout-emerald">
       <span class="inline-pill pill-emerald">What this guide covers</span>
-      <h3>Keep your Cargo.toml and renderer; let one manifest handle packaging and signing</h3>
-      <p><a href="https://crorust.com"><code>crorust</code></a> (<code>v0.0.5</code>, Rust <code>1.92+</code>) is a <strong>build, packaging, and signing CLI for native Rust apps</strong> — it works with whatever renderer you already chose (<code>winit</code>, <code>wgpu</code>, <code>egui</code>, Bevy, Dioxus, Slint, Iced, or GPUI) without wrapping your UI in a WebView. Drop one <code>manifest.toml</code> beside <code>Cargo.toml</code>.</p>
+      <h3>Keep your Cargo.toml and UI crate — ship to all desktop and mobile targets with one config</h3>
+      <p>Getting <code>cargo build --target</code> to produce a binary is the easy part. Turning it into an app you can install and run across operating systems is where projects usually stall. <a href="https://crorust.com"><code>crorust</code></a> (<code>v0.0.5</code>, Rust <code>1.92+</code>) handles SDK staging, packaging, and device runs for macOS, Windows, Linux, Android, iOS, and Web from <strong>any host OS</strong> using one <code>manifest.toml</code> beside your <code>Cargo.toml</code> — keeping your chosen UI stack (egui, Bevy, Dioxus, Slint, Iced, GPUI, or raw winit/wgpu).</p>
       <ul>
-        <li><strong>No Gradle daemon:</strong> Default <code>use_gradle = false</code> compiles Android <code>AXML</code>/<code>ARSC</code>, aligns <code>.so</code> files to <strong>16 KiB pages</strong>, and signs APK v2/v3/v3.1 directly.</li>
-        <li><strong>Any host -&gt; 6 targets:</strong> Build and cryptographically sign <code>.apk</code>/<code>.aab</code>, <code>.app</code>/<code>.dmg</code>, <code>.ipa</code>, <code>.msix</code>, <code>.AppImage</code>, and Web <code>dist/</code> from Linux, macOS, or Windows.</li>
-        <li><strong>Clean shell ENV:</strong> Synthesizes <code>CARGO_ENCODED_RUSTFLAGS</code> and <code>SDKROOT</code> strictly on child Cargo processes (<a href="https://github.com/adi1ahmad/crorust/blob/main/docs/adr/0007-child-process-env.md"><code>ADR-0007</code></a>)—never mutating host <code>std::env</code>.</li>
+        <li><strong>Install &amp; stage tools first:</strong> Run <code>crorust i --fix</code> to pull verified compilers and sysroots into one shared cache.</li>
+        <li><strong>Desktop &amp; Web with zero code changes:</strong> Drop in one <code>manifest.toml</code> and build macOS, Windows, Linux, and Web packages from your existing <code>src/main.rs</code>.</li>
+        <li><strong>Mobile &amp; real-device testing:</strong> Wire <code>cdylib</code> for Android only (Kotlin optional; iOS needs no extra wrapper files), then run on connected hardware with <code>crorust devices</code> and <code>crorust run</code>.</li>
       </ul>
     </aside>
-    <div class="table-wrap">
-      <table>
-        <caption>Why raw cargo build --target stops short of a store deliverable—and what crorust replaces on each OS.</caption>
-        <thead>
-          <tr>
-            <th>Target Platform</th>
-            <th>Raw cargo build Pain / Error</th>
-            <th>Legacy Host-Locked Tooling</th>
-            <th>crorust Pure-Rust Pipeline</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong>Android </strong><code>.apk</code> / <code>.aab</code></td>
-            <td><code>linking with 'cc' failed</code>; 16 KiB <code>mmap</code> rejection</td>
-            <td>NDK env vars + Gradle JVM daemon + <code>zipalign</code> + <code>apksigner</code></td>
-            <td><span class="inline-pill pill-emerald">crorust-android</span> PubGrub AARs, pure-Rust <code>AXML/ARSC</code>, 16 KiB align, APK Sig v2/v3/v3.1</td>
-          </tr>
-          <tr>
-            <td><strong>macOS </strong><code>.dmg</code> &amp; iOS <code>.ipa</code></td>
-            <td>Bare Mach-O blocked by Gatekeeper &amp; AMFI</td>
-            <td>macOS runner + <code>codesign</code> + <code>hdiutil</code> + <code>stapler</code></td>
-            <td><span class="inline-pill pill-cyan">crorust-apple</span> <code>CS_SuperBlob</code> <code>v0x20500</code>, HFSX <code>UDZO</code> DMG, Notary v2 &amp; CloudKit stapler</td>
-          </tr>
-          <tr>
-            <td><strong>Windows </strong><code>.exe</code> / <code>.msix</code></td>
-            <td>Missing package identity &amp; streaming block hashes</td>
-            <td>Windows runner + <code>makeappx</code> + <code>signtool</code></td>
-            <td><span class="inline-pill pill-blue">crorust-windows</span> OPC ZIP, 64 KiB <code>Z_FULL_FLUSH</code> <code>AppxBlockMap.xml</code>, PKCS#7 + RFC 3161 TSA</td>
-          </tr>
-          <tr>
-            <td><strong>Linux </strong><code>.AppImage</code> &amp; Web</td>
-            <td><code>dlopen(): error loading libfuse.so.2</code> on Ubuntu 24.04+</td>
-            <td><code>appimagetool</code> + <code>libfuse2</code> + <code>gpg</code> + custom WASM scripts</td>
-            <td><span class="inline-pill pill-amber">crorust-linux</span> Static-PIE musl FUSE-free stub + SquashFS v4 + OpenPGP v4 / Trunk <code>dist/</code></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
     <section class="article-step-card">
-      <span class="inline-pill pill-slate">STEP 1 OF 4 · ENTRYPOINTS &amp; MANIFEST</span>
-      <h2>Wire Cargo.toml for Desktop + Android cdylib and Drop In manifest.toml</h2>
+      <span class="inline-pill pill-slate">STEP 1 OF 3 · INSTALL &amp; TOOLCHAINS</span>
+      <h2 id="install-crorust-and-stage-your-toolchains">Install crorust and Stage Your Toolchains</h2>
       <ul>
-        <li><strong>Desktop / iOS / web:</strong> Boot through a standard binary target (<code>src/main.rs</code> -&gt; <code>fn main()</code>).</li>
-        <li><strong>Android CDYLIB:</strong> Android boots an Activity and loads your crate as <code>cdylib</code> (<code>libmy_app.so</code>) via <code>#[no_mangle] fn android_main</code> (or <code>#[bevy_main]</code>). Put shared startup in <code>src/lib.rs</code>.</li>
-        <li><strong>Single icon &amp; strict schema:</strong> Point <code>icon = &quot;assets/icon.png&quot;</code> (512×512+ PNG/WebP); <code>RasterResizer</code> scales it in parallel via Rayon into Android mipmaps, Apple <code>.icns</code>, Windows MSIX tiles, and Linux AppDir icons. All tables enforce <code>deny_unknown_fields</code>.</li>
+        <li><strong>Read-only check, then install:</strong> <code>crorust i</code> inspects your host without changing anything. <code>crorust i --fix</code> downloads and SHA-256-verifies the compilers, target sysroots, and standalone Android tools into <code>~/.cache/crorust/</code>.</li>
+        <li><strong>Pull one platform or all six:</strong> Pass <code>--platform &lt;target&gt;</code> if you only want to test one OS right now. For the exact breakdown of what each platform downloads, see <a href="https://github.com/adi1ahmad/crorust/blob/main/docs/toolchains-and-sysroots.md">Toolchains &amp; Sysroots</a> and the <a href="https://crorust.com/platforms.html">Platform Matrix</a>.</li>
       </ul>
-      <pre><code class="language-toml"># 1. Cargo.toml — expose both cdylib (Android) and bin (Desktop/iOS/Web)
-[lib]
-name = &quot;my_app&quot;
-crate-type = [&quot;cdylib&quot;, &quot;rlib&quot;]
-
-[[bin]]
-name = &quot;my-app&quot;
-path = &quot;src/main.rs&quot;
-
-# 2. manifest.toml (or [package.metadata.crorust] in Cargo.toml)
+      <pre><code class="language-sh">cargo install crorust
+crorust i                         # Read-only check of your host and cached tools
+crorust i --fix                   # Download toolchains for all 6 platforms
+crorust i --fix --platform linux  # Or pull only the platform you want right now</code></pre>
+    </section>
+    <section class="article-step-card">
+      <span class="inline-pill pill-slate">STEP 2 OF 3 · ONE MANIFEST FOR DESKTOP &amp; WEB</span>
+      <h2 id="add-one-manifest-toml-and-build-desktop-web-first">Add One manifest.toml and Build Desktop + Web First</h2>
+      <ul>
+        <li><strong>Single config &amp; icon:</strong> Drop <code>manifest.toml</code> next to <code>Cargo.toml</code> (or under [package.metadata.crorust]). Point <code>icon</code> at one 512×512 PNG/WebP to generate icons for every OS. Typos fail fast via <code>deny_unknown_fields</code>.</li>
+        <li><strong>Zero code changes for Desktop &amp; Web:</strong> macOS, Windows, Linux, and Web boot your existing <code>src/main.rs</code> directly with no extra wrapper files. Debug builds sign with a built-in debug key so you can test packages immediately.</li>
+      </ul>
+      <pre><code class="language-toml"># manifest.toml (next to Cargo.toml)
 package = &quot;my-app&quot;
-name = &quot;my_app&quot;
+name = &quot;My App&quot;
 bin = &quot;my-app&quot;
 version = &quot;0.1.0&quot;
 version_code = 1
@@ -308,11 +339,22 @@ bundle_identifier = &quot;com.example.myapp&quot;
 
 [ios]
 bundle_identifier = &quot;com.example.myapp&quot;</code></pre>
-      <p>In <code>src/lib.rs</code>, export <code>#[cfg(target_os = &quot;android&quot;)] #[no_mangle] fn android_main(app: AndroidApp)</code> (or <code>#[bevy_main] fn main()</code> for Bevy) alongside your shared <code>pub fn run_app()</code>.</p>
+      <p>Test locally with <code>crorust run</code>, preview any target with <code>crorust build -p linux --dry-run --json</code>, or build packages across desktop and Web with <code>crorust build -p &lt;linux|macos|windows|web&gt;</code>.</p>
     </section>
+    <figure><img src="assets/existing-rust-manifest-architecture.png" alt="How each OS connects to your Rust code and streams logs back to your terminal." loading="lazy" /><figcaption>How each OS connects to your Rust code and streams logs back to your terminal. Read notes ①–④ below.</figcaption></figure>
+    <aside class="article-callout callout-cyan">
+      <span class="inline-pill pill-cyan">Reading the diagram (①–④)</span>
+      <h3>Why Desktop, iOS, and Web need zero wrapper files — and why Android uses cdylib</h3>
+      <ul>
+        <li><strong>① Direct launch (zero wrapper files): </strong>Desktop, <strong>iOS</strong>, and Web all boot your <code>src/main.rs</code> binary directly—no Swift, Objective-C, or desktop boilerplate files required.</li>
+        <li><strong>② Android Activity bridge (Kotlin optional): </strong>Android always starts an app through an Activity. For standard native apps (<code>NativeActivity</code> or <code>GameActivity</code>), crorust generates this bridge automatically so you do not need any Kotlin or Java files. You only add a custom Kotlin <code>MainActivity</code> if you want to hook Android-specific APIs (custom permission dialogs, intents, or Java/Kotlin SDK callbacks).</li>
+        <li><strong>③ What cdylib is — and why src/main.rs calls src/lib.rs: </strong>A <code>cdylib</code> compiles your Rust code into a C-compatible shared library (<code>.so</code>) that Android loads at runtime. Cargo only builds cdylib from <code>[lib]</code> (<code>src/lib.rs</code>), and crate dependencies only go one way (src/main.rs can call src/lib.rs, not the reverse). Putting your shared app logic in <code>src/lib.rs</code> lets <code>src/main.rs</code> stay a 3-line wrapper while Android enters through <code>android_main(app: AndroidApp)</code> to receive the OS handle. Using Bevy? <code>#[bevy_main]</code> generates that shim for you, so you can keep <code>pub fn main()</code> in src/lib.rs and call <code>my_app::main()</code> from src/main.rs.</li>
+        <li><strong>④ Live logs in one terminal: </strong><code>crorust run</code> streams your normal <code>log</code>, <code>tracing</code>, or <code>println!</code> output back to your terminal—stdout/stderr on desktop, PID-filtered adb logcat on Android, usbmuxd/simctl on iOS, and Browser DevTools on Web.</li>
+      </ul>
+    </aside>
 <figure class="crorust-diagram-figure" role="group" aria-labelledby="diag-title-article3_shared_template_entrypoints">
 <div class="crorust-diagram-svg-wrap">
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2039 534" width="2039" height="534" style="width:100%;min-width:980px;max-width:100%;height:auto;display:block" role="img" aria-label="One Rust Crate + manifest.toml Across 6 Target Platforms">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2039 534" width="2039" height="534" style="width:100%;min-width:980px;height:auto;display:block" role="img" aria-label="One Rust Crate + manifest.toml Across 6 Target Platforms">
 <defs><marker id="arrow-article3_shared_template_entrypoints" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#697380"/></marker><style>.diag-bg{fill:var(--bg,#0d1014);stroke:var(--border,#2a313b)}.diag-surface{fill:var(--surface,#12151a)}.diag-text-strong{fill:var(--text-strong,#eef1f5)}.diag-text{fill:var(--text,#d5dce5)}@media (prefers-color-scheme:light){.diag-bg{fill:var(--bg,#eef1f5);stroke:var(--border,#d0d7e0)}.diag-surface{fill:var(--surface,#ffffff)}.diag-text-strong{fill:var(--text-strong,#151921)}.diag-text{fill:var(--text,#424b59)}}</style></defs>
 <rect class="diag-bg" width="2039" height="534" rx="10" fill="#0d1014" stroke="#2a313b"/>
 <path d="M 805.3 162.0 L 805.3 195.0 L 811.0 195.0 L 811.0 228.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article3_shared_template_entrypoints)"/>
@@ -329,30 +371,80 @@ bundle_identifier = &quot;com.example.myapp&quot;</code></pre>
 <path d="M 919.8 330.0 L 919.8 363.0 L 1193.6 363.0 L 1193.6 396.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article3_shared_template_entrypoints)"/>
 <path d="M 956.1 330.0 L 956.1 363.0 L 1517.8 363.0 L 1517.8 396.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article3_shared_template_entrypoints)"/>
 <rect x="755.5" y="60.0" width="249.0" height="102.0" rx="7" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.4"/>
-<text x="767.5" y="80.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">manifest.toml</text>
+<text x="767.5" y="81.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">manifest.toml</text>
+<rect x="944.1" y="68.0" width="52.4" height="17.0" rx="8.5" fill="#4ec5b4" fill-opacity="0.16" stroke="#4ec5b4" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="970.3" y="79.6" fill="#4ec5b4" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">Config</text>
+<text x="767.5" y="98.0" fill="#4ec5b4" font-family="sans-serif" font-size="10.2">deny_unknown_fields</text>
+<text x="767.5" y="113.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• App identity &amp; 512px icon</text>
+<text x="767.5" y="128.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Per-OS bundle &amp; signing config</text>
 <rect x="1026.5" y="60.0" width="256.1" height="102.0" rx="7" fill="#151e2e" stroke="#71a9e6" stroke-width="1.4"/>
-<text x="1038.5" y="80.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Cargo.toml</text>
+<text x="1038.5" y="81.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Cargo.toml</text>
+<rect x="1228.6" y="68.0" width="46.0" height="17.0" rx="8.5" fill="#71a9e6" fill-opacity="0.16" stroke="#71a9e6" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="1251.6" y="79.6" fill="#71a9e6" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">Cargo</text>
+<text x="1038.5" y="98.0" fill="#71a9e6" font-family="sans-serif" font-size="10.2">bin + cdylib + rlib</text>
+<text x="1038.5" y="113.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• crate-type = [&quot;cdylib&quot;, &quot;rlib&quot;]</text>
+<text x="1038.5" y="128.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Target-gated platform deps</text>
 <rect x="762.6" y="228.0" width="241.9" height="102.0" rx="7" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.4"/>
-<text x="774.6" y="248.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">src/main.rs</text>
+<text x="774.6" y="249.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">src/main.rs</text>
+<rect x="950.5" y="236.0" width="46.0" height="17.0" rx="8.5" fill="#8fa3e3" fill-opacity="0.16" stroke="#8fa3e3" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="973.5" y="247.6" fill="#8fa3e3" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">bin</text>
+<text x="774.6" y="266.0" fill="#8fa3e3" font-family="sans-serif" font-size="10.2">Desktop, iOS &amp; Web entrypoint</text>
+<text x="774.6" y="281.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Linux / macOS / Windows</text>
+<text x="774.6" y="296.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• iOS Mach-O &amp; WASM Trunk</text>
 <rect x="1026.5" y="228.0" width="249.0" height="102.0" rx="7" fill="#151e2e" stroke="#b392e8" stroke-width="1.4"/>
-<text x="1038.5" y="248.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">src/lib.rs</text>
+<text x="1038.5" y="249.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">src/lib.rs</text>
+<rect x="1170.3" y="236.0" width="97.2" height="17.0" rx="8.5" fill="#b392e8" fill-opacity="0.16" stroke="#b392e8" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="1218.9" y="247.6" fill="#b392e8" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">cdylib + rlib</text>
+<text x="1038.5" y="266.0" fill="#b392e8" font-family="sans-serif" font-size="10.2">Shared core + Android hook</text>
+<text x="1038.5" y="281.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Shared UI &amp; app state</text>
+<text x="1038.5" y="296.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• android_main / #[bevy_main]</text>
 <rect x="1682.1" y="396.0" width="320.0" height="102.0" rx="7" fill="#151e2e" stroke="#72c68b" stroke-width="1.4"/>
-<text x="1694.1" y="416.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Android (.apk / .aab)</text>
+<text x="1694.1" y="417.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Android (.apk / .aab)</text>
+<rect x="1884.1" y="404.0" width="110.0" height="17.0" rx="8.5" fill="#72c68b" fill-opacity="0.16" stroke="#72c68b" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="1939.1" y="415.6" fill="#72c68b" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">crorust-android</text>
+<text x="1694.1" y="434.0" fill="#72c68b" font-family="sans-serif" font-size="10.2">16 KiB .so + APK Sig v3.1</text>
+<text x="1694.1" y="449.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• AXML/ARSC without Gradle</text>
+<text x="1694.1" y="464.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• ADB run &amp; LLDB debug</text>
 <rect x="36.0" y="396.0" width="298.7" height="102.0" rx="7" fill="#151e2e" stroke="#71a9e6" stroke-width="1.4"/>
-<text x="48.0" y="416.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">iOS (.app / .ipa)</text>
+<text x="48.0" y="417.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">iOS (.app / .ipa)</text>
+<rect x="229.5" y="404.0" width="97.2" height="17.0" rx="8.5" fill="#71a9e6" fill-opacity="0.16" stroke="#71a9e6" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="278.1" y="415.6" fill="#71a9e6" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">crorust-apple</text>
+<text x="48.0" y="434.0" fill="#71a9e6" font-family="sans-serif" font-size="10.2">Mach-O + CS_SuperBlob</text>
+<text x="48.0" y="449.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• DER entitlements</text>
+<text x="48.0" y="464.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• libimobiledevice / simctl</text>
 <rect x="356.7" y="396.0" width="312.9" height="102.0" rx="7" fill="#151e2e" stroke="#71a9e6" stroke-width="1.4"/>
-<text x="368.7" y="416.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">macOS (.app / .dmg)</text>
+<text x="368.7" y="417.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">macOS (.app / .dmg)</text>
+<rect x="564.4" y="404.0" width="97.2" height="17.0" rx="8.5" fill="#71a9e6" fill-opacity="0.16" stroke="#71a9e6" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="613.0" y="415.6" fill="#71a9e6" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">crorust-apple</text>
+<text x="368.7" y="434.0" fill="#71a9e6" font-family="sans-serif" font-size="10.2">HFSX UDZO + Notary v2</text>
+<text x="368.7" y="449.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Hardened runtime v0x20500</text>
+<text x="368.7" y="464.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Offline CloudKit stapling</text>
 <rect x="691.6" y="396.0" width="320.0" height="102.0" rx="7" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.4"/>
-<text x="703.6" y="416.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Windows (.exe / .msix)</text>
+<text x="703.6" y="417.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Windows (.exe / .msix)</text>
+<rect x="893.6" y="404.0" width="110.0" height="17.0" rx="8.5" fill="#8fa3e3" fill-opacity="0.16" stroke="#8fa3e3" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="948.6" y="415.6" fill="#8fa3e3" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">crorust-windows</text>
+<text x="703.6" y="434.0" fill="#8fa3e3" font-family="sans-serif" font-size="10.2">64 KiB Z_FULL_FLUSH + PKCS#7</text>
+<text x="703.6" y="449.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• AppxBlockMap.xml digests</text>
+<text x="703.6" y="464.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Authenticode + RFC 3161 TSA</text>
 <rect x="1033.6" y="396.0" width="320.0" height="102.0" rx="7" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.4"/>
-<text x="1045.6" y="416.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Linux (AppDir / .AppImage)</text>
+<text x="1045.6" y="417.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Linux (AppDir / .AppImage)</text>
+<rect x="1248.4" y="404.0" width="97.2" height="17.0" rx="8.5" fill="#4ec5b4" fill-opacity="0.16" stroke="#4ec5b4" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="1297.0" y="415.6" fill="#4ec5b4" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">crorust-linux</text>
+<text x="1045.6" y="434.0" fill="#4ec5b4" font-family="sans-serif" font-size="10.2">FUSE-free static-PIE + PGP v4</text>
+<text x="1045.6" y="449.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Gzip SquashFS v4</text>
+<text x="1045.6" y="464.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• .sha256_sig ELF section</text>
 <rect x="1375.6" y="396.0" width="284.5" height="102.0" rx="7" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.4"/>
-<text x="1387.6" y="416.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Web (WASM dist/)</text>
+<text x="1387.6" y="417.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Web (WASM dist/)</text>
+<rect x="1561.3" y="404.0" width="90.8" height="17.0" rx="8.5" fill="#6fc2dc" fill-opacity="0.16" stroke="#6fc2dc" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="1606.7" y="415.6" fill="#6fc2dc" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">Trunk / WASM</text>
+<text x="1387.6" y="434.0" fill="#6fc2dc" font-family="sans-serif" font-size="10.2">wasm32-unknown-unknown</text>
+<text x="1387.6" y="449.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Optimized .wasm + JS glue</text>
+<text x="1387.6" y="464.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Static dist/ asset bundle</text>
 </svg>
 </div>
 <figcaption class="crorust-diagram-caption">
 <strong id="diag-title-article3_shared_template_entrypoints">One Rust Crate + manifest.toml Across 6 Target Platforms</strong>
- — <span>Interactive map of how a single Cargo.toml and manifest.toml route src/main.rs and src/lib.rs into signed packages across all six target platforms.</span>
+ — <span>Interactive entrypoint explorer: click any node to inspect how Cargo.toml and manifest.toml route src/main.rs and src/lib.rs into deliverables for each OS.</span>
  <a class="diagram-interactive-link" href="/#/articles/ship-existing-rust-app-six-platforms">⚡ Open Interactive 2D Diagram</a>
 </figcaption>
 <details class="diagram-a11y-fallback"><summary>🔍 Interactive Node &amp; Connection Reference (10 nodes, 11 connections)</summary><div class="diagram-ref-grid">
@@ -423,176 +515,58 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
 </figure>
 
     <section class="article-step-card">
-      <span class="inline-pill pill-slate">STEP 2 OF 4 · ZERO-MUTATION AUDIT</span>
-      <h2>Audit Your Host and Preview the Immutable BuildPlan (--dry-run --json)</h2>
+      <span class="inline-pill pill-slate">STEP 3 OF 3 · ANDROID, iOS &amp; REAL-DEVICE TESTING</span>
+      <h2 id="add-android-and-ios-then-run-on-a-connected-phone">Add Android and iOS, Then Run on a Connected Phone</h2>
       <ul>
-        <li><strong>Required SDKS: </strong><code>required_sdks</code> lists <code>[&quot;android-sdk&quot;, &quot;android-ndk&quot;, &quot;jdk-17&quot;, &quot;kotlinc&quot;, &quot;r8&quot;]</code>—<strong>zero Gradle daemon</strong>.</li>
-        <li><strong>Release signing guard: </strong><code>signing.mode</code> defaults to <code>&quot;debug-builtin&quot;</code> with <code>allow_debug_signing: false</code>. Debug builds work zero-config; <code>--release</code> refuses debug keys unless you pass <code>--pem</code>, <code>CRORUST_PEM</code>, or a store config.</li>
-        <li><strong>Shared SHA-256 cache: </strong><code>cache_dir</code> defaults to <code>~/.cache/crorust</code> (or repo-local via <code>--project-cache</code> / <code>toolchain.cache_scope = &quot;project&quot;</code>), verified via streaming 128 KiB SHA-256.</li>
+        <li><strong>Only Android needs a cdylib entrypoint:</strong> Desktop, <strong>iOS</strong>, and Web all boot <code>src/main.rs</code> and need zero extra wrapper files (no Swift or Objective-C files for iOS). Android launches an Activity and loads your crate as a shared library (<code>cdylib</code> → <code>android_main</code> or <code>#[bevy_main]</code>).</li>
+        <li><strong>When you need Kotlin files on Android — and when you don't:</strong> For standard <code>NativeActivity</code> or <code>GameActivity</code> apps, crorust generates the Android manifest and bridge automatically—no Kotlin or Java files needed. You only extend <code>MainActivity</code> in Kotlin when hooking custom Android lifecycle callbacks, intents, or Java SDK APIs.</li>
+        <li><strong>Connect a phone &amp; check crorust devices:</strong> Enable USB Debugging on Android (detected as <code>adb:&lt;id&gt;</code>). On iOS, tap Trust This Computer and enable Developer Mode (on Linux/Windows install <code>libimobiledevice</code> for <code>imd:&lt;udid&gt;</code>; macOS also exposes simulators as <code>sim:&lt;uuid&gt;</code>).</li>
       </ul>
-      <pre><code class="language-sh">cargo install crorust
-crorust i                                  # Read-only host &amp; toolchain audit
-crorust build -p android --dry-run --json  # Resolve pure BuildPlan without disk writes</code></pre>
-    </section>
-    <figure><img src="assets/verify-json-terminal-proof.png" alt="Terminal output of crorust build --dry-run --json validating the Android build plan without writing to disk." loading="lazy" /><figcaption>Terminal output of crorust build --dry-run --json validating the Android build plan without writing to disk.</figcaption></figure>
-<figure class="crorust-diagram-figure" role="group" aria-labelledby="diag-title-article1_dry_run_build_plan_flow">
-<div class="crorust-diagram-svg-wrap">
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 904" width="820" height="904" style="width:100%;min-width:820px;max-width:100%;height:auto;display:block" role="img" aria-label="Dry-Run BuildPlan, Env Synthesis &amp; Verify Sequence">
-<defs><marker id="arrow-article1_dry_run_build_plan_flow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#697380"/></marker><style>.diag-bg{fill:var(--bg,#0d1014);stroke:var(--border,#2a313b)}.diag-surface{fill:var(--surface,#12151a)}.diag-text-strong{fill:var(--text-strong,#eef1f5)}.diag-text{fill:var(--text,#d5dce5)}@media (prefers-color-scheme:light){.diag-bg{fill:var(--bg,#eef1f5);stroke:var(--border,#d0d7e0)}.diag-surface{fill:var(--surface,#ffffff)}.diag-text-strong{fill:var(--text-strong,#151921)}.diag-text{fill:var(--text,#424b59)}}</style></defs>
-<rect class="diag-bg" width="820" height="904" rx="10" fill="#0d1014" stroke="#2a313b"/>
-<line x1="108.0" y1="74.0" x2="108.0" y2="872.0" stroke="#475569" stroke-dasharray="5,4"/>
-<rect x="32.0" y="20.0" width="152.0" height="54.0" rx="7" fill="#151e2e" stroke="#71a9e6" stroke-width="1.5"/>
-<text x="108.0" y="47.0" fill="#f8fafc" font-family="sans-serif" font-size="12" font-weight="bold" text-anchor="middle" dominant-baseline="middle">Developer / CI</text>
-<line x1="288.0" y1="74.0" x2="288.0" y2="872.0" stroke="#475569" stroke-dasharray="5,4"/>
-<rect x="212.0" y="20.0" width="152.0" height="54.0" rx="7" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.5"/>
-<text x="288.0" y="47.0" fill="#f8fafc" font-family="sans-serif" font-size="12" font-weight="bold" text-anchor="middle" dominant-baseline="middle">crorust CLI</text>
-<line x1="468.0" y1="74.0" x2="468.0" y2="872.0" stroke="#475569" stroke-dasharray="5,4"/>
-<rect x="392.0" y="20.0" width="152.0" height="54.0" rx="7" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.5"/>
-<text x="468.0" y="47.0" fill="#f8fafc" font-family="sans-serif" font-size="12" font-weight="bold" text-anchor="middle" dominant-baseline="middle">ToolchainManager</text>
-<line x1="648.0" y1="74.0" x2="648.0" y2="872.0" stroke="#475569" stroke-dasharray="5,4"/>
-<rect x="572.0" y="20.0" width="152.0" height="54.0" rx="7" fill="#151e2e" stroke="#72c68b" stroke-width="1.5"/>
-<text x="648.0" y="47.0" fill="#f8fafc" font-family="sans-serif" font-size="12" font-weight="bold" text-anchor="middle" dominant-baseline="middle">Child Cargo Process</text>
-<rect x="202.0" y="360.0" width="532.0" height="246.0" rx="6" fill="#6fc2dc" fill-opacity="0.06" stroke="#6fc2dc" stroke-opacity="0.5"/>
-<text x="210.0" y="373.0" fill="#6fc2dc" font-family="sans-serif" font-size="10" font-weight="bold">OPT Zero host env mutation (ADR-0007)</text>
-<rect x="284.0" y="150.0" width="8.0" height="632.0" rx="3" fill="#4ec5b4" fill-opacity="0.18" stroke="#4ec5b4" stroke-width="1.2"/>
-<rect x="464.0" y="378.0" width="8.0" height="112.0" rx="3" fill="#6fc2dc" fill-opacity="0.18" stroke="#6fc2dc" stroke-width="1.2"/>
-<rect x="644.0" y="510.0" width="8.0" height="84.0" rx="3" fill="#72c68b" fill-opacity="0.18" stroke="#72c68b" stroke-width="1.2"/>
-<rect x="24.0" y="100.0" width="348.0" height="30.0" rx="6" fill="#8fa3e3" fill-opacity="0.16" stroke="#8fa3e3" stroke-opacity="0.5"/>
-<text x="198.0" y="115.0" fill="#8fa3e3" font-family="sans-serif" font-size="11" font-weight="bold" text-anchor="middle" dominant-baseline="middle">1. Inspect &amp; Plan (Pure)</text>
-<line x1="108.0" y1="168.0" x2="288.0" y2="168.0" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
-<text x="198.0" y="162.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#1 crorust i</text>
-<line x1="108.0" y1="234.0" x2="288.0" y2="234.0" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
-<text x="198.0" y="228.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#2 crorust build -p android --dry-run --json</text>
-<line x1="288.0" y1="300.0" x2="108.0" y2="300.0" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="7,4" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
-<text x="198.0" y="294.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#3 BuildPlan JSON (no writes)</text>
-<rect x="204.0" y="328.0" width="528.0" height="30.0" rx="6" fill="#d4b064" fill-opacity="0.16" stroke="#d4b064" stroke-opacity="0.5"/>
-<text x="468.0" y="343.0" fill="#d4b064" font-family="sans-serif" font-size="11" font-weight="bold" text-anchor="middle" dominant-baseline="middle">2. Hermetic Staging &amp; Child Spawn</text>
-<line x1="288.0" y1="410.0" x2="468.0" y2="410.0" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
-<text x="378.0" y="404.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#4 Resolve SDK/NDK + streaming SHA-256</text>
-<line x1="468.0" y1="476.0" x2="288.0" y2="476.0" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="7,4" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
-<text x="378.0" y="470.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#5 Verified sysroot &amp; LLVM paths</text>
-<line x1="288.0" y1="528.0" x2="648.0" y2="528.0" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
-<text x="468.0" y="522.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#6 Spawn Cargo with child-only [env] (ADR-0007)</text>
-<line x1="648.0" y1="580.0" x2="288.0" y2="580.0" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="7,4" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
-<text x="468.0" y="574.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#7 Compiled cdylib / binary artifact</text>
-<rect x="24.0" y="608.0" width="348.0" height="30.0" rx="6" fill="#72c68b" fill-opacity="0.16" stroke="#72c68b" stroke-opacity="0.5"/>
-<text x="198.0" y="623.0" fill="#72c68b" font-family="sans-serif" font-size="11" font-weight="bold" text-anchor="middle" dominant-baseline="middle">3. Pure-Rust Packaging &amp; Verify</text>
-<path d="M 288.0 690.0 L 324.0 690.0 L 324.0 710.0 L 288.0 710.0" fill="none" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
-<text x="332.0" y="684.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="start">#8 Assemble &amp; sign package in pure Rust</text>
-<line x1="108.0" y1="768.0" x2="288.0" y2="768.0" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
-<text x="198.0" y="762.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#9 crorust verify &lt;artifact&gt; --json</text>
-<line x1="288.0" y1="820.0" x2="108.0" y2="820.0" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="7,4" marker-end="url(#arrow-article1_dry_run_build_plan_flow)"/>
-<text x="198.0" y="814.0" fill="#e2e8f0" font-family="sans-serif" font-size="11" text-anchor="middle">#10 VerificationReport JSON</text>
-</svg>
-</div>
-<figcaption class="crorust-diagram-caption">
-<strong id="diag-title-article1_dry_run_build_plan_flow">Dry-Run BuildPlan, Env Synthesis &amp; Verify Sequence</strong>
- — <span>Interactive pipeline of crorust build --dry-run --json showing how manifest resolution produces an immutable BuildPlan without writing build artifacts to disk.</span>
- <a class="diagram-interactive-link" href="/#/articles/ship-existing-rust-app-six-platforms">⚡ Open Interactive 2D Diagram</a>
-</figcaption>
-<details class="diagram-a11y-fallback"><summary>🔍 Sequence Steps &amp; Actor Reference (4 actors, 10 steps)</summary><div class="diagram-ref-grid">
-<div class="diagram-node-ref"><h4>#1: dev ➔ cli</h4><p>crorust i</p>
-</div>
-<div class="diagram-node-ref"><h4>#2: dev ➔ cli</h4><p>crorust build -p android --dry-run --json</p>
-<pre><code>crorust build -p android --dry-run --json</code></pre>
-</div>
-<div class="diagram-node-ref"><h4>#3: cli ➔ dev</h4><p>BuildPlan JSON (no writes)</p>
-</div>
-<div class="diagram-node-ref"><h4>#4: cli ➔ tc</h4><p>Resolve SDK/NDK + streaming SHA-256</p>
-</div>
-<div class="diagram-node-ref"><h4>#5: tc ➔ cli</h4><p>Verified sysroot &amp; LLVM paths</p>
-</div>
-<div class="diagram-node-ref"><h4>#6: cli ➔ cargo</h4><p>Spawn Cargo with child-only [env] (ADR-0007)</p>
-<pre><code>cmd.env(&quot;CARGO_ENCODED_RUSTFLAGS&quot;, encoded_flags);
-// Host std::env is never mutated.</code></pre>
-</div>
-<div class="diagram-node-ref"><h4>#7: cargo ➔ cli</h4><p>Compiled cdylib / binary artifact</p>
-</div>
-<div class="diagram-node-ref"><h4>#8: cli ➔ cli</h4><p>Assemble &amp; sign package in pure Rust</p>
-</div>
-<div class="diagram-node-ref"><h4>#9: dev ➔ cli</h4><p>crorust verify &lt;artifact&gt; --json</p>
-<pre><code>crorust verify target/crorust/release/android/app.apk --json</code></pre>
-</div>
-<div class="diagram-node-ref"><h4>#10: cli ➔ dev</h4><p>VerificationReport JSON</p>
-</div>
-</div></details>
-</figure>
+      <pre><code class="language-sh"># Cargo.toml addition for Android only:
+#   [lib]
+#   name = &quot;my_app&quot;
+#   crate-type = [&quot;cdylib&quot;, &quot;rlib&quot;]
 
-    <section class="article-step-card">
-      <span class="inline-pill pill-slate">STEP 3 OF 4 · HARDWARE RUN, LLDB &amp; 6-TARGET BUILD</span>
-      <h2>Stage SDKs Once, Debug on Physical Devices, and Emit All 6 Packages</h2>
-      <ul>
-        <li><strong>Complementing RUST cross tools:</strong> While <a href="https://github.com/cross-rs/cross"><code>cross</code></a>, <a href="https://github.com/rust-cross/cargo-zigbuild"><code>cargo-zigbuild</code></a>, <a href="https://github.com/rust-cross/cargo-xwin"><code>cargo-xwin</code></a>, and <a href="https://github.com/rust-mobile/xbuild"><code>xbuild</code></a> target compiler sysroots or mobile packaging, <code>crorust</code> unifies hermetic SDK staging, hardware deployment, LLDB remote debugging, and pure-Rust signing across all 6 targets.</li>
-        <li><strong>One -p flag per OS:</strong> Switch <code>-p &lt;platform&gt;</code> and <code>--format &lt;fmt&gt;</code> on the exact same <code>manifest.toml</code> (deep wire-format internals covered in <a href="https://crorust.com/articles/pure-rust-packaging-signing-deep-dive.html">What Happens After cargo build? Pure-Rust APK, DMG, MSIX, and AppImage Signing</a>).</li>
-      </ul>
-      <pre><code class="language-sh"># 1. Stage hermetic toolchains for all 6 platforms (or --platform android for Android only)
-crorust i --fix
-crorust i --fix --platform android
+# 1. Confirm your phone (or simulator) is detected
 crorust devices
+
+# 2. Build, install, and stream logs directly on the device
 crorust run -p android
-crorust debug -p android
+crorust run -p ios
 
-# 2. Build signed release deliverables for all 6 platforms
-crorust build -p android --release --format aab   # Google Play Android App Bundle (.aab)
-crorust build -p ios --release --format ipa       # Signed iOS .ipa archive
-crorust build -p macos --release --format dmg     # Codesigned macOS HFSX UDIF .dmg
-crorust build -p windows --release --format msix  # Authenticode-signed Windows .msix
-crorust build -p linux --release                  # FUSE-free Type-2 .AppImage + OpenPGP v4
-crorust build -p web --release                    # Optimized WebAssembly dist/ bundle</code></pre>
+# 3. Attach an interactive LLDB debugger on Android or iOS
+crorust debug -p android</code></pre>
+      <p>See <a href="https://github.com/adi1ahmad/crorust/blob/main/docs/devices-and-debugging.md">Target Devices &amp; Interactive Debugging</a> for troubleshooting unauthorized phones, libimobiledevice setup, and LLDB.</p>
     </section>
-    <section class="article-step-card">
-      <span class="inline-pill pill-slate">STEP 4 OF 4 · SINGLE-RUNNER CI &amp; VERIFY GATE</span>
-      <h2>Collapse 4 OS Release Scripts Into One Verifiable Linux CI Job</h2>
-      <ul>
-        <li><strong>Fail-closed verifier: </strong><code>crorust verify &lt;artifact&gt; --json</code> evaluates every package against <code>TrustPolicy</code> (<code>--pin-sha256</code>, <code>--trust-roots</code>, <code>--pgp-key</code>) and exits non-zero if any digest, block map, or certificate pin is invalid.</li>
-        <li><strong>Agent &amp; CI determinism:</strong> Structured <code>--json</code> schemas and <code>npx skills add adi1ahmad/crorust</code> (<a href="https://github.com/adi1ahmad/crorust/blob/main/docs/agent-skills.md"><code>docs/agent-skills.md</code></a>) let CI scripts and AI coding agents verify builds without guessing flags. See the <a href="https://github.com/adi1ahmad/crorust/blob/main/docs/signing-and-release.md">Signing &amp; Release Guide</a> for per-platform store certificates.</li>
-      </ul>
-      <pre><code class="language-yaml">name: Release Packages
-on:
-  push:
-    tags: [&quot;v*&quot;]
-
-jobs:
-  package:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/crorust
-          key: crorust-sdks-v0.0.5-${{ runner.os }}
-      - run: cargo install crorust --version 0.0.5 --locked
-      - name: Build and verify signed Android, Windows, and Linux releases
-        env:
-          CRORUST_PEM: ${{ secrets.RELEASE_SIGNING_PEM }}
-        run: |
-          crorust build -p android --release --format aab
-          crorust build -p windows --format msix --release
-          crorust build -p linux --release
-          crorust verify target/crorust/release/android/my_app.aab --json
-          crorust verify target/crorust/release/windows/my_app.msix --json
-          crorust verify target/crorust/release/linux/my_app.AppImage --json</code></pre>
-    </section>
-    <h2>Practical Constraints &amp; Licensing Boundaries Before You Switch</h2>
+    <h2 id="good-to-know-next-steps">Good to Know &amp; Next Steps</h2>
     <div class="bento-grid bento-cols-2">
       <section class="bento-card">
-        <div><span class="inline-pill pill-orange">HOST VS TARGET EXECUTION</span></div>
-        <h3>Off-Host Packaging ≠ Off-Host Execution</h3>
-        <p class="bento-sub">Any host OS compiles &amp; signs all 6 targets</p>
+        <div><span class="inline-pill pill-orange">BUILDING VS RUNNING</span></div>
+        <h3>Off-Host Packaging vs. Execution</h3>
+        <p class="bento-sub">Any host OS compiles &amp; packages all 6 targets</p>
         <ul>
-          <li>Linux, macOS, and Windows hosts can compile, package, sign, and verify deliverables for all 6 platforms.</li>
-          <li>Booting the <strong>iOS Simulator</strong> still requires macOS (<code>simctl</code>), and executing desktop binaries requires their matching OS or VM.</li>
+          <li>Linux, macOS, and Windows hosts can compile and package all 6 platforms.</li>
+          <li>Booting the <strong>iOS Simulator</strong> still requires macOS (<code>simctl</code>), and running desktop binaries still needs that OS or a VM.</li>
         </ul>
         <div><a href="/platforms.html"><strong>View Host-to-Target Matrix →</strong></a></div>
       </section>
       <section class="bento-card">
-        <div><span class="inline-pill pill-cyan">STORE KEYS &amp; GRADLE OPT-IN</span></div>
-        <h3>Production Credentials &amp; Escape Hatches</h3>
-        <p class="bento-sub">Zero-config debug keys vs. store signing</p>
+        <div><span class="inline-pill pill-cyan">STORE CREDENTIALS &amp; RELEASE SIGNING</span></div>
+        <h3>Ready to Publish to App Stores?</h3>
+        <p class="bento-sub">Debug keys for local runs; your keys for --release</p>
         <ul>
-          <li>Built-in debug keys work immediately for local runs; Play Store, App Store, and Windows Store require your own developer certificates.</li>
-          <li>Need custom Gradle plugins (e.g. Firebase Crashlytics)? Set <code>use_gradle = true</code> or pass <code>--gradle</code>.</li>
+          <li>Built-in debug keys cover local testing; --release refuses debug keys until you supply --pem, CRORUST_PEM, or store config.</li>
+          <li>Need Gradle-only plugins (like Firebase Crashlytics)? Opt in with <code>use_gradle = true</code> or <code>--gradle</code>.</li>
+        </ul>
+        <div><a href="https://github.com/adi1ahmad/crorust/blob/main/docs/signing-and-release.md"><strong>Signing &amp; Release Guide →</strong></a></div>
+      </section>
+      <section class="bento-card">
+        <div><span class="inline-pill pill-purple">CI &amp; PACKAGING INTERNALS</span></div>
+        <h3>Automating Releases &amp; How It Works</h3>
+        <p class="bento-sub">Dedicated guides once your app runs locally</p>
+        <ul>
+          <li>Automate builds and cache <code>~/.cache/crorust/</code> in GitHub Actions with the <a href="https://github.com/adi1ahmad/crorust/blob/main/docs/cache-and-ci.md">Cache &amp; CI Guide</a>.</li>
+          <li>Curious how APK, DMG, MSIX, and AppImage packaging works without host tools? Read the <a href="https://crorust.com/articles/pure-rust-packaging-signing-deep-dive.html">Pure-Rust Packaging Deep Dive</a>.</li>
         </ul>
         <div><a href="/existing-project.html"><strong>Existing Project Guide →</strong></a></div>
       </section>
@@ -601,26 +575,42 @@ jobs:
         <h3>Your App Keeps 100% of Its Own License</h3>
         <p class="bento-sub">Zero AGPL code inside shipped binaries</p>
         <ul>
-          <li>The <code>crorust</code> CLI and 7 host crates are <code>AGPL-3.0-only</code>. Running the CLI to build or sign your app never affects your app's license.</li>
-          <li>The embedded Linux launcher (<code>crorust-runtime-stub</code> + <code>crorust-path-policy</code>) is <strong>MIT OR Apache-2.0</strong>, and all 6 starter templates are <code>MIT-0</code>.</li>
+          <li>The <code>crorust</code> CLI is <code>AGPL-3.0-only</code>. Running it to build or package your app never affects your app's license.</li>
+          <li>The embedded Linux AppImage launcher (<code>crorust-runtime-stub</code> + <code>crorust-path-policy</code>) is <strong>MIT OR Apache-2.0</strong>.</li>
         </ul>
-      </section>
-      <section class="bento-card">
-        <div><span class="inline-pill pill-purple">Try it read-only</span></div>
-        <h3>Preview your build plan with zero disk writes</h3>
-        <p class="bento-sub">Pin v0.0.5 in CI while pre-1.0 flags evolve</p>
-        <ul>
-          <li>Drop a minimal <code>manifest.toml</code> into your repo and inspect the resolved build plan with zero downloads or disk writes.</li>
-        </ul>
-        <pre><code>crorust build -p android --dry-run --json</code></pre>
         <div><a href="https://github.com/adi1ahmad/crorust"><strong>Inspect Source on GitHub →</strong></a></div>
       </section>
     </div>
     <p>Explore the <a href="https://crorust.com/existing-project.html">Existing Project Guide</a>, browse the workspace on <a href="https://github.com/adi1ahmad/crorust">GitHub</a>, check package metadata on <a href="https://crates.io/crates/crorust">crates.io</a>, or read API docs on <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a>.</p>
+    <nav class="related-strip" aria-label="Continue reading">
+      <h2>Continue Reading &amp; Next Steps</h2>
+      <div class="related-grid">
+        <a class="related-card" href="/articles/cross-platform-rust-made-easy.html">
+          <div><span class="inline-pill pill-slate">Pillar Guide</span></div>
+          <span class="rel-title">Cross-Platform Rust Made Easy: One Codebase, Six Targets</span>
+          <span class="rel-summary">Full overview of the three cross-platform walls, CI workflow, tool comparisons, and 7 FAQs.</span>
+        </a>
+        <a class="related-card" href="/articles/pure-rust-packaging-signing-deep-dive.html">
+          <div><span class="inline-pill pill-slate">Deep Dive</span></div>
+          <span class="rel-title">What Happens After cargo build: Pure-Rust Packaging &amp; Signing</span>
+          <span class="rel-summary">Exact APK, DMG, MSIX, and AppImage binary layouts and how crorust verify validates them.</span>
+        </a>
+        <a class="related-card" href="/articles/rust-gui-frameworks-six-platforms.html">
+          <div><span class="inline-pill pill-slate">Article</span></div>
+          <span class="rel-title">Comparing 6 Rust UI Frameworks in 2026</span>
+          <span class="rel-summary">Compare egui, Bevy, Dioxus, Slint, Iced, and GPUI side by side before picking a UI stack.</span>
+        </a>
+        <a class="related-card" href="/existing-project.html">
+          <div><span class="inline-pill pill-slate">Guide</span></div>
+          <span class="rel-title">Existing Rust Project Quickstart</span>
+          <span class="rel-summary">Copy-paste checklist for adding manifest.toml, running --dry-run --json, and debugging with LLDB.</span>
+        </a>
+      </div>
+    </nav>
     </article>
   </main>
   <footer>
-    <a href="/articles/">All crorust Engineering Articles</a> · <a href="/templates/">7 Starter Templates</a> · <a href="/existing-project.html">Existing Project Guide</a> · <a href="https://crates.io/crates/crorust">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust">GitHub</a>
+    <a href="/articles/">All crorust Engineering Articles</a> · <a href="/#/workspace">Live ruxt Showcase</a> · <a href="/templates/">7 Starter Templates</a> · <a href="/existing-project.html">Existing Project Guide</a> · <a href="/platforms.html">Platform Matrix</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust" rel="noopener">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
   </footer>
 </body>
 </html>

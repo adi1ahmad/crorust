@@ -21,11 +21,36 @@ pub const LOREM_IPSUM: &str = "Lorem ipsum dolor sit amet, consectetur adipiscin
 
 pub const LOREM_IPSUM_LONG: &str = "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.\n\nCurabitur pretium tincidunt lacus. Nulla gravida orci a odio. Nullam various, turpis et commodo pharetra, est eros bibendum elit, nec luctus magna felis sollicitudin mauris. Integer in mauris eu nibh euismod gravida. Duis ac tellus et risus vulputate vehicula. Donec lobortis risus a elit. Etiam tempor. Ut ullamcorper, ligula eu tempor congue, eros est euismod turpis, id tincidunt sapien risus a quam. Maecenas fermentum consequat mi. Donec fermentum. Pellentesque malesuada nulla a mi. Duis sapien sem, aliquet nec, commodo eget, consequat quis, neque. Aliquam faucibus, elit ut dictum aliquet, felis nisl adipiscing sapien, sed malesuada diam lacus eget erat. Cras mollis scelerisque nunc. Nullam arcu. Aliquam consequat. Curabitur augue lorem, dapibus quis, laoreet et, pretium ac, nisi. Aenean magna nisl, mollis quis, molestie eu, feugiat in, orci. In hac habitasse platea dictumst.";
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn seconds_since_midnight() -> f64 {
     jiff::Zoned::now()
         .time()
         .duration_since(jiff::civil::Time::midnight())
         .as_secs_f64()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn seconds_since_midnight() -> f64 {
+    let now = js_sys::Date::new_0();
+    let hours = f64::from(now.get_hours());
+    let minutes = f64::from(now.get_minutes());
+    let seconds = f64::from(now.get_seconds());
+    let millis = f64::from(now.get_milliseconds());
+    hours * 3600.0 + minutes * 60.0 + seconds + millis * 0.001
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn today_date() -> jiff::civil::Date {
+    jiff::Zoned::now().date()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn today_date() -> jiff::civil::Date {
+    let now = js_sys::Date::new_0();
+    let year = now.get_full_year() as i16;
+    let month = (now.get_month() + 1) as i8;
+    let day = now.get_date() as i8;
+    jiff::civil::date(year, month, day)
 }
 
 pub fn rust_view_ui(ui: &mut egui::Ui, code: &str) {

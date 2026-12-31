@@ -25,6 +25,15 @@ Install with `cargo install crorust`. Pure-Rust packagers, SHA-256-verified herm
 - [GitHub Repository](https://github.com/adi1ahmad/crorust): Source code, issue tracker, CI matrix, and 11 ADRs
 - [AI Agent Skills](https://github.com/adi1ahmad/crorust/blob/main/docs/agent-skills.md): Installable `agentskills.io` skills (`npx skills add adi1ahmad/crorust`)
 
+## Engineering Articles
+
+- [Cross-Platform Rust Made Easy: One Codebase, Six Targets](https://crorust.com/articles/cross-platform-rust-made-easy.html): Complete guide, tool comparisons (`cross`, `cargo-zigbuild`, `cargo-xwin`), GitHub Actions CI, and 7 FAQs
+- [Package an Existing Rust App With One manifest.toml](https://crorust.com/articles/ship-existing-rust-app-six-platforms.html): Add crorust to an existing Cargo project (Desktop, Web, Android `cdylib`, iOS, `crorust devices`)
+- [Pure-Rust APK, DMG, MSIX & AppImage Signing Deep Dive](https://crorust.com/articles/pure-rust-packaging-signing-deep-dive.html): Wire formats, 9-crate DAG, `crorust verify`, and 12 `cargo-fuzz` targets
+- [Shipping a Bevy 0.20 Game and egui Tool Without Gradle](https://crorust.com/articles/bevy-and-egui-cross-platform-rust.html): GPU starters for Android `GameActivity`, iOS, desktop, and WebGL2
+- [Comparing 6 Rust UI Frameworks in 2026](https://crorust.com/articles/rust-gui-frameworks-six-platforms.html): Side-by-side counter code and tradeoffs for egui, Bevy, Dioxus, Slint, Iced, and GPUI
+- [Atom Feed](https://crorust.com/articles/atom.xml): RFC 4287 feed for all crorust engineering articles
+
 ## Starter Templates (All 6 Platforms)
 
 - [Templates Hub](https://crorust.com/templates/): 30-second framework chooser and side-by-side comparison of all 7 starters

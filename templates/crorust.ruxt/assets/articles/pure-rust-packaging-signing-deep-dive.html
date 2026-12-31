@@ -5,9 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>What Happens After cargo build: Pure-Rust APK, DMG, MSIX, and AppImage Signing — crorust</title>
   <link rel="canonical" href="https://crorust.com/articles/pure-rust-packaging-signing-deep-dive.html" />
+  <link rel="alternate" type="text/plain" href="https://crorust.com/llms.txt" title="LLM Summary" />
+  <link rel="alternate" type="application/atom+xml" href="https://crorust.com/articles/atom.xml" title="crorust Engineering Articles" />
   <meta name="description" content="How crorust implements Android AXML/ARSC &amp; APK v3.1, Apple Mach-O CS_SuperBlob &amp; HFSX DMG, Windows MSIX 64 KiB block maps, and FUSE-free AppImage signing in pure Rust." />
   <meta name="author" content="Adil Ahmad" />
   <meta name="robots" content="index, follow" />
+  <meta property="og:site_name" content="crorust" />
   <meta property="og:type" content="article" />
   <meta property="og:url" content="https://crorust.com/articles/pure-rust-packaging-signing-deep-dive.html" />
   <meta property="og:title" content="What Happens After cargo build: Pure-Rust APK, DMG, MSIX, and AppImage Signing" />
@@ -28,7 +31,9 @@
   "description": "How crorust implements Android AXML/ARSC & APK v3.1, Apple Mach-O CS_SuperBlob & HFSX DMG, Windows MSIX 64 KiB block maps, and FUSE-free AppImage signing in pure Rust.",
   "image": "https://crorust.com/articles/assets/pure-rust-packaging-cover-og.png",
   "datePublished": "2026-12-27",
-  "dateModified": "2026-12-30",
+  "dateModified": "2026-12-31",
+  "timeRequired": "PT7M",
+  "isPartOf": { "@id": "https://crorust.com/#website" },
   "author": {
     "@type": "Person",
     "name": "Adil Ahmad",
@@ -51,8 +56,23 @@
   "keywords": "pure Rust APK signing, Mach-O CS_SuperBlob, HFSX DMG Linux, Windows MSIX block map, FUSE-free AppImage, crorust verify"
 }
   </script>
+  <meta property="article:published_time" content="2026-12-27" />
+  <meta property="article:modified_time" content="2026-12-31" />
+  <meta property="article:author" content="Adil Ahmad" />
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    { "@type": "ListItem", "position": 1, "name": "crorust", "item": "https://crorust.com/" },
+    { "@type": "ListItem", "position": 2, "name": "Articles", "item": "https://crorust.com/articles/" },
+    { "@type": "ListItem", "position": 3, "name": "What Happens After cargo build: Pure-Rust APK, DMG, MSIX, and AppImage Signing", "item": "https://crorust.com/articles/pure-rust-packaging-signing-deep-dive.html" }
+  ]
+}
+  </script>
   <style>
     :root {
+      color-scheme: dark;
       --bg: #0b0d11;
       --surface: #12151a;
       --surface-alt: #171f2e;
@@ -99,22 +119,32 @@
     .meta { font-size: 0.9rem; color: #cbd5e1; margin: 0; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85); }
     code, pre { background: var(--surface-alt); border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; }
     code { padding: 2px 6px; color: var(--text-strong); overflow-wrap: anywhere; }
-    pre { padding: 14px 16px; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); line-height: 1.55; max-width: 100%; }
-    pre code { padding: 0; background: transparent; overflow-wrap: normal; }
+    pre { padding: 12px 14px; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); line-height: 1.5; max-width: 100%; }
+    pre code { padding: 0; background: transparent; overflow-wrap: normal; font-size: inherit; }
+    pre, .crorust-diagram-svg-wrap, .table-wrap { scrollbar-width: thin; scrollbar-color: #334155 #0e1116; }
+    pre::-webkit-scrollbar, .crorust-diagram-svg-wrap::-webkit-scrollbar, .table-wrap::-webkit-scrollbar { height: 6px; width: 6px; }
+    pre::-webkit-scrollbar-track, .crorust-diagram-svg-wrap::-webkit-scrollbar-track, .table-wrap::-webkit-scrollbar-track { background: #0e1116; border-radius: 999px; }
+    pre::-webkit-scrollbar-thumb, .crorust-diagram-svg-wrap::-webkit-scrollbar-thumb, .table-wrap::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
+    pre::-webkit-scrollbar-thumb:hover, .crorust-diagram-svg-wrap::-webkit-scrollbar-thumb:hover, .table-wrap::-webkit-scrollbar-thumb:hover { background: #475569; }
     figure { margin: 24px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px; }
     figure img { width: 100%; max-width: 100%; height: auto; border-radius: 8px; display: block; }
     figcaption { font-size: 0.88rem; color: var(--subtle); margin-top: 10px; text-align: center; padding: 0 6px; }
     .crorust-diagram-figure { margin: 24px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
     .crorust-diagram-svg-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 8px; background: var(--bg); padding: 8px; }
-    .crorust-diagram-svg-wrap svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
+    .crorust-diagram-svg-wrap svg { height: auto; display: block; margin: 0 auto; }
     .crorust-diagram-caption { font-size: 0.88rem; color: var(--muted); margin-top: 10px; text-align: center; padding: 0 6px; }
     .crorust-diagram-caption strong { color: var(--text-strong); }
     .diagram-interactive-link { display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-alt); color: var(--link); font-size: 0.8rem; font-weight: 600; white-space: nowrap; }
     .diagram-interactive-link:hover { border-color: var(--accent); text-decoration: none; }
     .diagram-a11y-fallback { margin-top: 10px; border-top: 1px solid var(--border-soft); padding-top: 8px; font-size: 0.86rem; color: var(--muted); }
     .diagram-a11y-fallback summary { cursor: pointer; color: var(--text); font-weight: 600; padding: 4px 0; }
-    .diagram-ref-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin-top: 8px; }
-    .diagram-node-ref { background: var(--surface-alt); border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px 10px; color: var(--text); font-size: 0.82rem; line-height: 1.45; }
+    .diagram-ref-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 10px; }
+    .diagram-node-ref { background: var(--surface-alt); border: 1px solid var(--border-soft); border-radius: 10px; padding: 10px 12px; color: var(--text); font-size: 0.82rem; line-height: 1.45; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+    .diagram-node-ref h4 { margin: 0; font-size: 0.86rem; color: var(--text-strong); line-height: 1.35; }
+    .diagram-node-ref p { margin: 0; color: var(--muted); font-size: 0.8rem; }
+    .diagram-node-ref ul { margin: 0; padding-left: 16px; font-size: 0.79rem; }
+    .diagram-node-ref li { margin-bottom: 3px; }
+    .diagram-node-ref pre { margin: 2px 0 0; padding: 8px 10px; font-size: 11px; line-height: 1.42; border-radius: 7px; }
     .diagram-node-ref strong { color: var(--text-strong); }
     .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 20px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
     table { width: 100%; border-collapse: collapse; font-size: 0.9rem; line-height: 1.45; }
@@ -172,6 +202,32 @@
     .article-step-card h2 { margin: 8px 0 10px; padding-top: 0; border-top: 0; font-size: 1.28rem; }
     .article-step-card ul { margin: 8px 0 12px; padding-left: 20px; }
     .article-step-card pre { margin: 10px 0 0; }
+    .code-compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 18px 0 26px; }
+    .code-compare-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .code-compare-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+    .code-compare-header h3 { margin: 0; font-size: 1.08rem; color: var(--text-strong); }
+    .code-compare-header .meta-ver { font-weight: 500; color: var(--muted); font-size: 0.92rem; }
+    .code-compare-card p { margin: 0; font-size: 0.94rem; }
+    .code-compare-card pre { margin: 0; padding: 10px 12px; font-size: 11.5px; line-height: 1.45; }
+    .code-sub-label { font-size: 0.84rem; color: var(--muted); margin-top: 2px; }
+    .code-compare-watch { margin-top: auto; padding: 10px 12px; border-radius: 10px; background: rgba(78, 197, 180, 0.08); border-left: 3px solid var(--accent); font-size: 0.89rem; color: var(--text); }
+    .breadcrumb { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13.5px; color: var(--muted); margin: 0 0 14px; }
+    .breadcrumb a { color: var(--link); }
+    .breadcrumb .sep { color: var(--subtle); user-select: none; }
+    .article-toc { margin: 0 0 24px; padding: 14px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+    .article-toc-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 8px; }
+    .article-toc ol { margin: 0; padding-left: 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 4px 20px; font-size: 14px; }
+    .article-toc li { margin: 0; }
+    .related-strip { margin: 36px 0 8px; padding-top: 24px; border-top: 1px solid var(--border); }
+    .related-strip h2 { margin: 0 0 14px; padding-top: 0; border-top: 0; font-size: 1.2rem; }
+    .related-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+    .related-card { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; text-decoration: none; transition: border-color 0.15s ease, transform 0.15s ease; }
+    .related-card:hover { border-color: var(--accent); transform: translateY(-1px); text-decoration: none; }
+    .related-card .rel-title { color: var(--text-strong); font-weight: 600; font-size: 0.98rem; line-height: 1.35; }
+    .related-card .rel-summary { color: var(--muted); font-size: 0.86rem; line-height: 1.45; }
+    @media (max-width: 860px) {
+      .code-compare-grid { grid-template-columns: 1fr; }
+    }
     @media (max-width: 768px) {
       body { font-size: 15.5px; }
       .site-nav { display: none; }
@@ -218,14 +274,28 @@
     </div>
   </header>
   <main>
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="/">crorust</a><span class="sep" aria-hidden="true">/</span><a href="/articles/">Articles</a><span class="sep" aria-hidden="true">/</span><span aria-current="page">What Happens After cargo build: Pure-Rust APK, DMG, MSIX, and AppImage Signing</span>
+    </nav>
     <article>
       <header class="article-hero" style="--hero-cover: url('assets/pure-rust-packaging-cover.png');" role="img" aria-label="Pure-Rust packaging and cryptographic signing across Android, Apple, Windows, and Linux from any host.">
         <span class="badge">Systems Engineering Deep Dive</span>
         <h1>What Happens After cargo build: Pure-Rust APK, DMG, MSIX, and AppImage Signing</h1>
         <p class="subtitle">How crorust implements Android, Apple, Windows, and Linux installer containers and cryptographic signing in host-agnostic Rust crates.</p>
-        <p class="meta">By Adil Ahmad · crorust 0.0.5 · Updated 2026-12-30</p>
+        <p class="meta">By Adil Ahmad · crorust 0.0.5 · Updated 2026-12-31</p>
         <div class="hero-pills"><span class="inline-pill pill-purple">9-Crate DAG</span><span class="inline-pill pill-emerald">AXML/ARSC &amp; APK v3.1</span><span class="inline-pill pill-cyan">Mach-O SuperBlob &amp; DMG</span><span class="inline-pill pill-blue">MSIX 64 KiB &amp; AppImage</span></div>
       </header>
+      <nav class="article-toc" aria-label="On this page">
+        <div class="article-toc-title">On this page</div>
+        <ol>
+          <li><a href="#1-the-9-crate-architecture-compile-time-purity-guardrails">1. The 9-Crate Architecture &amp; Compile-Time Purity Guardrails</a></li>
+          <li><a href="#boss-fight-1-android-without-aapt2-or-gradle-crorust-android-crorust-mvn">Boss Fight 1: Android Without aapt2 or Gradle (crorust-android + crorust-mvn)</a></li>
+          <li><a href="#boss-fight-2-apple-mach-o-cs-superblob-hfsx-dmg-off-macos-crorust-apple">Boss Fight 2: Apple Mach-O CS_SuperBlob &amp; HFSX .dmg Off macOS (crorust-apple)</a></li>
+          <li><a href="#boss-fight-3-windows-msix-64-kib-z-full-flush-authenticode-crorust-windows">Boss Fight 3: Windows MSIX 64 KiB Z_FULL_FLUSH &amp; Authenticode (crorust-windows)</a></li>
+          <li><a href="#boss-fight-4-fuse-free-linux-appimages-elf-signatures-crorust-linux-crorust-runtime-stub">Boss Fight 4: FUSE-Free Linux AppImages &amp; ELF Signatures (crorust-linux + crorust-runtime-stub)</a></li>
+          <li><a href="#verify-any-artifact-against-explicit-trustpolicy-rules-crorust-verify">Verify Any Artifact Against Explicit TrustPolicy Rules (crorust verify)</a></li>
+        </ol>
+      </nav>
     <aside class="article-callout callout-purple">
       <span class="inline-pill pill-purple">Overview</span>
       <h3>Where OS host lock-in starts after cargo build succeeds</h3>
@@ -235,7 +305,7 @@
         <li><strong>Closed-loop verifier:</strong> Every packager is paired with a streaming verifier (<code>crorust verify</code>) backed by <code>TrustPolicy</code> and <strong>11 cargo-fuzz targets</strong>.</li>
       </ul>
     </aside>
-    <h2>1. The 9-Crate Architecture &amp; Compile-Time Purity Guardrails</h2>
+    <h2 id="1-the-9-crate-architecture-compile-time-purity-guardrails">1. The 9-Crate Architecture &amp; Compile-Time Purity Guardrails</h2>
     <p>The workspace is organized as a strict bottom-up DAG of <strong>9 crates</strong> (8 published on <a href="https://crates.io/crates/crorust">crates.io</a>) governed by <a href="https://github.com/adi1ahmad/crorust/blob/main/docs/adr/0004-canonical-packagers.md"><code>ADR-0004</code></a>, <a href="https://github.com/adi1ahmad/crorust/blob/main/docs/adr/0005-shared-security-primitives.md"><code>ADR-0005</code></a>, and <a href="https://github.com/adi1ahmad/crorust/blob/main/docs/adr/0010-compile-time-purity-and-pipeline-ordering.md"><code>ADR-0010</code></a>:</p>
     <div class="bento-grid bento-cols-3">
       <section class="bento-card">
@@ -301,65 +371,109 @@
     </div>
 <figure class="crorust-diagram-figure" role="group" aria-labelledby="diag-title-article2_pure_rust_wire_formats_map">
 <div class="crorust-diagram-svg-wrap">
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 508" width="1240" height="508" style="width:100%;min-width:980px;max-width:100%;height:auto;display:block" role="img" aria-label="Pure-Rust Binary Containers &amp; Signing Formats">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 508" width="1240" height="508" style="width:100%;min-width:1240px;height:auto;display:block" role="img" aria-label="Pure-Rust Binary Containers &amp; Signing Formats">
 <defs><marker id="arrow-article2_pure_rust_wire_formats_map" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#697380"/></marker><style>.diag-bg{fill:var(--bg,#0d1014);stroke:var(--border,#2a313b)}.diag-surface{fill:var(--surface,#12151a)}.diag-text-strong{fill:var(--text-strong,#eef1f5)}.diag-text{fill:var(--text,#d5dce5)}@media (prefers-color-scheme:light){.diag-bg{fill:var(--bg,#eef1f5);stroke:var(--border,#d0d7e0)}.diag-surface{fill:var(--surface,#ffffff)}.diag-text-strong{fill:var(--text-strong,#151921)}.diag-text{fill:var(--text,#424b59)}}</style></defs>
 <rect class="diag-bg" width="1240" height="508" rx="10" fill="#0d1014" stroke="#2a313b"/>
 <rect x="32.0" y="32.0" width="276.0" height="444.0" rx="8" fill="#72c68b" fill-opacity="0.07" stroke="#72c68b" stroke-opacity="0.45"/>
-<text x="42.0" y="54.0" fill="#72c68b" font-family="sans-serif" font-size="12.5" font-weight="bold">Android</text>
+<text x="44.0" y="55.0" fill="#72c68b" font-family="sans-serif" font-size="13.5" font-weight="bold">Android</text>
+<rect x="220.8" y="41.0" width="77.2" height="18.0" rx="9" fill="#72c68b" fill-opacity="0.16" stroke="#72c68b" stroke-opacity="0.6" stroke-width="0.9"/>
+<text x="259.4" y="53.2" fill="#72c68b" font-family="monospace" font-size="9.0" font-weight="bold" text-anchor="middle">APK / AAB</text>
+<text x="44.0" y="76.0" fill="#94a3b8" font-family="sans-serif" font-size="10.5">crorust-android (.apk / .aab)</text>
 <rect x="42.0" y="102.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#72c68b" stroke-width="1.2"/>
-<text x="50.0" y="117.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">Container</text>
-<text x="50.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">AXML / ProtoXML &amp; ARSC</text>
+<text x="51.0" y="117.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">Container</text>
+<text x="51.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">AXML / ProtoXML &amp; ARSC</text>
+<text x="51.0" y="150.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• StringPoolBuilder + FLAG_SPARSE</text>
+<text x="51.0" y="164.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Pure-Rust .9.png npTc/npLb</text>
 <rect x="42.0" y="194.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#72c68b" stroke-width="1.2"/>
-<text x="50.0" y="209.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">Alignment</text>
-<text x="50.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">16 KiB mmap Alignment</text>
+<text x="51.0" y="209.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">Alignment</text>
+<text x="51.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">16 KiB mmap Alignment</text>
+<text x="51.0" y="242.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Uncompressed .so page aligned</text>
+<text x="51.0" y="256.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• DEX 4-byte aligned</text>
 <rect x="42.0" y="286.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#72c68b" stroke-width="1.2"/>
-<text x="50.0" y="301.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">Signature</text>
-<text x="50.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">APK Sig Block 42</text>
+<text x="51.0" y="301.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">Signature</text>
+<text x="51.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">APK Sig Block 42</text>
+<text x="51.0" y="334.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• JAR v1 + v2 / v3 / v3.1</text>
+<text x="51.0" y="348.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Key rotation + ECDSA/RSA-PSS</text>
 <rect x="42.0" y="378.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#72c68b" stroke-width="1.2"/>
-<text x="50.0" y="393.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">Verifier</text>
-<text x="50.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">crorust verify (APK/AAB)</text>
+<text x="51.0" y="393.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">Verifier</text>
+<text x="51.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">crorust verify (APK/AAB)</text>
+<text x="51.0" y="426.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Digest + lineage checks</text>
+<text x="51.0" y="440.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• JSON VerificationReport</text>
 <rect x="332.0" y="32.0" width="276.0" height="444.0" rx="8" fill="#71a9e6" fill-opacity="0.07" stroke="#71a9e6" stroke-opacity="0.45"/>
-<text x="342.0" y="54.0" fill="#71a9e6" font-family="sans-serif" font-size="12.5" font-weight="bold">Apple</text>
+<text x="344.0" y="55.0" fill="#71a9e6" font-family="sans-serif" font-size="13.5" font-weight="bold">Apple</text>
+<rect x="541.2" y="41.0" width="56.8" height="18.0" rx="9" fill="#71a9e6" fill-opacity="0.16" stroke="#71a9e6" stroke-opacity="0.6" stroke-width="0.9"/>
+<text x="569.6" y="53.2" fill="#71a9e6" font-family="monospace" font-size="9.0" font-weight="bold" text-anchor="middle">Mach-O</text>
+<text x="344.0" y="76.0" fill="#94a3b8" font-family="sans-serif" font-size="10.5">crorust-apple (.app / .dmg / .ipa)</text>
 <rect x="342.0" y="102.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#71a9e6" stroke-width="1.2"/>
-<text x="350.0" y="117.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">Container</text>
-<text x="350.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">HFSX UDZO + koly DMG</text>
+<text x="351.0" y="117.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">Container</text>
+<text x="351.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">HFSX UDZO + koly DMG</text>
+<text x="351.0" y="150.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Read-only HFSX (&#39;HX&#39;) image</text>
+<text x="351.0" y="164.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• UDIF blkx + 512-byte koly trailer</text>
 <rect x="342.0" y="194.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#71a9e6" stroke-width="1.2"/>
-<text x="350.0" y="209.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">Alignment</text>
-<text x="350.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Fat / 64-bit Mach-O Slices</text>
+<text x="351.0" y="209.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">Alignment</text>
+<text x="351.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Fat / 64-bit Mach-O Slices</text>
+<text x="351.0" y="242.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• LC_CODE_SIGNATURE bounds</text>
+<text x="351.0" y="256.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Special slots -1..-7</text>
 <rect x="342.0" y="286.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#71a9e6" stroke-width="1.2"/>
-<text x="350.0" y="301.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">Signature</text>
-<text x="350.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">CS_SuperBlob (0xfade0cc0)</text>
+<text x="351.0" y="301.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">Signature</text>
+<text x="351.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">CS_SuperBlob (0xfade0cc0)</text>
+<text x="351.0" y="334.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• v0x20500 hardened runtime</text>
+<text x="351.0" y="348.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• CloudKit ticket 0x00010002</text>
 <rect x="342.0" y="378.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#71a9e6" stroke-width="1.2"/>
-<text x="350.0" y="393.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">Verifier</text>
-<text x="350.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">crorust verify (DMG/IPA)</text>
+<text x="351.0" y="393.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">Verifier</text>
+<text x="351.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">crorust verify (DMG/IPA)</text>
+<text x="351.0" y="426.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Streaming Mach-O verifier</text>
+<text x="351.0" y="440.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Ticket + CodeResources check</text>
 <rect x="632.0" y="32.0" width="276.0" height="444.0" rx="8" fill="#8fa3e3" fill-opacity="0.07" stroke="#8fa3e3" stroke-opacity="0.45"/>
-<text x="642.0" y="54.0" fill="#8fa3e3" font-family="sans-serif" font-size="12.5" font-weight="bold">Windows</text>
+<text x="644.0" y="55.0" fill="#8fa3e3" font-family="sans-serif" font-size="13.5" font-weight="bold">Windows</text>
+<rect x="814.0" y="41.0" width="84.0" height="18.0" rx="9" fill="#8fa3e3" fill-opacity="0.16" stroke="#8fa3e3" stroke-opacity="0.6" stroke-width="0.9"/>
+<text x="856.0" y="53.2" fill="#8fa3e3" font-family="monospace" font-size="9.0" font-weight="bold" text-anchor="middle">OPC / MSIX</text>
+<text x="644.0" y="76.0" fill="#94a3b8" font-family="sans-serif" font-size="10.5">crorust-windows (.msix / .pri)</text>
 <rect x="642.0" y="102.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.2"/>
-<text x="650.0" y="117.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">Container</text>
-<text x="650.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">ECMA-376 OPC Package</text>
+<text x="651.0" y="117.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">Container</text>
+<text x="651.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">ECMA-376 OPC Package</text>
+<text x="651.0" y="150.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• AppxManifest.xml + [Content_Types]</text>
+<text x="651.0" y="164.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Optional MRM .pri tables</text>
 <rect x="642.0" y="194.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.2"/>
-<text x="650.0" y="209.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">Alignment</text>
-<text x="650.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">64 KiB Z_FULL_FLUSH</text>
+<text x="651.0" y="209.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">Alignment</text>
+<text x="651.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">64 KiB Z_FULL_FLUSH</text>
+<text x="651.0" y="242.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Per-block Deflate framing</text>
+<text x="651.0" y="256.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• AppxBlockMap.xml digests</text>
 <rect x="642.0" y="286.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.2"/>
-<text x="650.0" y="301.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">Signature</text>
-<text x="650.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">PKCS#7 Authenticode</text>
+<text x="651.0" y="301.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">Signature</text>
+<text x="651.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">PKCS#7 Authenticode</text>
+<text x="651.0" y="334.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• SPC_INDIRECT_DATA_CONTENT</text>
+<text x="651.0" y="348.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• AXPC/AXCD/AXCT/AXBM/AXCI</text>
 <rect x="642.0" y="378.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.2"/>
-<text x="650.0" y="393.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">Verifier</text>
-<text x="650.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">crorust verify (MSIX)</text>
+<text x="651.0" y="393.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">Verifier</text>
+<text x="651.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">crorust verify (MSIX)</text>
+<text x="651.0" y="426.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• RFC 3161 TSA timestamp</text>
+<text x="651.0" y="440.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Identity/@Publisher DN match</text>
 <rect x="932.0" y="32.0" width="276.0" height="444.0" rx="8" fill="#4ec5b4" fill-opacity="0.07" stroke="#4ec5b4" stroke-opacity="0.45"/>
-<text x="942.0" y="54.0" fill="#4ec5b4" font-family="sans-serif" font-size="12.5" font-weight="bold">Linux</text>
+<text x="944.0" y="55.0" fill="#4ec5b4" font-family="sans-serif" font-size="13.5" font-weight="bold">Linux</text>
+<rect x="1127.6" y="41.0" width="70.4" height="18.0" rx="9" fill="#4ec5b4" fill-opacity="0.16" stroke="#4ec5b4" stroke-opacity="0.6" stroke-width="0.9"/>
+<text x="1162.8" y="53.2" fill="#4ec5b4" font-family="monospace" font-size="9.0" font-weight="bold" text-anchor="middle">SquashFS</text>
+<text x="944.0" y="76.0" fill="#94a3b8" font-family="sans-serif" font-size="10.5">crorust-linux (.AppImage)</text>
 <rect x="942.0" y="102.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.2"/>
-<text x="950.0" y="117.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">Container</text>
-<text x="950.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">SquashFS v4 (Gzip)</text>
+<text x="951.0" y="117.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">Container</text>
+<text x="951.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">SquashFS v4 (Gzip)</text>
+<text x="951.0" y="150.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Pure-Rust backhand writer</text>
+<text x="951.0" y="164.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Optional host mksquashfs</text>
 <rect x="942.0" y="194.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.2"/>
-<text x="950.0" y="209.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">Alignment</text>
-<text x="950.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Static-PIE AI\x02 Stub</text>
+<text x="951.0" y="209.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">Alignment</text>
+<text x="951.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Static-PIE AI\x02 Stub</text>
+<text x="951.0" y="242.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• FUSE-free musl launcher</text>
+<text x="951.0" y="256.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• 16 KiB non-ALLOC ELF sections</text>
 <rect x="942.0" y="286.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.2"/>
-<text x="950.0" y="301.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">Signature</text>
-<text x="950.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">OpenPGP v4 ELF Sections</text>
+<text x="951.0" y="301.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">Signature</text>
+<text x="951.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">OpenPGP v4 ELF Sections</text>
+<text x="951.0" y="334.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• .sha256_sig (16 KiB)</text>
+<text x="951.0" y="348.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• .sig_key (16 KiB)</text>
 <rect x="942.0" y="378.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.2"/>
-<text x="950.0" y="393.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">Verifier</text>
-<text x="950.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">crorust verify (AppImage)</text>
+<text x="951.0" y="393.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">Verifier</text>
+<text x="951.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">crorust verify (AppImage)</text>
+<text x="951.0" y="426.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• RFC 4880 digest verify</text>
+<text x="951.0" y="440.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Optional pinned PGP key</text>
 </svg>
 </div>
 <figcaption class="crorust-diagram-caption">
@@ -534,7 +648,7 @@ const CSSLOT_TICKETSLOT: u32 = 0x0001_0002;</code></pre>
       </table>
     </div>
     <hr />
-    <h2>Boss Fight 1: Android Without <code>aapt2</code> or Gradle (<code>crorust-android</code> + <code>crorust-mvn</code>)</h2>
+    <h2 id="boss-fight-1-android-without-aapt2-or-gradle-crorust-android-crorust-mvn">Boss Fight 1: Android Without <code>aapt2</code> or Gradle (<code>crorust-android</code> + <code>crorust-mvn</code>)</h2>
     <ul>
     <li><strong>OS demand:</strong> Android Package Manager rejects plain XML and unaligned libraries. It requires binary <code>AXML</code>, compiled <code>resources.arsc</code>, 4-byte aligned DEX, uncompressed <code>.so</code> entries on <strong>16 KiB page boundaries</strong> (for Android 15+ zero-copy <code>mmap</code>), and a signature block between ZIP entries and the Central Directory.</li>
     <li><strong>Binary quirks:</strong> Authoring <code>.9.png</code> files have a 1px black guide border that must be stripped and compiled into big-endian <code>npTc</code> and <code>npLb</code> PNG chunks. Meanwhile, <code>APK Sig Block 42</code> hashes the archive in 1 MiB merkle chunks across ZIP sections 1, 3, and 4—requiring EOCD Central Directory offset patching without invalidating the digest.</li>
@@ -542,7 +656,7 @@ const CSSLOT_TICKETSLOT: u32 = 0x0001_0002;</code></pre>
     </ul>
 <figure class="crorust-diagram-figure" role="group" aria-labelledby="diag-title-article1_android_standalone_vs_gradle">
 <div class="crorust-diagram-svg-wrap">
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1549 378" width="1549" height="378" style="width:100%;min-width:980px;max-width:100%;height:auto;display:block" role="img" aria-label="Android Standalone Pipeline vs. Traditional Gradle Daemon">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1549 378" width="1549" height="378" style="width:100%;min-width:980px;height:auto;display:block" role="img" aria-label="Android Standalone Pipeline vs. Traditional Gradle Daemon">
 <defs><marker id="arrow-article1_android_standalone_vs_gradle" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#697380"/></marker><style>.diag-bg{fill:var(--bg,#0d1014);stroke:var(--border,#2a313b)}.diag-surface{fill:var(--surface,#12151a)}.diag-text-strong{fill:var(--text-strong,#eef1f5)}.diag-text{fill:var(--text,#d5dce5)}@media (prefers-color-scheme:light){.diag-bg{fill:var(--bg,#eef1f5);stroke:var(--border,#d0d7e0)}.diag-surface{fill:var(--surface,#ffffff)}.diag-text-strong{fill:var(--text-strong,#151921)}.diag-text{fill:var(--text,#424b59)}}</style></defs>
 <rect class="diag-bg" width="1549" height="378" rx="10" fill="#0d1014" stroke="#2a313b"/>
 <rect x="73.5" y="36.0" width="581.0" height="154.0" rx="9" fill="#8a95a3" fill-opacity="0.08" stroke="#8a95a3" stroke-opacity="0.45"/>
@@ -562,17 +676,43 @@ const CSSLOT_TICKETSLOT: u32 = 0x0001_0002;</code></pre>
 <rect x="1104.2" y="189.0" width="54.0" height="20.0" rx="4" fill="#0f172a" stroke="#334155"/>
 <text x="1131.2" y="199.0" fill="#cbd5e1" font-family="sans-serif" font-size="10" text-anchor="middle" dominant-baseline="middle">ARSC</text>
 <rect x="91.5" y="72.0" width="178.0" height="102.0" rx="7" fill="#151e2e" stroke="#8a95a3" stroke-width="1.4"/>
-<text x="103.5" y="92.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Gradle JVM Daemon</text>
+<text x="103.5" y="93.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Gradle JVM Daemon</text>
+<text x="103.5" y="110.0" fill="#8a95a3" font-family="sans-serif" font-size="10.2">Heavyweight daemon</text>
+<text x="103.5" y="125.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• build.gradle.kts</text>
+<text x="103.5" y="140.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• aapt2 subprocess</text>
 <rect x="415.9" y="72.0" width="220.6" height="102.0" rx="7" fill="#151e2e" stroke="#8a95a3" stroke-width="1.4"/>
-<text x="427.9" y="92.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">AGP Resource &amp; APK Pack</text>
+<text x="427.9" y="93.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">AGP Resource &amp; APK Pack</text>
+<text x="427.9" y="110.0" fill="#8a95a3" font-family="sans-serif" font-size="10.2">JVM plugin graph</text>
+<text x="427.9" y="125.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Manifest merge</text>
+<text x="427.9" y="140.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• apksigner wrapper</text>
 <rect x="56.0" y="224.0" width="249.0" height="102.0" rx="7" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.4"/>
-<text x="68.0" y="244.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Cargo + LLVM NDK</text>
+<text x="68.0" y="245.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Cargo + LLVM NDK</text>
+<rect x="238.2" y="232.0" width="58.8" height="17.0" rx="8.5" fill="#4ec5b4" fill-opacity="0.16" stroke="#4ec5b4" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="267.6" y="243.6" fill="#4ec5b4" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">Stage 1</text>
+<text x="68.0" y="262.0" fill="#4ec5b4" font-family="sans-serif" font-size="10.2">Shared ~/.cache/crorust/</text>
+<text x="68.0" y="277.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Cross-compiled .so</text>
+<text x="68.0" y="292.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• 16 KiB ELF pages</text>
 <rect x="391.0" y="224.0" width="270.3" height="102.0" rx="7" fill="#151e2e" stroke="#b392e8" stroke-width="1.4"/>
-<text x="403.0" y="244.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">crorust-mvn PubGrub</text>
+<text x="403.0" y="245.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">crorust-mvn PubGrub</text>
+<rect x="594.5" y="232.0" width="58.8" height="17.0" rx="8.5" fill="#b392e8" fill-opacity="0.16" stroke="#b392e8" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="623.9" y="243.6" fill="#b392e8" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">Stage 2</text>
+<text x="403.0" y="262.0" fill="#b392e8" font-family="sans-serif" font-size="10.2">Zero Gradle daemon</text>
+<text x="403.0" y="277.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• .module / POM solver</text>
+<text x="403.0" y="292.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Locked .mvn-part cache</text>
 <rect x="775.3" y="148.0" width="312.9" height="102.0" rx="7" fill="#151e2e" stroke="#72c68b" stroke-width="1.4"/>
-<text x="787.3" y="168.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">crorust-android AXML/ARSC</text>
+<text x="787.3" y="169.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">crorust-android AXML/ARSC</text>
+<rect x="1021.4" y="156.0" width="58.8" height="17.0" rx="8.5" fill="#72c68b" fill-opacity="0.16" stroke="#72c68b" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="1050.8" y="167.6" fill="#72c68b" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">Stage 3</text>
+<text x="787.3" y="186.0" fill="#72c68b" font-family="sans-serif" font-size="10.2">Pure-Rust compiler</text>
+<text x="787.3" y="201.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Binary XML &amp; ARSC</text>
+<text x="787.3" y="216.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• .9.png npTc/npLb crunch</text>
 <rect x="1174.2" y="148.0" width="320.0" height="102.0" rx="7" fill="#151e2e" stroke="#71a9e6" stroke-width="1.4"/>
-<text x="1186.2" y="168.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">kotlinc + D8/R8 + Sig v3.1</text>
+<text x="1186.2" y="169.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">kotlinc + D8/R8 + Sig v3.1</text>
+<rect x="1427.4" y="156.0" width="58.8" height="17.0" rx="8.5" fill="#71a9e6" fill-opacity="0.16" stroke="#71a9e6" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="1456.8" y="167.6" fill="#71a9e6" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">Stage 4</text>
+<text x="1186.2" y="186.0" fill="#71a9e6" font-family="sans-serif" font-size="10.2">Direct JDK/DEX + Sign</text>
+<text x="1186.2" y="201.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• JAR v1 + APK v2/v3/v3.1</text>
+<text x="1186.2" y="216.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Key rotation support</text>
 </svg>
 </div>
 <figcaption class="crorust-diagram-caption">
@@ -606,21 +746,21 @@ use_gradle = false</code></pre>
 </figure>
 
     <hr />
-    <h2>Boss Fight 2: Apple Mach-O <code>CS_SuperBlob</code> &amp; HFSX <code>.dmg</code> Off macOS (<code>crorust-apple</code>)</h2>
+    <h2 id="boss-fight-2-apple-mach-o-cs-superblob-hfsx-dmg-off-macos-crorust-apple">Boss Fight 2: Apple Mach-O <code>CS_SuperBlob</code> &amp; HFSX <code>.dmg</code> Off macOS (<code>crorust-apple</code>)</h2>
     <ul>
     <li><strong>OS demand:</strong> macOS Gatekeeper and iOS AMFI inspect an embedded <code>LC_CODE_SIGNATURE</code> inside every Mach-O slice, a <code>CodeResources</code> plist hashing all bundle files, DER entitlements, and a signed <code>.dmg</code> carrying a stapled Apple Notary v2 ticket.</li>
     <li><strong>Binary quirks: </strong><code>CS_SuperBlob</code> (<code>0xfade0cc0</code>) packs a <code>CodeDirectory</code> (<code>v0x20500</code> hardened runtime), 4 KiB code-page hashes, and negative metadata slots (<code>-1</code> <code>Info.plist</code>, <code>-2</code> requirements, <code>-3</code> <code>CodeResources</code>, <code>-5</code> XML entitlements, <code>-7</code> DER entitlements). A <code>.dmg</code> is a streaming case-sensitive <strong>HFSX</strong> (<code>&#x27;HX&#x27;</code>, <code>kHFSBinaryCompare</code>) image compressed into <code>UDZO</code> <code>blkx</code> runs and sealed by a 512-byte <strong><code>koly</code></strong> trailer with its own <code>CS_SuperBlob</code> and CloudKit ticket slot (<code>CSSLOT_TICKETSLOT = 0x00010002</code>).</li>
     <li><strong>Pure-rust engine: </strong><a href="https://docs.rs/crorust-apple"><code>crorust-apple</code></a> signs Fat and 64-bit Mach-O binaries, generates <code>.icns</code> and <code>CodeResources</code>, streams HFSX + <code>UDZO</code> <code>.dmg</code> and <code>.ipa</code> bundles, and staples CloudKit tickets offline on Linux, macOS, and Windows.</li>
     </ul>
     <hr />
-    <h2>Boss Fight 3: Windows MSIX 64 KiB <code>Z_FULL_FLUSH</code> &amp; Authenticode (<code>crorust-windows</code>)</h2>
+    <h2 id="boss-fight-3-windows-msix-64-kib-z-full-flush-authenticode-crorust-windows">Boss Fight 3: Windows MSIX 64 KiB <code>Z_FULL_FLUSH</code> &amp; Authenticode (<code>crorust-windows</code>)</h2>
     <ul>
     <li><strong>OS demand:</strong> Windows AppInstaller requires Open Packaging Conventions (<code>.msix</code>) with incremental 64 KiB streaming verification and a PKCS#7 Authenticode signature whose certificate <code>Subject</code> matches <code>Identity/@Publisher</code> in <code>AppxManifest.xml</code> under RFC 4514 DN rules.</li>
     <li><strong>Binary quirk:</strong> Standard ZIP Deflate streams fail MSIX validation. Every compressed entry must emit a <code>Z_FULL_FLUSH</code> boundary every <strong>64 KiB (65,536 bytes)</strong> of uncompressed input, recording each block's SHA-256 and compressed size in <code>AppxBlockMap.xml</code>, while <code>AppxSignature.p7x</code> signs <code>SPC_INDIRECT_DATA_CONTENT</code> across five section digests (<code>AXPC</code>, <code>AXCD</code>, <code>AXCT</code>, <code>AXBM</code>, <code>AXCI</code>).</li>
     <li><strong>Pure-rust engine: </strong><a href="https://docs.rs/crorust-windows"><code>crorust-windows</code></a> drives the 64 KiB <code>Z_FULL_FLUSH</code> deflator, generates <code>AppxBlockMap.xml</code> and MRM <code>.pri</code> tables, verifies RFC 4514 DN equivalence, and signs PKCS#7 Authenticode with RFC 3161 timestamps.</li>
     </ul>
     <hr />
-    <h2>Boss Fight 4: FUSE-Free Linux AppImages &amp; ELF Signatures (<code>crorust-linux</code> + <code>crorust-runtime-stub</code>)</h2>
+    <h2 id="boss-fight-4-fuse-free-linux-appimages-elf-signatures-crorust-linux-crorust-runtime-stub">Boss Fight 4: FUSE-Free Linux AppImages &amp; ELF Signatures (<code>crorust-linux</code> + <code>crorust-runtime-stub</code>)</h2>
     <ul>
     <li><strong>The libfuse2 trap:</strong> Traditional AppImage runtimes dynamically link <code>libfuse.so.2</code>. On Ubuntu 24.04+, minimal distros, and unprivileged Docker/CI containers without <code>/dev/fuse</code>, apps crash at startup with <code>dlopen(): error loading libfuse.so.2</code>.</li>
     <li><strong>Pure-rust engine: </strong><a href="https://docs.rs/crorust-linux"><code>crorust-linux</code></a> bundles the ELF binary and shared-library closure into Gzip SquashFS v4 via <code>backhand</code> and prepends <code>crorust-runtime-stub</code>—a static-PIE musl launcher (<code>x86_64</code> &amp; <code>aarch64</code>, <code>AI\x02</code> magic) that parses its own ELF64 headers, extracts SquashFS safely in user space with <strong>zero FUSE dependency</strong> (enforcing <code>0o0777</code> masks and <code>crorust-path-policy</code> containment), and embeds RFC 4880 OpenPGP v4 signatures in 16 KiB <code>.sha256_sig</code> and <code>.sig_key</code> ELF sections.</li>
@@ -628,10 +768,10 @@ use_gradle = false</code></pre>
     <hr />
     <section class="article-step-card">
       <span class="inline-pill pill-slate">CLOSED-LOOP VERIFICATION &amp; FUZZING</span>
-      <h2>Verify Any Artifact Against Explicit TrustPolicy Rules (crorust verify)</h2>
+      <h2 id="verify-any-artifact-against-explicit-trustpolicy-rules-crorust-verify">Verify Any Artifact Against Explicit TrustPolicy Rules (crorust verify)</h2>
       <ul>
         <li><strong>TrustPolicy contract: </strong><code>crorust verify</code> evaluates artifacts against <code>IntegrityOnly</code>, <code>PinnedFingerprints</code>, <code>X509TrustStore</code>, or <code>PinnedOpenPgpKeys</code> and returns a <code>#[must_use] VerificationReport</code> (<a href="https://github.com/adi1ahmad/crorust/blob/main/docs/adr/0003-trust-policy.md"><code>ADR-0003</code></a>).</li>
-        <li><strong>11 CARGO-FUZZ targets:</strong> In-memory fuzzers in <code>fuzz/fuzz_targets/</code> continuously test AXML, ARSC, Mach-O, DMG, MSIX, ELF/SquashFS, CMS/ASN.1, and path containment parsers with bounded amplification caps.</li>
+        <li><strong>12 cargo-fuzz targets:</strong> In-memory fuzzers in <code>fuzz/fuzz_targets/</code> continuously test AXML, ARSC, Mach-O, DMG, MSIX, ELF/SquashFS, CMS/ASN.1, and path containment parsers with bounded amplification caps.</li>
         <li><strong>License &amp; runtime boundary:</strong> Host crates are <code>AGPL-3.0-only</code>, while the embedded Linux stub (<code>crorust-runtime-stub</code> + <code>crorust-path-policy</code>) is <code>MIT OR Apache-2.0</code>—your shipped application contains zero AGPL code.</li>
       </ul>
       <pre><code class="language-sh">cargo install crorust
@@ -641,7 +781,7 @@ crorust verify App.AppImage --pgp-key signing-key.asc --json</code></pre>
     </section>
 <figure class="crorust-diagram-figure" role="group" aria-labelledby="diag-title-article2_verify_trust_policy_pipeline">
 <div class="crorust-diagram-svg-wrap">
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 890 845" width="890" height="845" style="width:100%;min-width:890px;max-width:100%;height:auto;display:block" role="img" aria-label="IntegrityVerifier vs. TrustPolicy Pipeline (ADR-0003)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 890 845" width="890" height="845" style="width:100%;min-width:890px;height:auto;display:block" role="img" aria-label="IntegrityVerifier vs. TrustPolicy Pipeline (ADR-0003)">
 <defs><marker id="arrow-article2_verify_trust_policy_pipeline" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#697380"/></marker><style>.diag-bg{fill:var(--bg,#0d1014);stroke:var(--border,#2a313b)}.diag-surface{fill:var(--surface,#12151a)}.diag-text-strong{fill:var(--text-strong,#eef1f5)}.diag-text{fill:var(--text,#d5dce5)}@media (prefers-color-scheme:light){.diag-bg{fill:var(--bg,#eef1f5);stroke:var(--border,#d0d7e0)}.diag-surface{fill:var(--surface,#ffffff)}.diag-text-strong{fill:var(--text-strong,#151921)}.diag-text{fill:var(--text,#424b59)}}</style></defs>
 <rect class="diag-bg" width="890" height="845" rx="10" fill="#0d1014" stroke="#2a313b"/>
 <rect x="36.0" y="543.0" width="817.1" height="115.0" rx="9" fill="#6fc2dc" fill-opacity="0.08" stroke="#6fc2dc" stroke-opacity="0.45"/>
@@ -657,21 +797,37 @@ crorust verify App.AppImage --pgp-key signing-key.asc --json</code></pre>
 <path d="M 547.1 642.0 L 547.1 694.0 L 476.5 694.0 L 476.5 746.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article2_verify_trust_policy_pipeline)"/>
 <path d="M 746.1 642.0 L 746.1 694.0 L 540.5 694.0 L 540.5 746.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article2_verify_trust_policy_pipeline)"/>
 <rect x="284.5" y="60.0" width="320.0" height="79.0" rx="7" fill="#151e2e" stroke="#8a95a3" stroke-width="1.4"/>
-<text x="296.5" y="80.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Distribution Artifact</text>
+<text x="296.5" y="81.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Distribution Artifact</text>
+<text x="296.5" y="98.0" fill="#8a95a3" font-family="sans-serif" font-size="10.2">.apk / .aab / .dmg / .ipa / .msix / .AppImage</text>
 <rect x="334.2" y="205.0" width="220.6" height="102.0" rx="7" fill="#151e2e" stroke="#71a9e6" stroke-width="1.4"/>
-<text x="346.2" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Format Parser</text>
+<text x="346.2" y="226.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Format Parser</text>
+<text x="346.2" y="243.0" fill="#71a9e6" font-family="sans-serif" font-size="10.2">Bounded wire-format reader</text>
+<text x="346.2" y="258.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• ParseBudget limits</text>
+<text x="346.2" y="273.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Zero-copy slice checks</text>
 <rect x="312.9" y="373.0" width="263.2" height="102.0" rx="7" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.4"/>
-<text x="324.9" y="393.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">IntegrityVerifier</text>
+<text x="324.9" y="394.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">IntegrityVerifier</text>
+<rect x="503.0" y="381.0" width="65.2" height="17.0" rx="8.5" fill="#8fa3e3" fill-opacity="0.16" stroke="#8fa3e3" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="535.5" y="392.6" fill="#8fa3e3" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">ADR-0003</text>
+<text x="324.9" y="411.0" fill="#8fa3e3" font-family="sans-serif" font-size="10.2">Structural &amp; hash verification</text>
+<text x="324.9" y="426.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Block/chunk SHA-256</text>
+<text x="324.9" y="441.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Signature math check</text>
 <rect x="54.0" y="579.0" width="176.0" height="63.0" rx="7" fill="#151e2e" stroke="#8a95a3" stroke-width="1.4"/>
-<text x="66.0" y="599.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">IntegrityOnly</text>
+<text x="66.0" y="600.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">IntegrityOnly</text>
+<text x="66.0" y="617.0" fill="#8a95a3" font-family="sans-serif" font-size="10.2">CI structure check</text>
 <rect x="252.0" y="579.0" width="185.1" height="63.0" rx="7" fill="#151e2e" stroke="#72c68b" stroke-width="1.4"/>
-<text x="264.0" y="599.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">PinnedFingerprints</text>
+<text x="264.0" y="600.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">PinnedFingerprints</text>
+<text x="264.0" y="617.0" fill="#72c68b" font-family="sans-serif" font-size="10.2">SHA-256 pin match</text>
 <rect x="459.1" y="579.0" width="176.0" height="63.0" rx="7" fill="#151e2e" stroke="#71a9e6" stroke-width="1.4"/>
-<text x="471.1" y="599.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">X509TrustStore</text>
+<text x="471.1" y="600.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">X509TrustStore</text>
+<text x="471.1" y="617.0" fill="#71a9e6" font-family="sans-serif" font-size="10.2">Chain &amp; TSA root</text>
 <rect x="657.1" y="579.0" width="178.0" height="63.0" rx="7" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.4"/>
-<text x="669.1" y="599.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">PinnedOpenPgpKeys</text>
+<text x="669.1" y="600.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">PinnedOpenPgpKeys</text>
+<text x="669.1" y="617.0" fill="#4ec5b4" font-family="sans-serif" font-size="10.2">RFC 4880 key pin</text>
 <rect x="284.5" y="746.0" width="320.0" height="63.0" rx="7" fill="#151e2e" stroke="#72c68b" stroke-width="1.4"/>
-<text x="296.5" y="766.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">#[must_use] VerificationReport</text>
+<text x="296.5" y="767.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">#[must_use] VerificationReport</text>
+<rect x="518.5" y="754.0" width="78.0" height="17.0" rx="8.5" fill="#72c68b" fill-opacity="0.16" stroke="#72c68b" stroke-opacity="0.55" stroke-width="0.9"/>
+<text x="557.5" y="765.6" fill="#72c68b" font-family="monospace" font-size="8.8" font-weight="bold" text-anchor="middle">JSON / CLI</text>
+<text x="296.5" y="784.0" fill="#72c68b" font-family="sans-serif" font-size="10.2">Fail-closed verdict &amp; diagnostics</text>
 </svg>
 </div>
 <figcaption class="crorust-diagram-caption">
@@ -712,10 +868,35 @@ crorust verify App.AppImage --pgp-key signing-key.asc --json</code></pre>
 </figure>
 
     <p>Inspect the 9-crate workspace, fuzz targets, and ADRs on <a href="https://github.com/adi1ahmad/crorust">GitHub</a>, browse published format crates on <a href="https://crates.io/crates/crorust">crates.io</a> and <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a>, or view the interactive platform matrix at <a href="https://crorust.com/platforms.html">crorust.com</a>.</p>
+    <nav class="related-strip" aria-label="Continue reading">
+      <h2>Continue Reading &amp; Next Steps</h2>
+      <div class="related-grid">
+        <a class="related-card" href="/articles/cross-platform-rust-made-easy.html">
+          <div><span class="inline-pill pill-slate">Pillar Guide</span></div>
+          <span class="rel-title">Cross-Platform Rust Made Easy: One Codebase, Six Targets</span>
+          <span class="rel-summary">End-to-end walkthrough from cargo install crorust to CI workflows and FAQs.</span>
+        </a>
+        <a class="related-card" href="/articles/ship-existing-rust-app-six-platforms.html">
+          <div><span class="inline-pill pill-slate">Article</span></div>
+          <span class="rel-title">Package an Existing Rust App With One manifest.toml</span>
+          <span class="rel-summary">Apply these packagers to your existing Cargo workspace without rewriting app code.</span>
+        </a>
+        <a class="related-card" href="/platforms.html">
+          <div><span class="inline-pill pill-slate">Reference</span></div>
+          <span class="rel-title">Cross-Platform Packaging &amp; Signing Matrix</span>
+          <span class="rel-summary">Host-to-target build/run compatibility and direct docs.rs links for every format crate.</span>
+        </a>
+        <a class="related-card" href="/templates/">
+          <div><span class="inline-pill pill-slate">Templates</span></div>
+          <span class="rel-title">7 Six-Platform Starter Templates</span>
+          <span class="rel-summary">Try the packagers on a working egui, Bevy, Slint, GPUI, Iced, or Dioxus project.</span>
+        </a>
+      </div>
+    </nav>
     </article>
   </main>
   <footer>
-    <a href="/articles/">All crorust Engineering Articles</a> · <a href="/templates/">7 Starter Templates</a> · <a href="/existing-project.html">Existing Project Guide</a> · <a href="https://crates.io/crates/crorust">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust">GitHub</a>
+    <a href="/articles/">All crorust Engineering Articles</a> · <a href="/#/workspace">Live ruxt Showcase</a> · <a href="/templates/">7 Starter Templates</a> · <a href="/existing-project.html">Existing Project Guide</a> · <a href="/platforms.html">Platform Matrix</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust" rel="noopener">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
   </footer>
 </body>
 </html>

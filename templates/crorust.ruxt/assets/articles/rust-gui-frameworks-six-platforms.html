@@ -5,30 +5,35 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI — crorust</title>
   <link rel="canonical" href="https://crorust.com/articles/rust-gui-frameworks-six-platforms.html" />
-  <meta name="description" content="Same counter scene, async patterns, borrow-checker tradeoffs, and honest platform caveats across egui, Bevy, Dioxus, Slint, Iced, and GPUI — built with identical crorust commands." />
+  <link rel="alternate" type="text/plain" href="https://crorust.com/llms.txt" title="LLM Summary" />
+  <link rel="alternate" type="application/atom+xml" href="https://crorust.com/articles/atom.xml" title="crorust Engineering Articles" />
+  <meta name="description" content="Immediate mode, ECS, embedded WebView, compiled DSL, Elm MVU, or an entity arena—compare egui, Bevy, Dioxus, Slint, Iced, and GPUI on architecture, real counter code, and honest caveats." />
   <meta name="author" content="Adil Ahmad" />
   <meta name="robots" content="index, follow" />
+  <meta property="og:site_name" content="crorust" />
   <meta property="og:type" content="article" />
   <meta property="og:url" content="https://crorust.com/articles/rust-gui-frameworks-six-platforms.html" />
   <meta property="og:title" content="Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI" />
-  <meta property="og:description" content="Same counter scene, async patterns, borrow-checker tradeoffs, and honest platform caveats across egui, Bevy, Dioxus, Slint, Iced, and GPUI — built with identical crorust commands." />
+  <meta property="og:description" content="Immediate mode, ECS, embedded WebView, compiled DSL, Elm MVU, or an entity arena—compare egui, Bevy, Dioxus, Slint, Iced, and GPUI on architecture, real counter code, and honest caveats." />
   <meta property="og:image" content="https://crorust.com/articles/assets/rust-gui-four-frameworks-cover-og.png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
-  <meta property="og:image:alt" content="Six Rust UI and graphics frameworks—egui, Bevy, Dioxus, Slint, Iced, and GPUI—packaged across six platforms with crorust." />
+  <meta property="og:image:alt" content="Six Rust UI and graphics frameworks compared: egui, Bevy, Dioxus, Slint, Iced, and GPUI." />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI" />
-  <meta name="twitter:description" content="Same counter scene, async patterns, borrow-checker tradeoffs, and honest platform caveats across egui, Bevy, Dioxus, Slint, Iced, and GPUI — built with identical crorust commands." />
+  <meta name="twitter:description" content="Immediate mode, ECS, embedded WebView, compiled DSL, Elm MVU, or an entity arena—compare egui, Bevy, Dioxus, Slint, Iced, and GPUI on architecture, real counter code, and honest caveats." />
   <meta name="twitter:image" content="https://crorust.com/articles/assets/rust-gui-four-frameworks-cover-og.png" />
   <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "TechArticle",
   "headline": "Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI",
-  "description": "Same counter scene, async patterns, borrow-checker tradeoffs, and honest platform caveats across egui, Bevy, Dioxus, Slint, Iced, and GPUI \u2014 built with identical crorust commands.",
+  "description": "Immediate mode, ECS, embedded WebView, compiled DSL, Elm MVU, or an entity arena\u2014compare egui, Bevy, Dioxus, Slint, Iced, and GPUI on architecture, real counter code, and honest caveats.",
   "image": "https://crorust.com/articles/assets/rust-gui-four-frameworks-cover-og.png",
   "datePublished": "2026-12-27",
-  "dateModified": "2026-12-30",
+  "dateModified": "2026-12-31",
+  "timeRequired": "PT6M",
+  "isPartOf": { "@id": "https://crorust.com/#website" },
   "author": {
     "@type": "Person",
     "name": "Adil Ahmad",
@@ -48,11 +53,26 @@
     "@id": "https://crorust.com/#software-crorust",
     "name": "crorust"
   },
-  "keywords": "Rust GUI frameworks 2026, egui vs iced vs dioxus vs slint vs gpui, Bevy cross-platform UI, Rust Android iOS GUI comparison, crorust templates"
+  "keywords": "Rust GUI frameworks 2026, egui vs iced vs dioxus vs slint vs gpui, Bevy UI comparison, Rust desktop mobile WebAssembly GUI"
+}
+  </script>
+  <meta property="article:published_time" content="2026-12-27" />
+  <meta property="article:modified_time" content="2026-12-31" />
+  <meta property="article:author" content="Adil Ahmad" />
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    { "@type": "ListItem", "position": 1, "name": "crorust", "item": "https://crorust.com/" },
+    { "@type": "ListItem", "position": 2, "name": "Articles", "item": "https://crorust.com/articles/" },
+    { "@type": "ListItem", "position": 3, "name": "Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI", "item": "https://crorust.com/articles/rust-gui-frameworks-six-platforms.html" }
+  ]
 }
   </script>
   <style>
     :root {
+      color-scheme: dark;
       --bg: #0b0d11;
       --surface: #12151a;
       --surface-alt: #171f2e;
@@ -99,22 +119,32 @@
     .meta { font-size: 0.9rem; color: #cbd5e1; margin: 0; text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85); }
     code, pre { background: var(--surface-alt); border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13.5px; }
     code { padding: 2px 6px; color: var(--text-strong); overflow-wrap: anywhere; }
-    pre { padding: 14px 16px; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); line-height: 1.55; max-width: 100%; }
-    pre code { padding: 0; background: transparent; overflow-wrap: normal; }
+    pre { padding: 12px 14px; overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); line-height: 1.5; max-width: 100%; }
+    pre code { padding: 0; background: transparent; overflow-wrap: normal; font-size: inherit; }
+    pre, .crorust-diagram-svg-wrap, .table-wrap { scrollbar-width: thin; scrollbar-color: #334155 #0e1116; }
+    pre::-webkit-scrollbar, .crorust-diagram-svg-wrap::-webkit-scrollbar, .table-wrap::-webkit-scrollbar { height: 6px; width: 6px; }
+    pre::-webkit-scrollbar-track, .crorust-diagram-svg-wrap::-webkit-scrollbar-track, .table-wrap::-webkit-scrollbar-track { background: #0e1116; border-radius: 999px; }
+    pre::-webkit-scrollbar-thumb, .crorust-diagram-svg-wrap::-webkit-scrollbar-thumb, .table-wrap::-webkit-scrollbar-thumb { background: #334155; border-radius: 999px; }
+    pre::-webkit-scrollbar-thumb:hover, .crorust-diagram-svg-wrap::-webkit-scrollbar-thumb:hover, .table-wrap::-webkit-scrollbar-thumb:hover { background: #475569; }
     figure { margin: 24px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 10px; }
     figure img { width: 100%; max-width: 100%; height: auto; border-radius: 8px; display: block; }
     figcaption { font-size: 0.88rem; color: var(--subtle); margin-top: 10px; text-align: center; padding: 0 6px; }
     .crorust-diagram-figure { margin: 24px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
     .crorust-diagram-svg-wrap { width: 100%; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 8px; background: var(--bg); padding: 8px; }
-    .crorust-diagram-svg-wrap svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
+    .crorust-diagram-svg-wrap svg { height: auto; display: block; margin: 0 auto; }
     .crorust-diagram-caption { font-size: 0.88rem; color: var(--muted); margin-top: 10px; text-align: center; padding: 0 6px; }
     .crorust-diagram-caption strong { color: var(--text-strong); }
     .diagram-interactive-link { display: inline-block; margin-left: 8px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-alt); color: var(--link); font-size: 0.8rem; font-weight: 600; white-space: nowrap; }
     .diagram-interactive-link:hover { border-color: var(--accent); text-decoration: none; }
     .diagram-a11y-fallback { margin-top: 10px; border-top: 1px solid var(--border-soft); padding-top: 8px; font-size: 0.86rem; color: var(--muted); }
     .diagram-a11y-fallback summary { cursor: pointer; color: var(--text); font-weight: 600; padding: 4px 0; }
-    .diagram-ref-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin-top: 8px; }
-    .diagram-node-ref { background: var(--surface-alt); border: 1px solid var(--border-soft); border-radius: 8px; padding: 8px 10px; color: var(--text); font-size: 0.82rem; line-height: 1.45; }
+    .diagram-ref-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 10px; }
+    .diagram-node-ref { background: var(--surface-alt); border: 1px solid var(--border-soft); border-radius: 10px; padding: 10px 12px; color: var(--text); font-size: 0.82rem; line-height: 1.45; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+    .diagram-node-ref h4 { margin: 0; font-size: 0.86rem; color: var(--text-strong); line-height: 1.35; }
+    .diagram-node-ref p { margin: 0; color: var(--muted); font-size: 0.8rem; }
+    .diagram-node-ref ul { margin: 0; padding-left: 16px; font-size: 0.79rem; }
+    .diagram-node-ref li { margin-bottom: 3px; }
+    .diagram-node-ref pre { margin: 2px 0 0; padding: 8px 10px; font-size: 11px; line-height: 1.42; border-radius: 7px; }
     .diagram-node-ref strong { color: var(--text-strong); }
     .table-wrap { width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 20px 0; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; }
     table { width: 100%; border-collapse: collapse; font-size: 0.9rem; line-height: 1.45; }
@@ -172,6 +202,32 @@
     .article-step-card h2 { margin: 8px 0 10px; padding-top: 0; border-top: 0; font-size: 1.28rem; }
     .article-step-card ul { margin: 8px 0 12px; padding-left: 20px; }
     .article-step-card pre { margin: 10px 0 0; }
+    .code-compare-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 18px 0 26px; }
+    .code-compare-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .code-compare-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+    .code-compare-header h3 { margin: 0; font-size: 1.08rem; color: var(--text-strong); }
+    .code-compare-header .meta-ver { font-weight: 500; color: var(--muted); font-size: 0.92rem; }
+    .code-compare-card p { margin: 0; font-size: 0.94rem; }
+    .code-compare-card pre { margin: 0; padding: 10px 12px; font-size: 11.5px; line-height: 1.45; }
+    .code-sub-label { font-size: 0.84rem; color: var(--muted); margin-top: 2px; }
+    .code-compare-watch { margin-top: auto; padding: 10px 12px; border-radius: 10px; background: rgba(78, 197, 180, 0.08); border-left: 3px solid var(--accent); font-size: 0.89rem; color: var(--text); }
+    .breadcrumb { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13.5px; color: var(--muted); margin: 0 0 14px; }
+    .breadcrumb a { color: var(--link); }
+    .breadcrumb .sep { color: var(--subtle); user-select: none; }
+    .article-toc { margin: 0 0 24px; padding: 14px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; }
+    .article-toc-title { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 8px; }
+    .article-toc ol { margin: 0; padding-left: 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 4px 20px; font-size: 14px; }
+    .article-toc li { margin: 0; }
+    .related-strip { margin: 36px 0 8px; padding-top: 24px; border-top: 1px solid var(--border); }
+    .related-strip h2 { margin: 0 0 14px; padding-top: 0; border-top: 0; font-size: 1.2rem; }
+    .related-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+    .related-card { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; text-decoration: none; transition: border-color 0.15s ease, transform 0.15s ease; }
+    .related-card:hover { border-color: var(--accent); transform: translateY(-1px); text-decoration: none; }
+    .related-card .rel-title { color: var(--text-strong); font-weight: 600; font-size: 0.98rem; line-height: 1.35; }
+    .related-card .rel-summary { color: var(--muted); font-size: 0.86rem; line-height: 1.45; }
+    @media (max-width: 860px) {
+      .code-compare-grid { grid-template-columns: 1fr; }
+    }
     @media (max-width: 768px) {
       body { font-size: 15.5px; }
       .site-nav { display: none; }
@@ -218,523 +274,361 @@
     </div>
   </header>
   <main>
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href="/">crorust</a><span class="sep" aria-hidden="true">/</span><a href="/articles/">Articles</a><span class="sep" aria-hidden="true">/</span><span aria-current="page">Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI</span>
+    </nav>
     <article>
-      <header class="article-hero" style="--hero-cover: url('assets/rust-gui-four-frameworks-cover.png');" role="img" aria-label="Six Rust UI and graphics frameworks—egui, Bevy, Dioxus, Slint, Iced, and GPUI—packaged across six platforms with crorust.">
+      <header class="article-hero" style="--hero-cover: url('assets/rust-gui-four-frameworks-cover.png');" role="img" aria-label="Six Rust UI and graphics frameworks compared: egui, Bevy, Dioxus, Slint, Iced, and GPUI.">
         <span class="badge">Rust UI &amp; Graphics Frameworks</span>
         <h1>Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI</h1>
-        <p class="subtitle">Compare egui, Bevy, Dioxus, Slint, Iced, and GPUI on real code and platform constraints without juggling six different packaging setups.</p>
-        <p class="meta">By Adil Ahmad · crorust 0.0.5 · Updated 2026-12-30</p>
-        <div class="hero-pills"><span class="inline-pill pill-cyan">6 UI Frameworks</span><span class="inline-pill pill-purple">Same Counter Code</span><span class="inline-pill pill-emerald">Async &amp; Mobile Caveats</span><span class="inline-pill pill-orange">MIT-0 Starters</span></div>
+        <p class="subtitle">Immediate mode, ECS, embedded WebView, compiled DSL, Elm MVU, or an entity arena—compare all six Rust GUI stacks on architecture, real counter code, and honest caveats.</p>
+        <p class="meta">By Adil Ahmad · Updated 2026-12-31</p>
+        <div class="hero-pills"><span class="inline-pill pill-cyan">6 Rust UI Stacks</span><span class="inline-pill pill-emerald">GPU vs. WebView</span><span class="inline-pill pill-purple">Side-by-Side Code</span><span class="inline-pill pill-orange">Honest Caveats</span></div>
       </header>
-    <aside class="article-callout callout-cyan">
-      <span class="inline-pill pill-cyan">Comparison scope</span>
-      <h3>Same counter app and shared manifest.toml across all six Rust UI frameworks</h3>
-      <p><a href="https://crorust.com"><code>crorust</code></a> (<code>v0.0.5</code>) lets you compare six Rust UI stacks without setting up six separate mobile and desktop toolchains. Every starter uses plain upstream crates and the same <code>manifest.toml</code>, <code>crorust build</code>, <code>crorust run</code>, and <code>crorust verify</code> workflow across Android, iOS, macOS, Windows, Linux, and Web (<strong><code>MIT-0</code></strong> starters; <code>MIT OR Apache-2.0</code> showcase).</p>
-      <ul>
-        <li><strong>Immediate-mode GPU:</strong><strong>egui 0.36.2</strong> (<code>--template minimal</code> / <code>showcase</code>): Borrow <code>&amp;mut self</code> inline each frame; tessellates straight to <code>wgpu</code> with zero retained callback lifetimes.</li>
-        <li><strong>ECS 2d/3d engine:</strong><strong>Bevy 0.20</strong> (<code>--template bevy</code>): Archetypal <code>World</code> + parallel <code>Update</code> schedules + pipelined <code>wgpu</code> <code>RenderWorld</code>.</li>
-        <li><strong>Retained &amp; reactive UI:</strong><strong>Dioxus 0.7.10</strong> (<code>rsx!</code> + <code>Copy</code> signals on WebView/DOM), <strong>Slint 1.19</strong> (compiled <code>.slint</code> DSL + <code>FemtoVG</code>), <strong>Iced 0.14</strong> (Elm <code>State -&gt; Message -&gt; Update -&gt; View</code> on <code>wgpu</code>), and <strong>GPUI 0.3.0</strong> (Zed's <code>Entity&lt;T&gt;</code> arena + Tailwind Rust builders).</li>
-      </ul>
-    </aside>
-<figure class="crorust-diagram-figure" role="group" aria-labelledby="diag-title-article4_gui_framework_chooser_dag">
-<div class="crorust-diagram-svg-wrap">
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 2025 865" width="2025" height="865" style="width:100%;min-width:980px;max-width:100%;height:auto;display:block" role="img" aria-label="Which Rust UI Framework Fits Your App? (Decision Map)">
-<defs><marker id="arrow-article4_gui_framework_chooser_dag" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#697380"/></marker><style>.diag-bg{fill:var(--bg,#0d1014);stroke:var(--border,#2a313b)}.diag-surface{fill:var(--surface,#12151a)}.diag-text-strong{fill:var(--text-strong,#eef1f5)}.diag-text{fill:var(--text,#d5dce5)}@media (prefers-color-scheme:light){.diag-bg{fill:var(--bg,#eef1f5);stroke:var(--border,#d0d7e0)}.diag-surface{fill:var(--surface,#ffffff)}.diag-text-strong{fill:var(--text-strong,#151921)}.diag-text{fill:var(--text,#424b59)}}</style></defs>
-<rect class="diag-bg" width="2025" height="865" rx="10" fill="#0d1014" stroke="#2a313b"/>
-<rect x="270.3" y="230.0" width="1483.8" height="154.0" rx="9" fill="#71a9e6" fill-opacity="0.08" stroke="#71a9e6" stroke-opacity="0.45"/>
-<text x="280.3" y="248.0" fill="#71a9e6" font-family="sans-serif" font-size="11.5" font-weight="bold">1. Pick Your UI &amp; Rendering Paradigm</text>
-<rect x="36.0" y="436.0" width="1952.4" height="154.0" rx="9" fill="#4ec5b4" fill-opacity="0.08" stroke="#4ec5b4" stroke-opacity="0.45"/>
-<text x="46.0" y="454.0" fill="#4ec5b4" font-family="sans-serif" font-size="11.5" font-weight="bold">2. Choose Your Framework &amp; crorust Starter</text>
-<path d="M 916.2 162.0 L 916.2 214.0 L 419.9 214.0 L 419.9 266.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 954.6 162.0 L 954.6 214.0 L 680.2 214.0 L 680.2 266.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 993.0 162.0 L 993.0 214.0 L 915.7 214.0 L 915.7 266.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 1031.4 162.0 L 1031.4 214.0 L 1151.2 214.0 L 1151.2 266.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 1069.8 162.0 L 1069.8 214.0 L 1390.3 214.0 L 1390.3 266.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 1108.2 162.0 L 1108.2 214.0 L 1629.3 214.0 L 1629.3 266.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 419.9 368.0 L 419.9 420.0 L 199.8 420.0 L 199.8 472.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 680.2 368.0 L 680.2 420.0 L 516.9 420.0 L 516.9 472.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 915.7 368.0 L 915.7 420.0 L 844.7 420.0 L 844.7 472.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 1151.2 368.0 L 1151.2 420.0 L 1176.1 420.0 L 1176.1 472.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 1390.3 368.0 L 1390.3 420.0 L 1500.3 420.0 L 1500.3 472.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 1629.3 368.0 L 1629.3 420.0 L 1821.0 420.0 L 1821.0 472.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 199.8 574.0 L 199.8 626.0 L 916.2 626.0 L 916.2 678.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 516.9 574.0 L 516.9 626.0 L 954.6 626.0 L 954.6 678.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 844.7 574.0 L 844.7 626.0 L 993.0 626.0 L 993.0 678.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 1176.1 574.0 L 1176.1 626.0 L 1031.4 626.0 L 1031.4 678.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 1500.3 574.0 L 1500.3 626.0 L 1069.8 626.0 L 1069.8 678.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<path d="M 1821.0 574.0 L 1821.0 626.0 L 1108.2 626.0 L 1108.2 678.0" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow-article4_gui_framework_chooser_dag)"/>
-<rect x="852.2" y="60.0" width="320.0" height="102.0" rx="7" fill="#151e2e" stroke="#8a95a3" stroke-width="1.4"/>
-<text x="864.2" y="80.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">What Rust App Are You Building?</text>
-<rect x="288.3" y="266.0" width="263.2" height="102.0" rx="7" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.4"/>
-<text x="300.3" y="286.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Immediate-Mode GPU</text>
-<rect x="573.5" y="266.0" width="213.5" height="102.0" rx="7" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.4"/>
-<text x="585.5" y="286.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">2D/3D ECS Engine</text>
-<rect x="809.0" y="266.0" width="213.5" height="102.0" rx="7" fill="#151e2e" stroke="#71a9e6" stroke-width="1.4"/>
-<text x="821.0" y="286.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Reactive RSX + CSS</text>
-<rect x="1044.5" y="266.0" width="213.5" height="102.0" rx="7" fill="#151e2e" stroke="#72c68b" stroke-width="1.4"/>
-<text x="1056.5" y="286.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Declarative .slint DSL</text>
-<rect x="1280.0" y="266.0" width="220.6" height="102.0" rx="7" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.4"/>
-<text x="1292.0" y="286.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Pure-Rust Elm (MVU)</text>
-<rect x="1522.6" y="266.0" width="213.5" height="102.0" rx="7" fill="#151e2e" stroke="#b392e8" stroke-width="1.4"/>
-<text x="1534.6" y="286.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Code-First Hybrid GPU</text>
-<rect x="54.0" y="472.0" width="291.6" height="102.0" rx="7" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.4"/>
-<text x="66.0" y="492.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">egui 0.36.2</text>
-<rect x="367.6" y="472.0" width="298.7" height="102.0" rx="7" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.4"/>
-<text x="379.6" y="492.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Bevy 0.20</text>
-<rect x="688.3" y="472.0" width="312.9" height="102.0" rx="7" fill="#151e2e" stroke="#71a9e6" stroke-width="1.4"/>
-<text x="700.3" y="492.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Dioxus 0.7.10</text>
-<rect x="1023.2" y="472.0" width="305.8" height="102.0" rx="7" fill="#151e2e" stroke="#72c68b" stroke-width="1.4"/>
-<text x="1035.2" y="492.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Slint 1.19</text>
-<rect x="1351.0" y="472.0" width="298.7" height="102.0" rx="7" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.4"/>
-<text x="1363.0" y="492.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Iced 0.14</text>
-<rect x="1671.7" y="472.0" width="298.7" height="102.0" rx="7" fill="#151e2e" stroke="#b392e8" stroke-width="1.4"/>
-<text x="1683.7" y="492.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">GPUI 0.3.0</text>
-<rect x="852.2" y="678.0" width="320.0" height="151.0" rx="7" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.4"/>
-<text x="864.2" y="698.0" fill="#f8fafc" font-family="sans-serif" font-size="12.5" font-weight="bold">Shared crorust 6-Platform Pipeline</text>
-</svg>
-</div>
-<figcaption class="crorust-diagram-caption">
-<strong id="diag-title-article4_gui_framework_chooser_dag">Which Rust UI Framework Fits Your App? (Decision Map)</strong>
- — <span>Interactive decision flowchart mapping app goals and UI paradigms to all six Rust frameworks and crorust starter templates. Click any framework node to inspect details or jump to its template.</span>
- <a class="diagram-interactive-link" href="/#/articles/rust-gui-frameworks-six-platforms">⚡ Open Interactive 2D Diagram</a>
-</figcaption>
-<details class="diagram-a11y-fallback"><summary>🔍 Interactive Node &amp; Connection Reference (14 nodes, 18 connections)</summary><div class="diagram-ref-grid">
-<div class="diagram-node-ref"><h4>What Rust App Are You Building?</h4>
-<p>Pick your UI mental model &amp; rendering needs</p>
-</div>
-<div class="diagram-node-ref"><h4>Immediate-Mode GPU</h4>
-<p>f(&amp;mut State, &amp;mut Ui) -&gt; Pixels</p>
-</div>
-<div class="diagram-node-ref"><h4>2D/3D ECS Engine</h4>
-<p>World + Query + Systems</p>
-</div>
-<div class="diagram-node-ref"><h4>Reactive RSX + CSS</h4>
-<p>use_signal + HTML/CSS</p>
-</div>
-<div class="diagram-node-ref"><h4>Declarative .slint DSL</h4>
-<p>.slint markup + Rust</p>
-</div>
-<div class="diagram-node-ref"><h4>Pure-Rust Elm (MVU)</h4>
-<p>State -&gt; Message -&gt; Update</p>
-</div>
-<div class="diagram-node-ref"><h4>Code-First Hybrid GPU</h4>
-<p>Entity&lt;T&gt; + Tailwind Rust</p>
-</div>
-<div class="diagram-node-ref"><h4>egui 0.36.2</h4>
-<p>Immediate-mode GUI on wgpu. Use minimal (stable, MIT-0) or showcase (nightly, MIT/Apache-2.0).</p>
-<pre><code>crorust template init my_app
-# or full demo:
-crorust template init my_app --template showcase</code></pre>
-</div>
-<div class="diagram-node-ref"><h4>Bevy 0.20</h4>
-<p>Data-driven 2D/3D ECS engine with wgpu rendering and Android GameActivity pre-wired.</p>
-<pre><code>crorust template init my_game --template bevy</code></pre>
-</div>
-<div class="diagram-node-ref"><h4>Dioxus 0.7.10</h4>
-<p>Reactive RSX components with CSS styling via wry WebView on native and DOM on Web.</p>
-<pre><code>crorust template init my_app --template dioxus</code></pre>
-</div>
-<div class="diagram-node-ref"><h4>Slint 1.19</h4>
-<p>Declarative .slint markup compiled in build.rs and rendered with FemtoVG (zero WebView).</p>
-<pre><code>crorust template init my_ui --template slint</code></pre>
-</div>
-<div class="diagram-node-ref"><h4>Iced 0.14</h4>
-<p>Pure-Rust Elm architecture (State -&gt; Message -&gt; Update -&gt; View) with wgpu and tiny-skia fallback.</p>
-<pre><code>crorust template init my_iced --template iced</code></pre>
-</div>
-<div class="diagram-node-ref"><h4>GPUI 0.3.0</h4>
-<p>Zed&#39;s code-first GPU UI framework with Entity&lt;T&gt; contexts and Tailwind-style builders.</p>
-<pre><code>crorust template init my_gpui --template gpui</code></pre>
-</div>
-<div class="diagram-node-ref"><h4>Shared crorust 6-Platform Pipeline</h4>
-<p>Switch UI frameworks without changing your manifest.toml schema, ~/.cache/crorust/ SDKs, or CI release verification.</p>
-<pre><code>crorust i --fix                              # stage all 6 platforms (or --platform &lt;target&gt;)
-crorust build -p android --release
-crorust build -p macos --format dmg --release
-crorust build -p windows --format msix --release
-crorust build -p linux --release
-crorust build -p web
-crorust verify target/crorust/release/android/app.apk --json</code></pre>
-</div>
-</div></details>
-</figure>
-
-    <h2>1. Rapid Triage: All 6 Rust Frameworks in One Bento Grid</h2>
-    <div class="bento-grid bento-cols-3">
-      <section class="bento-card">
-        <div><span class="inline-pill pill-orange">--template minimal · STABLE</span></div>
-        <h3>egui 0.36.2 (eframe)</h3>
-        <p class="bento-sub">Immediate-mode GPU · Also in showcase (nightly)</p>
-        <ul>
-          <li><strong>Model:</strong> Single-pass <code>fn ui(&amp;mut self)</code>; zero callback lifetimes.</li>
-          <li><strong>Renderer:</strong> <code>epaint</code> -&gt; <code>wgpu</code> (0% idle CPU via <code>ControlFlow::Wait</code>).</li>
-          <li><strong>Best for:</strong> Fast tools, dashboards, editors &amp; shader apps.</li>
-          <li><strong>Caveat:</strong> Custom consumer styling takes manual theme tuning.</li>
-        </ul>
-        <pre><code>crorust template init my_app</code></pre>
-        <div><a href="/templates/minimal.html"><strong>Minimal Template →</strong></a></div>
-      </section>
-      <section class="bento-card">
-        <div><span class="inline-pill pill-emerald">--template bevy · STABLE</span></div>
-        <h3>Bevy 0.20</h3>
-        <p class="bento-sub">2D/3D ECS Engine + bevy_ui</p>
-        <ul>
-          <li><strong>Model:</strong> Archetypal ECS <code>World</code>, <code>Query</code> &amp; <code>ResMut</code>.</li>
-          <li><strong>Renderer:</strong> Pipelined <code>RenderWorld</code> over <code>wgpu</code> + <code>GameActivity</code>.</li>
-          <li><strong>Best for:</strong> 2D/3D games, simulations &amp; WGSL visualizers.</li>
-          <li><strong>Caveat:</strong> Heavier compile footprint for form-only apps.</li>
-        </ul>
-        <pre><code>crorust template init my_app --template bevy</code></pre>
-        <div><a href="/templates/bevy.html"><strong>Bevy Template →</strong></a></div>
-      </section>
-      <section class="bento-card">
-        <div><span class="inline-pill pill-emerald">--template dioxus · STABLE</span></div>
-        <h3>Dioxus 0.7.10</h3>
-        <p class="bento-sub">React-style rsx! + Copy Signals</p>
-        <ul>
-          <li><strong>Model:</strong> Generational arena <code>Copy</code> <code>Signal&lt;T&gt;</code> + <code>rsx!</code>.</li>
-          <li><strong>Renderer:</strong> OS WebView (<code>wry</code>) on native; DOM on WASM.</li>
-          <li><strong>Best for:</strong> Web/React teams wanting full CSS Flexbox/Grid.</li>
-          <li><strong>Caveat:</strong> Linux desktop needs <code>WebKitGTK</code> headers (<code>crorust i --fix --system</code>).</li>
-        </ul>
-        <pre><code>crorust template init my_app --template dioxus</code></pre>
-        <div><a href="/templates/dioxus.html"><strong>Dioxus Template →</strong></a></div>
-      </section>
-      <section class="bento-card">
-        <div><span class="inline-pill pill-cyan">--template slint · STABLE</span></div>
-        <h3>Slint 1.19</h3>
-        <p class="bento-sub">Compiled .slint Markup + FemtoVG</p>
-        <ul>
-          <li><strong>Model:</strong> Declarative <code>.slint</code> files compiled via <code>slint-build</code>.</li>
-          <li><strong>Renderer:</strong> <code>FemtoVG</code> OpenGL/wgpu vectors + Skia/CPU options.</li>
-          <li><strong>Best for:</strong> Clean UI/logic separation &amp; embedded-to-mobile.</li>
-          <li><strong>Caveat:</strong> Check Slint licensing tiers for closed-source apps.</li>
-        </ul>
-        <pre><code>crorust template init my_app --template slint</code></pre>
-        <div><a href="/templates/slint.html"><strong>Slint Template →</strong></a></div>
-      </section>
-      <section class="bento-card">
-        <div><span class="inline-pill pill-cyan">--template iced · STABLE</span></div>
-        <h3>Iced 0.14</h3>
-        <p class="bento-sub">Pure-Rust Elm MVU Architecture</p>
-        <ul>
-          <li><strong>Model:</strong> Typed <code>State -&gt; Message -&gt; Update -&gt; View</code>.</li>
-          <li><strong>Renderer:</strong> <code>iced_wgpu</code> + <code>tiny-skia</code> CPU fallback.</li>
-          <li><strong>Best for:</strong> Strictly typed, unit-testable pure-Rust state.</li>
-          <li><strong>Bonus:</strong> Starter pre-wires <code>iced_wgpu + winit</code> for Android/iOS.</li>
-        </ul>
-        <pre><code>crorust template init my_app --template iced</code></pre>
-        <div><a href="/templates/iced.html"><strong>Iced Template →</strong></a></div>
-      </section>
-      <section class="bento-card">
-        <div><span class="inline-pill pill-purple">--template gpui · PINNED NIGHTLY</span></div>
-        <h3>GPUI 0.3.0</h3>
-        <p class="bento-sub">Zed's Entity Arena + Tailwind Builders</p>
-        <ul>
-          <li><strong>Model:</strong> <code>Entity&lt;T&gt;</code> handles + <code>Context&lt;Self&gt;</code> listeners.</li>
-          <li><strong>Renderer:</strong> <code>gpui_renderer_wgpu</code> + <code>taffy</code> Flexbox.</li>
-          <li><strong>Best for:</strong> High-FPS pro tools, IDEs &amp; keyboard-first apps.</li>
-          <li><strong>Caveat:</strong> Requires pinned nightly in <code>rust-toolchain.toml</code>.</li>
-        </ul>
-        <pre><code>crorust template init my_app --template gpui</code></pre>
-        <div><a href="/templates/gpui.html"><strong>GPUI Template →</strong></a></div>
-      </section>
-    </div>
-    <hr />
-    <h2>2. Side-by-Side Code Walkthrough: Same Counter Scene, Six Paradigms</h2>
-    <h3><span class="inline-pill pill-orange">1 · EGUI 0.36.2</span> <code>--template minimal</code> (Stable) &amp; <code>--template showcase</code> (Nightly)</h3>
-    <ul>
-    <li><strong>Ownership &amp; State:</strong> Borrows your struct as <code>&amp;mut self</code> every frame; widgets return an interaction <code>Response</code> inline with zero callback closures.</li>
-    <li><strong>Pixel Path:</strong> Tessellates shapes via <code>epaint</code> into <code>wgpu</code> draw calls with zero WebView dependency.</li>
-    </ul>
-    <pre><code class="language-rust">impl eframe::App for MinimalApp {
-    fn ui(&amp;mut self, ui: &amp;mut egui::Ui, _frame: &amp;mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button(&quot;-&quot;).clicked() { self.counter -= 1; }
-                ui.label(format!(&quot;Count: {}&quot;, self.counter));
-                if ui.button(&quot;+&quot;).clicked() { self.counter += 1; }
-            });
-        });
-    }
-}</code></pre>
-    <h3><span class="inline-pill pill-emerald">2 · BEVY 0.20</span> <code>--template bevy</code> (Stable Rust)</h3>
-    <ul>
-    <li><strong>Ownership &amp; State:</strong> UI nodes, 2D sprites, and 3D meshes share the ECS <code>World</code>; parallel <code>Update</code> systems declare disjoint borrows via <code>Query</code> and <code>ResMut</code>.</li>
-    <li><strong>Pixel Path:</strong> Pipelined <code>RenderWorld</code> over <code>wgpu</code> (Vulkan, Metal, DX12, WebGL2) with Android <code>GameActivity</code> pre-wired.</li>
-    </ul>
-    <pre><code class="language-rust">fn handle_tap_button(
-    mut count: ResMut&lt;TapCount&gt;,
-    mut q_btn: Query&lt;&amp;Interaction, (Changed&lt;Interaction&gt;, With&lt;TapButton&gt;)&gt;,
-    mut q_txt: Query&lt;&amp;mut Text, With&lt;TapCountText&gt;&gt;,
-) {
-    for interaction in &amp;mut q_btn {
-        if *interaction == Interaction::Pressed {
-            count.0 += 1;
-            for mut text in &amp;mut q_txt { **text = format!(&quot;Count: {}&quot;, count.0); }
-        }
-    }
-}</code></pre>
-    <h3><span class="inline-pill pill-cyan">3 · DIOXUS 0.7.10</span> <code>--template dioxus</code> (Stable Rust)</h3>
-    <ul>
-    <li><strong>Ownership &amp; State:</strong> Generational arena makes <code>Signal&lt;T&gt;</code> (<code>use_signal</code>) <code>Copy</code> inside <code>rsx!</code> event closures—no manual <code>Arc&lt;Mutex&lt;T&gt;&gt;</code> cloning.</li>
-    <li><strong>Pixel Path &amp; Linux Note:</strong> Renders via <code>wry</code> (system WebView) on desktop/mobile and DOM on WASM. Linux desktop requires GTK/WebKitGTK headers (<code>crorust i --fix --system</code>).</li>
-    </ul>
-    <pre><code class="language-rust">#[component]
-fn app() -&gt; Element {
-    let mut count = use_signal(|| 0i32);
-    rsx! {
-        div {
-            h1 { &quot;Dioxus Starter&quot; }
-            p { &quot;Count: {count}&quot; }
-            button { onclick: move |_| count.set(count() + 1), &quot;Increment&quot; }
-        }
-    }
-}</code></pre>
-    <h3><span class="inline-pill pill-blue">4 · SLINT 1.19</span> <code>--template slint</code> (Stable Rust)</h3>
-    <ul>
-    <li><strong>Ownership &amp; State:</strong> Compiles declarative <code>.slint</code> markup into typed Rust structs at build time (<code>slint-build</code>) with <code>Weak&lt;AppWindow&gt;</code> callback handles.</li>
-    <li><strong>Pixel Path:</strong> Hardware-accelerated <code>FemtoVG</code> vector renderer (plus Skia and CPU software fallbacks) with zero system WebView dependency.</li>
-    </ul>
-    <pre><code class="language-slint">export component AppWindow inherits Window {
-    in-out property &lt;int&gt; counter: 0;
-    callback increment();
-
-    VerticalLayout {
-        Text { text: &quot;Count: \{root.counter}&quot;; }
-        Button {
-            text: &quot;Increment&quot;;
-            clicked =&gt; { root.increment(); }
-        }
-    }
-}</code></pre>
-    <h3><span class="inline-pill pill-blue">5 · ICED 0.14</span> <code>--template iced</code> (Stable Rust)</h3>
-    <ul>
-    <li><strong>Ownership &amp; State:</strong> Pure-Rust Elm MVU (<code>State -&gt; Message -&gt; Update -&gt; View</code>): <code>view(&amp;self)</code> is strictly immutable, and all mutations flow through a unit-testable <code>Message</code> enum.</li>
-    <li><strong>Pixel Path:</strong> <code>iced_wgpu</code> (with <code>tiny-skia</code> fallback) paired with <code>crorust</code>'s pre-wired <code>winit</code> <code>NativeActivity</code> mobile bridge.</li>
-    </ul>
-    <pre><code class="language-rust">pub fn update(&amp;mut self, message: Message) {
-    match message {
-        Message::Increment =&gt; self.count = self.count.saturating_add(1),
-        Message::Decrement =&gt; self.count = self.count.saturating_sub(1),
-    }
-}
-
-pub fn view(&amp;self) -&gt; Element&lt;&#x27;_, Message, iced::Theme, iced_renderer_type!()&gt; {
-    column![
-        text(format!(&quot;Count: {}&quot;, self.count)).size(24),
-        button(&quot;Increment&quot;).on_press(Message::Increment),
-    ].into()
-}</code></pre>
-    <h3><span class="inline-pill pill-blue">6 · GPUI 0.3.0</span> <code>--template gpui</code> (Pinned Nightly Rust)</h3>
-    <ul>
-    <li><strong>Ownership &amp; State:</strong> Views live in Zed's <code>Entity&lt;T&gt;</code> arena and re-borrow mutably inside <code>cx.listener(|this, _, _, cx| ...)</code> with Tailwind-style Rust builder methods.</li>
-    <li><strong>Pixel Path &amp; Nightly Pin:</strong> Renders via <code>gpui_renderer_wgpu</code>; pinned automatically via the starter's <code>rust-toolchain.toml</code>.</li>
-    </ul>
-    <pre><code class="language-rust">impl Render for CounterView {
-    fn render(&amp;mut self, _window: &amp;mut Window, cx: &amp;mut Context&lt;Self&gt;) -&gt; impl IntoElement {
-        div()
-            .size_full().flex().flex_col().items_center().justify_center().gap_4()
-            .child(
-                div().id(&quot;increment-btn&quot;).px_6().py_3().rounded_lg()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.count = this.count.saturating_add(1);
-                        cx.notify();
-                    }))
-                    .child(format!(&quot;Count: {}&quot;, self.count)),
-            )
-    }
-}</code></pre>
-    <hr />
-    <h2>3. Deep Architecture Matrix: Rendering, Contexts, Layout, Idle CPU &amp; Async</h2>
+      <nav class="article-toc" aria-label="On this page">
+        <div class="article-toc-title">On this page</div>
+        <ol>
+          <li><a href="#1-all-six-frameworks-on-one-architecture-map">1. All Six Frameworks on One Architecture Map</a></li>
+          <li><a href="#2-same-counter-six-mental-models-side-by-side">2. Same Counter, Six Mental Models (Side by Side)</a></li>
+          <li><a href="#3-the-five-decisions-that-actually-bite-you-later">3. The Five Decisions That Actually Bite You Later</a></li>
+          <li><a href="#4-want-to-feel-the-difference-yourself">4. Want to Feel the Difference Yourself?</a></li>
+        </ol>
+      </nav>
+    <p>Picking a Rust GUI framework in 2026 isn't really about which button widget looks nicest—it's about which <strong>mental model</strong> you want to live inside for the next year. The six most active stacks take wildly different bets on rendering (direct GPU vs. an embedded OS browser), layout (cursor, <code>taffy</code> Flexbox, full CSS, or compiled constraints), and how to mutate state on a click without fighting Rust's borrow checker.</p>
+    <p>Below is the entire comparison in one interactive architecture map, followed by the exact same - / Count / + counter written in all six frameworks and the five tradeoffs that actually decide the winner.</p>
+    <h2 id="1-all-six-frameworks-on-one-architecture-map">1. All Six Frameworks on One Architecture Map</h2>
 <figure class="crorust-diagram-figure" role="group" aria-labelledby="diag-title-article4_gui_framework_decision_matrix">
 <div class="crorust-diagram-svg-wrap">
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1840 784" width="1840" height="784" style="width:100%;min-width:980px;max-width:100%;height:auto;display:block" role="img" aria-label="6-Framework Rust UI &amp; Graphics Architecture Matrix">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1840 876" width="1840" height="876" style="width:100%;min-width:1380px;height:auto;display:block" role="img" aria-label="Six Rust UI Frameworks Compared: Mode, Rendering, State &amp; Tradeoffs">
 <defs><marker id="arrow-article4_gui_framework_decision_matrix" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#697380"/></marker><style>.diag-bg{fill:var(--bg,#0d1014);stroke:var(--border,#2a313b)}.diag-surface{fill:var(--surface,#12151a)}.diag-text-strong{fill:var(--text-strong,#eef1f5)}.diag-text{fill:var(--text,#d5dce5)}@media (prefers-color-scheme:light){.diag-bg{fill:var(--bg,#eef1f5);stroke:var(--border,#d0d7e0)}.diag-surface{fill:var(--surface,#ffffff)}.diag-text-strong{fill:var(--text-strong,#151921)}.diag-text{fill:var(--text,#424b59)}}</style></defs>
-<rect class="diag-bg" width="1840" height="784" rx="10" fill="#0d1014" stroke="#2a313b"/>
-<rect x="32.0" y="32.0" width="276.0" height="720.0" rx="8" fill="#4ec5b4" fill-opacity="0.07" stroke="#4ec5b4" stroke-opacity="0.45"/>
-<text x="42.0" y="54.0" fill="#4ec5b4" font-family="sans-serif" font-size="12.5" font-weight="bold">egui 0.36</text>
+<rect class="diag-bg" width="1840" height="876" rx="10" fill="#0d1014" stroke="#2a313b"/>
+<rect x="32.0" y="32.0" width="276.0" height="812.0" rx="8" fill="#4ec5b4" fill-opacity="0.07" stroke="#4ec5b4" stroke-opacity="0.45"/>
+<text x="44.0" y="55.0" fill="#4ec5b4" font-family="sans-serif" font-size="13.5" font-weight="bold">egui 0.36.2</text>
+<rect x="220.8" y="41.0" width="77.2" height="18.0" rx="9" fill="#4ec5b4" fill-opacity="0.16" stroke="#4ec5b4" stroke-opacity="0.6" stroke-width="0.9"/>
+<text x="259.4" y="53.2" fill="#4ec5b4" font-family="monospace" font-size="9.0" font-weight="bold" text-anchor="middle">IMMEDIATE</text>
+<text x="44.0" y="76.0" fill="#94a3b8" font-family="sans-serif" font-size="10.5">Immediate-mode · Direct GPU</text>
 <rect x="42.0" y="102.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.2"/>
-<text x="50.0" y="117.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">1. Mental Model &amp; State</text>
-<text x="50.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Immediate-Mode (&amp;mut State)</text>
+<text x="51.0" y="117.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">1. UI Paradigm &amp; Mode</text>
+<text x="51.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Immediate-Mode UI</text>
+<text x="51.0" y="150.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Re-runs ui() each frame</text>
+<text x="51.0" y="164.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Zero retained widget tree</text>
 <rect x="42.0" y="194.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.2"/>
-<text x="50.0" y="209.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">2. Rendering Pipeline</text>
-<text x="50.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">epaint Tessellator -&gt; wgpu</text>
+<text x="51.0" y="209.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">2. Renderer</text>
+<text x="51.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Direct GPU (epaint -&gt; wgpu)</text>
+<text x="51.0" y="242.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• No embedded browser</text>
+<text x="51.0" y="256.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• wgpu / glow + 1px AA</text>
 <rect x="42.0" y="286.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.2"/>
-<text x="50.0" y="301.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">3. Layout &amp; Responsive</text>
-<text x="50.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Single-Pass Cursor + ScreenTier</text>
+<text x="51.0" y="301.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">3. State &amp; Component Passing</text>
+<text x="51.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Direct &amp;mut self + Context</text>
+<text x="51.0" y="334.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Borrow app struct inline</text>
+<text x="51.0" y="348.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Zero callback lifetimes</text>
 <rect x="42.0" y="378.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.2"/>
-<text x="50.0" y="393.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">4. Updates &amp; Reactivity</text>
-<text x="50.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Event-Driven ControlFlow::Wait</text>
+<text x="51.0" y="393.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">4. Layout &amp; Responsive</text>
+<text x="51.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Single-Pass Cursor</text>
+<text x="51.0" y="426.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• ui.cursor() &amp; available_width()</text>
+<text x="51.0" y="440.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Branch inline for breakpoints</text>
 <rect x="42.0" y="470.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.2"/>
-<text x="50.0" y="485.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">5. Async &amp; Network I/O</text>
-<text x="50.0" y="501.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">ehttp / Channel + request_repaint</text>
+<text x="51.0" y="485.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">5. Updates &amp; Idle CPU</text>
+<text x="51.0" y="501.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Event-Driven (~0% Idle CPU)</text>
+<text x="51.0" y="518.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• ControlFlow::Wait parks thread</text>
+<text x="51.0" y="532.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• request_repaint() wakes loop</text>
 <rect x="42.0" y="562.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.2"/>
-<text x="50.0" y="577.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">6. Inputs, Touch &amp; A11y</text>
-<text x="50.0" y="593.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">winit + GameActivity + AccessKit</text>
+<text x="51.0" y="577.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">6. Async &amp; Network I/O</text>
+<text x="51.0" y="593.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">ehttp / Channel + Wakeup</text>
+<text x="51.0" y="610.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• poll_promise::Promise&lt;T&gt;</text>
+<text x="51.0" y="624.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Works on native &amp; WASM</text>
 <rect x="42.0" y="654.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.2"/>
-<text x="50.0" y="669.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">7. Pros, Cons &amp; Starter</text>
-<text x="50.0" y="685.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Fastest Prototype, MIT-0 Minimal</text>
-<rect x="332.0" y="32.0" width="276.0" height="720.0" rx="8" fill="#6fc2dc" fill-opacity="0.07" stroke="#6fc2dc" stroke-opacity="0.45"/>
-<text x="342.0" y="54.0" fill="#6fc2dc" font-family="sans-serif" font-size="12.5" font-weight="bold">Bevy 0.20</text>
+<text x="51.0" y="669.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">7. Inputs, Mobile &amp; A11y</text>
+<text x="51.0" y="685.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">winit + GameActivity + AccessKit</text>
+<text x="51.0" y="702.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Sense::click_and_drag()</text>
+<text x="51.0" y="716.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Android GameActivity &amp; IME</text>
+<rect x="42.0" y="746.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#4ec5b4" stroke-width="1.2"/>
+<text x="51.0" y="761.0" fill="#4ec5b4" font-family="sans-serif" font-size="9.5" font-weight="bold">8. Best For &amp; Caveats</text>
+<text x="51.0" y="777.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Tools &amp; Editors (Stable)</text>
+<text x="51.0" y="794.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Best: dev tools, dashboards</text>
+<text x="51.0" y="808.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Caveat: custom consumer themes</text>
+<rect x="332.0" y="32.0" width="276.0" height="812.0" rx="8" fill="#6fc2dc" fill-opacity="0.07" stroke="#6fc2dc" stroke-opacity="0.45"/>
+<text x="344.0" y="55.0" fill="#6fc2dc" font-family="sans-serif" font-size="13.5" font-weight="bold">Bevy 0.20</text>
+<rect x="546.0" y="41.0" width="52.0" height="18.0" rx="9" fill="#6fc2dc" fill-opacity="0.16" stroke="#6fc2dc" stroke-opacity="0.6" stroke-width="0.9"/>
+<text x="572.0" y="53.2" fill="#6fc2dc" font-family="monospace" font-size="9.0" font-weight="bold" text-anchor="middle">ECS</text>
+<text x="344.0" y="76.0" fill="#94a3b8" font-family="sans-serif" font-size="10.5">2D/3D ECS Engine · Direct GPU</text>
 <rect x="342.0" y="102.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.2"/>
-<text x="350.0" y="117.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">1. Mental Model &amp; State</text>
-<text x="350.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Archetypal ECS (World &amp; Query)</text>
+<text x="351.0" y="117.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">1. UI Paradigm &amp; Mode</text>
+<text x="351.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Retained ECS World</text>
+<text x="351.0" y="150.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Entities + Components + Systems</text>
+<text x="351.0" y="164.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• UI &amp; 3D share one World</text>
 <rect x="342.0" y="194.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.2"/>
-<text x="350.0" y="209.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">2. Rendering Pipeline</text>
-<text x="350.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Pipelined RenderWorld -&gt; wgpu</text>
+<text x="351.0" y="209.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">2. Renderer</text>
+<text x="351.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Direct GPU (RenderWorld -&gt; wgpu)</text>
+<text x="351.0" y="242.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• No embedded browser</text>
+<text x="351.0" y="256.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• 2D sprites, 3D PBR &amp; WGSL</text>
 <rect x="342.0" y="286.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.2"/>
-<text x="350.0" y="301.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">3. Layout &amp; Responsive</text>
-<text x="350.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">bevy_ui (taffy Flexbox &amp; Grid)</text>
+<text x="351.0" y="301.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">3. State &amp; Component Passing</text>
+<text x="351.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">World, Query &amp; ResMut</text>
+<text x="351.0" y="334.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Disjoint borrows checked upfront</text>
+<text x="351.0" y="348.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Events &amp; Observers decouple UI</text>
 <rect x="342.0" y="378.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.2"/>
-<text x="350.0" y="393.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">4. Updates &amp; Reactivity</text>
-<text x="350.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">ECS Tick + Changed&lt;T&gt; Filters</text>
+<text x="351.0" y="393.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">4. Layout &amp; Responsive</text>
+<text x="351.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">bevy_ui (taffy Flexbox &amp; Grid)</text>
+<text x="351.0" y="426.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Val::Percent / Px / Vw / Vh</text>
+<text x="351.0" y="440.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Camera2d/3d viewport scaling</text>
 <rect x="342.0" y="470.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.2"/>
-<text x="350.0" y="485.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">5. Async &amp; Network I/O</text>
-<text x="350.0" y="501.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">IoTaskPool + System Polling</text>
+<text x="351.0" y="485.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">5. Updates &amp; Idle CPU</text>
+<text x="351.0" y="501.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">60-144 Hz Tick (Opt-in Sleep)</text>
+<text x="351.0" y="518.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Continuous game loop default</text>
+<text x="351.0" y="532.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• WinitSettings::desktop_app()</text>
 <rect x="342.0" y="562.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.2"/>
-<text x="350.0" y="577.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">6. Inputs, Touch &amp; A11y</text>
-<text x="350.0" y="593.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">ButtonInput, Touches &amp; Picking</text>
+<text x="351.0" y="577.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">6. Async &amp; Network I/O</text>
+<text x="351.0" y="593.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">IoTaskPool + System Polling</text>
+<text x="351.0" y="610.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• AsyncComputeTaskPool / IoTaskPool</text>
+<text x="351.0" y="624.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Poll Task&lt;T&gt; in Update system</text>
 <rect x="342.0" y="654.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.2"/>
-<text x="350.0" y="669.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">7. Pros, Cons &amp; Starter</text>
-<text x="350.0" y="685.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Best for 2D/3D Games &amp; Sims</text>
-<rect x="632.0" y="32.0" width="276.0" height="720.0" rx="8" fill="#71a9e6" fill-opacity="0.07" stroke="#71a9e6" stroke-opacity="0.45"/>
-<text x="642.0" y="54.0" fill="#71a9e6" font-family="sans-serif" font-size="12.5" font-weight="bold">Dioxus 0.7</text>
+<text x="351.0" y="669.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">7. Inputs, Mobile &amp; A11y</text>
+<text x="351.0" y="685.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">ButtonInput, Touches &amp; Picking</text>
+<text x="351.0" y="702.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• GameActivity (#[bevy_main])</text>
+<text x="351.0" y="716.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• bevy_a11y AccessKit bridge</text>
+<rect x="342.0" y="746.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#6fc2dc" stroke-width="1.2"/>
+<text x="351.0" y="761.0" fill="#6fc2dc" font-family="sans-serif" font-size="9.5" font-weight="bold">8. Best For &amp; Caveats</text>
+<text x="351.0" y="777.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">2D/3D Games &amp; Sims (Stable)</text>
+<text x="351.0" y="794.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Best: games, shaders, 3D viz</text>
+<text x="351.0" y="808.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Caveat: heavy for form apps</text>
+<rect x="632.0" y="32.0" width="276.0" height="812.0" rx="8" fill="#71a9e6" fill-opacity="0.07" stroke="#71a9e6" stroke-opacity="0.45"/>
+<text x="644.0" y="55.0" fill="#71a9e6" font-family="sans-serif" font-size="13.5" font-weight="bold">Dioxus 0.7.10</text>
+<rect x="834.4" y="41.0" width="63.6" height="18.0" rx="9" fill="#71a9e6" fill-opacity="0.16" stroke="#71a9e6" stroke-opacity="0.6" stroke-width="0.9"/>
+<text x="866.2" y="53.2" fill="#71a9e6" font-family="monospace" font-size="9.0" font-weight="bold" text-anchor="middle">WEBVIEW</text>
+<text x="644.0" y="76.0" fill="#94a3b8" font-family="sans-serif" font-size="10.5">Retained RSX · Embedded Browser</text>
 <rect x="642.0" y="102.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#71a9e6" stroke-width="1.2"/>
-<text x="650.0" y="117.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">1. Mental Model &amp; State</text>
-<text x="650.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Declarative RSX + Copy Signals</text>
+<text x="651.0" y="117.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">1. UI Paradigm &amp; Mode</text>
+<text x="651.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Retained Reactive (RSX)</text>
+<text x="651.0" y="150.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• React-style components &amp; hooks</text>
+<text x="651.0" y="164.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Fine-grained signal reactivity</text>
 <rect x="642.0" y="194.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#71a9e6" stroke-width="1.2"/>
-<text x="650.0" y="209.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">2. Rendering Pipeline</text>
-<text x="650.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">wry OS WebView / WASM DOM</text>
+<text x="651.0" y="209.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">2. Renderer</text>
+<text x="651.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Embedded Browser (wry / DOM)</text>
+<text x="651.0" y="242.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Uses OS WebView on native</text>
+<text x="651.0" y="256.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Native DOM on WebAssembly</text>
 <rect x="642.0" y="286.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#71a9e6" stroke-width="1.2"/>
-<text x="650.0" y="301.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">3. Layout &amp; Responsive</text>
-<text x="650.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Full Browser CSS Flexbox &amp; Grid</text>
+<text x="651.0" y="301.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">3. State &amp; Component Passing</text>
+<text x="651.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Copy Signal&lt;T&gt; + use_context</text>
+<text x="651.0" y="334.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Generational arena handles</text>
+<text x="651.0" y="348.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Zero .clone() in closures</text>
 <rect x="642.0" y="378.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#71a9e6" stroke-width="1.2"/>
-<text x="650.0" y="393.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">4. Updates &amp; Reactivity</text>
-<text x="650.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Fine-Grained Signal Subscriptions</text>
+<text x="651.0" y="393.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">4. Layout &amp; Responsive</text>
+<text x="651.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Full Browser CSS &amp; @media</text>
+<text x="651.0" y="426.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• CSS Flexbox, Grid &amp; variables</text>
+<text x="651.0" y="440.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Tailwind &amp; safe-area-inset</text>
 <rect x="642.0" y="470.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#71a9e6" stroke-width="1.2"/>
-<text x="650.0" y="485.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">5. Async &amp; Network I/O</text>
-<text x="650.0" y="501.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">spawn() / use_resource Futures</text>
+<text x="651.0" y="485.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">5. Updates &amp; Idle CPU</text>
+<text x="651.0" y="501.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Signal Scopes (~0% Idle CPU)</text>
+<text x="651.0" y="518.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Only reader scopes re-run</text>
+<text x="651.0" y="532.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Minimal DOM patch diffs</text>
 <rect x="642.0" y="562.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#71a9e6" stroke-width="1.2"/>
-<text x="650.0" y="577.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">6. Inputs, Touch &amp; A11y</text>
-<text x="650.0" y="593.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">OS WebView Events, IME &amp; ARIA</text>
+<text x="651.0" y="577.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">6. Async &amp; Network I/O</text>
+<text x="651.0" y="593.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">spawn() / use_resource Futures</text>
+<text x="651.0" y="610.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Mutate Copy Signal&lt;T&gt; in async</text>
+<text x="651.0" y="624.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Native Tokio or WASM futures</text>
 <rect x="642.0" y="654.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#71a9e6" stroke-width="1.2"/>
-<text x="650.0" y="669.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">7. Pros, Cons &amp; Starter</text>
-<text x="650.0" y="685.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Web-Speed UI, Linux GTK Caveat</text>
-<rect x="932.0" y="32.0" width="276.0" height="720.0" rx="8" fill="#72c68b" fill-opacity="0.07" stroke="#72c68b" stroke-opacity="0.45"/>
-<text x="942.0" y="54.0" fill="#72c68b" font-family="sans-serif" font-size="12.5" font-weight="bold">Slint 1.19</text>
+<text x="651.0" y="669.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">7. Inputs, Mobile &amp; A11y</text>
+<text x="651.0" y="685.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">OS WebView Events, IME &amp; ARIA</text>
+<text x="651.0" y="702.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Native touch scroll &amp; pinch</text>
+<text x="651.0" y="716.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Built-in soft keyboard &amp; ARIA</text>
+<rect x="642.0" y="746.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#71a9e6" stroke-width="1.2"/>
+<text x="651.0" y="761.0" fill="#71a9e6" font-family="sans-serif" font-size="9.5" font-weight="bold">8. Best For &amp; Caveats</text>
+<text x="651.0" y="777.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">CSS &amp; Web Teams (Stable)</text>
+<text x="651.0" y="794.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Best: full CSS + Copy signals</text>
+<text x="651.0" y="808.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Caveat: Linux WebKitGTK headers</text>
+<rect x="932.0" y="32.0" width="276.0" height="812.0" rx="8" fill="#72c68b" fill-opacity="0.07" stroke="#72c68b" stroke-opacity="0.45"/>
+<text x="944.0" y="55.0" fill="#72c68b" font-family="sans-serif" font-size="13.5" font-weight="bold">Slint 1.19</text>
+<rect x="1146.0" y="41.0" width="52.0" height="18.0" rx="9" fill="#72c68b" fill-opacity="0.16" stroke="#72c68b" stroke-opacity="0.6" stroke-width="0.9"/>
+<text x="1172.0" y="53.2" fill="#72c68b" font-family="monospace" font-size="9.0" font-weight="bold" text-anchor="middle">DSL</text>
+<text x="944.0" y="76.0" fill="#94a3b8" font-family="sans-serif" font-size="10.5">Compiled .slint DSL · Direct GPU</text>
 <rect x="942.0" y="102.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#72c68b" stroke-width="1.2"/>
-<text x="950.0" y="117.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">1. Mental Model &amp; State</text>
-<text x="950.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">UI Markup + Weak&lt;AppWindow&gt;</text>
+<text x="951.0" y="117.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">1. UI Paradigm &amp; Mode</text>
+<text x="951.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Retained Compiled UI DSL</text>
+<text x="951.0" y="150.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• .slint markup compiled at build</text>
+<text x="951.0" y="164.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Clean designer / Rust split</text>
 <rect x="942.0" y="194.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#72c68b" stroke-width="1.2"/>
-<text x="950.0" y="209.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">2. Rendering Pipeline</text>
-<text x="950.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">FemtoVG / Skia / Software</text>
+<text x="951.0" y="209.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">2. Renderer</text>
+<text x="951.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Direct GPU (FemtoVG / Skia)</text>
+<text x="951.0" y="242.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• No embedded browser</text>
+<text x="951.0" y="256.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Includes CPU software fallback</text>
 <rect x="942.0" y="286.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#72c68b" stroke-width="1.2"/>
-<text x="950.0" y="301.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">3. Layout &amp; Responsive</text>
-<text x="950.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Compiled Constraint Layouts</text>
+<text x="951.0" y="301.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">3. State &amp; Component Passing</text>
+<text x="951.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">.slint Props + Weak&lt;T&gt;</text>
+<text x="951.0" y="334.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• in-out properties &amp; callbacks</text>
+<text x="951.0" y="348.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• ui.as_weak() avoids Rc cycles</text>
 <rect x="942.0" y="378.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#72c68b" stroke-width="1.2"/>
-<text x="950.0" y="393.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">4. Updates &amp; Reactivity</text>
-<text x="950.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Lazy Property Dependency Graph</text>
+<text x="951.0" y="393.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">4. Layout &amp; Responsive</text>
+<text x="951.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Compiled Constraint Layouts</text>
+<text x="951.0" y="426.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Vertical / Horizontal / Grid</text>
+<text x="951.0" y="440.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Reactive root.width checks</text>
 <rect x="942.0" y="470.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#72c68b" stroke-width="1.2"/>
-<text x="950.0" y="485.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">5. Async &amp; Network I/O</text>
-<text x="950.0" y="501.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">spawn_local / invoke_from_event_loop</text>
+<text x="951.0" y="485.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">5. Updates &amp; Idle CPU</text>
+<text x="951.0" y="501.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Lazy Property DAG (~0% Idle)</text>
+<text x="951.0" y="518.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Dirty-marked property bindings</text>
+<text x="951.0" y="532.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Evaluated only on next render</text>
 <rect x="942.0" y="562.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#72c68b" stroke-width="1.2"/>
-<text x="950.0" y="577.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">6. Inputs, Touch &amp; A11y</text>
-<text x="950.0" y="593.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">TouchArea, Flickable &amp; AccessKit</text>
+<text x="951.0" y="577.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">6. Async &amp; Network I/O</text>
+<text x="951.0" y="593.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">spawn_local / invoke_from_event_loop</text>
+<text x="951.0" y="610.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Safe cross-thread UI wakeup</text>
+<text x="951.0" y="624.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Works with Tokio or WASM</text>
 <rect x="942.0" y="654.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#72c68b" stroke-width="1.2"/>
-<text x="950.0" y="669.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">7. Pros, Cons &amp; Starter</text>
-<text x="950.0" y="685.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Native Feel, Check Commercial License</text>
-<rect x="1232.0" y="32.0" width="276.0" height="720.0" rx="8" fill="#8fa3e3" fill-opacity="0.07" stroke="#8fa3e3" stroke-opacity="0.45"/>
-<text x="1242.0" y="54.0" fill="#8fa3e3" font-family="sans-serif" font-size="12.5" font-weight="bold">Iced 0.14</text>
+<text x="951.0" y="669.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">7. Inputs, Mobile &amp; A11y</text>
+<text x="951.0" y="685.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">TouchArea, Flickable &amp; AccessKit</text>
+<text x="951.0" y="702.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• android-activity 0.6 backend</text>
+<text x="951.0" y="716.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Built-in TextInput IME &amp; A11y</text>
+<rect x="942.0" y="746.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#72c68b" stroke-width="1.2"/>
+<text x="951.0" y="761.0" fill="#72c68b" font-family="sans-serif" font-size="9.5" font-weight="bold">8. Best For &amp; Caveats</text>
+<text x="951.0" y="777.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Desktop &amp; Embedded (Stable)</text>
+<text x="951.0" y="794.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Best: live preview &amp; low RAM</text>
+<text x="951.0" y="808.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Caveat: check commercial tiers</text>
+<rect x="1232.0" y="32.0" width="276.0" height="812.0" rx="8" fill="#8fa3e3" fill-opacity="0.07" stroke="#8fa3e3" stroke-opacity="0.45"/>
+<text x="1244.0" y="55.0" fill="#8fa3e3" font-family="sans-serif" font-size="13.5" font-weight="bold">Iced 0.14</text>
+<rect x="1446.0" y="41.0" width="52.0" height="18.0" rx="9" fill="#8fa3e3" fill-opacity="0.16" stroke="#8fa3e3" stroke-opacity="0.6" stroke-width="0.9"/>
+<text x="1472.0" y="53.2" fill="#8fa3e3" font-family="monospace" font-size="9.0" font-weight="bold" text-anchor="middle">MVU</text>
+<text x="1244.0" y="76.0" fill="#94a3b8" font-family="sans-serif" font-size="10.5">Pure-Rust Elm MVU · Direct GPU</text>
 <rect x="1242.0" y="102.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.2"/>
-<text x="1250.0" y="117.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">1. Mental Model &amp; State</text>
-<text x="1250.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Elm MVU (State / Message / View)</text>
+<text x="1251.0" y="117.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">1. UI Paradigm &amp; Mode</text>
+<text x="1251.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Retained-Diff Elm MVU</text>
+<text x="1251.0" y="150.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• State -&gt; Message -&gt; Update</text>
+<text x="1251.0" y="164.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Pure-Rust immutable view()</text>
 <rect x="1242.0" y="194.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.2"/>
-<text x="1250.0" y="209.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">2. Rendering Pipeline</text>
-<text x="1250.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">iced_wgpu + tiny-skia Fallback</text>
+<text x="1251.0" y="209.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">2. Renderer</text>
+<text x="1251.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Direct GPU (iced_wgpu)</text>
+<text x="1251.0" y="242.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• No embedded browser</text>
+<text x="1251.0" y="256.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• tiny-skia CPU fallback</text>
 <rect x="1242.0" y="286.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.2"/>
-<text x="1250.0" y="301.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">3. Layout &amp; Responsive</text>
-<text x="1250.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Two-Pass Length &amp; responsive()</text>
+<text x="1251.0" y="301.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">3. State &amp; Component Passing</text>
+<text x="1251.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Immutable view(&amp;self) + Message</text>
+<text x="1251.0" y="334.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Widgets never hold &amp;mut state</text>
+<text x="1251.0" y="348.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Unit-test update() headless</text>
 <rect x="1242.0" y="378.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.2"/>
-<text x="1250.0" y="393.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">4. Updates &amp; Reactivity</text>
-<text x="1250.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Message-Driven + Retained Cache</text>
+<text x="1251.0" y="393.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">4. Layout &amp; Responsive</text>
+<text x="1251.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Two-Pass Length &amp; responsive()</text>
+<text x="1251.0" y="426.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Length::Fill / Shrink / Portion</text>
+<text x="1251.0" y="440.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• responsive(|size| ...) branching</text>
 <rect x="1242.0" y="470.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.2"/>
-<text x="1250.0" y="485.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">5. Async &amp; Network I/O</text>
-<text x="1250.0" y="501.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Task::perform &amp; Subscription</text>
+<text x="1251.0" y="485.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">5. Updates &amp; Idle CPU</text>
+<text x="1251.0" y="501.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Message Diff (~0% Idle CPU)</text>
+<text x="1251.0" y="518.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Diffs against widget::Tree</text>
+<text x="1251.0" y="532.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Zero idle polling</text>
 <rect x="1242.0" y="562.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.2"/>
-<text x="1250.0" y="577.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">6. Inputs, Touch &amp; A11y</text>
-<text x="1250.0" y="593.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">winit NativeActivity Mobile Bridge</text>
+<text x="1251.0" y="577.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">6. Async &amp; Network I/O</text>
+<text x="1251.0" y="593.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Task::perform &amp; Subscription</text>
+<text x="1251.0" y="610.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Return Task&lt;Message&gt; from update</text>
+<text x="1251.0" y="624.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Native Tokio &amp; WASM compatible</text>
 <rect x="1242.0" y="654.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.2"/>
-<text x="1250.0" y="669.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">7. Pros, Cons &amp; Starter</text>
-<text x="1250.0" y="685.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Pure-Rust MVU, Enum Verbosity</text>
-<rect x="1532.0" y="32.0" width="276.0" height="720.0" rx="8" fill="#b392e8" fill-opacity="0.07" stroke="#b392e8" stroke-opacity="0.45"/>
-<text x="1542.0" y="54.0" fill="#b392e8" font-family="sans-serif" font-size="12.5" font-weight="bold">GPUI 0.3</text>
+<text x="1251.0" y="669.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">7. Inputs, Mobile &amp; A11y</text>
+<text x="1251.0" y="685.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">winit Shell + AccessKit</text>
+<text x="1251.0" y="702.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Event::Mouse &amp; Event::Touch</text>
+<text x="1251.0" y="716.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• NativeActivity mobile bridge</text>
+<rect x="1242.0" y="746.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#8fa3e3" stroke-width="1.2"/>
+<text x="1251.0" y="761.0" fill="#8fa3e3" font-family="sans-serif" font-size="9.5" font-weight="bold">8. Best For &amp; Caveats</text>
+<text x="1251.0" y="777.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Predictable Rust GUIs (Stable)</text>
+<text x="1251.0" y="794.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Best: testable Elm architecture</text>
+<text x="1251.0" y="808.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Caveat: large Message enums</text>
+<rect x="1532.0" y="32.0" width="276.0" height="812.0" rx="8" fill="#b392e8" fill-opacity="0.07" stroke="#b392e8" stroke-opacity="0.45"/>
+<text x="1544.0" y="55.0" fill="#b392e8" font-family="sans-serif" font-size="13.5" font-weight="bold">GPUI 0.3.0</text>
+<rect x="1714.0" y="41.0" width="84.0" height="18.0" rx="9" fill="#b392e8" fill-opacity="0.16" stroke="#b392e8" stroke-opacity="0.6" stroke-width="0.9"/>
+<text x="1756.0" y="53.2" fill="#b392e8" font-family="monospace" font-size="9.0" font-weight="bold" text-anchor="middle">HYBRID GPU</text>
+<text x="1544.0" y="76.0" fill="#94a3b8" font-family="sans-serif" font-size="10.5">Entity Arena · Direct GPU</text>
 <rect x="1542.0" y="102.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#b392e8" stroke-width="1.2"/>
-<text x="1550.0" y="117.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">1. Mental Model &amp; State</text>
-<text x="1550.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Entity&lt;T&gt; Slotmap &amp; Context&lt;Self&gt;</text>
+<text x="1551.0" y="117.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">1. UI Paradigm &amp; Mode</text>
+<text x="1551.0" y="133.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Hybrid Retained + Element Tree</text>
+<text x="1551.0" y="150.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Zed&#39;s code-first GPU framework</text>
+<text x="1551.0" y="164.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Stateful Entity&lt;T&gt; + stateless div</text>
 <rect x="1542.0" y="194.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#b392e8" stroke-width="1.2"/>
-<text x="1550.0" y="209.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">2. Rendering Pipeline</text>
-<text x="1550.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Scene Pipeline -&gt; gpui_renderer_wgpu</text>
+<text x="1551.0" y="209.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">2. Renderer</text>
+<text x="1551.0" y="225.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Direct GPU (gpui_renderer_wgpu)</text>
+<text x="1551.0" y="242.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• No embedded browser</text>
+<text x="1551.0" y="256.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• CosmicTextSystem GPU glyphs</text>
 <rect x="1542.0" y="286.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#b392e8" stroke-width="1.2"/>
-<text x="1550.0" y="301.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">3. Layout &amp; Responsive</text>
-<text x="1550.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">taffy Flexbox + Tailwind Builders</text>
+<text x="1551.0" y="301.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">3. State &amp; Component Passing</text>
+<text x="1551.0" y="317.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Entity&lt;T&gt; Arena + Context&lt;Self&gt;</text>
+<text x="1551.0" y="334.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• cx.listener() safe re-borrows</text>
+<text x="1551.0" y="348.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• cx.observe / cx.subscribe</text>
 <rect x="1542.0" y="378.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#b392e8" stroke-width="1.2"/>
-<text x="1550.0" y="393.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">4. Updates &amp; Reactivity</text>
-<text x="1550.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Explicit cx.notify() Dirtying</text>
+<text x="1551.0" y="393.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">4. Layout &amp; Responsive</text>
+<text x="1551.0" y="409.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">taffy Flexbox + Tailwind Builders</text>
+<text x="1551.0" y="426.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• .flex().flex_col().gap_4()</text>
+<text x="1551.0" y="440.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• window.viewport_size() checks</text>
 <rect x="1542.0" y="470.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#b392e8" stroke-width="1.2"/>
-<text x="1550.0" y="485.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">5. Async &amp; Network I/O</text>
-<text x="1550.0" y="501.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">cx.spawn() + WeakEntity::update</text>
+<text x="1551.0" y="485.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">5. Updates &amp; Idle CPU</text>
+<text x="1551.0" y="501.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Explicit cx.notify() (~0% Idle)</text>
+<text x="1551.0" y="518.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Zero automatic polling</text>
+<text x="1551.0" y="532.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Fine-grained entity redraws</text>
 <rect x="1542.0" y="562.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#b392e8" stroke-width="1.2"/>
-<text x="1550.0" y="577.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">6. Inputs, Touch &amp; A11y</text>
-<text x="1550.0" y="593.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Actions, KeyBindings &amp; AndroidPlatform</text>
+<text x="1551.0" y="577.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">6. Async &amp; Network I/O</text>
+<text x="1551.0" y="593.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">cx.spawn() + WeakEntity::update</text>
+<text x="1551.0" y="610.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• AsyncWindowContext executor</text>
+<text x="1551.0" y="624.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Background &amp; foreground pools</text>
 <rect x="1542.0" y="654.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#b392e8" stroke-width="1.2"/>
-<text x="1550.0" y="669.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">7. Pros, Cons &amp; Starter</text>
-<text x="1550.0" y="685.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">High-FPS Tools, Pinned Nightly Rust</text>
+<text x="1551.0" y="669.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">7. Inputs, Mobile &amp; A11y</text>
+<text x="1551.0" y="685.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">Actions, KeyBindings &amp; AndroidPlatform</text>
+<text x="1551.0" y="702.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Typed actions! &amp; focus tree</text>
+<text x="1551.0" y="716.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Hierarchical keyboard dispatch</text>
+<rect x="1542.0" y="746.0" width="256.0" height="80.0" rx="6" fill="#151e2e" stroke="#b392e8" stroke-width="1.2"/>
+<text x="1551.0" y="761.0" fill="#b392e8" font-family="sans-serif" font-size="9.5" font-weight="bold">8. Best For &amp; Caveats</text>
+<text x="1551.0" y="777.0" fill="#f8fafc" font-family="sans-serif" font-size="11.5" font-weight="bold">High-FPS Tools (Pinned Nightly)</text>
+<text x="1551.0" y="794.0" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Best: IDEs &amp; keyboard tools</text>
+<text x="1551.0" y="808.5" fill="#cbd5e1" font-family="sans-serif" font-size="10.0">• Caveat: requires pinned nightly</text>
 </svg>
 </div>
 <figcaption class="crorust-diagram-caption">
-<strong id="diag-title-article4_gui_framework_decision_matrix">6-Framework Rust UI &amp; Graphics Architecture Matrix</strong>
- — <span>Interactive 6x7 architecture matrix covering egui, Bevy, Dioxus, Slint, Iced, and GPUI across Mental Model, Rendering, Layout, Reactivity, Async Network, Inputs/A11y, and Pros/Cons.</span>
+<strong id="diag-title-article4_gui_framework_decision_matrix">Six Rust UI Frameworks Compared: Mode, Rendering, State &amp; Tradeoffs</strong>
+ — <span>Scan across any row to compare egui, Bevy, Dioxus, Slint, Iced, and GPUI on UI mode, GPU vs. embedded browser rendering, state passing, layout, idle CPU, async I/O, mobile inputs, and caveats. Click any cell for code.</span>
  <a class="diagram-interactive-link" href="/#/articles/rust-gui-frameworks-six-platforms">⚡ Open Interactive 2D Diagram</a>
 </figcaption>
-<details class="diagram-a11y-fallback"><summary>🔍 Comparison Matrix Reference (6 columns, 42 cells)</summary><div class="diagram-ref-grid">
-<div class="diagram-node-ref"><h4>egui 0.36 — Immediate-Mode (&amp;mut State) (1. Mental Model &amp; State)</h4>
-<p>Zero retained widget tree; your Rust struct is borrowed directly each frame while egui::Context stores transient scroll/popup state by Id.</p>
+<details class="diagram-a11y-fallback"><summary>🔍 Comparison Matrix Reference (6 columns, 48 cells)</summary><div class="diagram-ref-grid">
+<div class="diagram-node-ref"><h4>egui 0.36.2 — Immediate-Mode UI (1. UI Paradigm &amp; Mode)</h4>
+<p>Widgets are plain function calls that draw and return a Response immediately—no widget objects to keep alive between frames.</p>
 <ul>
-<li>Direct &amp;mut self in ui()</li>
-<li>Context Arc&lt;RwLock&gt; temp store</li>
+<li>Re-runs ui() each frame</li>
+<li>Zero retained widget tree</li>
 </ul>
-<pre><code>fn ui(&amp;mut self, ui: &amp;mut egui::Ui, _frame: &amp;mut eframe::Frame) {
-    if ui.button(&quot;+&quot;).clicked() { self.counter += 1; }
+<pre><code>if ui.button(&quot;+&quot;).clicked() {
+    self.count += 1;
 }</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>egui 0.36 — epaint Tessellator -&gt; wgpu (2. Rendering Pipeline)</h4>
-<p>Converts shapes into indexed triangles on the CPU and renders clipped primitives via wgpu (or glow fallback) with zero WebView dependency.</p>
+<div class="diagram-node-ref"><h4>egui 0.36.2 — Direct GPU (epaint -&gt; wgpu) (2. Renderer)</h4>
+<p>Tessellates shapes into triangle meshes on the CPU and renders straight through wgpu (or OpenGL glow) with zero WebView dependency.</p>
 <ul>
-<li>20-byte Vertex meshes</li>
-<li>Analytic 1px feathering AA</li>
+<li>No embedded browser</li>
+<li>wgpu / glow + 1px AA</li>
 </ul>
 <pre><code>let mut opts = epaint::TessellationOptions::default();
 opts.feathering = true;</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>egui 0.36 — Single-Pass Cursor + ScreenTier (3. Layout &amp; Responsive)</h4>
+<div class="diagram-node-ref"><h4>egui 0.36.2 — Direct &amp;mut self + Context (3. State &amp; Component Passing)</h4>
+<p>Pass &amp;mut self straight into ui() and helper functions. Transient UI state (scroll offsets, open popups) lives in egui::Context keyed by Id.</p>
+<ul>
+<li>Borrow app struct inline</li>
+<li>Zero callback lifetimes</li>
+</ul>
+<pre><code>fn counter_row(ui: &amp;mut egui::Ui, count: &amp;mut i32) {
+    if ui.button(&quot;-&quot;).clicked() { *count -= 1; }
+    ui.label(format!(&quot;Count: {count}&quot;));
+    if ui.button(&quot;+&quot;).clicked() { *count += 1; }
+}</code></pre>
+</div>
+<div class="diagram-node-ref"><h4>egui 0.36.2 — Single-Pass Cursor (4. Layout &amp; Responsive)</h4>
 <p>Allocates rectangles sequentially from ui.cursor(); inspect available_width() inline to reflow between 1-column mobile and multi-column desktop.</p>
 <ul>
 <li>ui.cursor() &amp; available_width()</li>
-<li>Dynamic multi-column grids</li>
+<li>Branch inline for breakpoints</li>
 </ul>
 <pre><code>let cols = if ui.available_width() &lt; 560.0 { 1 } else { 3 };</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>egui 0.36 — Event-Driven ControlFlow::Wait (4. Updates &amp; Reactivity)</h4>
-<p>Parks Thread 0 between OS events via winit ControlFlow::Wait; only runs ui() when input arrives or request_repaint() is called.</p>
+<div class="diagram-node-ref"><h4>egui 0.36.2 — Event-Driven (~0% Idle CPU) (5. Updates &amp; Idle CPU)</h4>
+<p>Parks the UI thread between OS events via winit ControlFlow::Wait; only runs ui() when input arrives or request_repaint() is called.</p>
 <ul>
-<li>0% CPU when idle</li>
+<li>ControlFlow::Wait parks thread</li>
 <li>request_repaint() wakes loop</li>
 </ul>
 <pre><code>ctx.request_repaint_after(std::time::Duration::from_millis(16));</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>egui 0.36 — ehttp / Channel + request_repaint (5. Async &amp; Network I/O)</h4>
-<p>Background fetches send results over a channel or Promise and call ctx.request_repaint() to wake the sleeping UI thread immediately.</p>
+<div class="diagram-node-ref"><h4>egui 0.36.2 — ehttp / Channel + Wakeup (6. Async &amp; Network I/O)</h4>
+<p>Background fetches send results over a channel or Promise and call ctx.request_repaint() to wake the sleeping UI thread.</p>
 <ul>
 <li>poll_promise::Promise&lt;T&gt;</li>
 <li>Works on native &amp; WASM</li>
@@ -742,47 +636,54 @@ opts.feathering = true;</code></pre>
 <pre><code>let ctx = ui.ctx().clone();
 ehttp::fetch(req, move |res| {
     ctx.request_repaint();
-    sender.send(res);
+    let _ = sender.send(res);
 });</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>egui 0.36 — winit + GameActivity + AccessKit (6. Inputs, Touch &amp; A11y)</h4>
-<p>Translates winit mouse, multi-touch, and IME events into RawInput; supports AccessKit and Android GameActivity JNI file/IME bridges.</p>
+<div class="diagram-node-ref"><h4>egui 0.36.2 — winit + GameActivity + AccessKit (7. Inputs, Mobile &amp; A11y)</h4>
+<p>Translates winit mouse, multi-touch, and IME events into RawInput; supports AccessKit and Android GameActivity bridges.</p>
 <ul>
 <li>Sense::click_and_drag()</li>
-<li>JNI soft-keyboard &amp; SAF files</li>
+<li>Android GameActivity &amp; IME</li>
 </ul>
 <pre><code>let (_rect, resp) = ui.allocate_exact_size(size, Sense::click());
 if resp.clicked() { /* handle tap or click */ }</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>egui 0.36 — Fastest Prototype, MIT-0 Minimal (7. Pros, Cons &amp; Starter)</h4>
-<p>Ideal for tools, dashboards, and MVPs. Embedded minimal template works offline on stable Rust; showcase demonstrates full egui_kittest.</p>
+<div class="diagram-node-ref"><h4>egui 0.36.2 — Tools &amp; Editors (Stable) (8. Best For &amp; Caveats)</h4>
+<p>Fastest path from idea to working Rust UI with zero borrow-checker friction. Custom consumer-brand styling requires manual theme work.</p>
 <ul>
-<li>Pros: tiny, zero lifetimes</li>
-<li>Cons: custom styling takes work</li>
+<li>Best: dev tools, dashboards</li>
+<li>Caveat: custom consumer themes</li>
 </ul>
-<pre><code>crorust template init my_app
-# or full demo:
-crorust template init my_app --template showcase</code></pre>
+<pre><code>eframe = &quot;0.36.2&quot;
+egui = &quot;0.36.2&quot;</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Bevy 0.20 — Archetypal ECS (World &amp; Query) (1. Mental Model &amp; State)</h4>
-<p>Eliminates nested UI object trees; systems declare exact Query&lt;...&gt; and ResMut&lt;...&gt; parameters scheduled in parallel.</p>
+<div class="diagram-node-ref"><h4>Bevy 0.20 — Retained ECS World (1. UI Paradigm &amp; Mode)</h4>
+<p>UI nodes, 2D sprites, and 3D meshes are all entities in the same archetypal World, updated by parallel systems.</p>
 <ul>
 <li>Entities + Components + Systems</li>
-<li>Disjoint borrows checked upfront</li>
+<li>UI &amp; 3D share one World</li>
 </ul>
-<pre><code>fn handle_tap(mut count: ResMut&lt;TapCount&gt;, q: Query&lt;&amp;Interaction, Changed&lt;Interaction&gt;&gt;) {
-    for i in &amp;q { if *i == Interaction::Pressed { count.0 += 1; } }
-}</code></pre>
+<pre><code>app.add_systems(Update, handle_clicks);</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Bevy 0.20 — Pipelined RenderWorld -&gt; wgpu (2. Rendering Pipeline)</h4>
-<p>Extracts changed scene/UI state into a dedicated RenderWorld each frame for Vulkan, Metal, DX12, and WebGL2.</p>
+<div class="diagram-node-ref"><h4>Bevy 0.20 — Direct GPU (RenderWorld -&gt; wgpu) (2. Renderer)</h4>
+<p>Extracts changed scene and UI state into a dedicated RenderWorld each frame for Vulkan, Metal, DX12, WebGPU, and WebGL2.</p>
 <ul>
-<li>2D sprites, 3D PBR &amp; bevy_ui</li>
-<li>WGSL shaders &amp; WebGL2/WebGPU</li>
+<li>No embedded browser</li>
+<li>2D sprites, 3D PBR &amp; WGSL</li>
 </ul>
 <pre><code>commands.spawn((Sprite::from_image(assets.load(&quot;icon.png&quot;)), Transform::default()));</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Bevy 0.20 — bevy_ui (taffy Flexbox &amp; Grid) (3. Layout &amp; Responsive)</h4>
+<div class="diagram-node-ref"><h4>Bevy 0.20 — World, Query &amp; ResMut (3. State &amp; Component Passing)</h4>
+<p>Systems declare exact Query&lt;...&gt; and ResMut&lt;...&gt; parameters so Bevy schedules them in parallel without nested callback closures.</p>
+<ul>
+<li>Disjoint borrows checked upfront</li>
+<li>Events &amp; Observers decouple UI</li>
+</ul>
+<pre><code>fn handle_clicks(mut count: ResMut&lt;Counter&gt;, q: Query&lt;&amp;Interaction, Changed&lt;Interaction&gt;&gt;) {
+    for i in &amp;q { if *i == Interaction::Pressed { count.0 += 1; } }
+}</code></pre>
+</div>
+<div class="diagram-node-ref"><h4>Bevy 0.20 — bevy_ui (taffy Flexbox &amp; Grid) (4. Layout &amp; Responsive)</h4>
 <p>Computes Flexbox and CSS Grid layout via taffy on UI Node components alongside world-space 2D/3D camera projections.</p>
 <ul>
 <li>Val::Percent / Px / Vw / Vh</li>
@@ -790,16 +691,16 @@ crorust template init my_app --template showcase</code></pre>
 </ul>
 <pre><code>commands.spawn(Node { width: Val::Percent(100.0), flex_direction: FlexDirection::Column, ..default() });</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Bevy 0.20 — ECS Tick + Changed&lt;T&gt; Filters (4. Updates &amp; Reactivity)</h4>
-<p>Runs Update systems every frame for smooth 2D/3D animation; switch WinitSettings::desktop_app() for low-power event-driven tools.</p>
+<div class="diagram-node-ref"><h4>Bevy 0.20 — 60-144 Hz Tick (Opt-in Sleep) (5. Updates &amp; Idle CPU)</h4>
+<p>Runs Update systems every frame for smooth 2D/3D animation; switch to WinitSettings::desktop_app() for low-power event-driven tools.</p>
 <ul>
-<li>60-144 Hz game loop default</li>
+<li>Continuous game loop default</li>
 <li>WinitSettings::desktop_app()</li>
 </ul>
 <pre><code>app.insert_resource(WinitSettings::desktop_app());</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Bevy 0.20 — IoTaskPool + System Polling (5. Async &amp; Network I/O)</h4>
-<p>Spawns futures onto Bevy&#39;s cross-platform IoTaskPool (works on native threads and WASM) and applies results inside an Update system.</p>
+<div class="diagram-node-ref"><h4>Bevy 0.20 — IoTaskPool + System Polling (6. Async &amp; Network I/O)</h4>
+<p>Spawns futures onto Bevy&#39;s cross-platform IoTaskPool (native threads and WASM) and applies results inside an Update system.</p>
 <ul>
 <li>AsyncComputeTaskPool / IoTaskPool</li>
 <li>Poll Task&lt;T&gt; in Update system</li>
@@ -807,7 +708,7 @@ crorust template init my_app --template showcase</code></pre>
 <pre><code>let task = IoTaskPool::get().spawn(async move { fetch_score().await });
 commands.spawn(PendingScore(task));</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Bevy 0.20 — ButtonInput, Touches &amp; Picking (6. Inputs, Touch &amp; A11y)</h4>
+<div class="diagram-node-ref"><h4>Bevy 0.20 — ButtonInput, Touches &amp; Picking (7. Inputs, Mobile &amp; A11y)</h4>
 <p>Unifies keyboard, mouse, multi-touch (Touches), and pointer picking across desktop, Android GameActivity, iOS, and WASM.</p>
 <ul>
 <li>GameActivity (#[bevy_main])</li>
@@ -817,54 +718,66 @@ commands.spawn(PendingScore(task));</code></pre>
     for t in touches.iter_just_pressed() { info!(&quot;Tap at {:?}&quot;, t.position()); }
 }</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Bevy 0.20 — Best for 2D/3D Games &amp; Sims (7. Pros, Cons &amp; Starter)</h4>
-<p>Best choice for 2D/3D games, physics sims, and custom renderers; overkill if you only need standard forms and text tables.</p>
+<div class="diagram-node-ref"><h4>Bevy 0.20 — 2D/3D Games &amp; Sims (Stable) (8. Best For &amp; Caveats)</h4>
+<p>Top choice for 2D/3D games, simulations, and custom WGSL visualizers; heavier compile footprint if your app is mostly forms and tables.</p>
 <ul>
-<li>Pros: full 3D/ECS + plugins</li>
-<li>Cons: heavy for simple forms</li>
+<li>Best: games, shaders, 3D viz</li>
+<li>Caveat: heavy for form apps</li>
 </ul>
-<pre><code>crorust template init my_game --template bevy</code></pre>
+<pre><code>bevy = &quot;0.20&quot;</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Dioxus 0.7 — Declarative RSX + Copy Signals (1. Mental Model &amp; State)</h4>
-<p>Stores reactive state in a generational arena; Signal&lt;T&gt; is Copy so closures capture state without lifetime friction.</p>
+<div class="diagram-node-ref"><h4>Dioxus 0.7.10 — Retained Reactive (RSX) (1. UI Paradigm &amp; Mode)</h4>
+<p>Builds a retained virtual DOM tree with rsx! macros and re-runs only the component scopes that read a changed Signal&lt;T&gt;.</p>
 <ul>
-<li>use_signal &amp; use_context</li>
-<li>Zero .clone() in event closures</li>
+<li>React-style components &amp; hooks</li>
+<li>Fine-grained signal reactivity</li>
 </ul>
 <pre><code>#[component]
-fn app() -&gt; Element {
+fn App() -&gt; Element {
     let mut count = use_signal(|| 0i32);
     rsx! { button { onclick: move |_| count += 1, &quot;{count}&quot; } }
 }</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Dioxus 0.7 — wry OS WebView / WASM DOM (2. Rendering Pipeline)</h4>
-<p>Delegates painting to the OS WebView on native targets and direct DOM updates on Web (experimental Blitz WGPU renderer also in development).</p>
+<div class="diagram-node-ref"><h4>Dioxus 0.7.10 — Embedded Browser (wry / DOM) (2. Renderer)</h4>
+<p>Delegates painting to the OS WebView (WKWebView, WebView2, WebKitGTK) on native targets and direct DOM updates on Web.</p>
 <ul>
+<li>Uses OS WebView on native</li>
 <li>Native DOM on WebAssembly</li>
-<li>WKWebView / WebView2 / WebKitGTK</li>
 </ul>
 <pre><code>dioxus = { version = &quot;0.7.10&quot;, features = [&quot;desktop&quot;] }</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Dioxus 0.7 — Full Browser CSS Flexbox &amp; Grid (3. Layout &amp; Responsive)</h4>
+<div class="diagram-node-ref"><h4>Dioxus 0.7.10 — Copy Signal&lt;T&gt; + use_context (3. State &amp; Component Passing)</h4>
+<p>Stores reactive state in a generational arena so Signal&lt;T&gt; implements Copy—event closures capture state without Arc&lt;Mutex&lt;T&gt;&gt; boilerplate.</p>
+<ul>
+<li>Generational arena handles</li>
+<li>Zero .clone() in closures</li>
+</ul>
+<pre><code>let mut count = use_signal(|| 0i32);
+rsx! {
+    button { onclick: move |_| count -= 1, &quot;-&quot; }
+    button { onclick: move |_| count += 1, &quot;+&quot; }
+}</code></pre>
+</div>
+<div class="diagram-node-ref"><h4>Dioxus 0.7.10 — Full Browser CSS &amp; @media (4. Layout &amp; Responsive)</h4>
 <p>Uses full HTML/CSS Flexbox, Grid, media queries, and Tailwind CSS for responsive adaptation across mobile and desktop screens.</p>
 <ul>
-<li>@media queries &amp; CSS variables</li>
-<li>safe-area-inset support</li>
+<li>CSS Flexbox, Grid &amp; variables</li>
+<li>Tailwind &amp; safe-area-inset</li>
 </ul>
 <pre><code>div { style: &quot;display: flex; flex-direction: column; gap: 16px; min-height: 100vh;&quot; }</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Dioxus 0.7 — Fine-Grained Signal Subscriptions (4. Updates &amp; Reactivity)</h4>
+<div class="diagram-node-ref"><h4>Dioxus 0.7.10 — Signal Scopes (~0% Idle CPU) (5. Updates &amp; Idle CPU)</h4>
 <p>Tracks which component scopes read each Signal&lt;T&gt;; mutating a signal re-runs only affected components and patches the DOM.</p>
 <ul>
 <li>Only reader scopes re-run</li>
-<li>Minimal VDOM / DOM diffing</li>
+<li>Minimal DOM patch diffs</li>
 </ul>
 <pre><code>let doubled = use_memo(move || count() * 2);</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Dioxus 0.7 — spawn() / use_resource Futures (5. Async &amp; Network I/O)</h4>
+<div class="diagram-node-ref"><h4>Dioxus 0.7.10 — spawn() / use_resource Futures (6. Async &amp; Network I/O)</h4>
 <p>Run async tasks directly inside component scope via spawn() or use_resource(); setting a Signal&lt;T&gt; schedules a UI patch automatically.</p>
 <ul>
-<li>Mutate Signal&lt;T&gt; inside async</li>
+<li>Mutate Copy Signal&lt;T&gt; in async</li>
 <li>Native Tokio or WASM futures</li>
 </ul>
 <pre><code>spawn(async move {
@@ -872,7 +785,7 @@ fn app() -&gt; Element {
     status.set(txt);
 });</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Dioxus 0.7 — OS WebView Events, IME &amp; ARIA (6. Inputs, Touch &amp; A11y)</h4>
+<div class="diagram-node-ref"><h4>Dioxus 0.7.10 — OS WebView Events, IME &amp; ARIA (7. Inputs, Mobile &amp; A11y)</h4>
 <p>Inherits OS-native text selection, virtual keyboard IME, inertia scrolling, and screen-reader ARIA trees from the platform WebView.</p>
 <ul>
 <li>Native touch scroll &amp; pinch</li>
@@ -880,100 +793,121 @@ fn app() -&gt; Element {
 </ul>
 <pre><code>input { oninput: move |ev| query.set(ev.value()) }</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Dioxus 0.7 — Web-Speed UI, Linux GTK Caveat (7. Pros, Cons &amp; Starter)</h4>
-<p>Best for web-experienced teams wanting CSS layout and WASM DOM; Linux desktop builds require GTK3, WebKitGTK, and xdotool headers.</p>
+<div class="diagram-node-ref"><h4>Dioxus 0.7.10 — CSS &amp; Web Teams (Stable) (8. Best For &amp; Caveats)</h4>
+<p>Great for web-experienced teams wanting CSS layout and WASM DOM; Linux desktop builds require GTK3 and WebKitGTK dev headers.</p>
 <ul>
-<li>Pros: full CSS + Copy signals</li>
-<li>Cons: WebKitGTK on Linux desktop</li>
+<li>Best: full CSS + Copy signals</li>
+<li>Caveat: Linux WebKitGTK headers</li>
 </ul>
-<pre><code>crorust i --fix --system
-crorust template init my_app --template dioxus</code></pre>
+<pre><code>dioxus = &quot;0.7.10&quot;</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Slint 1.19 — UI Markup + Weak&lt;AppWindow&gt; (1. Mental Model &amp; State)</h4>
-<p>Compiles .slint files in build.rs into typed Rust structs; callbacks capture ui.as_weak() to mutate properties safely.</p>
+<div class="diagram-node-ref"><h4>Slint 1.19 — Retained Compiled UI DSL (1. UI Paradigm &amp; Mode)</h4>
+<p>Declarative .slint markup compiles via slint-build into strongly typed Rust structs with live preview tooling.</p>
 <ul>
-<li>in-out property &amp; callbacks</li>
-<li>Clean designer/Rust split</li>
+<li>.slint markup compiled at build</li>
+<li>Clean designer / Rust split</li>
 </ul>
-<pre><code>let ui_weak = ui.as_weak();
-ui.on_increment(move || {
-    if let Some(ui) = ui_weak.upgrade() { ui.set_counter(ui.get_counter() + 1); }
-});</code></pre>
+<pre><code>export component AppWindow inherits Window {
+    in-out property &lt;int&gt; count: 0;
+}</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Slint 1.19 — FemtoVG / Skia / Software (2. Rendering Pipeline)</h4>
-<p>Draws crisp vector primitives via FemtoVG (OpenGL/WebGL/WGPU) by default, with Skia and CPU software tile renderers available.</p>
+<div class="diagram-node-ref"><h4>Slint 1.19 — Direct GPU (FemtoVG / Skia) (2. Renderer)</h4>
+<p>Draws crisp vector primitives via FemtoVG (OpenGL/WebGL/wgpu) by default, with Skia and CPU software tile renderers for embedded screens.</p>
 <ul>
-<li>Hardware vector canvas</li>
-<li>Zero system WebView dependency</li>
+<li>No embedded browser</li>
+<li>Includes CPU software fallback</li>
 </ul>
 <pre><code>slint = { version = &quot;1.19&quot;, features = [&quot;compat-1-2&quot;, &quot;std&quot;, &quot;renderer-femtovg&quot;] }</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Slint 1.19 — Compiled Constraint Layouts (3. Layout &amp; Responsive)</h4>
-<p>Propagates min/max/preferred sizes and stretch factors at compile time; adapt layouts declaratively using root.width thresholds.</p>
+<div class="diagram-node-ref"><h4>Slint 1.19 — .slint Props + Weak&lt;T&gt; (3. State &amp; Component Passing)</h4>
+<p>Generated Rust handles expose getters/setters and callback hooks; closures capture ui.as_weak() and upgrade safely on click.</p>
+<ul>
+<li>in-out properties &amp; callbacks</li>
+<li>ui.as_weak() avoids Rc cycles</li>
+</ul>
+<pre><code>let weak = ui.as_weak();
+ui.on_step(move |delta| {
+    if let Some(ui) = weak.upgrade() { ui.set_count(ui.get_count() + delta); }
+});</code></pre>
+</div>
+<div class="diagram-node-ref"><h4>Slint 1.19 — Compiled Constraint Layouts (4. Layout &amp; Responsive)</h4>
+<p>Propagates min/max/preferred sizes and stretch factors at compile time; adapt layouts declaratively using root.width expressions.</p>
 <ul>
 <li>Vertical / Horizontal / Grid</li>
 <li>Reactive root.width checks</li>
 </ul>
-<pre><code>VerticalLayout {
-    Text { text: &quot;Count: \{root.counter}&quot;; }
-    Button { text: &quot;Increment&quot;; clicked =&gt; { root.increment(); } }
+<pre><code>HorizontalLayout {
+    Button { text: &quot;-&quot;; clicked =&gt; { root.step(-1); } }
+    Text { text: &quot;Count: \{root.count}&quot;; }
+    Button { text: &quot;+&quot;; clicked =&gt; { root.step(1); } }
 }</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Slint 1.19 — Lazy Property Dependency Graph (4. Updates &amp; Reactivity)</h4>
+<div class="diagram-node-ref"><h4>Slint 1.19 — Lazy Property DAG (~0% Idle) (5. Updates &amp; Idle CPU)</h4>
 <p>Tracks property bindings as a DAG; changing a Rust-bound property lazily marks only dependent visual properties dirty.</p>
 <ul>
 <li>Dirty-marked property bindings</li>
-<li>Evaluated on next render</li>
+<li>Evaluated only on next render</li>
 </ul>
-<pre><code>in-out property &lt;int&gt; counter: 0;
-property &lt;string&gt; label: counter &gt; 10 ? &quot;High&quot; : &quot;Low&quot;;</code></pre>
+<pre><code>in-out property &lt;int&gt; count: 0;
+property &lt;string&gt; label: count &gt; 10 ? &quot;High&quot; : &quot;Low&quot;;</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Slint 1.19 — spawn_local / invoke_from_event_loop (5. Async &amp; Network I/O)</h4>
+<div class="diagram-node-ref"><h4>Slint 1.19 — spawn_local / invoke_from_event_loop (6. Async &amp; Network I/O)</h4>
 <p>Local futures run via slint::spawn_local(); background OS threads marshal updates back to the UI thread with invoke_from_event_loop().</p>
 <ul>
 <li>Safe cross-thread UI wakeup</li>
 <li>Works with Tokio or WASM</li>
 </ul>
-<pre><code>let ui_weak = ui.as_weak();
+<pre><code>let weak = ui.as_weak();
 slint::invoke_from_event_loop(move || {
-    if let Some(ui) = ui_weak.upgrade() { ui.set_counter(42); }
+    if let Some(ui) = weak.upgrade() { ui.set_count(42); }
 }).unwrap();</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Slint 1.19 — TouchArea, Flickable &amp; AccessKit (6. Inputs, Touch &amp; A11y)</h4>
+<div class="diagram-node-ref"><h4>Slint 1.19 — TouchArea, Flickable &amp; AccessKit (7. Inputs, Mobile &amp; A11y)</h4>
 <p>Provides TouchArea, kinetic Flickable scrolling, FocusScope keyboard navigation, IME text input, and AccessKit support.</p>
 <ul>
-<li>backend-android-activity-06</li>
+<li>android-activity 0.6 backend</li>
 <li>Built-in TextInput IME &amp; A11y</li>
 </ul>
-<pre><code>Flickable { TouchArea { clicked =&gt; { root.increment(); } } }</code></pre>
+<pre><code>Flickable { TouchArea { clicked =&gt; { root.step(1); } } }</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Slint 1.19 — Native Feel, Check Commercial License (7. Pros, Cons &amp; Starter)</h4>
-<p>Great for consumer desktop/mobile and embedded screens; review Slint&#39;s GPLv3 / Royalty-free / Commercial license options for closed-source apps.</p>
+<div class="diagram-node-ref"><h4>Slint 1.19 — Desktop &amp; Embedded (Stable) (8. Best For &amp; Caveats)</h4>
+<p>Polished native-feel UI with low memory usage; review Slint&#39;s GPLv3, royalty-free, and commercial licensing tiers before closed-source shipping.</p>
 <ul>
-<li>Pros: live preview &amp; low RAM</li>
-<li>Cons: DSL + commercial tiers</li>
+<li>Best: live preview &amp; low RAM</li>
+<li>Caveat: check commercial tiers</li>
 </ul>
-<pre><code>crorust template init my_ui --template slint</code></pre>
+<pre><code>slint = &quot;1.19&quot;
+[build-dependencies]
+slint-build = &quot;1.19&quot;</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Iced 0.14 — Elm MVU (State / Message / View) (1. Mental Model &amp; State)</h4>
-<p>Widgets never hold &amp;mut state; interactions emit typed Message enum variants handled deterministically in update().</p>
+<div class="diagram-node-ref"><h4>Iced 0.14 — Retained-Diff Elm MVU (1. UI Paradigm &amp; Mode)</h4>
+<p>Follows Model-View-Update: view(&amp;self) returns lightweight Element descriptions diffed against a retained widget tree.</p>
 <ul>
-<li>Immutable view(&amp;self)</li>
-<li>Testable update(&amp;mut self, Msg)</li>
+<li>State -&gt; Message -&gt; Update</li>
+<li>Pure-Rust immutable view()</li>
 </ul>
-<pre><code>pub fn update(&amp;mut self, msg: Message) {
-    match msg { Message::Increment =&gt; self.count += 1 }
-}</code></pre>
+<pre><code>enum Message { Dec, Inc }
+fn update(state: &amp;mut i32, msg: Message) { /* ... */ }</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Iced 0.14 — iced_wgpu + tiny-skia Fallback (2. Rendering Pipeline)</h4>
-<p>Batches text (cosmic-text) and rounded quads into wgpu render passes, falling back to tiny-skia software rendering on desktop.</p>
+<div class="diagram-node-ref"><h4>Iced 0.14 — Direct GPU (iced_wgpu) (2. Renderer)</h4>
+<p>Batches cosmic-text glyphs and rounded quads into wgpu render passes, falling back to tiny-skia software rendering when no GPU is available.</p>
 <ul>
-<li>Direct GPU quads &amp; glyphs</li>
-<li>CPU fallback when no GPU</li>
+<li>No embedded browser</li>
+<li>tiny-skia CPU fallback</li>
 </ul>
 <pre><code>iced = { version = &quot;0.14&quot;, features = [&quot;wgpu&quot;, &quot;tiny-skia&quot;] }</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Iced 0.14 — Two-Pass Length &amp; responsive() (3. Layout &amp; Responsive)</h4>
+<div class="diagram-node-ref"><h4>Iced 0.14 — Immutable view(&amp;self) + Message (3. State &amp; Component Passing)</h4>
+<p>Interactions emit typed Message enum variants handled deterministically in update(&amp;mut self, msg), eliminating shared-mutable callbacks.</p>
+<ul>
+<li>Widgets never hold &amp;mut state</li>
+<li>Unit-test update() headless</li>
+</ul>
+<pre><code>fn update(state: &amp;mut i32, msg: Message) {
+    match msg { Message::Dec =&gt; *state -= 1, Message::Inc =&gt; *state += 1 }
+}</code></pre>
+</div>
+<div class="diagram-node-ref"><h4>Iced 0.14 — Two-Pass Length &amp; responsive() (4. Layout &amp; Responsive)</h4>
 <p>Resolves intrinsic sizes and flex portions in two passes; wrap subtrees in responsive(|size| ...) for mobile vs. desktop layouts.</p>
 <ul>
 <li>Length::Fill / Shrink / Portion</li>
@@ -981,40 +915,58 @@ slint::invoke_from_event_loop(move || {
 </ul>
 <pre><code>container(content).width(Length::Fill).height(Length::Fill).center_x(Length::Fill)</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Iced 0.14 — Message-Driven + Retained Cache (4. Updates &amp; Reactivity)</h4>
-<p>Rebuilds lightweight Element descriptions on OS events or Messages and diffs against retained widget::Tree state.</p>
+<div class="diagram-node-ref"><h4>Iced 0.14 — Message Diff (~0% Idle CPU) (5. Updates &amp; Idle CPU)</h4>
+<p>Rebuilds lightweight Element descriptions only on OS events or Messages and diffs against retained widget::Tree state.</p>
 <ul>
-<li>Diffs against user_interface::Cache</li>
+<li>Diffs against widget::Tree</li>
 <li>Zero idle polling</li>
 </ul>
-<pre><code>let ui = UserInterface::build(self.view(), logical_size, cache, &amp;mut renderer);</code></pre>
+<pre><code>let ui = UserInterface::build(view(&amp;state), logical_size, cache, &amp;mut renderer);</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Iced 0.14 — Task::perform &amp; Subscription (5. Async &amp; Network I/O)</h4>
+<div class="diagram-node-ref"><h4>Iced 0.14 — Task::perform &amp; Subscription (6. Async &amp; Network I/O)</h4>
 <p>Async network futures return directly from update() via Task::perform(future, Message::Loaded), keeping side effects explicit.</p>
 <ul>
 <li>Return Task&lt;Message&gt; from update</li>
 <li>Native Tokio &amp; WASM compatible</li>
 </ul>
 <pre><code>Message::Fetch =&gt; Task::perform(fetch_count(), Message::Loaded),
-Message::Loaded(val) =&gt; { self.count = val; Task::none() }</code></pre>
+Message::Loaded(val) =&gt; { state.count = val; Task::none() }</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Iced 0.14 — winit NativeActivity Mobile Bridge (6. Inputs, Touch &amp; A11y)</h4>
-<p>Desktop uses Iced&#39;s winit shell + AccessKit; crorust&#39;s iced starter ships a clean winit + iced_wgpu mobile bridge for Android &amp; iOS.</p>
+<div class="diagram-node-ref"><h4>Iced 0.14 — winit Shell + AccessKit (7. Inputs, Mobile &amp; A11y)</h4>
+<p>Desktop uses Iced&#39;s winit shell and AccessKit; mobile targets pair iced_wgpu with a winit NativeActivity / UIKit bridge.</p>
 <ul>
 <li>Event::Mouse &amp; Event::Touch</li>
-<li>AccessKit on desktop</li>
+<li>NativeActivity mobile bridge</li>
 </ul>
-<pre><code>WindowEvent::Touch(t) =&gt; self.events.push(Event::Touch(finger_ev));</code></pre>
+<pre><code>WindowEvent::Touch(t) =&gt; events.push(Event::Touch(finger_ev));</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>Iced 0.14 — Pure-Rust MVU, Enum Verbosity (7. Pros, Cons &amp; Starter)</h4>
-<p>Ideal for structured productivity tools and teams who love Elm&#39;s predictability; large multi-screen apps require splitting Message enums.</p>
+<div class="diagram-node-ref"><h4>Iced 0.14 — Predictable Rust GUIs (Stable) (8. Best For &amp; Caveats)</h4>
+<p>Ideal for structured productivity apps and teams who like Elm&#39;s predictability; large multi-screen apps require splitting Message enums.</p>
 <ul>
-<li>Pros: clean architecture, stable</li>
-<li>Cons: large Message enums</li>
+<li>Best: testable Elm architecture</li>
+<li>Caveat: large Message enums</li>
 </ul>
-<pre><code>crorust template init my_iced --template iced</code></pre>
+<pre><code>iced = &quot;0.14&quot;</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>GPUI 0.3 — Entity&lt;T&gt; Slotmap &amp; Context&lt;Self&gt; (1. Mental Model &amp; State)</h4>
+<div class="diagram-node-ref"><h4>GPUI 0.3.0 — Hybrid Retained + Element Tree (1. UI Paradigm &amp; Mode)</h4>
+<p>Combines retained Entity&lt;T&gt; models with lightweight stateless element trees rebuilt per render pass.</p>
+<ul>
+<li>Zed&#39;s code-first GPU framework</li>
+<li>Stateful Entity&lt;T&gt; + stateless div</li>
+</ul>
+<pre><code>impl Render for CounterView {
+    fn render(&amp;mut self, _win: &amp;mut Window, cx: &amp;mut Context&lt;Self&gt;) -&gt; impl IntoElement { /* ... */ }
+}</code></pre>
+</div>
+<div class="diagram-node-ref"><h4>GPUI 0.3.0 — Direct GPU (gpui_renderer_wgpu) (2. Renderer)</h4>
+<p>Two-phase layout/paint builds a flat GPU Scene of quads, shadows, paths, and glyphs rasterized at high FPS by gpui_renderer_wgpu.</p>
+<ul>
+<li>No embedded browser</li>
+<li>CosmicTextSystem GPU glyphs</li>
+</ul>
+<pre><code>div().px_6().py_3().rounded_lg().bg(rgb(0x246bfd))</code></pre>
+</div>
+<div class="diagram-node-ref"><h4>GPUI 0.3.0 — Entity&lt;T&gt; Arena + Context&lt;Self&gt; (3. State &amp; Component Passing)</h4>
 <p>Stores stateful views in App&#39;s entity arena; Entity&lt;T&gt; handles are Clone and mutate safely through cx.update() or cx.listener().</p>
 <ul>
 <li>cx.listener() safe re-borrows</li>
@@ -1025,15 +977,7 @@ Message::Loaded(val) =&gt; { self.count = val; Task::none() }</code></pre>
     cx.notify();
 }))</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>GPUI 0.3 — Scene Pipeline -&gt; gpui_renderer_wgpu (2. Rendering Pipeline)</h4>
-<p>Two-phase layout/paint builds a flat GPU Scene of primitives rasterized at high FPS by gpui_renderer_wgpu across platforms.</p>
-<ul>
-<li>Shadows, quads, paths &amp; sprites</li>
-<li>CosmicTextSystem GPU glyphs</li>
-</ul>
-<pre><code>div().px_6().py_3().rounded_lg().bg(rgb(0x246bfd))</code></pre>
-</div>
-<div class="diagram-node-ref"><h4>GPUI 0.3 — taffy Flexbox + Tailwind Builders (3. Layout &amp; Responsive)</h4>
+<div class="diagram-node-ref"><h4>GPUI 0.3.0 — taffy Flexbox + Tailwind Builders (4. Layout &amp; Responsive)</h4>
 <p>Exposes taffy Flexbox via chainable Tailwind-style Rust methods; inspect window.viewport_size() inside Render::render for breakpoints.</p>
 <ul>
 <li>.flex().flex_col().gap_4()</li>
@@ -1041,16 +985,16 @@ Message::Loaded(val) =&gt; { self.count = val; Task::none() }</code></pre>
 </ul>
 <pre><code>div().size_full().flex().flex_col().items_center().justify_center().gap_4()</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>GPUI 0.3 — Explicit cx.notify() Dirtying (4. Updates &amp; Reactivity)</h4>
+<div class="diagram-node-ref"><h4>GPUI 0.3.0 — Explicit cx.notify() (~0% Idle) (5. Updates &amp; Idle CPU)</h4>
 <p>Views only re-render when cx.notify() is invoked on their Entity&lt;T&gt; or an observed model notifies subscribers.</p>
 <ul>
 <li>Zero automatic polling</li>
 <li>Fine-grained entity redraws</li>
 </ul>
-<pre><code>this.count = next_count(this.count);
+<pre><code>this.count += 1;
 cx.notify();</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>GPUI 0.3 — cx.spawn() + WeakEntity::update (5. Async &amp; Network I/O)</h4>
+<div class="diagram-node-ref"><h4>GPUI 0.3.0 — cx.spawn() + WeakEntity::update (6. Async &amp; Network I/O)</h4>
 <p>Runs async tasks on GPUI&#39;s built-in foreground/background executors and safely updates the view via WeakEntity::update(cx, ...).</p>
 <ul>
 <li>AsyncWindowContext executor</li>
@@ -1061,167 +1005,156 @@ cx.notify();</code></pre>
     let _ = this.update(cx, |v, cx| { v.count = val; cx.notify(); });
 }).detach();</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>GPUI 0.3 — Actions, KeyBindings &amp; AndroidPlatform (6. Inputs, Touch &amp; A11y)</h4>
-<p>Uses a hierarchical focus tree and typed KeyBinding dispatch; crorust&#39;s gpui starter wires AndroidPlatform MotionAction and iOS crates.</p>
+<div class="diagram-node-ref"><h4>GPUI 0.3.0 — Actions, KeyBindings &amp; AndroidPlatform (7. Inputs, Mobile &amp; A11y)</h4>
+<p>Uses a hierarchical focus tree and typed KeyBinding dispatch on desktop, plus AndroidPlatform MotionAction and iOS platform crates.</p>
 <ul>
 <li>Typed actions! &amp; focus tree</li>
-<li>Custom AndroidPlatform bridge</li>
+<li>Hierarchical keyboard dispatch</li>
 </ul>
 <pre><code>gpui_platform::application().run(|cx| open_main_window(cx));</code></pre>
 </div>
-<div class="diagram-node-ref"><h4>GPUI 0.3 — High-FPS Tools, Pinned Nightly Rust (7. Pros, Cons &amp; Starter)</h4>
-<p>Built for dense, keyboard-centric dev tools and editors; currently requires a pinned nightly toolchain via rust-toolchain.toml.</p>
+<div class="diagram-node-ref"><h4>GPUI 0.3.0 — High-FPS Tools (Pinned Nightly) (8. Best For &amp; Caveats)</h4>
+<p>Built for dense, keyboard-centric dev tools and editors; currently requires a pinned nightly Rust toolchain via rust-toolchain.toml.</p>
 <ul>
-<li>Pros: editor-grade GPU speed</li>
-<li>Cons: requires pinned nightly</li>
+<li>Best: IDEs &amp; keyboard tools</li>
+<li>Caveat: requires pinned nightly</li>
 </ul>
-<pre><code>crorust template init my_gpui --template gpui</code></pre>
+<pre><code>gpui = &quot;0.3.0&quot;</code></pre>
 </div>
 </div></details>
 </figure>
 
-    <p>Compare all 7 starter templates side by side across rendering backend, state model, layout &amp; idle CPU, async network patterns, best use cases, toolchain channel, license, and scaffold command. Scroll horizontally on narrow screens.</p>
-    <div class="table-wrap">
-      <table>
-        <caption>Unified comparison matrix of all six Rust UI frameworks and all seven crorust starter templates.</caption>
-        <thead>
-          <tr>
-            <th>Framework &amp; Starter</th>
-            <th>Renderer</th>
-            <th>State &amp; Context</th>
-            <th>Layout &amp; Idle CPU</th>
-            <th>Async &amp; Inputs</th>
-            <th>Best For</th>
-            <th>Toolchain &amp; License</th>
-            <th>Scaffold Command</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <td><strong><a href="https://crorust.com/templates/minimal.html">egui / eframe 0.36.2</a></strong> <code>minimal</code> (default)</td>
-            <td><code>epaint</code> -&gt; <code>wgpu</code> / <code>glow</code></td>
-            <td><code>&amp;mut State</code> + <code>Context</code></td>
-            <td>Single-pass cursor; <code>ControlFlow::Wait</code> (0% idle)</td>
-            <td><code>ehttp</code> + <code>request_repaint()</code>; <code>GameActivity</code> + AccessKit</td>
-            <td>Fast start, tools, offline scaffolding</td>
-            <td><span class="inline-pill pill-emerald">stable</span>  MIT-0</td>
-            <td><code>crorust template init my_app</code></td>
-          </tr>
-          <tr>
-            <td><strong><a href="https://crorust.com/templates/showcase.html">egui 0.36.2 (ruxt)</a></strong> <code>showcase</code></td>
-            <td><code>wgpu</code> + <code>egui_kittest</code></td>
-            <td>Immediate-mode + <code>HashRouter</code></td>
-            <td>Responsive tiers; <code>ControlFlow::Wait</code> (0% idle)</td>
-            <td><code>ehttp</code> + diagrams + <code>AccessKit</code></td>
-            <td>Full reference app &amp; UI test suite</td>
-            <td><span class="inline-pill pill-amber">nightly</span>  MIT OR Apache-2.0</td>
-            <td><code>crorust template init my_app --template showcase</code></td>
-          </tr>
-          <tr>
-            <td><strong><a href="https://crorust.com/templates/bevy.html">Bevy 0.20</a></strong> <code>bevy</code></td>
-            <td><code>RenderWorld</code> -&gt; <code>wgpu</code></td>
-            <td>ECS <code>World</code>, <code>Query</code>, <code>Resource</code></td>
-            <td><code>taffy</code> Flexbox/Grid; 60–144 Hz / <code>desktop_app()</code></td>
-            <td><code>IoTaskPool</code> + <code>Update</code> poll; <code>GameActivity</code> + <code>bevy_a11y</code></td>
-            <td>2D/3D games and real-time visuals</td>
-            <td><span class="inline-pill pill-emerald">stable</span>  MIT-0</td>
-            <td><code>crorust template init my_game --template bevy</code></td>
-          </tr>
-          <tr>
-            <td><strong><a href="https://crorust.com/templates/dioxus.html">Dioxus 0.7.10</a></strong> <code>dioxus</code></td>
-            <td><code>wry</code> WebView / WASM DOM</td>
-            <td><code>Copy</code> <code>Signal&lt;T&gt;</code> + <code>use_context</code></td>
-            <td>CSS Flexbox/Grid/<code>@media</code> (0% idle)</td>
-            <td><code>spawn()</code> / <code>use_resource</code>; OS WebView touch, IME &amp; ARIA</td>
-            <td>HTML/CSS-style cross-platform apps</td>
-            <td><span class="inline-pill pill-emerald">stable</span>  MIT-0</td>
-            <td><code>crorust template init my_dioxus --template dioxus</code></td>
-          </tr>
-          <tr>
-            <td><strong><a href="https://crorust.com/templates/slint.html">Slint 1.19</a></strong> <code>slint</code></td>
-            <td><code>FemtoVG</code> / Skia / Software</td>
-            <td><code>.slint</code> props + <code>Weak&lt;T&gt;</code></td>
-            <td>Constraint <code>Vertical/GridLayout</code> (0% idle)</td>
-            <td><code>spawn_local</code> / <code>invoke_from_event_loop</code>; <code>TouchArea</code> &amp; AccessKit</td>
-            <td>Native-feel UI with live-reload</td>
-            <td><span class="inline-pill pill-emerald">stable</span>  MIT-0 starter</td>
-            <td><code>crorust template init my_ui --template slint</code></td>
-          </tr>
-          <tr>
-            <td><strong><a href="https://crorust.com/templates/iced.html">Iced 0.14</a></strong> <code>iced</code></td>
-            <td><code>iced_wgpu</code> + <code>tiny-skia</code></td>
-            <td>Elm MVU: <code>Message</code> &amp; <code>view(&amp;self)</code></td>
-            <td>Two-pass <code>Length</code> + <code>responsive()</code> (0% idle)</td>
-            <td><code>Task::perform</code> &amp; <code>Subscription</code>; <code>NativeActivity</code> + AccessKit</td>
-            <td>Predictable state-driven Rust GUIs</td>
-            <td><span class="inline-pill pill-emerald">stable</span>  MIT-0</td>
-            <td><code>crorust template init my_iced --template iced</code></td>
-          </tr>
-          <tr>
-            <td><strong><a href="https://crorust.com/templates/gpui.html">Zed GPUI 0.3.0</a></strong> <code>gpui</code></td>
-            <td><code>gpui_renderer_wgpu</code></td>
-            <td><code>Entity&lt;T&gt;</code> + <code>Context&lt;Self&gt;</code></td>
-            <td><code>taffy</code> + Tailwind builders; <code>cx.notify()</code> (0% idle)</td>
-            <td><code>cx.spawn</code> + <code>WeakEntity::update</code>; <code>actions!</code></td>
-            <td>Editors and high-density dev tools</td>
-            <td><span class="inline-pill pill-amber">nightly</span>  MIT-0</td>
-            <td><code>crorust template init my_gpui --template gpui</code></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <div class="bento-grid bento-cols-2">
-      <section class="bento-card">
-        <div><span class="inline-pill pill-cyan">Rendering</span></div>
-        <h3>OS WebView/DOM vs. Direct GPU Rasterization</h3>
-        <ul>
-          <li><code>Dioxus</code> delegates layout and text shaping to host WebViews (<code>WKWebView</code>, <code>WebView2</code>, <code>WebKitGTK</code>) and browser DOM on WASM.</li>
-          <li><code>egui</code>, <code>Bevy</code>, <code>Slint</code>, <code>Iced</code>, and <code>GPUI</code> rasterize every glyph and shape directly on the GPU (<code>Slint</code> &amp; <code>Iced</code> add CPU fallbacks).</li>
-        </ul>
+    <p><strong>Short verdict: </strong>Reach for <strong>egui</strong> for fast tools and editors, <strong>Bevy</strong> when you actually need 2D/3D scenes or custom shaders, <strong>Dioxus</strong> if you want full CSS and don't mind an OS WebView, <strong>Slint</strong> for polished native/embedded UIs with a clean markup split, <strong>Iced</strong> if you love Elm's testable <code>Message</code> loop, and <strong>GPUI</strong> if you want Zed-style GPU speed and are fine tracking nightly Rust.</p>
+    <hr />
+    <h2 id="2-same-counter-six-mental-models-side-by-side">2. Same Counter, Six Mental Models (Side by Side)</h2>
+    <p>Every snippet below builds the exact same three-element row: a '-' button, a 'Count: N' label, and a '+' button using plain upstream crates. Pick any two frameworks to compare line for line and watch where each one puts state and click handling.</p>
+    <div class="code-compare-grid">
+      <section class="code-compare-card" id="code-egui">
+        <div class="code-compare-header"><h3>egui <span class="meta-ver">0.36.2</span></h3><span class="inline-pill pill-orange">Immediate-mode · Direct GPU</span></div>
+        <p>No widget tree to keep alive. Every frame borrows &amp;mut self directly, draws widgets as plain function calls, and tells you inline if a button was clicked.</p>
+        <pre><code class="language-rust">impl eframe::App for CounterApp {
+    fn ui(&amp;mut self, ui: &amp;mut egui::Ui, _frame: &amp;mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button(&quot;-&quot;).clicked() { self.count -= 1; }
+                ui.label(format!(&quot;Count: {}&quot;, self.count));
+                if ui.button(&quot;+&quot;).clicked() { self.count += 1; }
+            });
+        });
+    }
+}</code></pre>
+        <div class="code-compare-watch"><strong>Watch for:</strong> Zero callback closures and zero lifetime annotations—ui.button("+").clicked() just returns a bool inline.</div>
       </section>
-      <section class="bento-card">
-        <div><span class="inline-pill pill-purple">Borrow checker</span></div>
-        <h3>How Each Stack Solves Callback Lifetimes</h3>
-        <ul>
-          <li><code>egui</code> (inline <code>&amp;mut self</code>) &amp; <code>Iced</code> (immutable <code>view(&amp;self)</code> + <code>Message</code> enum) avoid retained closures entirely.</li>
-          <li><code>Dioxus</code> uses a generational arena (<code>Copy</code> signals); <code>Slint</code> uses <code>Weak&lt;T&gt;</code>; <code>Bevy</code> uses ECS <code>World</code>; <code>GPUI</code> uses <code>Entity&lt;T&gt;</code>.</li>
-        </ul>
+      <section class="code-compare-card" id="code-bevy">
+        <div class="code-compare-header"><h3>Bevy <span class="meta-ver">0.20</span></h3><span class="inline-pill pill-emerald">ECS Engine · Direct GPU</span></div>
+        <p>UI nodes, sprites, and 3D meshes all live in the same ECS World. Systems declare disjoint borrows (ResMut, Query) and Bevy schedules them in parallel.</p>
+        <pre><code class="language-rust">#[derive(Resource, Default)]
+struct Counter(i32);
+
+#[derive(Component)]
+enum Step { Dec, Inc }
+
+fn handle_clicks(
+    mut counter: ResMut&lt;Counter&gt;,
+    buttons: Query&lt;(&amp;Interaction, &amp;Step), Changed&lt;Interaction&gt;&gt;,
+    mut label: Single&lt;&amp;mut Text, With&lt;CounterLabel&gt;&gt;,
+) {
+    for (interaction, step) in &amp;buttons {
+        if *interaction == Interaction::Pressed {
+            counter.0 += match step { Step::Dec =&gt; -1, Step::Inc =&gt; 1 };
+            **label = format!(&quot;Count: {}&quot;, counter.0);
+        }
+    }
+}</code></pre>
+        <div class="code-compare-watch"><strong>Watch for:</strong> Changed&lt;Interaction&gt; skips untouched buttons automatically, and World owns the state so callbacks never capture references.</div>
       </section>
-      <section class="bento-card">
-        <div><span class="inline-pill pill-emerald">Layout</span></div>
-        <h3>Adapting 360px Phones to 1440px Desktops</h3>
-        <ul>
-          <li><code>Dioxus</code> runs full CSS Flexbox/Grid/<code>@media</code>; <code>Bevy</code> and <code>GPUI</code> embed <code>taffy</code> Flexbox.</li>
-          <li><code>Slint</code> solves declarative constraints; <code>Iced</code> uses <code>Length</code> + <code>widget::responsive</code>; <code>egui</code> branches on <code>ui.available_width()</code>.</li>
-        </ul>
+      <section class="code-compare-card" id="code-dioxus">
+        <div class="code-compare-header"><h3>Dioxus <span class="meta-ver">0.7.10</span></h3><span class="inline-pill pill-cyan">Embedded Browser · Copy Signals</span></div>
+        <p>Writes like React (rsx! + CSS) and renders through the OS WebView (wry) on native targets or native DOM on WebAssembly. Signals live in a generational arena so they are Copy.</p>
+        <pre><code class="language-rust">#[component]
+fn App() -&gt; Element {
+    let mut count = use_signal(|| 0i32);
+    rsx! {
+        div { class: &quot;row&quot;,
+            button { onclick: move |_| count -= 1, &quot;-&quot; }
+            span { &quot;Count: {count}&quot; }
+            button { onclick: move |_| count += 1, &quot;+&quot; }
+        }
+    }
+}</code></pre>
+        <div class="code-compare-watch"><strong>Watch for:</strong> count moves into both move |_| closures with zero .clone() or Arc&lt;Mutex&lt;_&gt;&gt; because Signal&lt;T&gt; implements Copy.</div>
       </section>
-      <section class="bento-card">
-        <div><span class="inline-pill pill-emerald">Idle CPU</span></div>
-        <h3>Event-Driven Sleep vs. Continuous Game Tick</h3>
-        <ul>
-          <li><strong>egui, Dioxus, Slint, Iced, and GPUI all sleep at ~0% idle CPU</strong> between input or async wakeup events.</li>
-          <li><code>Bevy</code> defaults to a 60–144 Hz game loop with <code>Changed&lt;T&gt;</code> filters, or sleeps via <code>WinitSettings::desktop_app()</code>.</li>
-        </ul>
+      <section class="code-compare-card" id="code-slint">
+        <div class="code-compare-header"><h3>Slint <span class="meta-ver">1.19</span></h3><span class="inline-pill pill-blue">Compiled .slint DSL · Direct GPU</span></div>
+        <p>UI layout lives in a .slint file compiled at build time into typed Rust structs. Rust hooks into callbacks via a Weak&lt;AppWindow&gt; handle so nothing creates reference cycles.</p>
+        <pre><code class="language-slint">export component AppWindow inherits Window {
+    in-out property &lt;int&gt; count: 0;
+    callback step(int);
+    HorizontalLayout {
+        Button { text: &quot;-&quot;; clicked =&gt; { root.step(-1); } }
+        Text   { text: &quot;Count: \{root.count}&quot;; }
+        Button { text: &quot;+&quot;; clicked =&gt; { root.step(1); } }
+    }
+}</code></pre>
+        <p class="code-sub-label"><strong>Rust callback wiring</strong></p>
+        <pre><code class="language-rust">let weak = ui.as_weak();
+ui.on_step(move |delta| {
+    if let Some(ui) = weak.upgrade() {
+        ui.set_count(ui.get_count() + delta);
+    }
+});</code></pre>
+        <div class="code-compare-watch"><strong>Watch for:</strong> The clean UI/logic split is Slint's superpower—and ui.as_weak() is the idiomatic way to avoid Rc reference cycles in callbacks.</div>
       </section>
-      <section class="bento-card">
-        <div><span class="inline-pill pill-orange">Async I/O</span></div>
-        <h3>Background HTTP/WebSockets to UI Thread</h3>
-        <ul>
-          <li>Native HTTP runs on background threads; WebAssembly HTTP runs on single-threaded browser Promises.</li>
-          <li>See the 6-line code comparison below for how each framework wakes the main UI loop safely.</li>
-        </ul>
+      <section class="code-compare-card" id="code-iced">
+        <div class="code-compare-header"><h3>Iced <span class="meta-ver">0.14</span></h3><span class="inline-pill pill-indigo">Elm MVU · Direct GPU</span></div>
+        <p>Strict Model-View-Update. view() is immutable and cannot mutate state; every click emits a typed Message enum variant handled in update().</p>
+        <pre><code class="language-rust">#[derive(Clone)]
+enum Message { Dec, Inc }
+
+fn update(state: &amp;mut i32, msg: Message) {
+    match msg {
+        Message::Dec =&gt; *state -= 1,
+        Message::Inc =&gt; *state += 1,
+    }
+}
+
+fn view(state: &amp;i32) -&gt; iced::Element&lt;&#x27;_, Message&gt; {
+    iced::widget::row![
+        iced::widget::button(&quot;-&quot;).on_press(Message::Dec),
+        iced::widget::text(format!(&quot;Count: {state}&quot;)),
+        iced::widget::button(&quot;+&quot;).on_press(Message::Inc),
+    ].into()
+}</code></pre>
+        <div class="code-compare-watch"><strong>Watch for:</strong> You can unit-test update() as a plain Rust function without opening a window, at the cost of maintaining Message enums as screens grow.</div>
       </section>
-      <section class="bento-card">
-        <div><span class="inline-pill pill-cyan">Mobile &amp; a11y</span></div>
-        <h3>Android Activity Bridges &amp; Screen Readers</h3>
-        <ul>
-          <li><code>Dioxus</code> inherits WebView touch/IME/ARIA; <code>egui</code> &amp; <code>Bevy</code> wire <code>GameActivity</code> + <code>AccessKit</code>.</li>
-          <li><code>Slint</code> uses <code>TouchArea/Flickable</code>; <code>Iced</code> uses <code>NativeActivity</code>; <code>GPUI</code> maps <code>AndroidPlatform</code> <code>MotionAction</code>.</li>
-        </ul>
+      <section class="code-compare-card" id="code-gpui">
+        <div class="code-compare-header"><h3>GPUI <span class="meta-ver">0.3.0</span></h3><span class="inline-pill pill-purple">Entity Arena · Direct GPU</span></div>
+        <p>Zed's GPU-first UI framework. Views live in an Entity&lt;T&gt; arena, style with Tailwind-like Rust builders on taffy Flexbox, and re-borrow mutably inside cx.listener().</p>
+        <pre><code class="language-rust">impl Render for CounterView {
+    fn render(&amp;mut self, _win: &amp;mut Window, cx: &amp;mut Context&lt;Self&gt;) -&gt; impl IntoElement {
+        div().flex().items_center().gap_3()
+            .child(div().id(&quot;dec&quot;).child(&quot;-&quot;).on_click(cx.listener(|this, _, _, cx| {
+                this.count -= 1; cx.notify();
+            })))
+            .child(format!(&quot;Count: {}&quot;, self.count))
+            .child(div().id(&quot;inc&quot;).child(&quot;+&quot;).on_click(cx.listener(|this, _, _, cx| {
+                this.count += 1; cx.notify();
+            })))
+    }
+}</code></pre>
+        <div class="code-compare-watch"><strong>Watch for:</strong> cx.notify() is explicit—forget it and this.count updates in memory while the screen stays frozen.</div>
       </section>
     </div>
-    <pre><code class="language-rust">// 1. egui: ehttp + poll_promise (native &amp; WASM)
-ehttp::fetch(req, move |res| { ctx.request_repaint(); sender.send(res); });
+    <hr />
+    <h2 id="3-the-five-decisions-that-actually-bite-you-later">3. The Five Decisions That Actually Bite You Later</h2>
+    <h3 id="embedded-browser-vs-direct-gpu">Embedded browser vs. direct GPU</h3>
+    <p><strong>Dioxus</strong> is the only stack here that delegates layout, CSS, and text shaping to an embedded OS browser (<code>WKWebView</code>, <code>WebView2</code>, <code>WebKitGTK</code>) on native targets and the real DOM on WebAssembly. You get mature CSS, text selection, and accessibility for free, at the cost of WebView platform quirks and Linux GTK/WebKitGTK dev headers. <strong>egui, Bevy, Slint, Iced, and GPUI</strong> draw every glyph and shape straight to the GPU (<code>wgpu</code> or <code>FemtoVG</code>), giving you identical pixels everywhere—with Slint and Iced also shipping CPU software fallbacks.</p>
+    <h3 id="how-each-stack-gets-past-the-borrow-checker">How each stack gets past the borrow checker</h3>
+    <p>In Rust GUIs, long-lived click callbacks are where <code>Rc&lt;RefCell&lt;T&gt;&gt;</code> pain usually starts. <strong>egui</strong> (inline <code>&amp;mut self</code>) and <strong>Iced</strong> (immutable <code>view(&amp;self)</code> + <code>Message</code> enum) dodge retained closures completely. <strong>Dioxus</strong> (<code>Copy</code> <code>Signal&lt;T&gt;</code>) and <strong>GPUI</strong> (<code>Entity&lt;T&gt;</code> + <code>cx.listener</code>) solve it with arena handles, <strong>Bevy</strong> moves state into the ECS <code>World</code>, and <strong>Slint</strong> passes <code>Weak&lt;AppWindow&gt;</code> handles across the <code>.slint</code> boundary.</p>
+    <h3 id="waking-the-ui-thread-from-async-http-or-websockets">Waking the UI thread from async HTTP or WebSockets</h3>
+    <p>Native HTTP runs on background threads while WebAssembly runs on single-threaded browser Promises. Here is the exact line each framework uses to hand a finished response back to its UI loop:</p>
+    <pre><code class="language-rust">// 1. egui: ehttp + request_repaint (native &amp; WASM)
+ehttp::fetch(req, move |res| { ctx.request_repaint(); let _ = sender.send(res); });
 
 // 2. Bevy: IoTaskPool + Update system polling
 let task = IoTaskPool::get().spawn(async move { fetch_data().await });
@@ -1230,40 +1163,60 @@ let task = IoTaskPool::get().spawn(async move { fetch_data().await });
 spawn(async move { status.set(fetch_data().await); });
 
 // 4. Slint: spawn_local or invoke_from_event_loop with Weak&lt;T&gt;
-slint::spawn_local(async move { if let Some(ui) = ui_weak.upgrade() { ui.set_val(v); } });
+slint::spawn_local(async move { if let Some(ui) = weak.upgrade() { ui.set_val(v); } });
 
 // 5. Iced: return Task::perform from update()
 Message::Fetch =&gt; Task::perform(fetch_data(), Message::Loaded),
 
 // 6. GPUI: cx.spawn + WeakEntity::update
-cx.spawn(async move |this, cx| { this.update(cx, |v, cx| { v.val = x; cx.notify(); }) }).detach();</code></pre>
+cx.spawn(async move |this, cx| { let _ = this.update(cx, |v, cx| { v.val = x; cx.notify(); }); }).detach();</code></pre>
+    <h3 id="idle-cpu-touch-ime-and-screen-readers">Idle CPU, touch, IME, and screen readers</h3>
+    <p><strong>egui, Dioxus, Slint, Iced, and GPUI</strong> all sleep at roughly 0% CPU when idle, waking only on input or async events. <strong>Bevy</strong> defaults to a continuous 60–144 Hz game loop (using <code>Changed&lt;T&gt;</code> filters) and can opt into desktop sleep via <code>WinitSettings::desktop_app()</code>. On mobile, Dioxus inherits native WebView touch, soft keyboards, and ARIA; egui and Bevy wire <code>GameActivity</code> + <code>AccessKit</code>; Slint provides <code>TouchArea</code> and <code>Flickable</code>; Iced bridges through <code>NativeActivity</code>; and GPUI maps <code>AndroidPlatform</code> <code>MotionAction</code> events.</p>
+    <h3 id="honest-caveats-before-you-commit">Honest caveats before you commit</h3>
+    <ul>
+    <li><strong>GPUI</strong> currently requires a pinned nightly Rust channel (expect occasional upgrades when upstream moves).</li>
+    <li><strong>Dioxus</strong> on Linux desktop requires system GTK3 and WebKitGTK dev headers installed on the build machine.</li>
+    <li><strong>Slint</strong> has GPLv3, royalty-free, and commercial licensing tiers—check which applies before shipping a closed-source product.</li>
+    <li><strong>Bevy</strong> brings a noticeably heavier compile footprint if your app is mostly forms and tables rather than 2D/3D graphics.</li>
+    </ul>
     <hr />
-    <section class="article-step-card">
-      <span class="inline-pill pill-slate">BENCHMARK IN 5 MINUTES</span>
-      <h2>Scaffold Two Frameworks Side-by-Side on Your Phone Reusing ~/.cache/crorust</h2>
-      <ul>
-        <li><strong>Zero duplicate downloads:</strong> Because <code>crorust</code> stages verified SDKs into <code>~/.cache/crorust/</code>, your second project reuses the exact same Android NDK, JDK 17, and R8 toolchain.</li>
-        <li><strong>Existing codebase?</strong> Already have a compiling Rust app? Read <a href="https://crorust.com/articles/ship-existing-rust-app-six-platforms.html">Your Rust App Already Compiles. Now Package and Sign It for 6 Platforms.</a></li>
-      </ul>
-      <pre><code class="language-sh">cargo install crorust
-crorust i --fix                              # stage all 6 platforms (or --platform android)
-
-# 1. Try Slint (or minimal / bevy) across targets
+    <h2 id="4-want-to-feel-the-difference-yourself">4. Want to Feel the Difference Yourself?</h2>
+    <p>Reading counter snippets only gets you halfway—the quickest way to know which mental model clicks for your brain is to run two of them back to back on your own machine or phone. If you'd rather not wire up Android, iOS, desktop, and Web build plumbing six separate times just to compare, <a href="https://crorust.com"><code>crorust</code></a> ships plain upstream <strong><code>MIT-0</code></strong> starter templates for all six frameworks (<a href="https://crorust.com/templates/minimal.html"><code>minimal</code></a>, <a href="https://crorust.com/templates/bevy.html"><code>bevy</code></a>, <a href="https://crorust.com/templates/dioxus.html"><code>dioxus</code></a>, <a href="https://crorust.com/templates/slint.html"><code>slint</code></a>, <a href="https://crorust.com/templates/iced.html"><code>iced</code></a>, <a href="https://crorust.com/templates/gpui.html"><code>gpui</code></a>) that share one cached SDK directory in <code>~/.cache/crorust/</code>.</p>
+    <pre><code class="language-sh">cargo install crorust
 crorust template init try_slint --template slint
-(cd try_slint &amp;&amp; crorust build -p android &amp;&amp; crorust build -p web)
-
-# 2. Compare against Iced (or dioxus / gpui) using the same cached SDKs
-crorust template init try_iced --template iced
-(cd try_iced &amp;&amp; crorust build -p android &amp;&amp; crorust build -p web)
-
-# 3. Verify any signed release artifact in CI
-crorust verify try_iced/target/crorust/debug/android/crorust-iced.apk --json</code></pre>
-    </section>
-    <p>Browse the interactive <a href="https://crorust.com/templates/">Templates Hub</a> for <a href="https://crorust.com/templates/minimal.html">Minimal (egui)</a>, <a href="https://crorust.com/templates/bevy.html">Bevy</a>, <a href="https://crorust.com/templates/dioxus.html">Dioxus</a>, <a href="https://crorust.com/templates/slint.html">Slint</a>, <a href="https://crorust.com/templates/iced.html">Iced</a>, <a href="https://crorust.com/templates/gpui.html">GPUI</a>, and <a href="https://crorust.com/templates/showcase.html">Showcase (ruxt)</a>—or inspect the source and API docs on <a href="https://github.com/adi1ahmad/crorust">GitHub</a>, <a href="https://crates.io/crates/crorust">crates.io</a>, and <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a>.</p>
+crorust template init try_iced  --template iced
+(cd try_slint &amp;&amp; crorust run)
+(cd try_iced  &amp;&amp; crorust run)</code></pre>
+    <p>Browse all starters in the <a href="https://crorust.com/templates/">Templates Hub</a>—or if you already have a compiling Rust app, see <a href="https://crorust.com/articles/ship-existing-rust-app-six-platforms.html">Package an Existing Rust App for Desktop, Android, iOS, and Web</a>.</p>
+    <nav class="related-strip" aria-label="Continue reading">
+      <h2>Continue Reading &amp; Next Steps</h2>
+      <div class="related-grid">
+        <a class="related-card" href="/articles/cross-platform-rust-made-easy.html">
+          <div><span class="inline-pill pill-slate">Pillar Guide</span></div>
+          <span class="rel-title">Cross-Platform Rust Made Easy: One Codebase, Six Targets</span>
+          <span class="rel-summary">Full walkthrough of SDK staging, cross-target packaging, CI, and 7 honest FAQs.</span>
+        </a>
+        <a class="related-card" href="/articles/bevy-and-egui-cross-platform-rust.html">
+          <div><span class="inline-pill pill-slate">Article</span></div>
+          <span class="rel-title">Shipping a Bevy 0.20 Game (and an egui Tool) Without Gradle</span>
+          <span class="rel-summary">Hands-on walkthrough for the Bevy and egui GPU starters across mobile, desktop, and WebGL2.</span>
+        </a>
+        <a class="related-card" href="/articles/ship-existing-rust-app-six-platforms.html">
+          <div><span class="inline-pill pill-slate">Article</span></div>
+          <span class="rel-title">Package an Existing Rust App With One manifest.toml</span>
+          <span class="rel-summary">Already picked a UI framework and have a working repo? Add cross-platform packaging in 3 steps.</span>
+        </a>
+        <a class="related-card" href="/templates/">
+          <div><span class="inline-pill pill-slate">Templates</span></div>
+          <span class="rel-title">Compare All 7 Six-Platform Starter Templates</span>
+          <span class="rel-summary">Side-by-side matrix and individual quickstarts for egui, Bevy, Dioxus, Slint, Iced, GPUI, and ruxt.</span>
+        </a>
+      </div>
+    </nav>
     </article>
   </main>
   <footer>
-    <a href="/articles/">All crorust Engineering Articles</a> · <a href="/templates/">7 Starter Templates</a> · <a href="/existing-project.html">Existing Project Guide</a> · <a href="https://crates.io/crates/crorust">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust">GitHub</a>
+    <a href="/articles/">All crorust Engineering Articles</a> · <a href="/#/workspace">Live ruxt Showcase</a> · <a href="/templates/">7 Starter Templates</a> · <a href="/existing-project.html">Existing Project Guide</a> · <a href="/platforms.html">Platform Matrix</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://crates.io/crates/crorust" rel="noopener">crates.io</a> · <a href="https://docs.rs/crorust/latest/crorust/" rel="noopener">docs.rs</a> · <a href="https://github.com/adi1ahmad/crorust" rel="noopener">GitHub</a>
   </footer>
 </body>
 </html>

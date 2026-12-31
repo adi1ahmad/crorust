@@ -7,15 +7,15 @@ use egui::mutex::Mutex;
 use egui_glow::glow;
 
 pub struct Viewport3D {
-    rotating_triangle: Arc<Mutex<RotatingTriangle>>,
+    rotating_triangle: Arc<Mutex<Option<RotatingTriangle>>>,
     angle: f32,
 }
 
 impl Viewport3D {
     pub fn new<'a>(cc: &'a eframe::CreationContext<'a>) -> Option<Self> {
-        let gl = cc.gl.as_ref()?;
+        let _gl = cc.gl.as_ref()?;
         Some(Self {
-            rotating_triangle: Arc::new(Mutex::new(RotatingTriangle::new(gl)?)),
+            rotating_triangle: Arc::new(Mutex::new(None)),
             angle: 0.0,
         })
     }
@@ -62,8 +62,10 @@ impl crate::AppView for Viewport3D {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
-        if let Some(gl) = gl {
-            self.rotating_triangle.lock().destroy(gl);
+        if let Some(gl) = gl
+            && let Some(triangle) = self.rotating_triangle.lock().take()
+        {
+            triangle.destroy(gl);
         }
     }
 }
@@ -79,7 +81,13 @@ impl Viewport3D {
         let rotating_triangle = self.rotating_triangle.clone();
 
         let cb = egui_glow::CallbackFn::new(move |_info, painter| {
-            rotating_triangle.lock().paint(painter.gl(), angle);
+            let mut guard = rotating_triangle.lock();
+            if guard.is_none() {
+                *guard = RotatingTriangle::new(painter.gl());
+            }
+            if let Some(triangle) = guard.as_ref() {
+                triangle.paint(painter.gl(), angle);
+            }
         });
 
         let callback = egui::PaintCallback {

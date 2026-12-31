@@ -8,6 +8,7 @@
     <!-- Canonical & SEO Declarations -->
     <link rel="canonical" href="https://crorust.com/" />
     <link rel="alternate" type="text/plain" href="https://crorust.com/llms.txt" title="LLM Summary" />
+    <link rel="alternate" type="application/atom+xml" href="https://crorust.com/articles/atom.xml" title="crorust Engineering Articles" />
     <meta name="title" content="crorust — Cross-Platform Build, Packaging &amp; Signing Toolchain for Rust" />
     <meta name="description" content="crorust is a framework-agnostic cross-compilation, packaging, and signing CLI for Rust targeting Android, iOS, macOS, Windows, Linux, and Web from any OS. Explore pure-Rust packagers, 7 starter templates, and the live ruxt (winit + egui + wgpu) showcase." />
     <meta name="author" content="Adil Ahmad" />
@@ -390,7 +391,7 @@
         }
     </style>
 
-    <link data-trunk rel="rust" href="Cargo.toml" data-bin="ruxt-app" data-wasm-opt="2" />
+    <link data-trunk rel="rust" href="Cargo.toml" data-bin="ruxt-app" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int" data-cargo-no-default-features data-cargo-features="web" />
     <link rel="manifest" href="assets/manifest.webmanifest" />
     <link data-trunk rel="copy-file" href="assets/manifest.webmanifest" data-target-path="assets" />
     <link data-trunk rel="copy-file" href="assets/favicon.ico" />

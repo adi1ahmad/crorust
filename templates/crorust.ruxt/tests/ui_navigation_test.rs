@@ -580,7 +580,7 @@ fn test_all_dual_projected_native_routes_render_headlessly() {
         let mut harness = Harness::builder()
             .with_size(egui::vec2(width, 800.0))
             .build_ui(move |ui| {
-                if step_idx == 15 {
+                if step_idx == 16 {
                     ui.ctx().set_visuals(egui::Visuals::light());
                 } else {
                     ui.ctx().set_visuals(egui::Visuals::dark());
@@ -615,7 +615,7 @@ fn test_all_dual_projected_native_routes_render_headlessly() {
                         };
                         ruxt::site::views::render_articles_mode(ui, &mut nav)
                     }
-                    9..=12 => {
+                    9..=13 => {
                         let slug = ArticleSlug::ALL[step_idx - 9];
                         let mut nav = NavigationState {
                             mode: AppMode::Articles,
@@ -625,7 +625,7 @@ fn test_all_dual_projected_native_routes_render_headlessly() {
                         };
                         ruxt::site::views::render_articles_mode(ui, &mut nav)
                     }
-                    13 => {
+                    14 => {
                         let mut nav = NavigationState {
                             mode: AppMode::ExistingProject,
                             pending_hash_sync: true,
@@ -651,7 +651,7 @@ fn test_all_dual_projected_native_routes_render_headlessly() {
                 step_idx += 1;
             });
 
-        harness.run_steps(16);
+        harness.run_steps(17);
     }
 }
 

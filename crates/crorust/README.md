@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/adi1ahmad/crorust/main/crorust.png" alt="CroRust Logo" width="140" />
   <h1>crorust</h1>
   <p><strong>Build, cross-compile, sign, and ship Rust apps to Android, iOS, macOS, Windows, Linux, and Web from any host.</strong></p>
-  <p>Ships with 6-platform starters for <strong>egui</strong>, <strong>Bevy</strong>, <strong>Slint</strong>, <strong>GPUI</strong>, <strong>Iced</strong>, and <strong>Dioxus</strong> — or drop one <code>manifest.toml</code> into an existing Rust project.</p>
+  <p>Includes 6-platform starters for <strong>egui</strong>, <strong>Bevy</strong>, <strong>Slint</strong>, <strong>GPUI</strong>, <strong>Iced</strong>, and <strong>Dioxus</strong> — or drop one <code>manifest.toml</code> into an existing Rust project.</p>
   <p>
     <a href="https://crates.io/crates/crorust"><img src="https://img.shields.io/crates/v/crorust.svg?style=flat-square&color=orange" alt="crates.io" /></a>
     <a href="https://docs.rs/crorust/latest/crorust/"><img src="https://docs.rs/crorust/badge.svg" alt="docs.rs" /></a>
@@ -15,8 +15,9 @@
     <a href="https://crorust.com/articles/"><strong>Articles</strong></a> ·
     <a href="https://crorust.com/templates/"><strong>Starter Templates</strong></a> ·
     <a href="https://crorust.com/existing-project.html"><strong>Existing Projects</strong></a> ·
+    <a href="https://crorust.com/platforms.html"><strong>Platform Matrix</strong></a> ·
     <a href="https://crorust.com/llms.txt"><strong>llms.txt</strong></a> ·
-    <a href="https://docs.rs/crorust/latest/crorust/"><strong>API Docs (docs.rs)</strong></a> ·
+    <a href="https://docs.rs/crorust/latest/crorust/"><strong>API Docs</strong></a> ·
     <a href="https://github.com/adi1ahmad/crorust"><strong>GitHub</strong></a>
   </p>
 </div>
@@ -30,6 +31,7 @@
 | **Starting fresh (undecided framework)** | `crorust template init my_app` (stable `egui`/`wgpu`; switch frameworks later with the same `manifest.toml`) |
 | **Already picked Bevy, Slint, GPUI, Iced, Dioxus, or egui** | `crorust template init my_app --template <name>` |
 | **Already have a Rust project** | Add `manifest.toml` (or `[package.metadata.crorust]`) and preview with `crorust build -p android --dry-run --json` |
+| **Using an AI coding agent** | `npx skills add adi1ahmad/crorust` (or feed it [`llms.txt`](https://crorust.com/llms.txt)) |
 
 ---
 
@@ -54,7 +56,9 @@
 | **[`gpui`](https://crorust.com/templates/gpui.html)** | Zed GPUI `0.3.0` | `gpui_renderer_wgpu` | nightly | `crorust template init my_gpui --template gpui` |
 | **[`iced`](https://crorust.com/templates/iced.html)** | Iced `0.14` | `iced_wgpu` + `winit` | stable | `crorust template init my_iced --template iced` |
 | **[`dioxus`](https://crorust.com/templates/dioxus.html)** | Dioxus `0.7.10` | `wry` / WebView | stable | `crorust template init my_dioxus --template dioxus` |
-| **[`showcase`](https://crorust.com/templates/showcase.html)** | `egui` `0.36.2` (`crorust.ruxt`) | `wgpu` + `egui_kittest` | nightly | `crorust template init my_app --template showcase` |
+| **[`showcase`](https://crorust.com/templates/showcase.html)** | `egui` `0.36.2` (`crorust.ruxt`) | `wgpu` (native) / `glow` (Web) | nightly | `crorust template init my_app --template showcase` |
+
+![Six Rust GUI Frameworks Decision Map](https://raw.githubusercontent.com/adi1ahmad/crorust/main/docs/articles/assets/gui-framework-decision-map.png)
 
 Linux desktop note for `dioxus`: `dioxus-desktop` links against system GTK, WebKitGTK, and `xdotool` (`crorust i --fix --system`).
 
@@ -130,6 +134,18 @@ crorust completions bash
 
 ---
 
+## Engineering Articles
+
+| Article | Focus |
+| :--- | :--- |
+| **[Cross-Platform Rust Made Easy: One Codebase, Six Targets](https://crorust.com/articles/cross-platform-rust-made-easy.html)** | End-to-end 6-target workflow from `cargo install crorust` to signed release packages |
+| **[Package an Existing Rust App With One `manifest.toml`](https://crorust.com/articles/ship-existing-rust-app-six-platforms.html)** | Adopting `crorust` in an existing Rust repo with dry-run CI checks |
+| **[Comparing 6 Rust UI Frameworks in 2026](https://crorust.com/articles/rust-gui-frameworks-six-platforms.html)** | Trade-offs across egui, Bevy, Dioxus, Slint, Iced, and GPUI |
+| **[Shipping a Bevy 0.20 Game (and an egui Tool) Without Gradle](https://crorust.com/articles/bevy-and-egui-cross-platform-rust.html)** | `GameActivity`, `wgpu`, and WebGL2 packaging walkthrough |
+| **[Pure-Rust APK, DMG, MSIX, and AppImage Signing Deep Dive](https://crorust.com/articles/pure-rust-packaging-signing-deep-dive.html)** | Binary container & cryptographic signing internals across all four OS formats |
+
+---
+
 ## Documentation & AI Agent Skills
 
 Every guide is embedded directly in [`docs.rs/crorust`](https://docs.rs/crorust/latest/crorust/docs/index.html) and maintained on GitHub:
@@ -150,7 +166,7 @@ Every guide is embedded directly in [`docs.rs/crorust`](https://docs.rs/crorust/
 
 ## License
 
-`crorust` uses a clear three-part license boundary so the build engine stays open while the apps you build stay completely yours:
+`crorust` uses a clear four-part license boundary so the build engine stays open while the apps you build stay completely yours:
 
 - **`crorust` CLI and core packaging crates (`crorust`, `crorust-common`, `crorust-android`, `crorust-apple`, `crorust-windows`, `crorust-linux`, `crorust-mvn`):** Licensed under the [GNU Affero General Public License v3.0 (`AGPL-3.0-only`)](https://github.com/adi1ahmad/crorust/blob/main/LICENSE). Forks, modified builds, hosted services, or tools linking these crates must comply with AGPL-3.0.
 - **Apps you build, package, and sign with `crorust`:** Running the `crorust` CLI on your project does **not** impose AGPL on your application — your compiled app stays under whatever license you choose (proprietary, MIT, Apache-2.0, etc.).

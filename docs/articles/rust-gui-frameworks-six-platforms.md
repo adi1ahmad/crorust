@@ -1,169 +1,201 @@
 # Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI
 
-![Six Rust UI and graphics frameworks—egui, Bevy, Dioxus, Slint, Iced, and GPUI—packaged across six platforms with crorust.](assets/rust-gui-four-frameworks-cover.png)
+![Six Rust UI and graphics frameworks compared: egui, Bevy, Dioxus, Slint, Iced, and GPUI.](assets/rust-gui-four-frameworks-cover.png)
 
-Most comparisons of Rust UI frameworks focus on API taste on desktop, then leave you guessing when you try to test two of them on Android or Web — because each framework usually expects its own packaging setup. This guide compares `egui`, `Bevy`, `Dioxus`, `Slint`, `Iced`, and `GPUI` on the exact same counter scene, shows how each one handles async work and borrow-checker lifetimes, and lets you build any two with identical [`crorust`](https://crorust.com) (`v0.0.5`) commands against a shared `manifest.toml`.
+Picking a Rust GUI framework in 2026 isn't really about which button widget looks nicest—it's about which **mental model** you want to live inside for the next year. The six most active stacks take wildly different bets on rendering (direct GPU vs. an embedded OS browser), layout (cursor, `taffy` Flexbox, full CSS, or compiled constraints), and how to mutate state on a click without fighting Rust's borrow checker.
 
-All six starter templates use plain upstream crates, and every starter except `showcase` is `MIT-0` (`showcase` is `MIT OR Apache-2.0`).
+Below is the entire comparison in one map, followed by the exact same `-` / `Count` / `+` counter written in all six frameworks and the five tradeoffs that actually decide the winner.
 
 ---
 
-## Quick comparison at a glance
+## 1. All Six Frameworks on One Architecture Map
 
-![Visual comparison card of egui, Bevy, Dioxus, Slint, Iced, and GPUI showing UI paradigm, Rust channel, caveats, and shared crorust build commands.](assets/gui-framework-decision-map.png)
+![Six Rust UI frameworks compared: egui, Bevy, Dioxus, Slint, Iced, and GPUI across UI mode, GPU vs. embedded browser rendering, state passing, layout, idle CPU, async I/O, and caveats.](assets/gui-framework-decision-map.png)
 
-| Framework | Renderer | Component & Context | Layout & Responsive | Updates & Idle CPU | Async Network Pattern | Inputs & Mobile | Toolchain & Starter |
+| Framework | UI Mode | Renderer | State & Component Passing | Layout & Responsive | Updates & Idle CPU | Async & Network I/O | Best For & Caveat |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **[egui 0.36.2](https://crorust.com/templates/minimal.html)** | `epaint` -> `wgpu` / `glow` | `&mut State` + `Context` | Single-pass cursor + `available_width()` | `ControlFlow::Wait` (~0% idle) | `ehttp` / channel + `request_repaint()` | `winit` + `GameActivity` + AccessKit | `minimal` (stable) / `showcase` (nightly) |
-| **[Bevy 0.20](https://crorust.com/templates/bevy.html)** | `RenderWorld` -> `wgpu` | ECS `World`, `Query`, `Resource` | `taffy` Flexbox/Grid + `Camera` | 60–144 Hz tick / `desktop_app()` | `IoTaskPool` + `Update` poll | `Touches` + `GameActivity` + `bevy_a11y` | `bevy` (stable, `MIT-0`) |
-| **[Dioxus 0.7.10](https://crorust.com/templates/dioxus.html)** | `wry` WebView / WASM DOM | `Copy` `Signal<T>` + `use_context` | Full CSS Flexbox, Grid & `@media` | Signal scope tracking (~0% idle) | `spawn()` / `use_resource` -> `Signal::set` | Native OS WebView touch, IME & ARIA | `dioxus` (stable, `MIT-0`) |
-| **[Slint 1.19](https://crorust.com/templates/slint.html)** | `FemtoVG` / Skia / Software | `.slint` props + `Weak<T>` | Constraint `Vertical/GridLayout` | Lazy property DAG (~0% idle) | `spawn_local` / `invoke_from_event_loop` | `TouchArea`, `Flickable` & AccessKit | `slint` (stable, `MIT-0` starter) |
-| **[Iced 0.14](https://crorust.com/templates/iced.html)** | `iced_wgpu` + `tiny-skia` | Elm MVU: `Message` & `view(&self)` | Two-pass `Length` + `responsive()` | Message diff vs `Cache` (~0% idle) | `Task::perform` & `Subscription` | `winit` `NativeActivity` + AccessKit | `iced` (stable, `MIT-0`) |
-| **[GPUI 0.3.0](https://crorust.com/templates/gpui.html)** | `gpui_renderer_wgpu` | `Entity<T>` + `Context<Self>` | `taffy` + Tailwind Rust builders | Explicit `cx.notify()` (~0% idle) | `cx.spawn` + `WeakEntity::update` | `actions!` + `AndroidPlatform` | `gpui` (pinned nightly, `MIT-0`) |
+| **egui 0.36.2** | Immediate-mode | Direct GPU (`epaint` -> `wgpu` / `glow`) | `&mut self` inline + `Context` | Single-pass cursor + `available_width()` | Event-driven (~0% idle) | `ehttp` / channel + `request_repaint()` | Tools & editors · *Caveat: manual consumer theming* |
+| **Bevy 0.20** | Retained ECS | Direct GPU (`RenderWorld` -> `wgpu`) | `World`, `Query`, `ResMut` | `taffy` Flexbox/Grid + `Camera` | 60–144 Hz tick (`desktop_app()` opt-in) | `IoTaskPool` + `Update` poll | 2D/3D games & shaders · *Caveat: heavy for form apps* |
+| **Dioxus 0.7.10** | Retained reactive | **Embedded browser** (`wry` WebView / DOM) | `Copy` `Signal<T>` + `use_context` | Full CSS Flexbox, Grid & `@media` | Signal scopes (~0% idle) | `spawn()` / `use_resource` -> `Signal::set` | Web/CSS teams · *Caveat: Linux WebKitGTK headers* |
+| **Slint 1.19** | Compiled `.slint` DSL | Direct GPU (`FemtoVG` / Skia / CPU) | `.slint` props + `Weak<T>` | Compiled constraints (`Vertical`/`Grid`) | Lazy property DAG (~0% idle) | `spawn_local` / `invoke_from_event_loop` | Native & embedded UIs · *Caveat: commercial tiers* |
+| **Iced 0.14** | Elm MVU | Direct GPU (`iced_wgpu` + `tiny-skia` CPU) | Immutable `view()` + `Message` enum | Two-pass `Length` + `responsive()` | Message diff (~0% idle) | `Task::perform` & `Subscription` | Testable Rust GUIs · *Caveat: large `Message` enums* |
+| **GPUI 0.3.0** | Hybrid entity arena | Direct GPU (`gpui_renderer_wgpu`) | `Entity<T>` + `Context<Self>` | `taffy` + Tailwind Rust builders | Explicit `cx.notify()` (~0% idle) | `cx.spawn` + `WeakEntity::update` | High-FPS IDEs & tools · *Caveat: pinned nightly* |
 
-Fast rule of thumb: pick **egui** for tools and editors, **Bevy** for games and custom shaders, **Dioxus** if you want CSS layout and OS WebViews, **Slint** for declarative desktop/embedded UI, **Iced** if you like Elm-style unit-testable state, and **GPUI** if you want Zed-style GPU layout and are fine tracking nightly Rust.
+**Short verdict:** Reach for **egui** for fast tools and editors, **Bevy** when you actually need 2D/3D scenes or custom shaders, **Dioxus** if you want full CSS and don't mind an OS WebView, **Slint** for polished native/embedded UIs with a clean markup split, **Iced** if you love Elm's testable `Message` loop, and **GPUI** if you want Zed-style GPU speed and are fine tracking nightly Rust.
 
 ---
 
-## Same counter scene in all six frameworks
+## 2. Same Counter, Six Mental Models (Side by Side)
 
-### 1. egui `0.36.2` (`--template minimal` on stable · `--template showcase` on nightly)
+Every snippet below builds the exact same three-element row: a `-` button, a `Count: N` label, and a `+` button using plain upstream crates. They are grouped in three natural pairings so you can compare how each pair handles state and click events.
 
-Your app struct is borrowed as `&mut self` every frame, and widgets return a `Response` inline so you rarely fight retained callback closures. Shapes tessellate through `epaint` onto `wgpu` with no WebView dependency; the tradeoff is extra manual theming work if you want a custom consumer-app look.
+### Direct Control: egui vs. Bevy
+
+#### egui `0.36.2` — Immediate-mode · Direct GPU
+
+No widget tree to keep alive. Every frame borrows `&mut self` directly, draws widgets as plain function calls, and tells you inline if a button was clicked.
 
 ```rust
-impl eframe::App for MinimalApp {
+impl eframe::App for CounterApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("-").clicked() { self.counter -= 1; }
-                ui.label(format!("Count: {}", self.counter));
-                if ui.button("+").clicked() { self.counter += 1; }
+                if ui.button("-").clicked() { self.count -= 1; }
+                ui.label(format!("Count: {}", self.count));
+                if ui.button("+").clicked() { self.count += 1; }
             });
         });
     }
 }
 ```
 
-### 2. Bevy `0.20` (`--template bevy` on stable)
+> **Watch for:** Zero callback closures and zero lifetime annotations—`ui.button("+").clicked()` just returns a `bool` inline.
 
-UI nodes, 2D sprites, and 3D meshes all live inside the same ECS `World`, with parallel `Update` systems declaring disjoint borrows via `Query` and `ResMut`. It renders through a pipelined `RenderWorld` on `wgpu` (Vulkan, Metal, DX12, WebGL2) with Android `GameActivity` pre-wired, though the compile footprint is heavy if all you need is a form-based app.
+#### Bevy `0.20` — ECS Engine · Direct GPU
+
+UI nodes, sprites, and 3D meshes all live in the same ECS `World`. Systems declare disjoint borrows (`ResMut`, `Query`) and Bevy schedules them in parallel.
 
 ```rust
-fn handle_tap_button(
-    mut count: ResMut<TapCount>,
-    mut q_btn: Query<&Interaction, (Changed<Interaction>, With<TapButton>)>,
-    mut q_txt: Query<&mut Text, With<TapCountText>>,
+#[derive(Resource, Default)]
+struct Counter(i32);
+
+#[derive(Component)]
+enum Step { Dec, Inc }
+
+fn handle_clicks(
+    mut counter: ResMut<Counter>,
+    buttons: Query<(&Interaction, &Step), Changed<Interaction>>,
+    mut label: Single<&mut Text, With<CounterLabel>>,
 ) {
-    for interaction in &mut q_btn {
+    for (interaction, step) in &buttons {
         if *interaction == Interaction::Pressed {
-            count.0 += 1;
-            for mut text in &mut q_txt { **text = format!("Count: {}", count.0); }
+            counter.0 += match step { Step::Dec => -1, Step::Inc => 1 };
+            **label = format!("Count: {}", counter.0);
         }
     }
 }
 ```
 
-### 3. Dioxus `0.7.10` (`--template dioxus` on stable)
+> **Watch for:** `Changed<Interaction>` skips untouched buttons automatically, and `World` owns the state so callbacks never capture references.
 
-Dioxus stores state in a generational arena so `Signal<T>` (`use_signal`) implements `Copy`, letting you move state into `rsx!` closures without `Arc<Mutex<T>>` boilerplate. It renders via `wry` (the system WebView) on desktop/mobile and DOM on WebAssembly — just remember Linux desktop builds need GTK and WebKitGTK headers (`crorust i --fix --system`).
+---
+
+### Declarative Markup: Dioxus vs. Slint
+
+#### Dioxus `0.7.10` — Embedded Browser · Copy Signals
+
+Writes like React (`rsx!` + CSS) and renders through the OS WebView (`wry`) on native targets or native DOM on WebAssembly. Signals live in a generational arena so they are `Copy`.
 
 ```rust
 #[component]
-fn app() -> Element {
+fn App() -> Element {
     let mut count = use_signal(|| 0i32);
     rsx! {
-        div {
-            h1 { "Dioxus Starter" }
-            p { "Count: {count}" }
-            button { onclick: move |_| count.set(count() + 1), "Increment" }
+        div { class: "row",
+            button { onclick: move |_| count -= 1, "-" }
+            span { "Count: {count}" }
+            button { onclick: move |_| count += 1, "+" }
         }
     }
 }
 ```
 
-### 4. Slint `1.19` (`--template slint` on stable)
+> **Watch for:** `count` moves into *both* `move |_|` closures with zero `.clone()` or `Arc<Mutex<_>>` because `Signal<T>` implements `Copy`.
 
-`slint-build` compiles declarative `.slint` markup into typed Rust structs at build time, exposing `Weak<AppWindow>` handles for callbacks. Rendering goes through `FemtoVG` (with Skia and CPU software fallbacks) without a WebView; check Slint's licensing tiers before shipping a closed-source commercial app.
+#### Slint `1.19` — Compiled `.slint` DSL · Direct GPU
+
+UI layout lives in a `.slint` file compiled at build time into typed Rust structs. Rust hooks into callbacks via a `Weak<AppWindow>` handle so nothing creates reference cycles.
 
 ```slint
 export component AppWindow inherits Window {
-    in-out property <int> counter: 0;
-    callback increment();
-
-    VerticalLayout {
-        Text { text: "Count: \{root.counter}"; }
-        Button {
-            text: "Increment";
-            clicked => { root.increment(); }
-        }
+    in-out property <int> count: 0;
+    callback step(int);
+    HorizontalLayout {
+        Button { text: "-"; clicked => { root.step(-1); } }
+        Text   { text: "Count: \{root.count}"; }
+        Button { text: "+"; clicked => { root.step(1); } }
     }
 }
 ```
 
-### 5. Iced `0.14` (`--template iced` on stable)
+```rust
+let weak = ui.as_weak();
+ui.on_step(move |delta| {
+    if let Some(ui) = weak.upgrade() {
+        ui.set_count(ui.get_count() + delta);
+    }
+});
+```
 
-Iced follows the Elm model (`State -> Message -> Update -> View`): `view(&self)` stays immutable, and every state change flows through a `Message` enum you can unit-test without launching a window. Pixels render through `iced_wgpu` (with `tiny-skia` fallback) paired with `crorust`'s pre-wired `winit` `NativeActivity` mobile bridge.
+> **Watch for:** The clean UI/logic split is Slint's superpower—and `ui.as_weak()` is the idiomatic way to avoid `Rc` reference cycles in callbacks.
+
+---
+
+### Structured Rust Trees: Iced vs. GPUI
+
+#### Iced `0.14` — Elm MVU · Direct GPU
+
+Strict Model-View-Update. `view()` is immutable and cannot mutate state; every click emits a typed `Message` enum variant handled in `update()`.
 
 ```rust
-pub fn update(&mut self, message: Message) {
-    match message {
-        Message::Increment => self.count = self.count.saturating_add(1),
-        Message::Decrement => self.count = self.count.saturating_sub(1),
+#[derive(Clone)]
+enum Message { Dec, Inc }
+
+fn update(state: &mut i32, msg: Message) {
+    match msg {
+        Message::Dec => *state -= 1,
+        Message::Inc => *state += 1,
     }
 }
 
-pub fn view(&self) -> Element<'_, Message, iced::Theme, iced_renderer_type!()> {
-    column![
-        text(format!("Count: {}", self.count)).size(24),
-        button("Increment").on_press(Message::Increment),
+fn view(state: &i32) -> iced::Element<'_, Message> {
+    iced::widget::row![
+        iced::widget::button("-").on_press(Message::Dec),
+        iced::widget::text(format!("Count: {state}")),
+        iced::widget::button("+").on_press(Message::Inc),
     ].into()
 }
 ```
 
-### 6. GPUI `0.3.0` (`--template gpui` on pinned nightly)
+> **Watch for:** You can unit-test `update()` as a plain Rust function without opening a window, at the cost of maintaining `Message` enums as screens grow.
 
-Views live in Zed's `Entity<T>` arena and re-borrow mutably inside `cx.listener(|this, _, _, cx| ...)` alongside Tailwind-style Rust builder methods. It renders on `gpui_renderer_wgpu` and pins its nightly channel via the starter's `rust-toolchain.toml`, which means occasional nightly upgrades when upstream moves.
+#### GPUI `0.3.0` — Entity Arena · Direct GPU
+
+Zed's GPU-first UI framework. Views live in an `Entity<T>` arena, style with Tailwind-like Rust builders on `taffy` Flexbox, and re-borrow mutably inside `cx.listener()`.
 
 ```rust
 impl Render for CounterView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full().flex().flex_col().items_center().justify_center().gap_4()
-            .child(
-                div().id("increment-btn").px_6().py_3().rounded_lg()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.count = this.count.saturating_add(1);
-                        cx.notify();
-                    }))
-                    .child(format!("Count: {}", self.count)),
-            )
+    fn render(&mut self, _win: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().flex().items_center().gap_3()
+            .child(div().id("dec").child("-").on_click(cx.listener(|this, _, _, cx| {
+                this.count -= 1; cx.notify();
+            })))
+            .child(format!("Count: {}", self.count))
+            .child(div().id("inc").child("+").on_click(cx.listener(|this, _, _, cx| {
+                this.count += 1; cx.notify();
+            })))
     }
 }
 ```
 
+> **Watch for:** `cx.notify()` is explicit—forget it and `this.count` updates in memory while the screen stays frozen.
+
 ---
 
-## Six architectural tradeoffs that actually decide your choice
+## 3. The Five Decisions That Actually Bite You Later
 
-### Rendering: host WebView/DOM vs. direct GPU
-`Dioxus` delegates layout, CSS, and text shaping to host WebViews (`WKWebView`, `WebView2`, `WebKitGTK`) and the browser DOM on WASM. `egui`, `Bevy`, `Slint`, `Iced`, and `GPUI` rasterize shapes and glyphs directly on the GPU (`Slint` and `Iced` also include CPU fallbacks).
+### Embedded browser vs. direct GPU
+**Dioxus** is the only stack here that delegates layout, CSS, and text shaping to an embedded OS browser (`WKWebView`, `WebView2`, `WebKitGTK`) on native targets and the real DOM on WebAssembly. You get mature CSS, text selection, and accessibility for free, at the cost of WebView platform quirks and Linux GTK/WebKitGTK dev headers. **egui, Bevy, Slint, Iced, and GPUI** draw every glyph and shape straight to the GPU (`wgpu` or `FemtoVG`), giving you identical pixels everywhere—with Slint and Iced also shipping CPU software fallbacks.
 
-### Working with the borrow checker in UI callbacks
-`egui` (inline `&mut self`) and `Iced` (immutable `view(&self)` plus a `Message` enum) sidestep retained closure lifetimes entirely. `Dioxus` uses a generational arena with `Copy` signals, `Slint` uses `Weak<T>`, `Bevy` stores state in the ECS `World`, and `GPUI` manages views through `Entity<T>`.
+### How each stack gets past the borrow checker
+In Rust GUIs, long-lived click callbacks are where `Rc<RefCell<T>>` pain usually starts. **egui** (inline `&mut self`) and **Iced** (immutable `view(&self)` + `Message` enum) dodge retained closures completely. **Dioxus** (`Copy` `Signal<T>`) and **GPUI** (`Entity<T>` + `cx.listener`) solve it with arena handles, **Bevy** moves state into the ECS `World`, and **Slint** passes `Weak<AppWindow>` handles across the `.slint` boundary.
 
-### Responsive layouts from 360px phones to wide monitors
-`Dioxus` gives you full CSS Flexbox, Grid, and `@media` queries. `Bevy` and `GPUI` embed `taffy` Flexbox, `Slint` solves declarative constraints, `Iced` pairs `Length` with `widget::responsive`, and `egui` branches directly on `ui.available_width()`.
-
-### Idle CPU usage and frame pacing
-**egui, Dioxus, Slint, Iced, and GPUI** all sleep at roughly 0% idle CPU between input or async wakeups. `Bevy` runs a 60–144 Hz game loop by default (using `Changed<T>` filters) and can opt into event-driven sleep via `WinitSettings::desktop_app()`.
-
-### Bridging async HTTP and WebSockets back to the UI thread
-Native HTTP runs on background threads while WebAssembly HTTP runs on single-threaded browser Promises. Here is how each framework hands a completed response back to its UI:
+### Waking the UI thread from async HTTP or WebSockets
+Native HTTP runs on background threads while WebAssembly runs on single-threaded browser Promises. Here is the exact line each framework uses to hand a finished response back to its UI loop:
 
 ```rust
-// 1. egui: ehttp + poll_promise (native & WASM)
-ehttp::fetch(req, move |res| { ctx.request_repaint(); sender.send(res); });
+// 1. egui: ehttp + request_repaint (native & WASM)
+ehttp::fetch(req, move |res| { ctx.request_repaint(); let _ = sender.send(res); });
 
 // 2. Bevy: IoTaskPool + Update system polling
 let task = IoTaskPool::get().spawn(async move { fetch_data().await });
@@ -172,50 +204,40 @@ let task = IoTaskPool::get().spawn(async move { fetch_data().await });
 spawn(async move { status.set(fetch_data().await); });
 
 // 4. Slint: spawn_local or invoke_from_event_loop with Weak<T>
-slint::spawn_local(async move { if let Some(ui) = ui_weak.upgrade() { ui.set_val(v); } });
+slint::spawn_local(async move { if let Some(ui) = weak.upgrade() { ui.set_val(v); } });
 
 // 5. Iced: return Task::perform from update()
 Message::Fetch => Task::perform(fetch_data(), Message::Loaded),
 
 // 6. GPUI: cx.spawn + WeakEntity::update
-cx.spawn(async move |this, cx| { this.update(cx, |v, cx| { v.val = x; cx.notify(); }) }).detach();
+cx.spawn(async move |this, cx| { let _ = this.update(cx, |v, cx| { v.val = x; cx.notify(); }); }).detach();
 ```
 
-### Touch, IME keyboards, and accessibility on mobile
-`Dioxus` inherits OS WebView touch, soft keyboards, and ARIA. `egui` and `Bevy` wire `GameActivity` plus `AccessKit`, `Slint` provides `TouchArea` and `Flickable`, `Iced` bridges through `NativeActivity`, and `GPUI` maps `AndroidPlatform` `MotionAction` events.
+### Idle CPU, touch, IME, and screen readers
+**egui, Dioxus, Slint, Iced, and GPUI** all sleep at roughly 0% CPU when idle, waking only on input or async events. **Bevy** defaults to a continuous 60–144 Hz game loop (using `Changed<T>` filters) and can opt into desktop sleep via `WinitSettings::desktop_app()`. On mobile, Dioxus inherits native WebView touch, soft keyboards, and ARIA; egui and Bevy wire `GameActivity` + `AccessKit`; Slint provides `TouchArea` and `Flickable`; Iced bridges through `NativeActivity`; and GPUI maps `AndroidPlatform` `MotionAction` events.
+
+### Honest caveats before you commit
+- **GPUI** currently requires a pinned nightly Rust channel (expect occasional upgrades when upstream moves).
+- **Dioxus** on Linux desktop requires system GTK3 and WebKitGTK dev headers installed on the build machine.
+- **Slint** has GPLv3, royalty-free, and commercial licensing tiers—check which applies before shipping a closed-source product.
+- **Bevy** brings a noticeably heavier compile footprint if your app is mostly forms and tables rather than 2D/3D graphics.
 
 ---
 
-## Try two frameworks side by side in five minutes
+## 4. Want to Feel the Difference Yourself?
 
-Because `crorust` shares verified SDKs inside `~/.cache/crorust/`, testing a second framework on Android or Web reuses the exact same NDK, JDK 17, and R8 downloads.
+Reading counter snippets only gets you halfway—the quickest way to know which mental model clicks for your brain is to run two of them back to back on your own machine or phone. If you'd rather not wire up Android, iOS, desktop, and Web build plumbing six separate times just to compare, [`crorust`](https://crorust.com) ships plain upstream **`MIT-0`** starter templates for all six frameworks ([`minimal`](https://crorust.com/templates/minimal.html), [`bevy`](https://crorust.com/templates/bevy.html), [`dioxus`](https://crorust.com/templates/dioxus.html), [`slint`](https://crorust.com/templates/slint.html), [`iced`](https://crorust.com/templates/iced.html), [`gpui`](https://crorust.com/templates/gpui.html)) that share one cached SDK directory in `~/.cache/crorust/`.
 
 ```sh
 cargo install crorust
-crorust i --fix --platform android
-
-# 1. Try Slint (or minimal / bevy) on Android and Web
 crorust template init try_slint --template slint
-(cd try_slint && crorust build -p android && crorust build -p web)
-
-# 2. Compare against Iced (or dioxus / gpui) using the same cached SDKs
-crorust template init try_iced --template iced
-(cd try_iced && crorust build -p android && crorust build -p web)
-
-# 3. Verify any signed release artifact in CI
-crorust verify try_iced/target/crorust/debug/android/crorust-iced.apk --json
+crorust template init try_iced  --template iced
+(cd try_slint && crorust run)
+(cd try_iced  && crorust run)
 ```
 
----
+Browse all starters in the [Templates Hub](https://crorust.com/templates/)—or continue reading:
 
-## Honest caveats before picking
-
-- **GPUI** tracks a pinned nightly Rust channel in its starter's `rust-toolchain.toml`.
-- **Dioxus** on Linux desktop requires system GTK and WebKitGTK headers (`crorust i --fix --system`).
-- **Slint** uses upstream licensing tiers worth reviewing before shipping closed-source commercial software (the starter wrapper itself is `MIT-0`).
-- **Bevy** carries a heavier compile footprint if your app is mostly forms and tables.
-- **`crorust` `v0.0.5`** is pre-1.0 on CLI flags (pin versions in CI), and booting the **iOS Simulator** still requires macOS (`simctl`).
-
-Already have a compiling Rust app and just need packaging? Read [Package and Sign an Existing Rust App for Android, macOS, Windows, and Linux](ship-existing-rust-app-six-platforms.md).
-
-Browse the [Templates Hub](https://crorust.com/templates/) for [Minimal (egui)](https://crorust.com/templates/minimal.html), [Bevy](https://crorust.com/templates/bevy.html), [Dioxus](https://crorust.com/templates/dioxus.html), [Slint](https://crorust.com/templates/slint.html), [Iced](https://crorust.com/templates/iced.html), [GPUI](https://crorust.com/templates/gpui.html), and [Showcase (ruxt)](https://crorust.com/templates/showcase.html), or inspect source and API docs on [GitHub](https://github.com/adi1ahmad/crorust), [crates.io](https://crates.io/crates/crorust), and [docs.rs](https://docs.rs/crorust/latest/crorust/).
+- [Cross-Platform Rust Made Easy: One Codebase, Six Targets](https://crorust.com/articles/cross-platform-rust-made-easy.html) — full walkthrough of SDK staging, cross-target packaging, CI, and 7 FAQs.
+- [Shipping a Bevy 0.20 Game (and an egui Tool) Without Gradle](https://crorust.com/articles/bevy-and-egui-cross-platform-rust.html) — hands-on walkthrough for the Bevy and `egui` GPU starters.
+- [Package an Existing Rust App for Desktop, Android, iOS, and Web](https://crorust.com/articles/ship-existing-rust-app-six-platforms.html) — already have a compiling Rust app? Add one `manifest.toml` in 3 steps.

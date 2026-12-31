@@ -155,7 +155,7 @@ Other honest caveats:
 - **No host environment mutation (`ADR-0007`):** Cargo `[env]`, `RUSTFLAGS`, and `CFLAGS` are synthesized per child process; host `std::env` is never mutated.
 - **Verified hermetic caches:** Streaming SHA-256 verification on downloads, `fd-lock` advisory locking, atomic temp staging, global (`~/.cache/crorust/`) or project-local (`--project-cache`) scope, and `--offline` fail-closed mode.
 - **9 workspace crates (8 published on crates.io):** `crorust`, `crorust-android`, `crorust-apple`, `crorust-windows`, `crorust-linux`, `crorust-mvn`, `crorust-common`, `crorust-path-policy`, plus internal `crorust-runtime-stub`.
-- **Testing:** 3-host CI matrix, native container verification scripts, 11 in-memory `cargo-fuzz` targets, and 11 accepted Architecture Decision Records (`docs/adr/`).
+- **Testing:** 3-host CI matrix, native container verification scripts, 12 in-memory `cargo-fuzz` targets, and 11 accepted Architecture Decision Records (`docs/adr/`).
 
 ---
 
@@ -175,10 +175,12 @@ Other honest caveats:
 - Existing Project Guide: https://crorust.com/existing-project.html
 - Platform Matrix: https://crorust.com/platforms.html
 - Engineering Articles Hub: https://crorust.com/articles/
-  - Existing Projects & CI: https://crorust.com/articles/ship-existing-rust-app-six-platforms.html
+  - Pillar Guide (Cross-Platform Rust Made Easy, CI & FAQs): https://crorust.com/articles/cross-platform-rust-made-easy.html
+  - Existing Projects & Devices: https://crorust.com/articles/ship-existing-rust-app-six-platforms.html
   - Pure-Rust Packaging & Signing Deep Dive: https://crorust.com/articles/pure-rust-packaging-signing-deep-dive.html
   - Bevy & egui Across 6 Platforms: https://crorust.com/articles/bevy-and-egui-cross-platform-rust.html
   - 6-Framework Rust UI & Graphics Comparison (egui, Bevy, Dioxus, Slint, Iced, GPUI): https://crorust.com/articles/rust-gui-frameworks-six-platforms.html
+  - Atom Feed: https://crorust.com/articles/atom.xml
 - Concise LLM Index: https://crorust.com/llms.txt
 - crates.io: https://crates.io/crates/crorust
 - docs.rs: https://docs.rs/crorust/latest/crorust/

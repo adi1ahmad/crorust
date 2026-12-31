@@ -5,11 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Engineering Articles &amp; Cross-Platform Rust Guides — crorust</title>
   <link rel="canonical" href="https://crorust.com/articles/" />
-  <meta name="description" content="In-depth guides on shipping existing Rust apps, comparing all 6 Rust UI and graphics frameworks (egui, Bevy, Dioxus, Slint, Iced, GPUI), and pure-Rust APK, DMG, MSIX, and AppImage signing." />
+  <link rel="alternate" type="text/plain" href="https://crorust.com/llms.txt" title="LLM Summary" />
+  <link rel="alternate" type="application/atom+xml" href="https://crorust.com/articles/atom.xml" title="crorust Engineering Articles" />
+  <meta name="description" content="Practical cross-platform Rust guides covering one-codebase six-target builds, shipping existing Rust apps, comparing all 6 Rust UI frameworks (egui, Bevy, Dioxus, Slint, Iced, GPUI), and pure-Rust APK, DMG, MSIX, and AppImage signing." />
   <meta name="robots" content="index, follow" />
+  <meta property="og:site_name" content="crorust" />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://crorust.com/articles/" />
-  <meta property="og:title" content="crorust Engineering Articles &amp; Guides" />
+  <meta property="og:title" content="crorust Engineering Articles &amp; Cross-Platform Rust Guides" />
   <meta property="og:description" content="Practical cross-platform Rust guides for Android, iOS, macOS, Windows, Linux, and Web." />
   <meta property="og:image" content="https://crorust.com/assets/og-card.png" />
   <meta property="og:image:width" content="1200" />
@@ -22,32 +25,39 @@
   "@type": "CollectionPage",
   "name": "crorust Engineering Articles & Cross-Platform Rust Guides",
   "url": "https://crorust.com/articles/",
-  "description": "In-depth guides on shipping existing Rust apps, comparing all 6 Rust UI and graphics frameworks (egui, Bevy, Dioxus, Slint, Iced, GPUI), and pure-Rust APK/DMG/MSIX/AppImage signing.",
+  "isPartOf": { "@id": "https://crorust.com/#website" },
+  "description": "Practical cross-platform Rust guides covering one-codebase six-target builds, shipping existing Rust apps, comparing all 6 Rust UI frameworks (egui, Bevy, Dioxus, Slint, Iced, GPUI), and pure-Rust APK/DMG/MSIX/AppImage signing.",
   "mainEntity": {
     "@type": "ItemList",
-    "numberOfItems": 4,
+    "numberOfItems": 5,
     "itemListElement": [
       {
         "@type": "ListItem",
         "position": 1,
-        "url": "https://crorust.com/articles/ship-existing-rust-app-six-platforms.html",
-        "name": "Package and Sign an Existing Rust App for Android, macOS, Windows, and Linux"
+        "url": "https://crorust.com/articles/cross-platform-rust-made-easy.html",
+        "name": "Cross-Platform Rust Made Easy: One Codebase, Six Targets"
       },
       {
         "@type": "ListItem",
         "position": 2,
+        "url": "https://crorust.com/articles/ship-existing-rust-app-six-platforms.html",
+        "name": "Package an Existing Rust App for Desktop, Android, iOS, and Web With One manifest.toml"
+      },
+      {
+        "@type": "ListItem",
+        "position": 3,
         "url": "https://crorust.com/articles/pure-rust-packaging-signing-deep-dive.html",
         "name": "What Happens After cargo build: Pure-Rust APK, DMG, MSIX, and AppImage Signing"
       },
       {
         "@type": "ListItem",
-        "position": 3,
+        "position": 4,
         "url": "https://crorust.com/articles/bevy-and-egui-cross-platform-rust.html",
         "name": "Shipping a Bevy 0.20 Game (and an egui Tool) to Android, iOS, and Web Without Gradle"
       },
       {
         "@type": "ListItem",
-        "position": 4,
+        "position": 5,
         "url": "https://crorust.com/articles/rust-gui-frameworks-six-platforms.html",
         "name": "Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI"
       }
@@ -55,8 +65,19 @@
   }
 }
   </script>
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    { "@type": "ListItem", "position": 1, "name": "crorust", "item": "https://crorust.com/" },
+    { "@type": "ListItem", "position": 2, "name": "Articles", "item": "https://crorust.com/articles/" }
+  ]
+}
+  </script>
   <style>
     :root {
+      color-scheme: dark;
       --bg: #0b0d11;
       --surface: #12151a;
       --surface-alt: #171f2e;
@@ -161,16 +182,27 @@
 
   <main>
     <h1>Engineering Articles &amp; Cross-Platform Rust Guides</h1>
-    <p class="subtitle">Practical walkthroughs and systems deep dives covering existing Rust codebases, all six Rust UI and graphics frameworks (egui, Bevy, Dioxus, Slint, Iced, GPUI), and pure-Rust packaging and cryptographic signing.</p>
-    <section class="card" style="--card-cover: url('/articles/assets/existing-rust-six-targets-cover.png');">
-      <span class="badge">Existing Rust Projects &amp; CI</span><span class="read-time">5 min read</span>
-      <h2><a href="/articles/ship-existing-rust-app-six-platforms.html">Package and Sign an Existing Rust App for Android, macOS, Windows, and Linux</a></h2>
-      <p>Add one manifest.toml beside Cargo.toml to build, sign, and verify Android, iOS, macOS, Windows, Linux, and Web packages from any host OS.</p>
-      <div class="hub-pills"><span class="inline-pill pill-emerald">manifest.toml</span><span class="inline-pill pill-orange">No Gradle Default</span><span class="inline-pill pill-cyan">Linux CI Signing</span><span class="inline-pill pill-purple">crorust verify --json</span></div>
+    <p class="subtitle">Practical walkthroughs and systems deep dives covering cross-platform Rust from scratch, existing Rust codebases, all six Rust UI and graphics frameworks (egui, Bevy, Dioxus, Slint, Iced, GPUI), and pure-Rust packaging and cryptographic signing.</p>
+    <section class="card" style="--card-cover: url('/articles/assets/cross-platform-rust-cover.png');">
+      <span class="badge">Complete Cross-Platform Guide</span><span class="read-time">8 min read</span>
+      <h2><a href="/articles/cross-platform-rust-made-easy.html">Cross-Platform Rust Made Easy: One Codebase, Six Targets</a></h2>
+      <p>A practical guide to cross-platform Rust: one Cargo codebase, signed packages for Android, iOS, macOS, Windows, Linux, and the web — plus honest boundaries, CI, and FAQs.</p>
+      <div class="hub-pills"><span class="inline-pill pill-orange">One Codebase · 6 Targets</span><span class="inline-pill pill-emerald">Linux · macOS · Windows Hosts</span><span class="inline-pill pill-cyan">Zero Gradle / Xcode</span><span class="inline-pill pill-purple">CI &amp; FAQ Included</span></div>
       <ul class="hub-takeaways">
-        <li>Add a cdylib entrypoint for Android while keeping desktop, iOS, and Web as normal binaries.</li>
-        <li>Preview the resolved SDK and build plan via crorust build -p android --dry-run --json before downloading anything.</li>
-        <li>Build, sign, and verify Android, Windows, and Linux release packages from one ubuntu-latest workflow.</li>
+        <li>Why cross-platform Rust stalls after cargo build: the linker wall, packaging wall, and host OS wall.</li>
+        <li>Step-by-step quickstart from empty folder to running on desktop, Android, iOS, and Web using one manifest.toml.</li>
+        <li>Production release signing, a ready-to-paste GitHub Actions workflow, comparison with cross/cargo-zigbuild/cargo-xwin, and 7 honest FAQs.</li>
+      </ul>
+    </section>
+    <section class="card" style="--card-cover: url('/articles/assets/existing-rust-six-targets-cover.png');">
+      <span class="badge">Existing Rust Projects</span><span class="read-time">5 min read</span>
+      <h2><a href="/articles/ship-existing-rust-app-six-platforms.html">Package an Existing Rust App for Desktop, Android, iOS, and Web With One manifest.toml</a></h2>
+      <p>Build, package, and test your existing Cargo project across macOS, Windows, Linux, Android, iOS, and Web from any host OS using a single manifest.toml.</p>
+      <div class="hub-pills"><span class="inline-pill pill-emerald">One manifest.toml</span><span class="inline-pill pill-orange">Any Host OS</span><span class="inline-pill pill-cyan">Desktop, Mobile &amp; Web</span><span class="inline-pill pill-purple">crorust devices / run</span></div>
+      <ul class="hub-takeaways">
+        <li>Install crorust and stage cached SDKs for all six platforms with crorust i --fix.</li>
+        <li>Add one manifest.toml to package and run Desktop (macOS, Windows, Linux) and Web with zero code changes.</li>
+        <li>Add a cdylib entrypoint for Android only (Kotlin optional), detect phones via crorust devices, and test on Android and iOS.</li>
       </ul>
     </section>
     <section class="card" style="--card-cover: url('/articles/assets/pure-rust-packaging-cover.png');">
@@ -196,14 +228,14 @@
       </ul>
     </section>
     <section class="card" style="--card-cover: url('/articles/assets/rust-gui-four-frameworks-cover.png');">
-      <span class="badge">Rust UI &amp; Graphics Frameworks</span><span class="read-time">7 min read</span>
+      <span class="badge">Rust UI &amp; Graphics Frameworks</span><span class="read-time">6 min read</span>
       <h2><a href="/articles/rust-gui-frameworks-six-platforms.html">Comparing 6 Rust UI Frameworks in 2026: egui, Bevy, Dioxus, Slint, Iced, and GPUI</a></h2>
-      <p>Compare egui, Bevy, Dioxus, Slint, Iced, and GPUI on real code and platform constraints without juggling six different packaging setups.</p>
-      <div class="hub-pills"><span class="inline-pill pill-cyan">6 UI Frameworks</span><span class="inline-pill pill-purple">Same Counter Code</span><span class="inline-pill pill-emerald">Async &amp; Mobile Caveats</span><span class="inline-pill pill-orange">MIT-0 Starters</span></div>
+      <p>Immediate mode, ECS, embedded WebView, compiled DSL, Elm MVU, or an entity arena—compare all six Rust GUI stacks on architecture, real counter code, and honest caveats.</p>
+      <div class="hub-pills"><span class="inline-pill pill-cyan">6 Rust UI Stacks</span><span class="inline-pill pill-emerald">GPU vs. WebView</span><span class="inline-pill pill-purple">Side-by-Side Code</span><span class="inline-pill pill-orange">Honest Caveats</span></div>
       <ul class="hub-takeaways">
-        <li>Side-by-side counter implementations across egui, Bevy, Dioxus, Slint, Iced, and GPUI using current 2026 crate versions.</li>
-        <li>How each framework handles WebView vs. GPU rendering, borrow-checker callbacks, idle CPU, and async HTTP updates.</li>
-        <li>Test any two starters on Android or Web while reusing the same cached SDKs in ~/.cache/crorust/.</li>
+        <li>See all six stacks on one architecture map: immediate vs. retained mode, embedded browser vs. direct GPU, and how state gets past the borrow checker.</li>
+        <li>Compare the exact same - / Count / + counter side by side across egui, Bevy, Dioxus, Slint, Iced, and GPUI using plain upstream crates.</li>
+        <li>Know the real tradeoffs before committing: pinned nightly Rust, Linux WebKitGTK headers, Slint commercial tiers, and compile times.</li>
       </ul>
     </section>
   </main>

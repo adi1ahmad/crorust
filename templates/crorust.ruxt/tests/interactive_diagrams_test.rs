@@ -40,7 +40,7 @@ const INVISIBLE_UNICODE: &[char] = &[
 ];
 
 #[test]
-fn all_21_catalog_diagrams_have_valid_layouts_usvg_and_determinism() {
+fn all_catalog_diagrams_have_valid_layouts_usvg_and_determinism() {
     let mut options = resvg::usvg::Options::default();
     let mut db = resvg::usvg::fontdb::Database::new();
     db.load_system_fonts();
@@ -48,8 +48,8 @@ fn all_21_catalog_diagrams_have_valid_layouts_usvg_and_determinism() {
 
     assert_eq!(
         CatalogDiagramId::ALL.len(),
-        21,
-        "Expected exactly 21 catalog diagrams"
+        20,
+        "Expected exactly 20 catalog diagrams"
     );
 
     for &id in &CatalogDiagramId::ALL {
@@ -338,7 +338,7 @@ fn article_html_emits_inline_svg_and_a11y_fallback_with_clean_prose() {
     use ruxt::content::ArticleSlug;
     use ruxt::content::articles::get_article;
 
-    assert_eq!(ALL_ARTICLES.len(), 4, "Expected all 4 engineering articles");
+    assert_eq!(ALL_ARTICLES.len(), 5, "Expected all 5 engineering articles");
 
     for doc in ALL_ARTICLES {
         let html = render_article_html(doc);
@@ -364,8 +364,8 @@ fn article_html_emits_inline_svg_and_a11y_fallback_with_clean_prose() {
         "Article 1 (existing project) must embed the 6-platform entrypoint & deliverables diagram"
     );
     assert!(
-        art1_html.contains("diag-title-article1_dry_run_build_plan_flow"),
-        "Article 1 (existing project) must embed the dry-run BuildPlan sequence diagram"
+        art1_html.contains("existing-rust-manifest-architecture.png"),
+        "Article 1 (existing project) must embed the existing-rust-manifest-architecture diagram"
     );
     assert!(
         !art1_html.contains("diag-title-article1_android_standalone_vs_gradle"),
@@ -445,7 +445,7 @@ fn article_html_emits_inline_svg_and_a11y_fallback_with_clean_prose() {
 }
 
 #[test]
-fn all_21_catalog_diagrams_have_generous_vertical_height_on_desktop() {
+fn all_catalog_diagrams_have_generous_vertical_height_on_desktop() {
     for &id in &CatalogDiagramId::ALL {
         let spec = get_catalog_diagram(id);
         let mut state = canvas_state_2d(None, None);
@@ -473,26 +473,7 @@ fn all_21_catalog_diagrams_have_generous_vertical_height_on_desktop() {
 }
 
 #[test]
-fn article4_six_framework_matrix_and_chooser_dag_completeness_and_row_switching() {
-    let chooser = get_catalog_diagram(CatalogDiagramId::Article4GuiFrameworkChooserDag);
-    for fw_id in [
-        "fw_egui",
-        "fw_bevy",
-        "fw_dioxus",
-        "fw_slint",
-        "fw_iced",
-        "fw_gpui",
-    ] {
-        let node = chooser
-            .node_by_id(fw_id)
-            .unwrap_or_else(|| panic!("Missing framework node '{fw_id}' in chooser DAG"));
-        let pop = node
-            .popup
-            .as_ref()
-            .unwrap_or_else(|| panic!("Missing popup on '{fw_id}'"));
-        assert!(!pop.actions.is_empty(), "Missing action on '{fw_id}'");
-    }
-
+fn article4_six_framework_unified_matrix_completeness_and_row_switching() {
     let matrix = get_catalog_diagram(CatalogDiagramId::Article4GuiFrameworkDecisionMatrix);
     assert_eq!(
         matrix.matrix_columns.len(),
@@ -502,11 +483,30 @@ fn article4_six_framework_matrix_and_chooser_dag_completeness_and_row_switching(
     for col in &matrix.matrix_columns {
         assert_eq!(
             col.cells.len(),
-            7,
-            "Column '{}' must have 7 synchronized architectural dimensions",
+            8,
+            "Column '{}' must have 8 synchronized architectural dimensions",
+            col.title
+        );
+        assert!(
+            !col.title.to_lowercase().contains("crorust")
+                && !col
+                    .subtitle
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_lowercase()
+                    .contains("crorust"),
+            "Framework column '{}' should not advertise crorust on the diagram surface",
             col.title
         );
         for cell in &col.cells {
+            for line in &cell.body {
+                assert!(
+                    !line.contains("crorust template init") && !line.contains("Shared crorust"),
+                    "Cell '{}:{}' must not clutter the diagram with CLI template commands or pipeline boxes",
+                    col.title,
+                    cell.id
+                );
+            }
             let pop = cell.popup.as_ref().unwrap_or_else(|| {
                 panic!("Cell '{}:{}' must carry a DiagramPopup", col.title, cell.id)
             });
@@ -522,8 +522,18 @@ fn article4_six_framework_matrix_and_chooser_dag_completeness_and_row_switching(
         }
     }
 
-    // Verify cross-framework row comparison bar switches column while preserving row index
-    let state = std::sync::Arc::new(std::sync::Mutex::new(canvas_state_2d(None, Some((0, 4)))));
+    // Verify immediate-mode and embedded-browser flags are surfaced explicitly
+    let egui_col = &matrix.matrix_columns[0];
+    assert!(egui_col.cells[0].title.contains("Immediate"));
+    let dioxus_col = &matrix.matrix_columns[2];
+    assert!(
+        dioxus_col.cells[1].title.contains("Browser")
+            || dioxus_col.cells[1].title.contains("WebView"),
+        "Dioxus renderer cell must explicitly flag embedded browser/WebView"
+    );
+
+    // Verify cross-framework row comparison bar switches column while preserving row index (row 5 = Async & Network I/O)
+    let state = std::sync::Arc::new(std::sync::Mutex::new(canvas_state_2d(None, Some((0, 5)))));
     let state_ui = state.clone();
     let mut harness = Harness::builder()
         .with_size(vec2(1280.0, 960.0))
@@ -536,7 +546,7 @@ fn article4_six_framework_matrix_and_chooser_dag_completeness_and_row_switching(
     harness.run_steps(2);
     harness.get_by_label("Iced 0.14").click();
     harness.run_steps(2);
-    assert_eq!(state.lock().unwrap().selected_cell, Some((4, 4)));
+    assert_eq!(state.lock().unwrap().selected_cell, Some((4, 5)));
     assert!(
         harness
             .query_all_by_label_contains("Task::perform")

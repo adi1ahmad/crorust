@@ -7,8 +7,8 @@ use crate::content::articles::{
     ALL_ARTICLES, ARTICLES_HUB_HEADING, ARTICLES_HUB_SUBTITLE, get_article,
 };
 use crate::content::{
-    ArticleCallout, ArticleCard, ArticleComparisonTable, ArticleDoc, ArticleStepCard, ContentBlock,
-    InlineSpan, LinkDest,
+    ArticleCallout, ArticleCard, ArticleCodeCompare, ArticleComparisonTable, ArticleDoc,
+    ArticleStepCard, CodeCompareEntry, ContentBlock, InlineSpan, LinkDest,
 };
 use crate::diagrams::{
     DiagramAction, DiagramCanvasState, InteractiveDiagramCanvas, get_catalog_diagram,
@@ -206,7 +206,7 @@ fn render_articles_hub(ui: &mut Ui, nav: &mut NavigationState) {
             ui,
             card_rect,
             14,
-            &art.cover_image.egui_image,
+            &art.cover_image.image_source(),
             if was_hovered { 235 } else { 195 },
         );
         ui.painter().set(bg_idx, bg_shape);
@@ -316,8 +316,13 @@ fn render_article_detail(ui: &mut Ui, nav: &mut NavigationState, doc: &ArticleDo
             }
         });
     let hero_rect = hero_resp.response.rect;
-    let hero_bg_shape =
-        build_article_cover_background_shape(ui, hero_rect, 16, &doc.cover_image.egui_image, 235);
+    let hero_bg_shape = build_article_cover_background_shape(
+        ui,
+        hero_rect,
+        16,
+        &doc.cover_image.image_source(),
+        235,
+    );
     ui.painter().set(hero_bg_idx, hero_bg_shape);
     paint_specular_top_bar(ui, hero_rect, 14.0, p.border_strong);
     ui.add_space(24.0);
@@ -368,6 +373,11 @@ fn render_article_detail(ui: &mut Ui, nav: &mut NavigationState, doc: &ArticleDo
                 ui.add_space(4.0);
                 render_code_block_card(ui, (doc.slug, idx), *lang, code);
                 ui.add_space(16.0);
+            }
+            ContentBlock::CodeCompare(cmp) => {
+                ui.add_space(6.0);
+                render_code_compare_widget(ui, (doc.slug, idx), cmp, is_compact);
+                ui.add_space(18.0);
             }
             ContentBlock::Figure(fig) => {
                 ui.add_space(10.0);
@@ -464,13 +474,163 @@ fn render_article_detail(ui: &mut Ui, nav: &mut NavigationState, doc: &ArticleDo
         }
     }
 
+    if !doc.related_links.is_empty() {
+        ui.add_space(22.0);
+        let y = ui.cursor().top();
+        let r = ui.max_rect();
+        ui.painter().line_segment(
+            [pos2(r.left(), y), pos2(r.right(), y)],
+            Stroke::new(1.0, p.border),
+        );
+        ui.add_space(16.0);
+        render_heading_spans(
+            ui,
+            &[InlineSpan::Text("Continue Reading & Next Steps")],
+            if is_compact { 18.5 } else { 21.0 },
+            false,
+        );
+        ui.add_space(12.0);
+
+        let cols = if is_compact { 1 } else { 2 };
+        let gap = 12.0;
+        let total_w = ui.available_width().max(240.0);
+        let col_w = ((total_w - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
+
+        for chunk in doc.related_links.chunks(cols) {
+            if cols == 1 {
+                for item in chunk {
+                    let card_resp = Frame::new()
+                        .fill(p.surface)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(12.0)
+                        .inner_margin(14.0)
+                        .show(ui, |ui| {
+                            let inner_w = (total_w - 30.0).max(120.0);
+                            ui.set_width(inner_w);
+                            ui.set_max_width(inner_w);
+                            render_tone_pill(ui, item.badge, crate::content::AccentTone::Slate);
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(item.title)
+                                        .size(15.0)
+                                        .strong()
+                                        .color(p.heading),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(item.summary).size(13.5).color(p.muted),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    let interact = ui.interact(
+                        card_resp.response.rect,
+                        ui.make_persistent_id(("article_related_card", doc.slug, item.title)),
+                        Sense::click(),
+                    );
+                    if interact.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        ui.painter().rect_stroke(
+                            card_resp.response.rect,
+                            12.0,
+                            Stroke::new(1.0, p.border_strong),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if interact.clicked() {
+                        nav.navigate_to_dest(ui.ctx(), item.dest);
+                    }
+                }
+            } else {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(gap, gap);
+                    for item in chunk {
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 10.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_max_width(col_w);
+                                let card_resp = Frame::new()
+                                    .fill(p.surface)
+                                    .stroke(Stroke::new(1.0, p.border))
+                                    .corner_radius(12.0)
+                                    .inner_margin(14.0)
+                                    .show(ui, |ui| {
+                                        let inner_w = (col_w - 32.0).max(120.0);
+                                        ui.set_width(inner_w);
+                                        ui.set_max_width(inner_w);
+                                        render_tone_pill(
+                                            ui,
+                                            item.badge,
+                                            crate::content::AccentTone::Slate,
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(item.title)
+                                                    .size(15.0)
+                                                    .strong()
+                                                    .color(p.heading),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(item.summary)
+                                                    .size(13.5)
+                                                    .color(p.muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                let interact = ui.interact(
+                                    card_resp.response.rect,
+                                    ui.make_persistent_id((
+                                        "article_related_card",
+                                        doc.slug,
+                                        item.title,
+                                    )),
+                                    Sense::click(),
+                                );
+                                if interact.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    ui.painter().rect_stroke(
+                                        card_resp.response.rect,
+                                        12.0,
+                                        Stroke::new(1.0, p.border_strong),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                if interact.clicked() {
+                                    nav.navigate_to_dest(ui.ctx(), item.dest);
+                                }
+                            },
+                        );
+                    }
+                });
+            }
+            ui.add_space(12.0);
+        }
+    }
+
     render_dot_footer(
         ui,
         nav,
         &[
             ("All crorust Engineering Articles", LinkDest::ArticlesHub),
+            ("Live ruxt Showcase", LinkDest::Workspace),
             ("7 Starter Templates", LinkDest::TemplatesHub),
             ("Existing Project Guide", LinkDest::ExistingProject),
+            ("Platform Matrix", LinkDest::Platforms),
+            (
+                "llms.txt",
+                LinkDest::External("https://crorust.com/llms.txt"),
+            ),
             (
                 "crates.io",
                 LinkDest::External("https://crates.io/crates/crorust"),
@@ -870,5 +1030,278 @@ fn render_article_step_card(
                 ui.add_space(8.0);
                 render_inline_spans(ui, nav, note, 13.5);
             }
+        });
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CodeCompareUiState {
+    left: usize,
+    right: usize,
+    show_all: bool,
+}
+
+fn render_code_compare_widget(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug + Copy,
+    cmp: &ArticleCodeCompare,
+    is_compact: bool,
+) {
+    if cmp.entries.is_empty() {
+        return;
+    }
+    let p = SitePalette::from_ui(ui);
+    let state_id = ui.make_persistent_id(("code_compare_state", id_salt));
+    let max_idx = cmp.entries.len().saturating_sub(1);
+    let mut state = ui
+        .data_mut(|d| d.get_temp::<CodeCompareUiState>(state_id))
+        .unwrap_or(CodeCompareUiState {
+            left: cmp.default_left.min(max_idx),
+            right: cmp.default_right.min(max_idx),
+            show_all: false,
+        });
+    state.left = state.left.min(max_idx);
+    state.right = state.right.min(max_idx);
+
+    let avail_w = ui.available_width();
+    let can_split = avail_w >= 720.0 && cmp.entries.len() >= 2;
+
+    // Selector toolbar
+    Frame::new()
+        .fill(p.bg_subtle)
+        .stroke(Stroke::new(1.0, p.border_soft))
+        .corner_radius(12.0)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                if can_split && !state.show_all {
+                    ui.label(RichText::new("Left:").size(12.5).strong().color(p.muted));
+                    for (i, entry) in cmp.entries.iter().enumerate() {
+                        let selected = state.left == i;
+                        let btn = egui::Button::new(
+                            RichText::new(entry.name)
+                                .size(12.5)
+                                .strong()
+                                .color(if selected { p.heading } else { p.muted }),
+                        )
+                        .fill(if selected {
+                            p.glass_card_bg
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if selected { p.accent } else { p.border_soft },
+                        ))
+                        .corner_radius(999.0);
+                        if ui.add(btn).clicked() {
+                            state.left = i;
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("vs.").size(12.5).strong().color(p.accent));
+                    ui.add_space(4.0);
+
+                    ui.label(RichText::new("Right:").size(12.5).strong().color(p.muted));
+                    for (i, entry) in cmp.entries.iter().enumerate() {
+                        let selected = state.right == i;
+                        let btn = egui::Button::new(
+                            RichText::new(entry.name)
+                                .size(12.5)
+                                .strong()
+                                .color(if selected { p.heading } else { p.muted }),
+                        )
+                        .fill(if selected {
+                            p.glass_card_bg
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if selected { p.accent } else { p.border_soft },
+                        ))
+                        .corner_radius(999.0);
+                        if ui.add(btn).clicked() {
+                            state.right = i;
+                        }
+                    }
+                } else if !state.show_all {
+                    ui.label(
+                        RichText::new("Framework:")
+                            .size(12.5)
+                            .strong()
+                            .color(p.muted),
+                    );
+                    for (i, entry) in cmp.entries.iter().enumerate() {
+                        let selected = state.left == i;
+                        let btn = egui::Button::new(
+                            RichText::new(entry.name)
+                                .size(12.5)
+                                .strong()
+                                .color(if selected { p.heading } else { p.muted }),
+                        )
+                        .fill(if selected {
+                            p.glass_card_bg
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if selected { p.accent } else { p.border_soft },
+                        ))
+                        .corner_radius(999.0);
+                        if ui.add(btn).clicked() {
+                            state.left = i;
+                        }
+                    }
+                }
+
+                ui.add_space(8.0);
+                let toggle_label = if state.show_all {
+                    "Back to 2-up comparator"
+                } else {
+                    "Show all 6"
+                };
+                let toggle_btn =
+                    egui::Button::new(RichText::new(toggle_label).size(12.0).color(p.accent))
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, p.border_strong))
+                        .corner_radius(999.0);
+                if ui.add(toggle_btn).clicked() {
+                    state.show_all = !state.show_all;
+                }
+            });
+        });
+
+    ui.data_mut(|d| d.insert_temp(state_id, state));
+    ui.add_space(12.0);
+
+    let gap = 14.0;
+    if state.show_all {
+        if can_split {
+            for (pair_idx, pair) in cmp.entries.chunks(2).enumerate() {
+                let col_w = ((avail_w - gap) / 2.0).max(260.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(gap, 0.0);
+                    for (sub_idx, entry) in pair.iter().enumerate() {
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 16.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(col_w);
+                                ui.set_max_width(col_w);
+                                render_code_compare_pane(
+                                    ui,
+                                    (id_salt, "all", pair_idx, sub_idx),
+                                    entry,
+                                    is_compact,
+                                );
+                            },
+                        );
+                    }
+                });
+                ui.add_space(14.0);
+            }
+        } else {
+            for (i, entry) in cmp.entries.iter().enumerate() {
+                render_code_compare_pane(ui, (id_salt, "all_stack", i), entry, is_compact);
+                ui.add_space(12.0);
+            }
+        }
+    } else if can_split {
+        let col_w = ((avail_w - gap) / 2.0).max(260.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, 0.0);
+            for (side, idx) in [(0usize, state.left), (1usize, state.right)] {
+                let entry = &cmp.entries[idx];
+                ui.allocate_ui_with_layout(vec2(col_w, 16.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(col_w);
+                    ui.set_max_width(col_w);
+                    render_code_compare_pane(ui, (id_salt, side, idx), entry, is_compact);
+                });
+            }
+        });
+    } else {
+        let entry = &cmp.entries[state.left];
+        render_code_compare_pane(ui, (id_salt, "single", state.left), entry, is_compact);
+    }
+}
+
+fn render_code_compare_pane(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug + Copy,
+    entry: &CodeCompareEntry,
+    is_compact: bool,
+) {
+    let p = SitePalette::from_ui(ui);
+    let font_sz = if is_compact { 13.5 } else { 14.0 };
+
+    Frame::new()
+        .fill(p.glass_card_bg)
+        .stroke(Stroke::new(1.0, p.glass_border_strong))
+        .corner_radius(14.0)
+        .inner_margin(Margin::symmetric(16, 14))
+        .show(ui, |ui| {
+            let w = ui.available_width();
+            ui.set_width(w);
+            ui.set_max_width(w);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.label(
+                    RichText::new(format!("{} {}", entry.name, entry.version))
+                        .size(16.5)
+                        .strong()
+                        .color(p.heading),
+                );
+                render_tone_pill(ui, entry.paradigm_tag, entry.tone);
+            });
+            ui.add_space(6.0);
+
+            ui.add(
+                egui::Label::new(RichText::new(entry.summary).size(font_sz).color(p.text)).wrap(),
+            );
+            ui.add_space(8.0);
+
+            render_code_block_card(ui, (id_salt, "primary"), Some(entry.lang), entry.code);
+
+            if let (Some(sec_lang), Some(sec_code)) = (entry.secondary_lang, entry.secondary_code) {
+                ui.add_space(8.0);
+                if let Some(lbl) = entry.secondary_label {
+                    ui.label(RichText::new(lbl).size(12.5).strong().color(p.muted));
+                    ui.add_space(4.0);
+                }
+                render_code_block_card(ui, (id_salt, "secondary"), Some(sec_lang), sec_code);
+            }
+
+            ui.add_space(8.0);
+            Frame::new()
+                .fill(p.bg_subtle)
+                .stroke(Stroke::new(1.0, p.border_soft))
+                .corner_radius(10.0)
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    let iw = ui.available_width();
+                    ui.set_width(iw);
+                    ui.set_max_width(iw);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+                        ui.label(
+                            RichText::new("Watch for:")
+                                .size(13.0)
+                                .strong()
+                                .color(p.accent),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(entry.watch_for).size(13.0).color(p.text),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
         });
 }
